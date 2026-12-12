@@ -17,6 +17,14 @@
     - [Scenario 3: Preemption by a higher-priority workload](#scenario-3-preemption-by-a-higher-priority-workload)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
+    - [A PodDisruptionBudget can keep a preemptor pending indefinitely](#a-poddisruptionbudget-can-keep-a-preemptor-pending-indefinitely)
+    - [A PodDisruptionBudget can delay evictions that aren't preemption](#a-poddisruptionbudget-can-delay-evictions-that-arent-preemption)
+    - [A user can block other users' workloads with a PodDisruptionBudget](#a-user-can-block-other-users-workloads-with-a-poddisruptionbudget)
+    - [A shrunk Deployment can block node drains for longer](#a-shrunk-deployment-can-block-node-drains-for-longer)
+    - [Pods selected by more than one PodDisruptionBudget can't be evicted](#pods-selected-by-more-than-one-poddisruptionbudget-cant-be-evicted)
+    - [A Deployment can reach the PodSet limit](#a-deployment-can-reach-the-podset-limit)
+    - [A Deployment owner can make kueue-controller-manager do more work](#a-deployment-owner-can-make-kueue-controller-manager-do-more-work)
+    - [Preemption right after a scale-up or rollout step evicts the Deployment whole](#preemption-right-after-a-scale-up-or-rollout-step-evicts-the-deployment-whole)
 - [Design Details](#design-details)
   - [Workload and PodSet model](#workload-and-podset-model)
   - [Rollouts that change the shape](#rollouts-that-change-the-shape)
@@ -91,12 +99,19 @@ KEP supersedes that item.
   replicas, where shrinking frees enough quota.
 - Kueue preemption respects PodDisruptionBudgets, except when it reclaims borrowed quota.
 - A scale-up of many replicas is admitted as one decision, not one Workload per replica.
+- Any change to a running Deployment's spec that the API server accepts is supported, without
+  Kueue rejecting it or disrupting running replicas. The changes Kueue rejects, and those that
+  take effect later, are listed in [Validation](#validation) and in
+  [Workload and PodSet model](#workload-and-podset-model).
 
 ### Non-Goals
 
 - Replacing the existing Pod-based Deployment integration. Both coexist, and native mode is
   opt-in per Deployment. Replacing the Pod-based integration requires migrating existing
   workloads, and is left to a separate KEP.
+- ReplicaSets that no Deployment owns. Native mode uses a ReplicaSet only to group a
+  Deployment's Pods by shape. Standalone ReplicaSets keep using the Pod-based integration, as
+  today; a native integration for them can be proposed separately.
 
 ## Proposal
 
@@ -111,6 +126,10 @@ Deployment (see [Design Details](#design-details)).
 
 As a service owner, I want a rolling update to finish without my Deployment giving up quota it
 already holds to other pending workloads, or preempting them to get it back.
+This covers both rollouts that keep the scheduling shape, such as an image change, and rollouts
+that change it, such as new requests or a new nodeSelector. For the latter, the Deployment asks
+only for the net increase, and the new Pods may land on another flavor if they don't fit or match
+the current one.
 
 With one Workload per Pod, each new Pod in a rollout is admitted on its own. When an old replica
 terminates, its quota returns to the queue, and another pending workload may be admitted into it
@@ -219,72 +238,107 @@ running.
 - **`waitForPodsReady`** is enabled by default since v0.19 and evicts a Workload whole if its Pods
   aren't ready within the timeout. It can only be turned off with the deprecated
   `DisableWaitForPodsReady` feature gate, planned for removal in v0.23, so native mode has to work
-  with it on. The per-Workload annotation
-  ([KEP-4803](/keps/4803-workload-level-wait-for-pods-ready)) can only change the timeouts, not
-  turn the eviction off. See [Readiness](#readiness) for how native mode decides that a Deployment
+  with it on. See [Readiness](#readiness) for how native mode decides that a Deployment
   is ready.
+- **Admission checks run when a slice asks for quota.** A rollout that keeps the shape, with
+  `Recreate` or `maxSurge: 0`, creates no slice, so admission checks don't run again, as with the
+  StatefulSet integration today. With the Pod-based integration, every replacement Pod is checked.
 
 ### Risks and Mitigations
 
-- **A PodDisruptionBudget can keep a preemptor pending indefinitely.** In native mode, Kueue will
-  remove a preempted Deployment's Pods through the Eviction API, so any PDB will keep a preemptor
-  pending when the preemptor needs more replicas' quota than the PDB allows Kueue to evict, unless
-  it is reclaiming borrowed quota. This is the intended trade-off: a PDB expresses how much
-  disruption the service accepts.  
-  _Mitigation_: Kueue won't start a preemption that the PDB's budget can't satisfy (see
-  [Choosing victims](#choosing-victims)), so the Deployment doesn't lose replicas while the
-  preemptor waits.
-- **A PodDisruptionBudget can delay evictions that aren't preemption.** In native mode, the
-  Deployment integration will use the Eviction API for most evictions (see
-  [Evicting Pods](#evicting-pods)), so a PDB can also delay a rejected admission check or a
-  `waitForPodsReady` timeout. The Workload stays `Evicted` and keeps its quota until the Pods are
-  gone. No other integration honours PDBs when it evicts a Workload whole today. This is the same
-  trade-off as `kubectl drain`, which also waits for PDBs.  
-  _Mitigation_: Kueue records an event naming the PDB that refused the eviction.
-- **A user can block other users' workloads.** With a PDB such as `maxUnavailable: 0`, a user
-  could make their Deployment unpreemptible, keep borrowed quota from the ClusterQueue that lent
-  it, and stop `HoldAndDrain` and deactivation from finishing.  
-  _Mitigation_: reclaim of borrowed quota, `HoldAndDrain` and deactivation by a user ignore the PDB
-  and delete the Pods (see [Evicting Pods](#evicting-pods)), so a PDB only protects a Deployment
-  within its own quota.
-- **A shrunk Deployment can block node drains for longer.** A drain waits while a PDB has no
-  disruptions left. After Kueue shrinks a Deployment, its replacement Pods stay gated until quota
-  frees up, so the budget doesn't recover and a drain can wait that long. This is how any
-  Deployment behaves when its replacements can't be scheduled, as in a full cluster.  
-  _Mitigation_: none
-- **Pods selected by more than one PDB can't be evicted.** The Eviction API refuses them, as it does
-  for `kubectl drain`. Victim selection skips them, but a rejected admission check or a
-  `waitForPodsReady` timeout would wait on them indefinitely.  
-  _Mitigation_: Kueue records an event naming the PDBs.
-- **A Deployment can reach the PodSet limit.** A Workload allows at most 18 PodSets, so this needs
-  18 revisions that all still have ready Pods. That is unlikely, because the Deployment controller
-  scales down older revisions' unready Pods when a rollout starts, but automation that keeps
-  changing the template's requests while quota is short can get there. The nineteenth shape's
-  Pods then stay gated, and with `maxUnavailable: 0` no older PodSet can reach zero, so the
-  rollout waits.  
-  _Mitigation_: Kueue records an event naming the gated ReplicaSet (see
-  [Workload and PodSet model](#workload-and-podset-model)). The user can roll back to a live shape
-  or allow `maxUnavailable` above 0.
-- **Finished slices accumulate.** A replaced slice is finished, not deleted, and garbage collection
-  of finished slices is a KEP-77 GA item. Each scale-up and rollout step of a long-running
-  Deployment leaves a finished Workload behind, in etcd and in Kueue's informer cache. The slice
-  lookups also list every slice of a job, finished ones included, and filter them afterwards, on
-  every Deployment reconcile and, through the elastic-job ungater, on every Pod event. So the
-  cost of those events grows with the Deployment's history.  
-  _Mitigation_: Kueue adds indexes of unfinished slices, by slice-chain name and by owner, and the
-  frequent lookups use them; only the lookups that need finished slices keep the existing indexes,
-  such as the ProvisioningRequest controller's lookup of the slice just replaced, and the
-  finalization of a job's Workloads. Admins can also set
-  `objectRetentionPolicies.workloads.afterFinished`, which deletes finished Workloads after a
-  delay; it applies to all finished Workloads, not only slices. See
-  [open question 3](#open-questions).
-- **Preemption right after a scale-up or rollout step evicts the Deployment whole.** Each
-  replacement slice is a new Workload, which starts without `PodsReady=True` even when the slice
-  it replaces was ready. Today, KEP-975 evicts a Workload whole instead of shrinking it until it
-  reaches `PodsReady`. All elastic jobs have this window; a Deployment hits it after every rollout
-  step.  
-  _Mitigation_: partial preemption will treat a replacement of a slice that reached `PodsReady`
-  as having reached it too (see [Readiness](#readiness)).
+#### A PodDisruptionBudget can keep a preemptor pending indefinitely
+
+In native mode, Kueue will remove a preempted Deployment's Pods through the Eviction API, so any
+PDB will keep a preemptor pending when the preemptor needs more replicas' quota than the PDB
+allows Kueue to evict, unless it is reclaiming borrowed quota. This is the intended trade-off: a
+PDB expresses how much disruption the service accepts.
+
+_Mitigation_: Kueue won't start a preemption that the PDB's budget can't satisfy (see
+[Choosing victims](#choosing-victims)), so the Deployment doesn't lose replicas while the
+preemptor waits.
+
+#### A PodDisruptionBudget can delay evictions that aren't preemption
+
+In native mode, the Deployment integration will use the Eviction API for most evictions (see
+[Evicting Pods](#evicting-pods)), so a PDB can also delay a rejected admission check or a
+`waitForPodsReady` timeout. The Workload stays `Evicted` and keeps its quota until the Pods are
+gone. No other integration honours PDBs when it evicts a Workload whole today. This is the same
+trade-off as `kubectl drain`, which also waits for PDBs.
+
+_Mitigation_: Kueue records an event naming the PDB that refused the eviction.
+
+#### A user can block other users' workloads with a PodDisruptionBudget
+
+With a PDB such as `maxUnavailable: 0`, a user could make their Deployment unpreemptible, keep
+borrowed quota from the ClusterQueue that lent it, and stop `HoldAndDrain` and deactivation from
+finishing.
+
+_Mitigation_: reclaim of borrowed quota, `HoldAndDrain` and deactivation by a user ignore the PDB
+and delete the Pods (see [Evicting Pods](#evicting-pods)), so a PDB only protects a Deployment
+within its own quota.
+
+#### A shrunk Deployment can block node drains for longer
+
+A drain waits while a PDB has no disruptions left. After Kueue shrinks a Deployment, its
+replacement Pods stay gated until quota frees up, so the budget doesn't recover and a drain can
+wait that long. This is how any Deployment behaves when its replacements can't be scheduled, as
+in a full cluster.
+
+_Mitigation_: none.
+
+#### Pods selected by more than one PodDisruptionBudget can't be evicted
+
+The Eviction API refuses them, as it does for `kubectl drain`. Victim selection skips them, but a
+rejected admission check or a `waitForPodsReady` timeout would wait on them indefinitely.
+
+_Mitigation_: Kueue records an event naming the PDBs.
+
+#### A Deployment can reach the PodSet limit
+
+A Workload allows at most 18 PodSets, so this needs 18 revisions that all still have ready Pods.
+That is unlikely, because the Deployment controller scales down older revisions' unready Pods
+when a rollout starts, but automation that keeps changing the template's requests while quota is
+short can get there. The nineteenth shape's Pods then stay gated, and with `maxUnavailable: 0` no
+older PodSet can reach zero, so the rollout waits.
+
+_Mitigation_: Kueue records an event naming the gated ReplicaSet (see
+[Workload and PodSet model](#workload-and-podset-model)). The user can roll back to a live shape
+or allow `maxUnavailable` above 0.
+
+#### A Deployment owner can make kueue-controller-manager do more work
+
+Each scale-up or rollout step that needs quota creates a replacement slice, and
+kueue-controller-manager reconciles on every Deployment, ReplicaSet and Pod event. An owner who
+keeps scaling or changing requests can create many Workloads. A replaced slice is finished, not
+deleted, and garbage collection of finished slices is a KEP-77 GA item, so each step also leaves
+a finished Workload in etcd and in Kueue's informer cache. The slice lookups list every slice of
+a job, finished ones included, on every Deployment reconcile and, through the elastic-job
+ungater, on every Pod event, so the cost of those events grows with the Deployment's history.
+
+The work is bounded:
+
+- A Deployment has at most one pending slice. A later change updates that slice in place instead
+  of adding another, so new Workloads grow with admitted steps, not with edits.
+- A slice has at most 18 PodSets.
+- Same-shape rollouts with `Recreate` or `maxSurge: 0` create no slice.
+
+_Mitigation_: Kueue adds indexes of unfinished slices, by slice-chain name and by owner, and the
+frequent lookups use them; only the lookups that need finished slices keep the existing indexes,
+such as the ProvisioningRequest controller's lookup of the slice just replaced, and the
+finalization of a job's Workloads. Admins can also set
+`objectRetentionPolicies.workloads.afterFinished`, which deletes finished Workloads after a
+delay; it applies to all finished Workloads, not only slices. See
+[open question 3](#open-questions).
+
+#### Preemption right after a scale-up or rollout step evicts the Deployment whole
+
+Each replacement slice is a new Workload, which starts without `PodsReady=True` even when the
+slice it replaces was ready. Today, KEP-975 evicts a Workload whole instead of shrinking it until
+it reaches `PodsReady`. All elastic jobs have this window; a Deployment hits it after every
+rollout step.
+
+_Mitigation_: partial preemption will treat a replacement of a slice that reached `PodsReady` as
+having reached it too (see [Readiness](#readiness)).
 
 ## Design Details
 
@@ -304,11 +358,20 @@ running.
   - resourceClaims.
 
   An empty affinity or empty Pod-level requests count as unset. This extends the shape Kueue
-  already uses to check that the Pods of a StatefulSet or a Pod group are alike (`SpecShape`).
+  already uses to check that the Pods of a StatefulSet or a Pod group are alike. The shape is
+  computed from the ReplicaSet's template, not from its Pods, so changes that admission plugins or
+  Kueue make to a Pod after it is created don't change its shape.
+- **Matching the admitted Workload.** A PodSet's template is fixed once its slice is admitted, but
+  later ReplicaSets of the same shape can differ in other fields, such as the image. Kueue treats
+  the Deployment as matching its Workload while the shape of the Deployment's current template is
+  one of the Workload's PodSets. Other template fields, such as the image, and the older shapes'
+  counts don't affect the check, so a same-shape rollout keeps the admitted slice.
 - **Name.** PodSets are named in the order their shapes first appear: `main` for the first, then
-  `shape-2`, `shape-3`, and so on. A shape in the quota-reserved slice keeps its name, and new
-  shapes are numbered after the highest number in that slice, so a name is never reused for
-  another shape.
+  `shape-2`, `shape-3`, and so on. A shape in the quota-reserved slice keeps its name. Each slice
+  records the highest number assigned so far in the chain, in the
+  `kueue.x-k8s.io/podset-last-ordinal` annotation, and every replacement slice copies it forward,
+  so a new shape gets the next number even after the PodSet with the highest number was dropped,
+  and after a restart of kueue-controller-manager. A name is never reused for another shape.
 - **Count.** A PodSet's `count` is normally the total `spec.replicas` of the ReplicaSets with its
   shape. It doesn't drop below the number of released Pods that still hold quota, because a Pod
   that is terminating keeps its quota until it is gone. For example, when an old ReplicaSet scales
@@ -431,39 +494,58 @@ fit, until it does. With the same shape there is no new slice: the new Pods take
   least 0, where N is the Deployment's [floor](#partial-preemption). The integration recomputes
   these for each new slice and whenever it lowers counts in place, so they always add up to at
   least N. For example, with N = 4 and `old: 3, new: 2`, `old` keeps 2; if `new` is lowered to 1,
-  `old`'s `minRetainedCount` rises to 3 in the same update. The shrinkable PodSet changes only
-  with a new slice, and counts aren't lowered in place during a partial preemption. This isn't
-  needed once KEP-975 supports several shrinkable PodSets, a Beta criterion.
+  `old`'s `minRetainedCount` rises to 3 in the same update. A `minRetainedCount` is never set above
+  its PodSet's count, since a minimum at the count already means the PodSet isn't shrunk. The
+  shrinkable PodSet changes only with a new slice, and counts aren't lowered in place during a
+  partial preemption. This isn't needed once KEP-975 supports several shrinkable PodSets, a Beta
+  criterion.
+- **After a completed shrink.** Once partial preemption has lowered a PodSet's admitted count to its
+  `retainedCount`, that `retainedCount` stays in the admission status, and KEP-975 rejects a
+  `minRetainedCount` above it. The cap above keeps every `minRetainedCount` at or below the
+  count, which then equals the `retainedCount`. For example, with N = 4, `old` shrunk to 2 and
+  `new` at 2, lowering `new` to 1 sets `old`'s `minRetainedCount` to 2, its count, rather than 3.
+  The Deployment then has 3 replicas, below N, because the user scaled it down.
 
 ### Releasing Pods and admission-time Pod changes
 
 - PodSet names depend on the slice, so a Pod gets its PodSet label when it is released, not when
   it is created. The elastic-job ungater matches the Pod's ReplicaSet against the slice's PodSets,
-  by its template's shape, and stamps the label
-  together with the admission-time changes. It uses the ReplicaSet's template rather than the Pod,
-  because admission plugins can change a Pod after it is created. A Pod whose ReplicaSet is gone,
+  by its template's shape (see [Workload and PodSet model](#workload-and-podset-model)), and
+  stamps the label together with the admission-time changes. A Pod whose ReplicaSet is gone,
   or whose shape isn't in the slice, stays gated. The ungater releases up to the admitted count
   per PodSet, preferring Pods of the newest ReplicaSet so that a rollout moves forward.
 
 ### Readiness
 
-- **When a Deployment is ready.** Counting every Pod would turn a stuck or crash-looping rollout
-  into an outage under `waitForPodsReady` (see
-  [Notes/Constraints/Caveats](#notesconstraintscaveats)). So a native-mode Deployment will count
-  as ready once it has the availability its own rollout strategy promises: at least
-  `max(1, spec.replicas - maxUnavailable)` ready Pods for a `RollingUpdate`, all `spec.replicas`
-  for `Recreate`, and never more than the admitted slice grants. A rollout whose new Pods
-  crash-loop within `maxUnavailable` then doesn't evict the Deployment, while a Deployment with no
-  ready Pods still times out.
+- **When a Deployment is ready.** The Deployment integration sets the Workload's `PodsReady`
+  condition to `True` once the Deployment has the availability its rollout strategy promises,
+  not once every Pod is ready. Counting every Pod would turn a stuck or crash-looping rollout
+  into an eviction under `waitForPodsReady` (see
+  [Notes/Constraints/Caveats](#notesconstraintscaveats)).
+  - Let R be the smallest of `spec.replicas`, the admitted count and, while a partial preemption
+    is pending, its `retainedCount`. This is the cap KEP-975 uses.
+  - `PodsReady` is `True` with at least `max(1, R - maxUnavailable)` ready Pods for a
+    `RollingUpdate`, and all R for `Recreate`.
+  - A percentage `maxUnavailable` is resolved against R and rounded down, the same rounding the
+    Deployment controller uses.
+
+  For example, with 4 replicas, `maxUnavailable: 1` and a shrink target of 2, one ready Pod is
+  enough. So a rollout whose new Pods crash-loop within `maxUnavailable` keeps `PodsReady=True`,
+  a shrink alone doesn't start the recovery timeout, and a Deployment with no ready Pods still
+  times out.
 - **`Recreate` rollouts and `recoveryTimeout`.** A Deployment has no ready Pods during a `Recreate`
   rollout, so it is subject to `waitForPodsReady.recoveryTimeout`, which defaults to `timeout` (30
-  minutes by default). A rollout that takes longer, for example while the new shape waits for
+  minutes by default). The replacement slice of a rollout step carries over `ReachedPodsReady`
+  (below), so it is held to `recoveryTimeout` counted from when the Deployment lost readiness, not
+  to a fresh `timeout`. A rollout that takes longer, for example while the new shape waits for
   quota, evicts the Deployment. See [open question 7](#open-questions).
 - **Readiness carried over for partial preemption.** Kueue adds a Workload condition,
   `ReachedPodsReady`, set when a slice first reaches `PodsReady` and set by the scheduler on a
   replacement slice when it admits it, if the replaced slice has it. Partial preemption treats a
   slice with this condition as having reached `PodsReady`, which closes the window described in
-  [Risks and Mitigations](#risks-and-mitigations). `PodsReady` itself is unchanged.
+  [Risks and Mitigations](#risks-and-mitigations). Kueue clears `ReachedPodsReady` when the
+  Workload loses its quota reservation, for example when it is evicted whole, so a re-admitted
+  Deployment can't be shrunk before its Pods are ready again. `PodsReady` itself is unchanged.
 
 ### Changes required in Kueue core
 
@@ -485,7 +567,10 @@ Native mode needs these changes in Kueue core:
     on the same flavor. So a rollout that stays on one flavor asks only for the net increase.
 
   Elastic RayServices need the same change for zero-downtime upgrades
-  ([#17587](https://github.com/kubernetes-sigs/kueue/issues/17587)).
+  ([#17587](https://github.com/kubernetes-sigs/kueue/issues/17587)), so the change is designed once
+  for both. Changing the resources of an existing PodSet
+  ([#17586](https://github.com/kubernetes-sigs/kueue/issues/17586)) isn't needed here: a new shape
+  gets its own PodSet.
 - **Fixes to existing Workload Slice, quota and MultiKueue code.** Native mode depends on these
   bug fixes, which are independent of it and can merge first
   ([main...mimowo:kueue:deployment-cleanups](https://github.com/kubernetes-sigs/kueue/compare/main...mimowo:kueue:deployment-cleanups)):
@@ -501,7 +586,9 @@ Native mode needs these changes in Kueue core:
     slice still runs there, and a replaced slice that was never admitted leaves copies on workers.
 - **Floors updated with lowered counts.** Workload validation already lets an elastic Workload
   lower `minCount` in place on scale-down. This KEP also lets `minRetainedCount` change on a
-  quota-reserved slice, but only in an update that lowers a count.
+  quota-reserved slice, but only in an update that lowers a count, and never above the PodSet's
+  count or a completed shrink's `retainedCount`. This amends KEP-975, which rejects any change to
+  `minRetainedCount`.
 - **Slice names.** Today, a slice's name is derived from the job's name and its
   `metadata.generation`. A Deployment's generation changes only when its spec is edited, not at
   each step of a rollout, so every replacement slice in one rollout would get the same name.
@@ -522,6 +609,14 @@ Native mode needs these changes in Kueue core:
   the `kueue.x-k8s.io/elastic-deployment-pod` annotation on the Pod template, so that the Pod
   webhook can recognise the Deployment's Pods (see [Handling](#handling)). This edits the
   Deployment, not its ReplicaSets.
+  - Users don't own this annotation. On every update, the webhook copies it from the old
+    Deployment's template into the new one, so a template replacement such as `kubectl apply` or
+    `kubectl replace` can't drop it, and it never adds it to a Deployment created without it.
+  - The webhook doesn't set the `kueue.x-k8s.io/managed` label or the
+    `kueue.x-k8s.io/pod-suspending-parent` annotation that it sets today: they send a Pod down the
+    Pod integration's per-Pod path, and the marker annotation replaces them. The Workload reads
+    `kueue.x-k8s.io/wait-for-pods-ready` from the Deployment's metadata, so the webhook doesn't copy
+    it into the template either.
 - **Queue changes.** Other elastic jobs can change queue only while suspended, when they hold no
   quota. A Deployment is never suspended, and today's Deployment webhook lets its queue change at
   any time. In native mode, the Workload moves to the new queue as long as no slice has quota
@@ -586,12 +681,13 @@ Native mode adds no new fields. It uses these annotations on the Deployment's me
 | `kueue.x-k8s.io/partial-preemption` | `"true"` | Opts into partial preemption (KEP-975) |
 | `kueue.x-k8s.io/podset-partial-preemption-min-retained-count` | non-negative integer | The Deployment's floor (see [Partial Preemption](#partial-preemption)) |
 
-Kueue also sets two annotations itself; users don't set them:
+Kueue also sets these annotations itself; users don't set them:
 
 | Annotation | Set on | Meaning |
 |---|---|---|
 | `kueue.x-k8s.io/elastic-deployment-pod` | The Deployment's Pod template, only when the Deployment is created in native mode | Lets the Pod webhook recognise the Pods of a native-mode Deployment, and records that the Deployment was created in native mode (see [Handling](#handling)) |
 | `kueue.x-k8s.io/multikueue-worker-status` | The Deployment, on the management cluster | Replica counts of the worker cluster's copy, as JSON (see [MultiKueue](#multikueue)) |
+| `kueue.x-k8s.io/podset-last-ordinal` | Each Workload slice | The highest PodSet number assigned in the slice chain (see [Workload and PodSet model](#workload-and-podset-model)) |
 
 Kueue also adds the `ReachedPodsReady` Workload condition, which partial preemption reads (see
 [Readiness](#readiness)).
@@ -654,8 +750,13 @@ delete the Pods without checking PDBs, as it does today, when:
 
 Kueue also deactivates Workloads itself, after a rejected admission check or when
 `waitForPodsReady` requeues reach their limit. Those evictions go through the Eviction API, like
-the other evictions above. The Workload's conditions tell the integration which case applies.
-See [open question 1](#open-questions).
+the other evictions above. Kueue's own deactivations are recognised by the `DeactivationTarget`
+condition it sets before deactivating; a deactivation without it is a user's.
+
+The integration chooses how to remove the Pods from the current state each time it retries, not
+from the reason recorded when the Workload was evicted. So a `HoldAndDrain` on the ClusterQueue or
+LocalQueue, or a user's deactivation, that comes after an eviction a PDB is refusing switches the
+remaining Pods to deletion, even though Kueue doesn't rewrite the `Evicted` reason.
 
 While a PodDisruptionBudget refuses an eviction, the Workload will show what Kueue shows today for
 any eviction whose job is still active: the `Evicted` condition is `True`, and the Workload keeps
@@ -698,14 +799,21 @@ Details:
   `unhealthyPodEvictionPolicy` is GA, so every conformant cluster supports it.
 - Kueue can already create evictions; it will also need permission to list and watch
   PodDisruptionBudgets.
+- [KEP-5273](https://github.com/kubernetes-sigs/kueue/pull/18930) proposes best-effort PDB-aware
+  victim selection for Pod-based Deployments. Native mode's PDB handling is stricter: it doesn't
+  start a preemption the budget can't satisfy. If both merge, victim selection uses one PDB
+  accounting for both modes, and each mode keeps its own rule for Pods it can't evict.
 
 #### Choosing which Pods to evict
 
-When partial preemption shrinks a PodSet, the integration picks the Pods to evict the way the
+When partial preemption shrinks a PodSet, the integration picks the Pods to evict from the same set
+victim selection counted as freeable: Pods that hold quota and that their PDBs allow evicting now
+(see [Choosing victims](#choosing-victims)). Within that set, it picks them the way the
 ReplicaSet controller does when it scales down: unscheduled, pending and unready Pods first,
 honouring `controller.kubernetes.io/pod-deletion-cost`. A PodSet can hold Pods of more than one
 ReplicaSet; among ready Pods, those of older ReplicaSets are picked first, so the new version's
-ready Pods keep running.
+ready Pods keep running. So if a PDB covers only the older ReplicaSet and has no budget left, the
+newer ReplicaSet's Pods are evicted rather than the protected ones.
 
 ### Partial Preemption
 
@@ -754,11 +862,17 @@ cluster, whose Deployment controller runs its rollouts.
   subresource, which doesn't change `metadata.generation`. The management cluster reads readiness
   and whether a rollout is in progress from it, and the adapter removes it once no worker runs the
   Deployment.
+- **Worker status is tied to what the worker runs.** The worker's own generations only say that the
+  worker observed its own spec, which can still be an older template while the management cluster
+  waits to admit a new shape. So the annotation also records the worker Deployment's UID, the name
+  of the slice whose template and replica count the adapter last applied there, and the worker's
+  `spec.replicas`. The management cluster treats a rollout as complete only when that slice is the
+  current one and the worker reports it done; a record from another UID is ignored.
 - **Slices share one remote object.** The slices of a chain share the worker's Deployment, so
   MultiKueue doesn't delete it while another slice of the chain still runs there, and it removes
   the worker's copies of replaced slices that were never admitted.
 
-See open questions [4 to 6](#open-questions).
+See open questions [4 to 6 and 8](#open-questions).
 
 ### Workload-Aware Scheduling
 
@@ -820,7 +934,10 @@ None.
 
 - **Workload model.** Computing shapes, including `priorityClassName`, sidecar `restartPolicy`, and
   empty affinity or empty Pod-level requests counting as unset. Grouping ReplicaSets into PodSets by
-  shape. Naming PodSets, so that a dropped shape's name is never reused. Dropping a PodSet at count
+  shape. Matching the Deployment to its Workload while its current template's shape is one of the
+  Workload's PodSets, so a same-shape rollout keeps the slice. Naming PodSets, so that a dropped
+  shape's name is never reused, including when
+  the highest-numbered PodSet was dropped and a new shape arrives. Dropping a PodSet at count
   0 with no Pods that hold quota, and the 18-PodSet limit.
 - **Counts during rollouts.** Detecting a rollout in progress from the Deployment's status, for
   `RollingUpdate`, `Recreate` and paused Deployments. Keeping up to `spec.replicas` plus
@@ -833,29 +950,32 @@ None.
   also in the replaced slice stays on its flavor.
 - **Floors.** Deriving each PodSet's `minRetainedCount` from the Deployment's floor: with one
   PodSet, with several, where only the largest is shrinkable, and when counts are lowered in
-  place. Workload validation allowing `minRetainedCount` to change only together with a lower
-  count.
+  place, including after a completed shrink. Workload validation allowing `minRetainedCount` to
+  change only together with a lower count, and never above the count.
 - **Ungater.** Matching a Pod to a PodSet by its ReplicaSet's template. Keeping Pods gated when
   their ReplicaSet is gone or their shape isn't in the slice. Releasing up to the admitted count,
   newest ReplicaSet first. Applying the flavor's node labels and tolerations together with the
   PodSet label.
-- **Readiness.** `max(1, spec.replicas - maxUnavailable)` for `RollingUpdate`, all `spec.replicas`
-  for `Recreate`, capped at the admitted count. Setting `ReachedPodsReady` when a slice first
-  reaches `PodsReady` and on a replacement of a slice that has it, and partial preemption
-  treating a slice with it as shrinkable.
+- **Readiness.** `PodsReady` with `max(1, R - maxUnavailable)` ready Pods for `RollingUpdate` and
+  R for `Recreate`, with R capped at the admitted count and a pending `retainedCount`, and a
+  percentage `maxUnavailable` rounded down. Setting `ReachedPodsReady` when a
+  slice first reaches `PodsReady` and on a replacement of a slice that has it, clearing it when
+  the Workload loses its reservation, and partial preemption treating a slice with it as
+  shrinkable.
 - **Eviction path.** Deleting Pods without checking PDBs for reclaim of borrowed quota,
   `HoldAndDrain` and deactivation by a user. Using the Eviction API for every other eviction,
-  including Kueue's own deactivation, as decided from the Workload's conditions.
+  including Kueue's own deactivation, as decided from the Workload's conditions. Switching to
+  deletion when a drain or a user's deactivation comes after a refused eviction.
 - **Victim selection with PDB budgets.** Limiting the shrink pass to `disruptionsAllowed` and the
   floor. Making a Deployment a whole-eviction candidate only if its budget covers all its Pods. A
   PDB shared by several Deployments, Pods selected by more than one PDB, Pods that aren't running,
   and `unhealthyPodEvictionPolicy`.
-- **Choosing Pods to evict.** The ReplicaSet controller's order, `pod-deletion-cost`, and older
-  ReplicaSets first among ready Pods.
+- **Choosing Pods to evict.** Only Pods counted as freeable, then the ReplicaSet controller's
+  order, `pod-deletion-cost`, and older ReplicaSets first among ready Pods.
 - **Webhooks.** Every rule in [Validation](#validation). Stamping
-  `kueue.x-k8s.io/elastic-deployment-pod` only on Deployments created in native mode, and not
-  copying the queue-name and priority labels into the Pod template. In the Pod webhook, adding the
-  gate and the slice-name annotation to native-mode Pods.
+  `kueue.x-k8s.io/elastic-deployment-pod` only on Deployments created in native mode, keeping it
+  across template replacements, and not copying the queue-name and priority labels into the Pod
+  template. In the Pod webhook, adding the gate and the slice-name annotation to native-mode Pods.
 - **Lookups.** The indexes of unfinished slices.
 
 #### Integration tests
@@ -903,7 +1023,8 @@ these scenarios run real rollouts. In addition:
   and existing ones keep working.
 - **MultiKueue.** The management copy is created paused. The worker copy is capped at the admitted
   count, and a shape change is synced only once its slice is admitted. A scale-up stays on the
-  chain's worker. Readiness and rollout progress come from the worker-status annotation.
+  chain's worker. Readiness and rollout progress come from the worker-status annotation, and a
+  worker still running an older slice's template doesn't count as a completed rollout.
 - **The PodSet limit event.**
 
 Native mode has no gang-specific behavior in Alpha (see
@@ -948,13 +1069,14 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 
 | # | Question | Raised in | Status |
 |---|---|---|---|
-| 1 | What happens when a drain or a user's deactivation comes after an eviction that a PDB is already refusing? Kueue doesn't rewrite the eviction reason of a Workload that is already evicted. | [Evicting Pods](#evicting-pods) | Open |
+| 1 | What happens when a drain or a user's deactivation comes after an eviction that a PDB is already refusing? Kueue doesn't rewrite the eviction reason of a Workload that is already evicted. | [Evicting Pods](#evicting-pods) | Resolved: the integration decides from the current state on each retry |
 | 2 | How does a running Deployment move to another queue, for example by releasing the old slice's quota before the new chain is admitted? | [Deployment and Pod changes](#deployment-and-pod-changes) | Open |
 | 3 | Does native mode need replaced slices deleted before KEP-77 reaches GA? | [Risks and Mitigations](#risks-and-mitigations) | Open |
 | 4 | Under MultiKueue, the worker-status annotation doesn't count the Pods still terminating on the worker. How does the management copy keep the quota those Pods hold during a rollout on the worker? | [MultiKueue](#multikueue) | Open |
 | 5 | The worker-status annotation relies on the Deployment status subresource keeping annotation changes without changing the generation, which isn't part of the API contract. Is that acceptable? | [MultiKueue](#multikueue) | Open |
 | 6 | How do users pause a rollout of a Deployment that MultiKueue dispatches? | [MultiKueue](#multikueue) | Open |
 | 7 | Should a `Recreate` rollout pause the recovery timeout while the new Pods wait for quota, so that a rollout waiting for quota doesn't evict the Deployment? | [Readiness](#readiness) | Open |
+| 8 | Under MultiKueue, how does the management cluster request quota for a same-shape `RollingUpdate`'s surge Pods, which only the worker's Deployment controller creates? The management copy is paused, so it never surges. | [MultiKueue](#multikueue) | Open |
 
 ## Implementation History
 
