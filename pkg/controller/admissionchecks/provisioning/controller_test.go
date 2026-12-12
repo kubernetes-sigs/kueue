@@ -5173,6 +5173,102 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"elastic scale-up evicted after it replaced the previous slice requests every pod": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true,
+			},
+			// The eviction stopped the job, so the previous slice's pods are
+			// gone and the new request must cover all 3 pods, not the increment.
+			additionalWorkloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("default", 1).
+							Request(corev1.ResourceCPU, "1").
+							Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						kueue.PodSetAssignment{
+							Name:  "default",
+							Count: new(int32(1)),
+							Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+								corev1.ResourceCPU: "flv2",
+							},
+						},
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotations(map[string]string{
+					"kueue.x-k8s.io/workload-slice-replacement-for": TestNamespace + "/wl-prev",
+					workloadslicing.EnabledAnnotationKey:            workloadslicing.EnabledAnnotationValue,
+					kueue.WorkloadSliceNameAnnotation:               "chain",
+				}).
+				PodSets(
+					*utiltestingapi.MakePodSet("default", 3).
+						Request(corev1.ResourceCPU, "1").
+						Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					kueue.PodSetAssignment{
+						Name:  "default",
+						Count: new(int32(3)),
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+							corev1.ResourceCPU: "flv2",
+						},
+					},
+				).Obj(), now).
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadEvicted,
+					Status: metav1.ConditionFalse,
+					Reason: "QuotaReserved",
+				}).
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:  "check1",
+					State: kueue.CheckStatePending,
+				}, kueue.AdmissionCheckState{
+					Name:  "not-provisioning",
+					State: kueue.CheckStatePending,
+				}).Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-default", 3).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				"ppt-wl-check1-1-default": utiltesting.MakePodTemplate("ppt-wl-check1-1-default", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					Containers(corev1.Container{
+						Name:  "c",
+						Image: placeholderImage,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse("1"),
+							},
+						},
+					}).
+					NodeSelector("f2l1", "v1").
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Namespace: TestNamespace, Name: "wl"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    "ProvisioningRequestCreated",
+					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+				},
+			},
+		},
 		"elastic re-scale after scale-down uses previous Spec not stale assignment": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true,
