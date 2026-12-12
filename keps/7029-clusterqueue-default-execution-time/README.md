@@ -223,6 +223,7 @@ Not planned. Integration tests cover the behavior, which does not depend on real
 ## Implementation History
 
 - 2026-04-09: KEP created
+- 2026-12-12: Alternatives: document why a MutatingAdmissionPolicy on the Workload object was not chosen, based on the PR #10596 review discussion
 
 ## Drawbacks
 
@@ -245,6 +246,46 @@ Not planned. Integration tests cover the behavior, which does not depend on real
 6. **Silently cap the job's value.**
    Rejected: it changes user intent and can terminate jobs unexpectedly.
    A pending workload with a clear message lets the user fix the request.
+7. **MutatingAdmissionPolicy (MAP) on the Workload object.**
+   Raised in review as a possible "single YAML per installation" alternative:
+   one CEL rule could set `spec.maximumExecutionTimeSeconds` on every Workload,
+   and kueue already ships one MAP (`clear-nominated-cluster-names`, optional in
+   the chart)
+   ([review comment](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7108725666)).
+   Rejected for the ClusterQueue use case, for three reasons:
+   - **A MAP cannot see the ClusterQueue.** The only queue reference on a
+     Workload is `spec.queueName`, the LocalQueue, and CEL cannot resolve the
+     LQ-to-CQ mapping (no cross-object reads; a parameterized policy reads a
+     single parameter object per binding). Per-CQ values would need one
+     binding per ClusterQueue, or a hand-maintained ConfigMap keyed by
+     `namespace/queueName` mirroring every queue's limit. Both duplicate the
+     ClusterQueue configuration outside the ClusterQueue object, cannot be
+     validated, drift silently as queues change, and grow the number of
+     manifests with the number of queues — the opposite of minimizing admin
+     configuration.
+   - **It targets the wrong granularity for the use case.** The request, and
+     the Slurm model this follows, is per-partition limits: an interactive
+     partition at 1 day, a training partition longer. MAP handles only the
+     degenerate case — one constant limit for the whole cluster — and an admin
+     who wants only that can deploy such a policy today, without this KEP. The
+     LocalQueue variant (default off `spec.queueName`) was also considered:
+     it pushes the rollout burden to every LocalQueue, which is usually one
+     per namespace and far more numerous than ClusterQueues, and in the common
+     single-default-LocalQueue setup every workload in a namespace gets the
+     same limit, so a user running long training jobs and interactive
+     notebooks side by side cannot express different limits. ClusterQueue-level
+     defaulting scopes the limit to the object that backs many LocalQueues, so
+     a small, fixed number of queues covers the cluster.
+     ([discussion](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7108725666),
+     [response](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7108816404),
+     [LQ variant](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7109049148),
+     [follow-up](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7172752665),
+     [Slurm feedback](https://github.com/kubernetes-sigs/kueue/pull/10596#issuecomment-7650220421))
+   - **It cannot enforce the upper bound.** A MAP only mutates. Rejecting
+     over-limit workloads would need a ValidatingAdmissionPolicy, which fails
+     creation outright — a hard error on the job path rather than a pending
+     workload with `QuotaReserved=False` and a message — and has the same
+     LQ-to-CQ resolution limitation.
 
 ## Future Extensions
 
@@ -252,7 +293,7 @@ Not planned. Integration tests cover the behavior, which does not depend on real
 
 A `LocalQueueWorkloadDefaults` struct on `LocalQueueSpec` could override the ClusterQueue value for one LocalQueue.
 Precedence would be: job label, LocalQueue, ClusterQueue, none.
-This needs its own KEP.
+A MAP-based implementation of this was considered and is covered in [Alternatives](#alternatives).
 
 ### Separate default and maximum
 
