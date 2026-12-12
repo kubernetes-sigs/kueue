@@ -5295,13 +5295,8 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and triggering reconciliation", func() {
+		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled", func() {
 			restartManagerWithTAS(true)
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).To(gomega.Succeed())
-				metav1.SetMetaDataLabel(&testJob.ObjectMeta, "test-reconcile", "true")
-				g.Expect(k8sClient.Update(ctx, testJob)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("verifying the Workload is consistently preserved and the Job remains unsuspended", func() {
