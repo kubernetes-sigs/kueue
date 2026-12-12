@@ -1,0 +1,6 @@
+# See the OWNERS docs at https://go.k8s.io/owners
+
+filters:
+  "^multikueue/(kuberay|ray)[^/]*_test\\.go$":
+    reviewers:
+    - ray-integration-reviewers
