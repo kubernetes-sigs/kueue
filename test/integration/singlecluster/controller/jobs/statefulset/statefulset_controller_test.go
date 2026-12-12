@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -49,6 +48,7 @@ import (
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset", "area:jobs"), func() {
@@ -100,14 +100,13 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 		sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 		behavioral.MustCreate(ctx, k8sClient, sts)
 
-		before := successfulStatefulSetReconciles()
+		before := integration.SuccessfulReconciles("statefulset")
 		pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 			OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
 
 		ginkgo.By("Waiting for the Pod watch to complete reconciliation despite the StatefulSet event filter")
-		gomega.Eventually(successfulStatefulSetReconciles, behavioral.Timeout, behavioral.Interval).
-			Should(gomega.BeNumerically(">", before))
+		integration.ExpectSuccessfulReconcile("statefulset", before)
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var workloads kueue.WorkloadList
@@ -163,12 +162,11 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 			behavioral.MustCreate(ctx, k8sClient, sts)
 
-			before := successfulStatefulSetReconciles()
+			before := integration.SuccessfulReconciles("statefulset")
 			pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 				OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 			behavioral.MustCreate(ctx, k8sClient, pod)
-			gomega.Eventually(successfulStatefulSetReconciles, behavioral.Timeout, behavioral.Interval).
-				Should(gomega.BeNumerically(">", before))
+			integration.ExpectSuccessfulReconcile("statefulset", before)
 
 			gomega.Consistently(func(g gomega.Gomega) {
 				var workloads kueue.WorkloadList
@@ -1217,32 +1215,6 @@ var _ = ginkgo.Describe("StatefulSet controller with annotationKeysToCopy", gink
 		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 })
-
-func successfulStatefulSetReconciles() float64 {
-	ginkgo.GinkgoHelper()
-	families, err := controllermetrics.Registry.Gather()
-	gomega.Expect(err).Should(gomega.Succeed())
-	for _, family := range families {
-		if family.GetName() != "controller_runtime_reconcile_total" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var controller, result string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "controller":
-					controller = label.GetValue()
-				case "result":
-					result = label.GetValue()
-				}
-			}
-			if controller == "statefulset" && result == "success" {
-				return metric.GetCounter().GetValue()
-			}
-		}
-	}
-	return 0
-}
 
 // createStatefulSetWithMetadataToCopyAndGetWorkload creates a StatefulSet carrying
 // both configured and unconfigured label and annotation keys, then returns the
