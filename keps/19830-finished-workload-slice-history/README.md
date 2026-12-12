@@ -105,7 +105,8 @@ for cleanup. Other finished reasons are outside this policy's scope.
 One limit applies to all eligible slices owned by the same job, identified by namespace and owner UID. Recreating a job
 with the same name starts a separate history.
 
-Cleanup runs in common job reconciliation for supported elastic integrations:
+Cleanup runs in common job reconciliation for every job integration that supports WorkloadSlices; it is not
+framework-specific:
 
 1. List the job's slices and their owned ProvisioningRequests, if that API is installed, to identify protected slices.
 2. Collect finished slice history, excluding protected slices and objects already marked for deletion.
@@ -114,6 +115,8 @@ Cleanup runs in common job reconciliation for supported elastic integrations:
 4. Delete the oldest excess entries.
 
 Job and owned-Workload events trigger cleanup, including slice completion and replacement admission.
+Deleting a ProvisioningRequest does not trigger job reconciliation. A slice that becomes eligible after request deletion
+is cleaned up on the next Job or owned-Workload event.
 
 If listing Workloads or ProvisioningRequests fails, skip cleanup and return the error. Return deletion errors
 so reconciliation retries.
@@ -121,19 +124,19 @@ so reconciliation retries.
 ### Slice Protection
 
 A pending replacement is a slice that is neither finished nor fully admitted; it may already have reserved quota.
-Protect the predecessor named by its `kueue.x-k8s.io/workload-slice-replacement-for` annotation. The
-[KEP-14615][delta-baseline] delta baseline may also be a finished slice.
+Protect the predecessor named by its `kueue.x-k8s.io/workload-slice-replacement-for` annotation and the
+[KEP-14615][delta-baseline] baseline, which may be a finished slice.
 
 For example:
 
 ```text
-w1 admitted for 5 -> w2 reserves 10 -> w1 becomes Finished
-w2 waits for provisioning: retain w1 for the delta 10 - 5
-w2 becomes admitted: w1 is no longer needed for delta calculation
+w1 admitted for 5 -> w2 reserves 10 but is not admitted -> w1 becomes Finished and stays as the delta baseline
+w2 is admitted -> w1 is eligible for cleanup if no pending replacement still needs it
 ```
 
-Protection takes precedence over the count limit, including `0`. Admission releases baseline protection when no pending
-replacement needs the predecessor.
+Before W2 reserves quota, a scale change updates W2 rather than creating another slice. After W2 reserves quota, a
+scale-up can create W3 even if W2 is not admitted. Keep W1 while any pending replacement still uses it as the delta
+baseline; quota reservation alone does not release this protection.
 
 Do not delete a finished slice while it owns a ProvisioningRequest.
 
@@ -171,6 +174,8 @@ gate setting. Otherwise, the unknown field or gate causes startup to fail. Delet
   is pending, then verify it is deleted after the replacement is admitted.
 
 #### e2e tests
+
+No e2e tests are planned; unit and integration tests cover this behavior.
 
 ### Graduation Criteria
 
