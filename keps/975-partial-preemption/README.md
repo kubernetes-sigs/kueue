@@ -673,6 +673,10 @@ copies the opt-in annotation and configures eligible PodSets for partial preempt
 creates Pods. All framework integrations use the same minimum annotation described above:
 `kueue.x-k8s.io/podset-partial-preemption-min-retained-count`.
 
+Native-mode Deployments ([KEP-6334](/keps/6334-native-deployment-support)) set both annotations on
+the Deployment's metadata instead of its Pod template, so changing them doesn't trigger a rollout;
+the minimum is a Deployment-wide floor, from which the integration derives each PodSet's minimum.
+
 batch/Job is covered in Alpha through reactive downscaling. A Pod that Kueue evicts would count
 toward `backoffLimit`, so an opt-in Job must use `completionMode: Indexed`, `restartPolicy: Never`,
 and a `podFailurePolicy` rule that `Ignore`s the `DisruptionTarget` condition; the Job webhook
