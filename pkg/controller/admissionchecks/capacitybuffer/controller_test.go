@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	testingclock "k8s.io/utils/clock/testing"
@@ -1131,6 +1133,52 @@ func TestMapFunctions(t *testing.T) {
 			got := tc.mapFunc(controller, acr)(ctx, tc.obj)
 			if diff := cmp.Diff(tc.want, got, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("Unexpected requests (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCapacityBufferName(t *testing.T) {
+	cases := map[string]struct {
+		workloadName string
+		check        kueue.AdmissionCheckReference
+		podSet       kueue.PodSetReference
+		want         string
+	}{
+		"short name is kept": {
+			workloadName: "wl",
+			check:        "check",
+			podSet:       "trainer",
+			want:         "wl-check-trainer",
+		},
+		"long name is truncated": {
+			workloadName: strings.Repeat("w", 240),
+			check:        "check",
+			podSet:       "trainer",
+		},
+		"long name truncated at a dot": {
+			workloadName: strings.Repeat("w", 246) + ".x",
+			check:        "check",
+			podSet:       "trainer",
+		},
+		"long name truncated at a dot of the check name": {
+			workloadName: strings.Repeat("w", 240),
+			check:        "abcde.gh",
+			podSet:       "trainer",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := CapacityBufferName(tc.workloadName, tc.check, tc.podSet)
+			if tc.want != "" && got != tc.want {
+				t.Errorf("CapacityBufferName() = %q, want %q", got, tc.want)
+			}
+			if errs := validation.IsDNS1123Subdomain(got); len(errs) != 0 {
+				t.Errorf("CapacityBufferName() = %q is not a valid object name: %v", got, errs)
+			}
+			other := CapacityBufferName(tc.workloadName, tc.check, "other")
+			if got == other {
+				t.Errorf("CapacityBufferName() returned %q for two PodSets", got)
 			}
 		})
 	}
