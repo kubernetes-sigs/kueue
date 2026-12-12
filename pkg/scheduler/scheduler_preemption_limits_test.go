@@ -154,6 +154,132 @@ func TestGetAssignmentsPreemptionLimits(t *testing.T) {
 	}
 }
 
+func TestScheduleConfigurablePreemption(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	ignoreEventMessageCmpOpts := cmp.Options{cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")}
+
+	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
+	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
+	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
+
+	fallbackAdmission := utiltestingapi.MakeAdmission("missing-cq").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj()
+	missingConfigQueue := utiltestingapi.MakeClusterQueue("missing-cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing")
+	missingLocalQueues := []kueue.LocalQueue{*utiltestingapi.MakeLocalQueue("missing-lq", "default").ClusterQueue("missing-cq").Obj()}
+
+	healthyIncoming := utiltestingapi.MakeWorkload("healthy-incoming", "default").Queue("healthy-lq").Request(corev1.ResourceCPU, "1")
+	healthyVictim := utiltestingapi.MakeWorkload("healthy-victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("healthy-cq", "default", now)
+	const healthyMessage = "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed"
+
+	cases := map[string]scheduleTestCase{
+		"missing PreemptionConfig is reported in the condition and event": {
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*missingConfigQueue.Clone().
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				*utiltestingapi.MakeClusterQueue("healthy-cq").
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "healthy").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			additionalLocalQueues: []kueue.LocalQueue{
+				missingLocalQueues[0],
+				*utiltestingapi.MakeLocalQueue("healthy-lq", "default").ClusterQueue("healthy-cq").Obj(),
+			},
+			objects: []client.Object{utiltestingalpha.MakePreemptionConfig("healthy").Obj()},
+			workloads: []kueue.Workload{
+				*missingConfigIncoming.Obj(), *missingConfigVictim.Obj(),
+				*healthyIncoming.Obj(), *healthyVictim.Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*healthyIncoming.Clone().
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message: healthyMessage, LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+						Message: "The workload has no reservation", LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{Name: kueue.DefaultPodSetName, Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}).Obj(),
+				*healthyVictim.Obj(),
+				*missingConfigIncoming.Clone().
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message: missingConfigMessage, LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+						Message: "The workload has no reservation", LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{Name: kueue.DefaultPodSetName, Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}).Obj(),
+				*missingConfigVictim.Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/victim":         *missingConfigVictim.Obj().Status.Admission,
+				"default/healthy-victim": *healthyVictim.Obj().Status.Admission,
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"missing-cq": {"default/incoming"},
+				"healthy-cq": {"default/healthy-incoming"},
+			},
+			eventCmpOpts: cmp.Options{cmpopts.SortSlices(func(a, b utiltesting.EventRecord) bool {
+				return a.Key.String() < b.Key.String()
+			})},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKey{Namespace: "default", Name: "incoming"},
+				Reason:    kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				EventType: corev1.EventTypeWarning, Message: missingConfigMessage,
+			}, {
+				Key:       client.ObjectKey{Namespace: "default", Name: "healthy-incoming"},
+				Reason:    kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				EventType: corev1.EventTypeWarning, Message: healthyMessage,
+			}},
+		},
+		"missing PreemptionConfig does not prevent admission on a fallback flavor": {
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*missingConfigQueue.Clone().ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "1").Obj(),
+				).Obj(),
+			},
+			additionalLocalQueues: missingLocalQueues,
+			workloads:             []kueue.Workload{*missingConfigIncoming.Obj(), *missingConfigVictim.Obj()},
+			wantWorkloads: []kueue.Workload{
+				*missingConfigIncoming.Clone().Admission(fallbackAdmission).
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionTrue, Reason: "QuotaReserved",
+						Message: "Quota reserved in ClusterQueue missing-cq", LastTransitionTime: metav1.NewTime(now),
+					}).Condition(metav1.Condition{
+					Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted",
+					Message: "The workload is admitted", LastTransitionTime: metav1.NewTime(now),
+				}).Obj(),
+				*missingConfigVictim.Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/incoming": *fallbackAdmission,
+				"default/victim":   *missingConfigVictim.Obj().Status.Admission,
+			},
+			eventCmpOpts: ignoreEventMessageCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "incoming", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "incoming", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+	}
+
+	runScheduleTestCases(t, scheduleTestConfig{
+		resourceFlavors: []*kueue.ResourceFlavor{
+			utiltestingapi.MakeResourceFlavor("default").Obj(),
+			utiltestingapi.MakeResourceFlavor("spot").Obj(),
+		},
+		fakeClock: testingclock.NewFakeClock(now),
+	}, cases)
+}
+
 func TestSchedulePreemptionLimits(t *testing.T) {
 	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 		features.ConfigurablePreemptions:      true,

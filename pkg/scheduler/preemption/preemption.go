@@ -87,6 +87,8 @@ type Preemptor struct {
 	// selection across exhausted strategy iterations (keeping the limit expected to
 	// unlock candidates at the earliest possible time) until TakeBlockingLimit clears it.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// candidateSearchError is the first error encountered while searching for preemption candidates.
+	candidateSearchError error
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -421,6 +423,14 @@ func (p *Preemptor) TakeBlockingLimit() *policy.BlockingPreemptionLimit {
 	return blockingLimit
 }
 
+// TakeCandidateSearchError returns and clears the first error encountered while
+// searching for preemption candidates since the last call, or nil if none.
+func (p *Preemptor) TakeCandidateSearchError() error {
+	err := p.candidateSearchError
+	p.candidateSearchError = nil
+	return err
+}
+
 // quotaToAdd returns the usage that admitting wl adds to the snapshot. A preemptor
 // taking a second pass keeps its quota reservation, which the snapshot already
 // counts, so it adds no usage and only its topology assignment has to fit.
@@ -446,8 +456,15 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 	if !features.Enabled(features.ConfigurablePreemptions) || cq == nil || cq.PreemptionConfigName == nil {
 		return nil
 	}
-	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, p.client, p.limitsSnapshot, p.preemptionExpectations,
+	evaluator, err := configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, p.client, p.limitsSnapshot, p.preemptionExpectations,
 		*cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
+	if err != nil {
+		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
+		if p.candidateSearchError == nil {
+			p.candidateSearchError = err
+		}
+	}
+	return evaluator
 }
 
 // candidatesOrdering returns the order in which the preemption candidates are
