@@ -740,8 +740,6 @@ func CapacityBufferName(workloadName string, check kueue.AdmissionCheckReference
 	}
 	h := sha1.New()
 	h.Write([]byte(fullName))
-	// Drop a trailing dot from the cut prefix: "<prefix>.-<hash>" is not a valid
-	// DNS subdomain, so the API server would reject the buffer and its PodTemplate.
 	return fmt.Sprintf("%s-%s", utilstrings.TruncateNamePrefix(fullName, objNameMaxPrefixLength), hex.EncodeToString(h.Sum(nil))[:objNameHashLength])
 }
 
