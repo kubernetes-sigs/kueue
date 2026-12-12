@@ -2904,9 +2904,9 @@ func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 	}
 }
 
-// The leader check must leave the affinity scores the workers' pass produced alone,
-// or domains are ranked by the leader's preferences instead of the workers'.
-func TestLeaderPodSetFeasibilityKeepsWorkerAffinityScores(t *testing.T) {
+// The leader's affinity score is kept apart from the workers' on each leaf, so the
+// leader pass must not overwrite the workers' scores.
+func TestLeaderPodSetFeasibilityKeepsLeaderAffinityScoreSeparate(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
@@ -2938,8 +2938,8 @@ func TestLeaderPodSetFeasibilityKeepsWorkerAffinityScores(t *testing.T) {
 		}
 	}
 
-	// The fake scores a candidate differently on each pass, so a leader pass that is
-	// not undone leaves a score the workers' pass never produced.
+	// The fake scores a candidate differently on each pass: 7 for the workers, then
+	// 14 for the leader.
 	tree := newTopologyTree([]string{rackLabel}, nodes, 0)
 	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{
@@ -2947,8 +2947,166 @@ func TestLeaderPodSetFeasibilityKeepsWorkerAffinityScores(t *testing.T) {
 	}, WithNodeFeasibilityEvaluator(&nodeDerefFeasibilityEvaluator{scoreEach: 7}))
 
 	for _, leaf := range snapshot.leaves {
-		if got := snapshot.domainStateOf(&leaf.domain).affinityScore; got != 7 {
-			t.Errorf("leaf %s affinity score = %d, want 7 (the workers' score, counted once)", leaf.id, got)
+		domainState := snapshot.domainStateOf(&leaf.domain)
+		if domainState.affinityScore != 7 {
+			t.Errorf("leaf %s affinity score = %d, want the workers' 7", leaf.id, domainState.affinityScore)
+		}
+		if domainState.leaderAffinityScore != 14 {
+			t.Errorf("leaf %s leader affinity score = %d, want the leader's 14", leaf.id, domainState.leaderAffinityScore)
+		}
+	}
+}
+
+// The leader's preferred affinity score counts only in a domain that can host the leader.
+func TestDomainStateTotalAffinityScore(t *testing.T) {
+	cases := map[string]struct {
+		state domainState
+		want  int64
+	}{
+		"the leader fits, so its score counts": {
+			state: domainState{affinityScore: 10, leaderAffinityScore: 50, leaderCount: 1},
+			want:  60,
+		},
+		"the leader does not fit, so its score is ignored": {
+			state: domainState{affinityScore: 10, leaderAffinityScore: 50},
+			want:  10,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.state.totalAffinityScore(); got != tc.want {
+				t.Errorf("totalAffinityScore() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// The group's domains are ranked by the workers' preferred affinity weights, summed
+// over the domain's nodes, plus the leader's weight on the best node it can use.
+// Required filtering is untouched: the leader's preference only ranks the domains
+// that fit the group.
+func TestLeaderPreferredNodeAffinityRanksDomains(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
+	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
+	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
+	const (
+		rackLabel = "cloud.provider.com/topology-rack"
+		zoneLabel = "example.com/zone"
+	)
+	prefer := func(zone string, weight int32) []corev1.PreferredSchedulingTerm {
+		return utiltesting.MakePreferredSchedulingTerms().
+			Term(weight, zoneLabel, corev1.NodeSelectorOpIn, zone).Obj()
+	}
+
+	rackNode := node.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("5"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).Ready()
+
+	// Both racks fit the whole group, and with no preference r1 wins the tie, so most
+	// cases expect r2 to show that the preferences decided.
+	cases := map[string]struct {
+		extraR1Nodes    []string
+		workerPreferred []corev1.PreferredSchedulingTerm
+		leaderPreferred []corev1.PreferredSchedulingTerm
+		leaderSelector  map[string]string
+		wantRack        string
+	}{
+		"one node the leader scores 90 outranks two it scores 50": {
+			extraR1Nodes: []string{"n3"},
+			leaderPreferred: utiltesting.MakePreferredSchedulingTerms().
+				Term(50, zoneLabel, corev1.NodeSelectorOpIn, "a").
+				Term(90, zoneLabel, corev1.NodeSelectorOpIn, "b").Obj(),
+			wantRack: "r2",
+		},
+		"the leader's weight counts once, however many nodes of the rack match": {
+			extraR1Nodes:    []string{"n3", "n4"},
+			workerPreferred: prefer("b", 20),
+			leaderPreferred: prefer("a", 10),
+			wantRack:        "r2",
+		},
+		"the workers' weight counts for every node of the rack that matches": {
+			extraR1Nodes:    []string{"n3", "n4"},
+			workerPreferred: prefer("a", 10),
+			leaderPreferred: prefer("b", 20),
+			wantRack:        "r1",
+		},
+		"no preference": {
+			wantRack: "r1",
+		},
+		"leader-only preference": {
+			leaderPreferred: prefer("b", 10),
+			wantRack:        "r2",
+		},
+		"worker-only preference": {
+			workerPreferred: prefer("b", 10),
+			wantRack:        "r2",
+		},
+		"conflicting preferences, the leader's weight is higher": {
+			workerPreferred: prefer("a", 10),
+			leaderPreferred: prefer("b", 50),
+			wantRack:        "r2",
+		},
+		"conflicting preferences, the workers' weight is higher": {
+			workerPreferred: prefer("b", 50),
+			leaderPreferred: prefer("a", 10),
+			wantRack:        "r2",
+		},
+		"leader preference does not override its required placement": {
+			leaderPreferred: prefer("b", 100),
+			leaderSelector:  map[string]string{zoneLabel: "a"},
+			wantRack:        "r1",
+		},
+	}
+	for name, tc := range cases {
+		for _, cacheEnabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s with TASCacheNodeMatchResults enabled: %t", name, cacheEnabled), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.TASCacheNodeMatchResults, cacheEnabled)
+				ctx, log := utiltesting.ContextWithLog(t)
+
+				nodes := []*corev1.Node{
+					rackNode.Clone().Name("n1").Label(rackLabel, "r1").Label(zoneLabel, "a").Obj(),
+					rackNode.Clone().Name("n2").Label(rackLabel, "r2").Label(zoneLabel, "b").Obj(),
+				}
+				for _, name := range tc.extraR1Nodes {
+					nodes = append(nodes, rackNode.Clone().Name(name).Label(rackLabel, "r1").Label(zoneLabel, "a").Obj())
+				}
+				tree := newTopologyTree([]string{rackLabel}, nodes, 0)
+				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
+
+				const groupName = "group"
+				oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
+				workers := utiltestingapi.MakePodSet("workers", 2).
+					PreferredTopologyRequest(rackLabel).
+					PodSetGroup(groupName).
+					PreferredDuringSchedulingIgnoredDuringExecution(tc.workerPreferred).Obj()
+				leader := utiltestingapi.MakePodSet("leader", 1).
+					PreferredTopologyRequest(rackLabel).
+					PodSetGroup(groupName).
+					NodeSelector(tc.leaderSelector).
+					PreferredDuringSchedulingIgnoredDuringExecution(tc.leaderPreferred).Obj()
+				requests := FlavorTASRequests{
+					{PodSet: workers, SinglePodRequests: oneCPU, Count: 2, PodSetGroupName: new(groupName)},
+					{PodSet: leader, SinglePodRequests: oneCPU, Count: 1, PodSetGroupName: new(groupName)},
+				}
+				wl := workload.NewInfo(log, &kueue.Workload{Namespace: "default", Name: "wl", UID: "wl-uid"})
+
+				// The second cycle reads the scores back from the cache.
+				for cycle := range 2 {
+					result := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, WithWorkloadInfo(wl),
+						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))))
+					if failure := result.Failure(); failure != nil {
+						t.Fatalf("cycle %d: FindTopologyAssignmentsForFlavor() = %v, want a fit", cycle, failure)
+					}
+					for _, podSet := range []kueue.PodSetReference{"workers", "leader"} {
+						got := result[podSet].TopologyAssignment.Domains[0].Values
+						if diff := cmp.Diff([]string{tc.wantRack}, got); diff != "" {
+							t.Errorf("cycle %d: PodSet %s placed wrong (-want,+got): %s", cycle, podSet, diff)
+						}
+					}
+				}
+			})
 		}
 	}
 }
