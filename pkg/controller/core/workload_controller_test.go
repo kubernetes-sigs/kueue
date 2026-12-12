@@ -4177,6 +4177,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			initialEntry: &queueafs.UsageLedgerEntry{
 				Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now,
+				LastSample:      now.Add(-4 * time.Minute),
 				StatusAccounted: true,
 			},
 			wantCPUMilli:        10_000,
@@ -4254,6 +4255,9 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			}
 			if gotEntry.StatusAccounted != tc.wantStatusAccounted {
 				t.Errorf("unexpected StatusAccounted: want %t, got %t", tc.wantStatusAccounted, gotEntry.StatusAccounted)
+			}
+			if tc.initialEntry != nil && !gotEntry.LastSample.Equal(tc.initialEntry.LastSample) {
+				t.Errorf("unexpected LastSample: want %v, got %v", tc.initialEntry.LastSample, gotEntry.LastSample)
 			}
 		})
 	}

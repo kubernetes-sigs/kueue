@@ -229,13 +229,17 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // reconcileAfsUsage samples AFS consumed usage and returns when to requeue.
 func (r *LocalQueueReconciler) reconcileAfsUsage(ctx context.Context, lq *kueue.LocalQueue) (ctrl.Result, error) {
 	hadCache, entry := r.initializeAfsIfNeeded(lq)
-	sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
+	lastSample := entry.LastSample
+	if lastSample.IsZero() {
+		lastSample = entry.LastUpdate
+	}
+	sinceLastSample := r.clock.Now().Sub(lastSample)
 	// Enforce the sampling interval when the cache already existed
 	// before this reconcile. Without this, self-triggered status
 	// updates cause sub-millisecond reconciles where the decay math
 	// truncates CPU consumed resources to zero.
-	if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval {
-		return ctrl.Result{RequeueAfter: interval - sinceLastUpdate}, nil
+	if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastSample < interval {
+		return ctrl.Result{RequeueAfter: interval - sinceLastSample}, nil
 	}
 	if err := r.reconcileConsumedUsage(ctx, lq); err != nil {
 		if errors.Is(err, schdcache.ErrCqNotFound) {
@@ -403,7 +407,7 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 		hadCache = found
 		switch {
 		case !found:
-			return queueafs.UsageLedgerEntry{Usage: seeded, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: seeded, LastUpdate: now, LastSample: now, StatusAccounted: true}
 		case !old.StatusAccounted:
 			old.Usage = old.Usage.Add(seeded)
 			old.StatusAccounted = true
@@ -430,6 +434,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		if _, err := r.queues.UpdateLocalQueueAfsUsage(log, lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 			old.Usage = queueafs.Usage{}
 			old.LastUpdate = now
+			old.LastSample = now
 			old.StatusAccounted = old.StatusAccounted || !found
 			return old
 		}); err != nil {
@@ -467,7 +472,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 	// the stored value by one interval in that case; the next tick converges it.
 	stored, err := r.queues.UpdateLocalQueueAfsUsage(log, lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		if !found {
-			return queueafs.UsageLedgerEntry{Usage: newConsumed, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: newConsumed, LastUpdate: now, LastSample: now, StatusAccounted: true}
 		}
 		// Clamp elapsed and keep the stored timestamp monotonic; see the
 		// canonical note above.
@@ -478,6 +483,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		}
 		old.Usage = afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, halfLifeTime)
 		old.LastUpdate = storedLastUpdate
+		old.LastSample = now
 		return old
 	})
 	if err != nil {

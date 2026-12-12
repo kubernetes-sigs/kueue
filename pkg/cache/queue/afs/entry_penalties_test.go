@@ -154,6 +154,9 @@ func TestPushPenaltySeedsLastUpdateOnlyWhenCreating(t *testing.T) {
 	if !entry.LastUpdate.Equal(created) {
 		t.Errorf("LastUpdate = %v, want %v", entry.LastUpdate, created)
 	}
+	if !entry.LastSample.Equal(created) {
+		t.Errorf("LastSample = %v, want %v", entry.LastSample, created)
+	}
 	if entry.StatusAccounted {
 		t.Error("expected StatusAccounted to stay false so the persisted status is still merged")
 	}
@@ -162,6 +165,9 @@ func TestPushPenaltySeedsLastUpdateOnlyWhenCreating(t *testing.T) {
 	entry, _ = ledger.Get(lqKey)
 	if !entry.LastUpdate.Equal(created) {
 		t.Errorf("a later push moved LastUpdate to %v, want it left at %v", entry.LastUpdate, created)
+	}
+	if !entry.LastSample.Equal(created) {
+		t.Errorf("a later push moved LastSample to %v, want it left at %v", entry.LastSample, created)
 	}
 	if got := entry.PendingPenalty().AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
 		t.Errorf("pending CPU = %dm, want 2000m", got.MilliValue())

@@ -22,13 +22,15 @@ import (
 
 // PushPenalty records the entry penalty a Workload's reservation costs its
 // LocalQueue, replacing the Workload's previous record so a re-assumed Workload
-// cannot stack a second penalty. now stamps a newly created entry's LastUpdate so
-// the first decay elapses from the push rather than from the zero time; such an
-// entry carries StatusAccounted=false so the persisted status is still merged.
+// cannot stack a second penalty. now stamps a newly created entry's LastUpdate and
+// LastSample so the first decay and sampling interval elapse from creation rather than
+// from the zero time; such an entry carries StatusAccounted=false so the persisted
+// status is still merged.
 func (a *AfsUsageLedger) PushPenalty(lqKey utilqueue.LocalQueueReference, wlKey WorkloadReference, penalty Usage, now time.Time) {
 	a.entries.Update(lqKey, func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
 		if !found {
 			entry.LastUpdate = now
+			entry.LastSample = now
 		}
 		return entry.withPenalty(wlKey, penalty)
 	})
