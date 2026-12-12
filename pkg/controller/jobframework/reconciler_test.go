@@ -1364,6 +1364,113 @@ func TestReconcileGenericJob(t *testing.T) {
 	}
 }
 
+func TestReconcileGenericJobStartErrors(t *testing.T) {
+	const (
+		testJobName = "test-job"
+		testNS      = metav1.NamespaceDefault
+	)
+	testGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	now := time.Now().Truncate(time.Second)
+	invalidStartErr := apierrors.NewInvalid(testGVK.GroupKind(), testJobName, nil)
+	conflictStartErr := apierrors.NewConflict(batchv1.Resource("jobs"), testJobName, errors.New("conflict"))
+	internalStartErr := apierrors.NewInternalError(errors.New("internal error"))
+
+	cases := map[string]struct {
+		composable   bool
+		startErr     error
+		wantErr      error
+		wantFinished bool
+	}{
+		"atomic invalid start error finishes the Workload": {
+			startErr:     invalidStartErr,
+			wantFinished: true,
+		},
+		"atomic conflict start error is retried": {
+			startErr: conflictStartErr,
+			wantErr:  conflictStartErr,
+		},
+		"atomic internal start error is retried": {
+			startErr: internalStartErr,
+			wantErr:  internalStartErr,
+		},
+		"composable invalid start error is retried without finishing the Workload": {
+			composable: true,
+			startErr:   invalidStartErr,
+			wantErr:    invalidStartErr,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			jobObj := testingjob.MakeJob(testJobName, testNS).UID(testJobName).Queue("queue").Suspend(true).Obj()
+			var genericJob GenericJob = (*job.Job)(jobObj)
+			podSets, err := genericJob.PodSets(ctx, nil)
+			if err != nil {
+				t.Fatalf("Failed to build PodSets: %v", err)
+			}
+			wl := utiltestingapi.MakeWorkload("workload", testNS).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Label(constants.JobUIDLabel, testJobName).
+				ControllerReference(testGVK, testJobName, testJobName).
+				Queue("queue").
+				PodSets(podSets...).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Obj(),
+				).Obj(), now).
+				AdmittedAt(true, now).
+				Obj()
+			if tc.composable {
+				mockComposableJob := mocks.NewMockComposableJob(gomock.NewController(t))
+				mockComposableJob.EXPECT().Load(gomock.Any(), gomock.Any(), gomock.Any()).Return(NewLoadResult(false, true), nil).Times(1)
+				mockComposableJob.EXPECT().FindMatchingWorkloads(gomock.Any(), gomock.Any(), gomock.Any()).Return(wl, nil, nil).Times(1)
+				mockComposableJob.EXPECT().Run(gomock.Any(), gomock.Any(), wl, gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.startErr).Times(1)
+				genericJob = &struct {
+					GenericJob
+					*mocks.MockComposableJob
+				}{GenericJob: genericJob, MockComposableJob: mockComposableJob}
+			}
+
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace(testNS), jobObj, wl).
+				WithStatusSubresource(&kueue.Workload{}).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(testGVK), indexer.WorkloadOwnerIndexFunc(testGVK)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*batchv1.Job); ok && !tc.composable {
+							return tc.startErr
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			rec := NewReconciler(cl, &utiltesting.EventRecorder{}, WithClock(testingclock.NewFakeClock(now)))
+			_, err = rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(jobObj)}, genericJob)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("Unexpected reconcile error: want error matching %v, got %v", tc.wantErr, err)
+			}
+
+			gotWl := &kueue.Workload{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), gotWl); err != nil {
+				t.Fatalf("Failed to get Workload: %v", err)
+			}
+			var wantFinished *metav1.Condition
+			if tc.wantFinished {
+				wantFinished = &metav1.Condition{
+					Type:    kueue.WorkloadFinished,
+					Status:  metav1.ConditionTrue,
+					Reason:  FailedToStartFinishedReason,
+					Message: tc.startErr.Error(),
+				}
+			}
+			gotFinished := apimeta.FindStatusCondition(gotWl.Status.Conditions, kueue.WorkloadFinished)
+			if diff := cmp.Diff(wantFinished, gotFinished, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("Unexpected Finished condition (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
 
