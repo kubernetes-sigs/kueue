@@ -546,11 +546,7 @@ func SuccessfulReconciles(controllerName string) float64 {
 	return 0
 }
 
-// ExpectSuccessfulReconcile waits until SuccessfulReconciles(controllerName)
-// increments above before. Because the counter is controller-wide, it confirms
-// that controllerName completed at least one successful reconcile for some
-// object it watches, not necessarily for a specific object unless no other
-// objects are being reconciled by that controller.
+// ExpectSuccessfulReconcile waits until SuccessfulReconciles(controllerName) is above before.
 func ExpectSuccessfulReconcile(controllerName string, before float64) {
 	ginkgo.GinkgoHelper()
 	gomega.Eventually(func(g gomega.Gomega) {
