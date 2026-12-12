@@ -43,7 +43,7 @@ in advance.
 | [inline-test-steps](inline-test-steps/SKILL.md) | new or changed test moves steps or assertions into a local closure, callback, or test-only helper |
 | [test-fixture-wrappers](test-fixture-wrappers/SKILL.md) | new test builds fixture objects with callbacks, closures, or helper constructors instead of wrappers, or changes a shared base object without `Clone()` |
 | [cmp-diff-assertions](cmp-diff-assertions/SKILL.md) | new or changed unit test compares a result with the expected value with `==`, `!=` or `reflect.DeepEqual` instead of `cmp.Diff` |
-| [gomega-error-matchers](gomega-error-matchers/SKILL.md) | new or changed integration or e2e test checks an API error with `apierrors.Is*`, or pairs `BeInvalidError()` with a separate message check |
+| [gomega-error-matchers](gomega-error-matchers/SKILL.md) | new or changed integration or e2e test checks an API error with `apierrors.Is*`, or pairs `BeInvalidError()` or `BeForbiddenError()` with a separate message check |
 | [encapsulate-paired-ops](encapsulate-paired-ops/SKILL.md) | two calls/fields that always appear together but aren't wrapped |
 | [metrics-label-sets](metrics-label-sets/SKILL.md) | new metric adds labels not present on existing ClusterQueue metrics |
 | [metrics-feature-gates](metrics-feature-gates/SKILL.md) | new metric missing feature flag gating that similar metrics have |
