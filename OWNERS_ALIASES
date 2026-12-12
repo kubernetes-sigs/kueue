@@ -68,6 +68,8 @@ aliases:
     - mbobrovskyi
   jobframework-implementation-approvers:
     - mbobrovskyi
+  jobframework-implementation-reviewers:
+    - vladikkuzn
   webhooks-approvers:
     - mbobrovskyi
   kueue-priority-booster-reviewers:

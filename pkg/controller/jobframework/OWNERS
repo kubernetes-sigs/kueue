@@ -7,9 +7,13 @@ filters:
   "^(base_webhook|constants|defaults|errors|events|indexer|integrationmanager|noop_controller|reconciler|setup|stop_reason|tas/[^/]+|utils|validation|workload_names)\\.go$":
     approvers:
     - jobframework-implementation-approvers
+    reviewers:
+    - jobframework-implementation-reviewers
   "_test\\.go$":
     approvers:
     - jobframework-implementation-approvers
+    reviewers:
+    - jobframework-implementation-reviewers
   "^tas/":
     reviewers:
     - tas-reviewers
