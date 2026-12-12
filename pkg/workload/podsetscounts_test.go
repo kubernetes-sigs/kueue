@@ -438,6 +438,34 @@ func TestApplyPodSetCounts(t *testing.T) {
 				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
 				Obj(),
 		},
+		"cap minimum of an evicted initial workload on scale-down": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					EvictedAt(now).
+					PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(8))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 2},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				EvictedAt(now).
+				PodSets(kueue.PodSet{Name: "workers", Count: 2, MinCount: new(int32(2))}).
+				Obj(),
+		},
+		"cap minimum of a reserved initial workload waiting for admission checks": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+					PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(8))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 2},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+				PodSets(kueue.PodSet{Name: "workers", Count: 2, MinCount: new(int32(2))}).
+				Obj(),
+		},
 		"keep minimum of a pending initial workload": {
 			args: args{
 				wl: pendingElasticWorkload.Clone().

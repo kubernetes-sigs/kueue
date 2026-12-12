@@ -2248,12 +2248,11 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 			nonElastic:    true,
 			wantImmutable: true,
 		},
-		"reject capping the minimum before admission checks pass": {
+		"allow capping the minimum when quota is reserved before admission checks pass": {
 			oldMinCount:       new(int32(4)),
 			newCount:          1,
 			newMinCount:       new(int32(1)),
 			quotaReservedOnly: true,
-			wantImmutable:     true,
 		},
 	}
 	for name, tc := range testCases {
