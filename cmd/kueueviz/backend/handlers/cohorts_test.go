@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -208,6 +209,7 @@ func TestFetchCohorts(t *testing.T) {
 }
 
 func TestFetchCohortDetails(t *testing.T) {
+	errList := apierrors.NewInternalError(errors.New("boom"))
 	objs := []ctrlclient.Object{
 		makeCohort("team", ""),
 		makeClusterQueue("cq-a", "team"),
@@ -221,7 +223,7 @@ func TestFetchCohortDetails(t *testing.T) {
 		cohortName  string
 		wantQueues  []string
 		wantOmitted []string
-		wantErr     bool
+		wantErr     error
 	}{
 		"without authorizer lists cluster queues of the cohort": {
 			objs:        objs,
@@ -259,7 +261,7 @@ func TestFetchCohortDetails(t *testing.T) {
 			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
 				return false, nil
 			}),
-			wantErr: true,
+			wantErr: apierrors.NewNotFound(kueue.Resource("cohorts"), "other"),
 		},
 		"implicit cohort referenced as a parent": {
 			objs:        []ctrlclient.Object{makeCohort("team", "org")},
@@ -269,13 +271,13 @@ func TestFetchCohortDetails(t *testing.T) {
 		},
 		"missing cohort returns error": {
 			cohortName: "missing",
-			wantErr:    true,
+			wantErr:    apierrors.NewNotFound(kueue.Resource("cohorts"), "missing"),
 		},
 		"cluster queue list error is returned": {
 			objs:       objs,
-			funcs:      listErrorFuncs(errors.New("boom")),
+			funcs:      listErrorFuncs(errList),
 			cohortName: "team",
-			wantErr:    true,
+			wantErr:    errList,
 		},
 	}
 
@@ -284,10 +286,10 @@ func TestFetchCohortDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchCohortDetails(t.Context(), tc.cohortName, middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchCohortDetails() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+				t.Fatalf("fetchCohortDetails() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

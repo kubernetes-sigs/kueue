@@ -5877,7 +5877,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 		cond                      *metav1.Condition
 		createErr                 error
 		wantCreated               []string
-		wantErr                   bool
+		wantErr                   error
 		wantNominatedClusterNames []string // if non-nil, asserts NominatedClusterNames after reconcile
 	}{
 		"AllClusters: clone to all remotes, nominates all": {
@@ -5910,7 +5910,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 			remotes:             map[string]*kueue.Workload{},
 			unavailableClusters: []string{remoteNames[0]},
 			wantCreated:         nil,
-			wantErr:             true,
+			wantErr:             cmpopts.AnyError,
 		},
 		"AllClusters: nominate only the connected clusters when some are connected": {
 			dispatcherMode:            config.MultiKueueDispatcherModeAllAtOnce,
@@ -5942,7 +5942,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 			remotes:                   map[string]*kueue.Workload{remoteNames[0]: nil},
 			nominatedWorkers:          []string{remoteNames[0], remoteNames[1]},
 			wantCreated:               []string{remoteNames[0]},
-			wantErr:                   true,
+			wantErr:                   admissioncheck.ErrNoRemoteClientForNominatedCluster,
 			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]},
 		},
 	}
@@ -6006,8 +6006,8 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 
 			ctx, _ := utiltesting.ContextWithLog(t)
 			err := wlRec.nominateAndSynchronizeWorkers(ctx, group)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("expected error: %v, got: %v", tt.wantErr, err)
+			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("nominateAndSynchronizeWorkers() error (-want,+got):\n%s", diff)
 			}
 
 			var gotCreated []string

@@ -1730,7 +1730,7 @@ func TestConstructGroupPodSetsFastAdmissionGroupTotalCount(t *testing.T) {
 		groupTotalCount string
 		featureGates    map[featuregate.Feature]bool
 		wantCount       int32
-		wantErr         bool
+		wantErr         error
 	}{
 		"group total count equal to the int32 maximum": {
 			groupTotalCount: "2147483647",
@@ -1738,11 +1738,11 @@ func TestConstructGroupPodSetsFastAdmissionGroupTotalCount(t *testing.T) {
 		},
 		"group total count above the int32 maximum": {
 			groupTotalCount: "2147483648",
-			wantErr:         true,
+			wantErr:         cmpopts.AnyError,
 		},
 		"group total count that wraps around in int32": {
 			groupTotalCount: "4294967297",
-			wantErr:         true,
+			wantErr:         cmpopts.AnyError,
 		},
 		"group total count that wraps around in int32, PodGroupValidateTotalCountAnnotation disabled": {
 			groupTotalCount: "4294967297",
@@ -1751,11 +1751,11 @@ func TestConstructGroupPodSetsFastAdmissionGroupTotalCount(t *testing.T) {
 		},
 		"empty group total count": {
 			groupTotalCount: "",
-			wantErr:         true,
+			wantErr:         strconv.ErrSyntax,
 		},
 		"malformed group total count": {
 			groupTotalCount: "abc",
-			wantErr:         true,
+			wantErr:         strconv.ErrSyntax,
 		},
 	}
 
@@ -1772,14 +1772,11 @@ func TestConstructGroupPodSetsFastAdmissionGroupTotalCount(t *testing.T) {
 			p := &Pod{pod: *pod, isGroup: true, list: corev1.PodList{Items: []corev1.Pod{*pod}}}
 
 			gotPodSets, gotErr := p.constructGroupPodSets(nil)
-			if gotErr != nil {
-				if !tc.wantErr {
-					t.Fatalf("unexpected error: %v", gotErr)
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("constructGroupPodSets() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
-				t.Fatal("expected an error, got none")
+			if gotErr != nil {
+				return
 			}
 			if len(gotPodSets) != 1 {
 				t.Fatalf("got %d PodSets, want 1", len(gotPodSets))

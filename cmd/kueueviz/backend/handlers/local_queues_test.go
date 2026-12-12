@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -90,7 +91,7 @@ func TestFetchLocalQueueDetails(t *testing.T) {
 		objs      []ctrlclient.Object
 		namespace string
 		name      string
-		wantErr   bool
+		wantErr   error
 	}{
 		"returns the local queue": {
 			objs:      []ctrlclient.Object{makeLocalQueue("ns-1", "lq-1", "cq-a")},
@@ -101,7 +102,7 @@ func TestFetchLocalQueueDetails(t *testing.T) {
 			objs:      []ctrlclient.Object{makeLocalQueue("ns-1", "lq-1", "cq-a")},
 			namespace: "ns-2",
 			name:      "lq-1",
-			wantErr:   true,
+			wantErr:   apierrors.NewNotFound(kueue.Resource("localqueues"), "lq-1"),
 		},
 	}
 
@@ -110,10 +111,10 @@ func TestFetchLocalQueueDetails(t *testing.T) {
 			h := New(newFakeClient(t, nil, tc.objs...), nil, nil)
 
 			got, err := h.fetchLocalQueueDetails(t.Context(), tc.namespace, tc.name)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchLocalQueueDetails() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+				t.Fatalf("fetchLocalQueueDetails() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 
