@@ -193,11 +193,11 @@ func TestCounterAndCapacityChargesSkipIneligiblePools(t *testing.T) {
 	type chargeFunc func(*testing.T, client.Client, *ResourceMapper, *kueue.Workload) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList)
 	counterCharges := func(t *testing.T, cl client.Client, mapper *ResourceMapper, wl *kueue.Workload) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
 		ctx, _ := utiltesting.ContextWithLog(t)
-		return GetCounterResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl)
+		return GetCounterResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl, false)
 	}
 	capacityCharges := func(t *testing.T, cl client.Client, mapper *ResourceMapper, wl *kueue.Workload) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
 		ctx, _ := utiltesting.ContextWithLog(t)
-		return DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl)
+		return DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl, false)
 	}
 
 	tests := map[string]struct {

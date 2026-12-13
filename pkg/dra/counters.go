@@ -34,12 +34,17 @@ import (
 	utilmath "sigs.k8s.io/kueue/pkg/util/math"
 )
 
+// GetCounterResourcesForWorkload walks all ResourceClaimTemplates referenced by
+// each PodSet and computes counter-based quota charges for partitionable devices.
+// When skipDeviceCheck is true, DeviceClass and ResourceSlice lookups are skipped
+// while request and source CEL selectors are still compiled.
 func GetCounterResourcesForWorkload(
 	ctx context.Context,
 	cl client.Client,
 	sliceCache *ResourceSliceCache,
 	mapper *ResourceMapper,
 	wl *kueue.Workload,
+	skipDeviceCheck bool,
 ) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(5).Info("Processing counter resources for workload")
@@ -81,7 +86,7 @@ func GetCounterResourcesForWorkload(
 				claimPath := field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j)
 				reqPath := claimPath.Child("devices", "requests").Index(reqIdx)
 
-				classSelectors, requestSelectors, errs := prepareDeviceSelectors(ctx, cl, req.Exactly.DeviceClassName, req.Exactly.Selectors, classCache, claimPath, reqIdx)
+				classSelectors, requestSelectors, errs := prepareDeviceSelectors(ctx, cl, req.Exactly.DeviceClassName, req.Exactly.Selectors, classCache, claimPath, reqIdx, skipDeviceCheck)
 				if len(errs) > 0 {
 					allErrs = append(allErrs, errs...)
 					return nil, allErrs
@@ -91,7 +96,7 @@ func GetCounterResourcesForWorkload(
 				for _, cc := range counterConfigs {
 					log.V(5).Info("Processing counter charge", "podSet", ps.Name, "deviceClass", deviceClassRef, "resource", cc.quotaResource, "count", req.Exactly.Count)
 
-					charges, errs := processCounterCharge(ctx, sliceCache, &cc, cc.quotaResource, classSelectors, requestSelectors, req.Exactly.Count, reqPath)
+					charges, errs := processCounterCharge(ctx, sliceCache, &cc, cc.quotaResource, classSelectors, requestSelectors, req.Exactly.Count, reqPath, skipDeviceCheck)
 					if len(errs) > 0 {
 						allErrs = append(allErrs, errs...)
 						return nil, allErrs
@@ -123,10 +128,15 @@ func prepareDeviceSelectors(
 	classCache map[string]*resourcev1.DeviceClass,
 	claimPath *field.Path,
 	reqIdx int,
+	skipDeviceCheck bool,
 ) ([]dracel.CompilationResult, []dracel.CompilationResult, field.ErrorList) {
-	classSelectors, classErr := resolveAndCompileDeviceClass(ctx, cl, deviceClassName, classCache, claimPath, reqIdx)
-	if classErr != nil {
-		return nil, nil, field.ErrorList{classErr}
+	var classSelectors []dracel.CompilationResult
+	if !skipDeviceCheck {
+		var classErr *field.Error
+		classSelectors, classErr = resolveAndCompileDeviceClass(ctx, cl, deviceClassName, classCache, claimPath, reqIdx)
+		if classErr != nil {
+			return nil, nil, field.ErrorList{classErr}
+		}
 	}
 
 	reqPath := claimPath.Child("devices", "requests").Index(reqIdx)
@@ -136,6 +146,13 @@ func prepareDeviceSelectors(
 	}
 
 	return classSelectors, requestSelectors, nil
+}
+
+func compileSourceSelector(deviceSelector resourcev1.DeviceSelector, reqPath *field.Path) ([]dracel.CompilationResult, field.ErrorList) {
+	return compileCELSelectors(
+		[]resourcev1.DeviceSelector{deviceSelector},
+		reqPath, "deviceSelector CEL compilation failed",
+	)
 }
 
 // matchDevicesForSource compiles a source config's deviceSelector, lists
@@ -151,10 +168,7 @@ func matchDevicesForSource(
 ) ([]resourcev1.Device, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
-	selectorSelectors, compErrs := compileCELSelectors(
-		[]resourcev1.DeviceSelector{deviceSelector},
-		reqPath, "deviceSelector CEL compilation failed",
-	)
+	selectorSelectors, compErrs := compileSourceSelector(deviceSelector, reqPath)
 	if len(compErrs) > 0 {
 		return nil, compErrs
 	}
@@ -194,8 +208,16 @@ func processCounterCharge(
 	requestSelectors []dracel.CompilationResult,
 	count int64,
 	reqPath *field.Path,
+	skipDeviceCheck bool,
 ) (corev1.ResourceList, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
+
+	if skipDeviceCheck {
+		if _, compErrs := compileSourceSelector(counterConfig.deviceSelector, reqPath); len(compErrs) > 0 {
+			return nil, compErrs
+		}
+		return nil, nil
+	}
 
 	matched, errs := matchDevicesForSource(ctx, sliceCache, counterConfig.driver, counterConfig.deviceSelector, classSelectors, requestSelectors, reqPath)
 	if len(errs) > 0 {

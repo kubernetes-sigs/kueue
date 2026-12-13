@@ -122,8 +122,9 @@ func (r *WorkloadReconciler) handleDRAConsumableCapacity(
 	wl *kueue.Workload,
 	sliceCache *dra.ResourceSliceCache,
 	draResources map[kueue.PodSetReference]corev1.ResourceList,
+	skipDeviceCheck bool,
 ) (updated map[kueue.PodSetReference]corev1.ResourceList, done bool, result ctrl.Result, err error) {
-	capacityResources, ccFieldErrs := dra.DetermineCapacityResourcesForWorkload(ctx, r.client, sliceCache, r.draMapper, wl)
+	capacityResources, ccFieldErrs := dra.DetermineCapacityResourcesForWorkload(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
 	if len(ccFieldErrs) > 0 {
 		return nil, true, ctrl.Result{}, r.markDRAInadmissible(ctx, wl, ccFieldErrs, "Failed to process DRA capacity resources for workload")
 	}
@@ -201,7 +202,7 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 
 	// Process counter-based resources for partitionable devices
 	if features.Enabled(features.KueueDRAIntegrationPartitionableDevices) && r.resourceSliceAPIAvailable {
-		counterResources, counterFieldErrs := dra.GetCounterResourcesForWorkload(ctx, r.client, sliceCache, r.draMapper, wl)
+		counterResources, counterFieldErrs := dra.GetCounterResourcesForWorkload(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
 		if len(counterFieldErrs) > 0 {
 			return true, ctrl.Result{}, nil, r.markDRAInadmissible(ctx, wl, counterFieldErrs, "Failed to process DRA counter resources for workload")
 		}
@@ -210,7 +211,7 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 
 	// Process capacity-based resources for consumable capacity devices
 	if features.Enabled(features.KueueDRAIntegrationConsumableCapacity) && r.resourceSliceAPIAvailable {
-		ccResources, ccDone, ccResult, ccErr := r.handleDRAConsumableCapacity(ctx, wl, sliceCache, draResources)
+		ccResources, ccDone, ccResult, ccErr := r.handleDRAConsumableCapacity(ctx, wl, sliceCache, draResources, skipDeviceCheck)
 		if ccDone {
 			return true, ccResult, nil, ccErr
 		}

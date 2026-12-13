@@ -29,7 +29,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 )
 
@@ -332,7 +335,7 @@ func TestSelectorErrorPaths(t *testing.T) {
 	}{
 		"DeviceClass lookup error": {
 			run: func() field.ErrorList {
-				_, _, errs := prepareDeviceSelectors(ctx, cl, "missing-device-class", nil, make(map[string]*resourcev1.DeviceClass), claimPath, 1)
+				_, _, errs := prepareDeviceSelectors(ctx, cl, "missing-device-class", nil, make(map[string]*resourcev1.DeviceClass), claimPath, 1, false)
 				return errs
 			},
 			wantField: reqPath.String(),
@@ -347,6 +350,7 @@ func TestSelectorErrorPaths(t *testing.T) {
 					make(map[string]*resourcev1.DeviceClass),
 					claimPath,
 					1,
+					false,
 				)
 				return errs
 			},
@@ -373,6 +377,110 @@ func TestSelectorErrorPaths(t *testing.T) {
 			}
 			if tc.wantDetail != "" && !strings.Contains(errs[0].Detail, tc.wantDetail) {
 				t.Errorf("error detail = %q, want it to contain %q", errs[0].Detail, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestGetCounterResourcesForWorkload_SkipDeviceCheck(t *testing.T) {
+	const (
+		namespace       = "default"
+		deviceClassName = "mig.example.com"
+		templateName    = "mig-template"
+		quotaResource   = corev1.ResourceName("gpu-memory")
+		validExpr       = "device.driver == 'gpu.nvidia.com'"
+		invalidCELExpr  = "device.driver =="
+	)
+
+	buildMapper := func(deviceSelectorExpr string) *ResourceMapper {
+		t.Helper()
+		mapper := NewResourceMapper()
+		err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+			Name:             quotaResource,
+			DeviceClassNames: []corev1.ResourceName{deviceClassName},
+			Sources: []configapi.DeviceClassSourceConfig{{
+				Counter: &configapi.DeviceClassCounterSource{
+					Name:   "memory",
+					Driver: "gpu.nvidia.com",
+					DeviceSelector: resourcev1.DeviceSelector{
+						CEL: &resourcev1.CELDeviceSelector{Expression: deviceSelectorExpr},
+					},
+				},
+			}},
+		}})
+		if err != nil {
+			t.Fatalf("PopulateFromConfiguration failed: %v", err)
+		}
+		return mapper
+	}
+
+	buildWorkload := func(requestExpr string) (*kueue.Workload, *resourcev1.ResourceClaimTemplate) {
+		tmplBuilder := utiltesting.MakeResourceClaimTemplate(templateName, namespace).
+			DeviceRequest("gpu-req", deviceClassName, 1)
+		if requestExpr != "" {
+			tmplBuilder = tmplBuilder.WithCELSelectors(requestExpr)
+		}
+		wl := utiltestingapi.MakeWorkload("wl", namespace).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				ResourceClaimTemplate("gpu", templateName).
+				Obj()).
+			Obj()
+		return wl, tmplBuilder.Obj()
+	}
+
+	tests := map[string]struct {
+		requestExpr        string
+		deviceSelectorExpr string
+		skipDeviceCheck    bool
+		wantErrField       string
+	}{
+		"skips missing DeviceClass and ResourceSlices when skipDeviceCheck is true": {
+			requestExpr:        validExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    true,
+		},
+		"fails without DeviceClass when skipDeviceCheck is false": {
+			requestExpr:        validExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    false,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0]",
+		},
+		"invalid request CEL selector fails when skipDeviceCheck is true": {
+			requestExpr:        invalidCELExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    true,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0].exactly.selectors[0].cel.expression",
+		},
+		"invalid counter source deviceSelector CEL fails when skipDeviceCheck is true": {
+			requestExpr:        validExpr,
+			deviceSelectorExpr: invalidCELExpr,
+			skipDeviceCheck:    true,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0][0].cel.expression",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			wl, tmpl := buildWorkload(tc.requestExpr)
+			cl := utiltesting.NewClientBuilder().WithObjects(tmpl).Build()
+			mapper := buildMapper(tc.deviceSelectorExpr)
+
+			got, errs := GetCounterResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl, tc.skipDeviceCheck)
+			if tc.wantErrField != "" {
+				if len(errs) == 0 {
+					t.Fatalf("expected error at field %q, got nil", tc.wantErrField)
+				}
+				if errs[0].Field != tc.wantErrField {
+					t.Errorf("error field = %q, want %q (errs: %v)", errs[0].Field, tc.wantErrField, errs)
+				}
+				return
+			}
+			if len(errs) > 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if diff := cmp.Diff(map[kueue.PodSetReference]corev1.ResourceList{}, got); diff != "" {
+				t.Errorf("GetCounterResourcesForWorkload() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
