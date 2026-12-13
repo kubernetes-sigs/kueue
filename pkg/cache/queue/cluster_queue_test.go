@@ -391,6 +391,69 @@ func Test_AddFromLocalQueue(t *testing.T) {
 	}
 }
 
+func Test_AddFromLocalQueueRequeueBackoff(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	cases := map[string]struct {
+		wl                      *kueue.Workload
+		wantAdded               bool
+		wantPendingActive       int
+		wantPendingInadmissible int
+	}{
+		"Requeued=False stays inadmissible": {
+			wl: utiltestingapi.MakeWorkload("wl-requeued-false", defaultNamespace).
+				Condition(metav1.Condition{Type: kueue.WorkloadRequeued, Status: metav1.ConditionFalse}).
+				Obj(),
+			wantAdded:               false,
+			wantPendingActive:       0,
+			wantPendingInadmissible: 1,
+		},
+		"future requeueAt stays inadmissible": {
+			wl: utiltestingapi.MakeWorkload("wl-future-requeue", defaultNamespace).
+				RequeueState(new(int32(1)), new(metav1.NewTime(now.Add(time.Minute)))).
+				Obj(),
+			wantAdded:               false,
+			wantPendingActive:       0,
+			wantPendingInadmissible: 1,
+		},
+		"past requeueAt is pushed to active": {
+			wl: utiltestingapi.MakeWorkload("wl-past-requeue", defaultNamespace).
+				RequeueState(new(int32(1)), new(metav1.NewTime(now.Add(-time.Minute)))).
+				Obj(),
+			wantAdded:               true,
+			wantPendingActive:       1,
+			wantPendingInadmissible: 0,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+			lq := &LocalQueue{
+				items: map[workload.Reference]*workload.Info{
+					workload.Key(tc.wl): workload.NewInfo(log, tc.wl),
+				},
+			}
+
+			if added := cq.AddFromLocalQueue(lq, nil, nil); added != tc.wantAdded {
+				t.Errorf("AddFromLocalQueue() = %v, want %v", added, tc.wantAdded)
+			}
+			if gotActive, gotInadmissible := cq.Pending(); gotActive != tc.wantPendingActive || gotInadmissible != tc.wantPendingInadmissible {
+				t.Errorf("Pending() = (%d, %d), want (%d, %d)", gotActive, gotInadmissible, tc.wantPendingActive, tc.wantPendingInadmissible)
+			}
+
+			// Re-calling AddFromLocalQueue must be a no-op and preserve counts.
+			if added := cq.AddFromLocalQueue(lq, nil, nil); added {
+				t.Errorf("second AddFromLocalQueue() = true, want false")
+			}
+			if gotActive, gotInadmissible := cq.Pending(); gotActive != tc.wantPendingActive || gotInadmissible != tc.wantPendingInadmissible {
+				t.Errorf("after resync: Pending() = (%d, %d), want (%d, %d)", gotActive, gotInadmissible, tc.wantPendingActive, tc.wantPendingInadmissible)
+			}
+		})
+	}
+}
+
 func TestSnapshotDeterministicOrder(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	backoffUntil := now.Add(time.Hour)

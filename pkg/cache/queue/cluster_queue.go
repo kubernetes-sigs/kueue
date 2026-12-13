@@ -360,6 +360,12 @@ func (c *ClusterQueue) AddFromLocalQueue(q *LocalQueue, roleTracker *roletracker
 			// Parent Workloads are not pushed onto heap
 			continue
 		}
+		// Keep workloads whose requeue backoff has not expired inadmissible,
+		// matching PushOrUpdate.
+		if !c.backoffWaitingTimeExpired(info) {
+			c.workloads.InsertInadmissibleIfNotPresent(info)
+			continue
+		}
 		// A workload already tracked as inadmissible stays there; retrying it
 		// is owned by the requeue paths, which respect the backoff time.
 		if c.workloads.PushActiveIfNotPresent(info) {

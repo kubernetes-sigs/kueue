@@ -186,6 +186,30 @@ func (p *PendingWorkloads) PushActiveIfNotPresent(wInfo *workload.Info) bool {
 	return true
 }
 
+// InsertInadmissibleIfNotPresent inserts wInfo into the inadmissible workloads list
+// and accounts for its pending resources, unless the workload is already tracked in
+// the active workloads heap, in the inadmissible workloads list, or as inflight.
+// Returns true if the workload was inserted.
+func (p *PendingWorkloads) InsertInadmissibleIfNotPresent(wInfo *workload.Info) bool {
+	p.Lock()
+	defer p.Unlock()
+
+	key := workloadKey(wInfo)
+	if _, ok := p.inflight[key]; ok {
+		return false
+	}
+	if p.inadmissible.hasKey(key) {
+		return false
+	}
+	if p.active.GetByKey(key) != nil {
+		return false
+	}
+	p.addInadmissible(key, wInfo)
+	p.addPendingResources(wInfo)
+	metrics.TrackWorkload(p.customLabels, p.inadmissibleTracker, wInfo.Obj)
+	return true
+}
+
 // pushOrUpdateActive pushes wInfo onto the active workloads heap, replacing any previous copy.
 // The old copy's resources are subtracted before the new copy's are added,
 // because the requests may have changed.
