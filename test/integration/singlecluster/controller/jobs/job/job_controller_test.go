@@ -5191,8 +5191,7 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 			gomega.Expect(k8sClient.List(ctx, &jobs)).To(gomega.Succeed())
 			gomega.Expect(jobs.Items).To(gomega.HaveLen(1))
 			before := behavioral.SuccessfulReconciles("job")
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TopologyAwareScheduling, true)
-			startManager()
+			restartManagerWithTAS(true)
 			behavioral.ExpectSuccessfulReconcile("job", before)
 		})
 
