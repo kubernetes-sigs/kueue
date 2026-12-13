@@ -207,9 +207,60 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"release-manager"},
         )
         self.assertEqual(0, code2)
-        self.assertEqual("tag-release", outputs2["command"])
+        self.assertEqual("", outputs2["command"])
         self.assertIn("<!-- processed:9 -->", updated_body2)
         self.assertNotIn("<!-- processed:10 -->", updated_body2)
+
+    def test_unauthorized_triggers_seed_history_and_never_rerun_old_commands(self) -> None:
+        old_branch = make_comment(
+            1,
+            "/create-release-branch",
+            author="release-manager",
+            created_at="2026-12-01T08:00:00Z",
+        )
+        old_tag = make_comment(
+            2,
+            "/tag-release",
+            author="release-manager",
+            created_at="2026-12-01T09:00:00Z",
+        )
+        outsider_one = make_comment(
+            3,
+            "please /tag-release",
+            author="outsider",
+            created_at="2026-12-01T10:00:00Z",
+        )
+        outsider_two = make_comment(
+            4,
+            "please /tag-release",
+            author="outsider",
+            created_at="2026-12-01T11:00:00Z",
+        )
+        actors = {"release-manager"}
+        issue = {"title": "Release v0.21.0", "body": ""}
+
+        code1, outputs1, body1 = select_release_command.select_and_prepare(
+            issue,
+            [old_branch, old_tag, outsider_one],
+            outsider_one,
+            actors,
+        )
+        self.assertEqual(0, code1)
+        self.assertEqual("", outputs1["command"])
+        self.assertIsNotNone(body1)
+        self.assertIn("<!-- processed:1 -->", body1)
+        self.assertIn("<!-- processed:2 -->", body1)
+        self.assertNotIn("<!-- processed:3 -->", body1)
+
+        code2, outputs2, body2 = select_release_command.select_and_prepare(
+            {"title": "Release v0.21.0", "body": body1},
+            [old_branch, old_tag, outsider_one, outsider_two],
+            outsider_two,
+            actors,
+        )
+        self.assertEqual(0, code2)
+        self.assertEqual("", outputs2["command"])
+        self.assertIsNone(body2)
 
     def test_reads_changelog_from_current_issue_body_not_event(self) -> None:
         c1 = make_comment(10, "/tag-release", author="alice")

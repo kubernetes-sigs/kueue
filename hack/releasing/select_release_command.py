@@ -194,10 +194,6 @@ def _seed_pre_migration_comments(
         return issue_body
     if not event_comment:
         return issue_body
-    if authorized_actors is not None:
-        event_actor = (event_comment.get("user") or {}).get("login")
-        if event_actor not in authorized_actors:
-            return issue_body
     trigger_created_at = event_comment.get("created_at") or ""
     trigger_id = event_comment.get("id")
     if not trigger_created_at:

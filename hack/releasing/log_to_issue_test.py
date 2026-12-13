@@ -205,8 +205,6 @@ class WorkflowTest(unittest.TestCase):
     def test_authorize_uses_selected_comment_actor(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
         authorize = workflow["jobs"]["authorize"]
-        auth_step = next(step for step in authorize["steps"] if step.get("id") == "auth")
-        self.assertEqual("${{ steps.parse.outputs.actor }}", auth_step["with"]["actor"])
         self.assertEqual("${{ steps.parse.outputs.actor }}", authorize["outputs"]["actor"])
         for job_name, job in workflow["jobs"].items():
             for step in job.get("steps", []):

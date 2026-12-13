@@ -161,16 +161,6 @@ jobs:
           fi
           exit "$SELECT_EXIT"
 
-      - name: Verify Actor Authorization
-        id: auth
-        if: ${{ steps.parse.outputs.command != '' }}
-        uses: $/.github/actions/authorize-release-actor
-        with:
-          actor: ${{ steps.parse.outputs.actor }}
-          aliases: |
-            release-team
-            kueue-approvers
-
       - name: Check if Release is Already Published
         id: check_published
         if: ${{ steps.parse.outputs.command != '' && steps.parse.outputs.command != 'pin-release-issue' && steps.parse.outputs.command != 'unpin-release-issue' }}
@@ -211,7 +201,7 @@ jobs:
         with:
           alias: "Authorization"
           actor: ${{ steps.parse.outputs.actor || github.actor }}
-          message: ${{ steps.parse.outputs.error_message || steps.auth.outputs.error_message || steps.check_published.outputs.error_message || '❌ Failed to select the release command.' }}
+          message: ${{ steps.parse.outputs.error_message || steps.check_published.outputs.error_message || '❌ Failed to select the release command.' }}
 
       - name: Clear Authorization Log
         if: ${{ success() && steps.parse.outputs.command != '' }}
