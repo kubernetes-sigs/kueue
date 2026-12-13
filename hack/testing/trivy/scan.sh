@@ -42,12 +42,24 @@ fi
 # supports "save" and does not need the Docker socket.
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "${WORK_DIR}"' EXIT
+# Run Trivy as the current user, so the files it writes in WORK_DIR can be
+# removed on exit.
+DOCKER_USER="$(id -u):$(id -g)"
 echo "Saving ${IMAGE}..."
 "${DOCKER}" save -o "${WORK_DIR}/image.tar" "${IMAGE}"
+
+# Download the vulnerability DB first, with retries, so a network error is not
+# reported as a failed scan: Trivy exits 1 for both.
+echo "Downloading the Trivy vulnerability DB..."
+"${ROOT_DIR}/hack/testing/retry.sh" --stream -- \
+  "${DOCKER}" run --rm --user "${DOCKER_USER}" -v "${WORK_DIR}":/work "${TRIVY_IMAGE}" \
+  image --download-db-only --no-progress --cache-dir=/work/cache
 
 trivy_args=(
   image
   --input=/work/image.tar
+  --cache-dir=/work/cache
+  --skip-db-update
   --quiet
   --exit-code=1
   --ignore-unfixed
@@ -63,6 +75,6 @@ fi
 
 echo "Scanning ${IMAGE} with ${TRIVY_IMAGE}..."
 # Not retried: exit code 1 also means "vulnerabilities found".
-"${DOCKER}" run --rm -v "${WORK_DIR}":/work "${TRIVY_IMAGE}" "${trivy_args[@]}"
+"${DOCKER}" run --rm --user "${DOCKER_USER}" -v "${WORK_DIR}":/work "${TRIVY_IMAGE}" "${trivy_args[@]}"
 
 echo "Trivy scan passed"
