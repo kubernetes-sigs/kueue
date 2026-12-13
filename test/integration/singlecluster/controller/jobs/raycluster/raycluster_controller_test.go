@@ -1619,6 +1619,9 @@ var _ = ginkgo.Describe("RayCluster controller with TopologyAwareScheduling", gi
 		})
 
 		ginkgo.By("restarting the manager and waiting for reconciliation", func() {
+			var clusters rayv1.RayClusterList
+			gomega.Expect(k8sClient.List(ctx, &clusters)).Should(gomega.Succeed())
+			gomega.Expect(clusters.Items).Should(gomega.HaveLen(1))
 			before := behavioral.SuccessfulReconciles("raycluster")
 			startManager()
 			behavioral.ExpectSuccessfulReconcile("raycluster", before)
