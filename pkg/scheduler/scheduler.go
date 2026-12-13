@@ -1004,7 +1004,7 @@ func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapsho
 		// ignores the Pods the replaced slice keeps running, so they still
 		// occupy their domains.
 		if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
-			snapshot.AddUsage(cq, workload.Usage{TAS: replaced.TASUsage()})
+			snapshot.AddUsage(cq, replaced.OnlyTASUsage())
 		}
 	}
 	snapshot.AddUsage(cq, usage)

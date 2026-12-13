@@ -33,4 +33,8 @@ type ResourceUsage struct {
 type Usage struct {
 	Quota ResourceUsage
 	TAS   TASUsage
+	// TASLevels optionally records the published TopologyAssignment.Levels per
+	// ResourceFlavor (populated by Info.Usage and Info.TASUsageWithLevels). When
+	// nil or absent for a flavor, snapshot-level updates skip level filtering.
+	TASLevels map[kueue.ResourceFlavorReference][]string
 }

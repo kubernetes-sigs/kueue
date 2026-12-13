@@ -488,6 +488,18 @@ func (s *TASFlavorSnapshot) getRemainingCapacity(leaf *leafDomain) resources.Req
 	return leafCapacity.cachedRemainingCapacity.Get()
 }
 
+// declaredLevels returns the topology levels declared by the Topology CR,
+// excluding the injected virtual hostname level when present.
+func (s *TASFlavorSnapshot) declaredLevels() []string {
+	if s == nil || s.topologyTree == nil {
+		return nil
+	}
+	if s.virtualHostname {
+		return s.levelKeys[:len(s.levelKeys)-1]
+	}
+	return s.levelKeys
+}
+
 // hasDomain reports whether the snapshot holds the domain the usage is
 // recorded against, i.e. whether it holds nodes the flavor selects.
 func (s *TASFlavorSnapshot) hasDomain(domainID utiltas.TopologyDomainID) bool {
@@ -515,6 +527,25 @@ func (s *TASFlavorSnapshot) usageDomains() domainByID {
 // map, where a node name can collide with a domain ID.
 func (s *TASFlavorSnapshot) usageDomain(domainID utiltas.TopologyDomainID) *domain {
 	return s.usageDomains()[domainID]
+}
+
+// usageDomainIDForNode returns the domain ID that TAS usage for nodeName is
+// recorded against in this snapshot: the leaf itself when the topology declares
+// the lowest level directly, or the leaf's parent when a virtual hostname leaf
+// was injected.
+func (s *TASFlavorSnapshot) usageDomainIDForNode(nodeName string) (utiltas.TopologyDomainID, bool) {
+	leafID, ok := s.nodeToDomain[nodeName]
+	if !ok {
+		return "", false
+	}
+	if !s.virtualHostname {
+		return leafID, true
+	}
+	leaf := s.leaves[leafID]
+	if leaf == nil || leaf.parent == nil {
+		return "", false
+	}
+	return leaf.parent.id, true
 }
 
 // addTASUsageForHeldDomains adds usage only for the usage domains this snapshot

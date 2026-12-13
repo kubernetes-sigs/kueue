@@ -37,49 +37,89 @@ import (
 func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Info, cq *schdcache.ClusterQueueSnapshot) schdcache.WorkloadTASRequests {
 	tasRequests := make(schdcache.WorkloadTASRequests)
 	for i, podSet := range wl.Obj.Spec.PodSets {
-		if isTASRequested(&podSet, cq) {
-			psAssignment := a.PodSetAssignmentByName(podSet.Name)
-			if psAssignment.Status.IsError() {
-				// There is no resource quota assignment for the PodSet - no need to check TAS.
-				continue
-			}
-			if psAssignment.Count == 0 {
-				log.V(5).Info("Skipping TAS for count=0 podSet", "podSet", podSet.Name)
-				continue
-			}
-			if psAssignment.TopologyAssignment != nil && !psAssignment.HasUnhealthyNode(wl) {
-				// skip if already computed and doesn't need recomputing
-				// if it already has an assignment but needs recomputing due to a failed node
-				// we add it to the list of TASRequests
-				continue
-			}
-			isTASImplied := isTASImplied(&podSet, cq)
-
-			var previousAssignment *kueue.TopologyAssignment
-
-			// Only unconstrained topology is supported with elastic workload slices.
-			if workload.IsElasticWorkload(wl.Obj) && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
-				if podSet.TopologyRequest != nil && podSet.TopologyRequest.Required != nil {
-					a.psError(psAssignment, ErrElasticRequiredTopologyNotSupported)
+		psAssignment := a.PodSetAssignmentByName(podSet.Name)
+		if psAssignment == nil || psAssignment.Status.IsError() {
+			// There is no resource quota assignment for the PodSet - no need to check TAS.
+			continue
+		}
+		if !isTASRequested(&podSet, cq) {
+			// Second pass for an implicit-TAS workload whose ClusterQueue is no
+			// longer TAS-only (for example, after unsetting topologyName on one
+			// or more flavors):
+			// - For a pending delayed topology request (not MultiKueue): compute
+			//   topology if the reserved flavor is still a TAS flavor, or clear the
+			//   delayed request so admission completes without a TopologyAssignment.
+			// - For an admitted workload replacing an unhealthy node: continue below
+			//   so still-TAS flavors compute a replacement domain, and unset flavors
+			//   report ErrNoTASCacheInformation/ErrNoTASFlavorAssigned (matching
+			//   explicit-TAS workloads, which triggers fail-fast eviction when
+			//   TASFailedNodeReplacementFailFast is enabled).
+			switch {
+			case hasPendingDelayedTopologyRequest(psAssignment) && !cq.HasMultiKueueAdmissionCheck():
+				if !hasAssignedTASFlavor(psAssignment.Flavors, cq.TASFlavors) {
+					psAssignment.DelayedTopologyRequest = nil
 					continue
 				}
-				if podSet.TopologyRequest != nil && podSet.TopologyRequest.Preferred != nil {
-					a.psError(psAssignment, ErrElasticPreferredTopologyNotSupported)
-					continue
-				}
-				previousAssignment = getPreviousTopologyAssignment(a.replaceWorkloadSlice, podSet.Name)
-			}
-
-			psTASRequest, err := podSetTopologyRequest(psAssignment, wl, cq, isTASImplied, i, previousAssignment)
-			if err != nil {
-				a.psError(psAssignment, err)
+			case psAssignment.TopologyAssignment != nil && psAssignment.HasUnhealthyNode(wl):
+				// Fall through to podSetTopologyRequest with isTASImplied = true.
+			default:
 				continue
-			} else if psTASRequest != nil {
-				tasRequests[psTASRequest.Flavor] = append(tasRequests[psTASRequest.Flavor], *psTASRequest)
 			}
+		}
+		if psAssignment.Count == 0 {
+			log.V(5).Info("Skipping TAS for count=0 podSet", "podSet", podSet.Name)
+			continue
+		}
+		if psAssignment.TopologyAssignment != nil && !psAssignment.HasUnhealthyNode(wl) {
+			// skip if already computed and doesn't need recomputing
+			// if it already has an assignment but needs recomputing due to a failed node
+			// we add it to the list of TASRequests
+			continue
+		}
+		isTASImplied := !workload.IsExplicitlyRequestingTAS(podSet)
+
+		var previousAssignment *kueue.TopologyAssignment
+
+		// Only unconstrained topology is supported with elastic workload slices.
+		if workload.IsElasticWorkload(wl.Obj) && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
+			if podSet.TopologyRequest != nil && podSet.TopologyRequest.Required != nil {
+				a.psError(psAssignment, ErrElasticRequiredTopologyNotSupported)
+				continue
+			}
+			if podSet.TopologyRequest != nil && podSet.TopologyRequest.Preferred != nil {
+				a.psError(psAssignment, ErrElasticPreferredTopologyNotSupported)
+				continue
+			}
+			previousAssignment = getPreviousTopologyAssignment(a.replaceWorkloadSlice, podSet.Name)
+		}
+
+		psTASRequest, err := podSetTopologyRequest(psAssignment, wl, cq, isTASImplied, i, previousAssignment)
+		if err != nil {
+			a.psError(psAssignment, err)
+			continue
+		} else if psTASRequest != nil {
+			tasRequests[psTASRequest.Flavor] = append(tasRequests[psTASRequest.Flavor], *psTASRequest)
 		}
 	}
 	return tasRequests
+}
+
+func hasPendingDelayedTopologyRequest(psa *PodSetAssignment) bool {
+	return psa.TopologyAssignment == nil &&
+		psa.DelayedTopologyRequest != nil &&
+		*psa.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending
+}
+
+func hasAssignedTASFlavor(
+	resourceAssignment ResourceAssignment,
+	tasFlavors map[kueue.ResourceFlavorReference]*schdcache.TASFlavorSnapshot,
+) bool {
+	for _, flavorAssignment := range resourceAssignment {
+		if tasFlavors[flavorAssignment.Name] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (psa *PodSetAssignment) HasUnhealthyNode(wl *workload.Info) bool {

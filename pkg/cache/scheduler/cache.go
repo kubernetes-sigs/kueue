@@ -375,19 +375,26 @@ func (c *Cache) TASCache() *tasCache {
 func (c *Cache) AddOrUpdateResourceFlavor(log logr.Logger, rf *kueue.ResourceFlavor) sets.Set[kueue.ClusterQueueReference] {
 	c.Lock()
 	defer c.Unlock()
-	c.resourceFlavors[kueue.ResourceFlavorReference(rf.Name)] = rf
-	if handleTASFlavor(rf) {
-		c.tasCache.AddOrUpdateFlavor(rf)
+	rfName := kueue.ResourceFlavorReference(rf.Name)
+	c.resourceFlavors[rfName] = rf
+	var rebuilt bool
+	if features.Enabled(features.TopologyAwareScheduling) {
+		rebuilt = c.tasCache.AddOrUpdateFlavor(rf)
 	}
-	return c.updateClusterQueues(log)
+	activeCQs := c.updateClusterQueues(log)
+	if rebuilt {
+		c.syncTASFlavorUsage(log, rfName)
+	}
+	return activeCQs
 }
 
 func (c *Cache) DeleteResourceFlavor(log logr.Logger, rf *kueue.ResourceFlavor) sets.Set[kueue.ClusterQueueReference] {
 	c.Lock()
 	defer c.Unlock()
-	delete(c.resourceFlavors, kueue.ResourceFlavorReference(rf.Name))
-	if handleTASFlavor(rf) {
-		c.tasCache.DeleteFlavor(kueue.ResourceFlavorReference(rf.Name))
+	rfName := kueue.ResourceFlavorReference(rf.Name)
+	delete(c.resourceFlavors, rfName)
+	if features.Enabled(features.TopologyAwareScheduling) {
+		c.tasCache.DeleteFlavor(rfName)
 	}
 	return c.updateClusterQueues(log)
 }
@@ -395,8 +402,33 @@ func (c *Cache) DeleteResourceFlavor(log logr.Logger, rf *kueue.ResourceFlavor) 
 func (c *Cache) AddOrUpdateTopology(log logr.Logger, topology *kueue.Topology) sets.Set[kueue.ClusterQueueReference] {
 	c.Lock()
 	defer c.Unlock()
-	c.tasCache.AddTopology(topology)
-	return c.updateClusterQueues(log)
+	createdFlavors := c.tasCache.AddTopology(topology)
+	activeCQs := c.updateClusterQueues(log)
+	for _, fName := range createdFlavors {
+		c.syncTASFlavorUsage(log, fName)
+	}
+	return activeCQs
+}
+
+// syncTASFlavorUsage restores TAS domain usage for a newly built TASFlavorCache
+// from every ClusterQueue with admitted workloads on that flavor, including
+// ClusterQueues that remain inactive (for example, because another flavor they
+// reference is missing its Topology). Must be called with c.Lock held.
+func (c *Cache) syncTASFlavorUsage(log logr.Logger, flavor kueue.ResourceFlavorReference) {
+	if !features.Enabled(features.TopologyAwareScheduling) {
+		return
+	}
+	if c.tasCache.Get(flavor) == nil {
+		return
+	}
+	for _, cq := range c.hm.ClusterQueues() {
+		for _, w := range cq.Workloads {
+			if !w.IsUsingTAS() {
+				continue
+			}
+			c.tasCache.syncFlavorWorkloadUsage(log.WithValues("workload", klog.KObj(w.Obj)), flavor, w)
+		}
+	}
 }
 
 func (c *Cache) DeleteTopology(log logr.Logger, name kueue.TopologyReference) sets.Set[kueue.ClusterQueueReference] {
@@ -1297,10 +1329,6 @@ func (c *Cache) LocalQueueUsage(qObj *kueue.LocalQueue) (*LocalQueueUsageStats, 
 		AdmittedResources:  c.filterLocalQueueUsage(qImpl.admittedUsage, cqImpl.ResourceGroups),
 		AdmittedWorkloads:  qImpl.admittedWorkloads,
 	}, nil
-}
-
-func handleTASFlavor(rf *kueue.ResourceFlavor) bool {
-	return features.Enabled(features.TopologyAwareScheduling) && rf.Spec.TopologyName != nil
 }
 
 func (c *Cache) filterLocalQueueUsage(orig resources.FlavorResourceQuantities, resourceGroups []resourcegroups.ResourceGroup) []kueue.LocalQueueFlavorUsage {

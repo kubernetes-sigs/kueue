@@ -99,7 +99,7 @@ func (a *Assignment) FindTopologyAssignments(
 	if features.Enabled(features.TopologyAwareScheduling) && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) &&
 		cq.WorkloadUsageIsAccounted(a.replaceWorkloadSlice) {
 		predecessor := cq.Workloads[workload.Key(a.replaceWorkloadSlice.Obj)]
-		restore := cq.SimulateUsageRemoval(workload.Usage{TAS: predecessor.TASUsage()})
+		restore := cq.SimulateUsageRemoval(predecessor.OnlyTASUsage())
 		defer restore()
 	}
 	return cq.FindTopologyAssignmentsForWorkload(ctx, tasRequests, opts...)

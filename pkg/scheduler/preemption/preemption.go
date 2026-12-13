@@ -361,6 +361,7 @@ func (p *Preemptor) buildContext(
 
 	requestedQuota := assignment.TotalRequestsFor(log, &wl)
 
+	tasUsage, tasLevels := wl.TASUsageWithLevels()
 	return &preemptionCtx{
 		log:               log,
 		clock:             p.clock,
@@ -374,7 +375,8 @@ func (p *Preemptor) buildContext(
 			Quota: workload.ResourceUsage{
 				Assigned: quotaToAdd(&wl, requestedQuota),
 			},
-			TAS: wl.TASUsage(),
+			TAS:       tasUsage,
+			TASLevels: tasLevels,
 		},
 		requestedQuota:           requestedQuota,
 		configurableEvaluator:    p.newConfigurableEvaluator(ctx, log, cq, &wl),

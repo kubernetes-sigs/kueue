@@ -21,8 +21,10 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -99,4 +101,53 @@ func (n *nonTasUsageCache) applyPendingTASRemovals() {
 	refs := slices.Collect(maps.Keys(n.pendingRemovals))
 	n.pendingRemovals = nil
 	n.refreshResidualTASPods(refs)
+}
+
+// appendUncoveredPartialNonHostnamePods checks Pods belonging to Workloads
+// whose reservation is partial and retains at least one non-hostname-leaf
+// PodSet. Event-time coverage treats those Pods as covered until a snapshot
+// provides the flavor domain mapping needed to resolve each Pod's node to
+// its usage domain. Must be called under the write lock after
+// applyPendingTASRemovals.
+func (n *nonTasUsageCache) appendUncoveredPartialNonHostnamePods(
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	releasing tasReservations,
+	releasingPods map[client.ObjectKey]types.UID,
+	result map[string]resources.Requests,
+	residualPods *[]tasPodUsageValue,
+) {
+	seen := make(map[client.ObjectKey]struct{})
+	checkPod := func(pod *tasPodUsageValue) {
+		if _, alreadyResidual := n.residualTASPods[pod.podKey]; alreadyResidual {
+			return
+		}
+		if _, checked := seen[pod.podKey]; checked {
+			return
+		}
+		seen[pod.podKey] = struct{}{}
+		if n.reservations.coversInSnapshots(pod, tasSnapshots) {
+			return
+		}
+		usage := result[pod.node]
+		if usage == nil {
+			usage = resources.NewRequests()
+			result[pod.node] = usage
+		}
+		usage.Add(pod.usage)
+		usage.Add(resources.OnePodRequest)
+		podVal := *pod
+		uid, known := releasingPods[podVal.podKey]
+		podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(&podVal)
+		*residualPods = append(*residualPods, podVal)
+	}
+	for wlRef := range n.partialNonHostnameRefs {
+		for _, ref := range n.reservations.listedUnder(wlRef) {
+			for _, pod := range n.tasPodsByWorkload[ref] {
+				checkPod(pod)
+			}
+			for _, pod := range n.tasPodsBySliceWorkload[ref] {
+				checkPod(pod)
+			}
+		}
+	}
 }

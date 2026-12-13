@@ -117,7 +117,7 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 		WithClusterQueueRoleTracker(opts.RoleTracker),
 		WithClusterQueueCustomLabels(opts.CustomLabels),
 	)
-	rfRec.AddUpdateWatcher(cqRec)
+	qManager.AddResourceFlavorUpdateWatcher(cqRec)
 	acRec.AddUpdateWatchers(cqRec)
 	cohortRec.AddUpdateWatcher(cqRec)
 	if err := cqRec.SetupWithManager(mgr, cfg); err != nil {
