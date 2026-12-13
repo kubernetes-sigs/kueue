@@ -55,6 +55,8 @@ const expectedNavItems = [
   ["Cluster Queues", "/cluster-queues"],
   ["Cohorts", "/cohorts"],
   ["Resource Flavors", "/resource-flavors"],
+  ["Topologies", "/topologies"],
+  ["Admission Checks", "/admission-checks"],
 ];
 
 afterEach(() => {

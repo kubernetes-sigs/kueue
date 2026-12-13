@@ -299,4 +299,64 @@ describe("WorkloadDetail", () => {
     expect(screen.getByText("message kept")).toBeInTheDocument();
     expect(screen.getAllByRole("row")).toHaveLength(2);
   });
+
+  it('renders podSetAssignments, topologyAssignment, admissionChecks, and conditions', () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: {
+            conditions: [
+              {
+                type: 'Admitted',
+                status: 'True',
+                reason: 'Admitted',
+                message: 'Admitted by ClusterQueue cq-1',
+                lastTransitionTime: '2026-01-02T03:04:05Z',
+              },
+            ],
+            admissionChecks: [
+              {
+                name: 'prov-check',
+                state: 'Ready',
+                retryCount: 1,
+                message: 'Provisioned capacity',
+                lastTransitionTime: '2026-01-02T03:04:00Z',
+              },
+            ],
+            admission: {
+              clusterQueue: 'cq-1',
+              podSetAssignments: [
+                {
+                  name: 'main',
+                  count: 2,
+                  flavors: { cpu: 'tas-flavor' },
+                  topologyAssignment: {
+                    levels: ['cloud.com/block', 'kubernetes.io/hostname'],
+                    slices: [
+                      {
+                        domainCount: 2,
+                        valuesPerLevel: [
+                          { universal: 'block-1' },
+                          { individual: { prefix: 'node-', roots: ['a', 'b'] } },
+                        ],
+                        podCounts: { universal: 1 },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        }),
+        error: null,
+      },
+    });
+
+    expect(screen.getByRole('link', { name: 'tas-flavor' })).toHaveAttribute('href', '/resource-flavor/tas-flavor');
+    expect(screen.getByText(/cloud\.com\/block=block-1, kubernetes\.io\/hostname=node-a \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/cloud\.com\/block=block-1, kubernetes\.io\/hostname=node-b \(1\)/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'prov-check' })).toHaveAttribute('href', '/admission-check/prov-check');
+    expect(screen.getByText('Provisioned capacity')).toBeInTheDocument();
+    expect(screen.getByText('Admitted by ClusterQueue cq-1')).toBeInTheDocument();
+  });
 });

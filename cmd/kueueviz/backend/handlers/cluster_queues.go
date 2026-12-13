@@ -161,11 +161,14 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 	result := map[string]any{
 		"metadata": cq.ObjectMeta,
 		"spec": map[string]any{
-			"cohortName":        string(cq.Spec.CohortName),
-			"resourceGroups":    convertResourceGroups(cq.Spec.ResourceGroups),
-			"preemption":        cq.Spec.Preemption,
-			"flavorFungibility": cq.Spec.FlavorFungibility,
-			"queueingStrategy":  cq.Spec.QueueingStrategy,
+			"cohortName":              string(cq.Spec.CohortName),
+			"resourceGroups":          convertResourceGroups(cq.Spec.ResourceGroups),
+			"preemption":              cq.Spec.Preemption,
+			"flavorFungibility":       cq.Spec.FlavorFungibility,
+			"queueingStrategy":        cq.Spec.QueueingStrategy,
+			"admissionChecksStrategy": cq.Spec.AdmissionChecksStrategy,
+			"stopPolicy":              cq.Spec.StopPolicy,
+			"fairSharing":             cq.Spec.FairSharing,
 		},
 		"status": map[string]any{
 			"admittedWorkloads":  cq.Status.AdmittedWorkloads,

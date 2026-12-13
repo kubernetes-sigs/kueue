@@ -197,4 +197,21 @@ describe("ResourceFlavorDetail page", () => {
       within(nodeTable()).queryByRole("columnheader", { name: "Labels" })
     ).not.toBeInTheDocument();
   });
+
+  it('links to the configured topology when topologyName is present', () => {
+    renderFlavor({
+      data: flavor({
+        details: {
+          nodeLabels: { pool: 'tas' },
+          nodeTaints: [],
+          tolerations: [],
+          topologyName: 'rack-topology',
+        },
+      }),
+      error: null,
+    });
+
+    const link = screen.getByRole('link', { name: 'rack-topology' });
+    expect(link).toHaveAttribute('href', '/topology/rack-topology');
+  });
 });

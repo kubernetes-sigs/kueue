@@ -60,6 +60,16 @@ func TestFetchEmptyResourceLists(t *testing.T) {
 				return h.fetchResourceFlavors(t.Context())
 			},
 		},
+		"topologies": {
+			fetch: func(h *Handlers) (any, error) {
+				return h.fetchTopologies(t.Context())
+			},
+		},
+		"admission checks": {
+			fetch: func(h *Handlers) (any, error) {
+				return h.fetchAdmissionChecks(t.Context())
+			},
+		},
 	}
 
 	for name, tc := range tests {
