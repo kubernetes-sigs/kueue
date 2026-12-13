@@ -78,7 +78,10 @@ func (h *Handlers) fetchTopologyDetails(ctx context.Context, topologyName string
 		return nil, fmt.Errorf("error fetching topology %s: %w", topologyName, err)
 	}
 
-	hasFlavorsAccess := h.canListClusterResource(ctx, identity, ResourceFlavorsGVR())
+	hasFlavorsAccess, err := h.canListClusterResource(ctx, identity, ResourceFlavorsGVR())
+	if err != nil {
+		return nil, err
+	}
 	flavorsUsingTopology := make([]map[string]any, 0)
 	if hasFlavorsAccess {
 		rfl := &kueue.ResourceFlavorList{}

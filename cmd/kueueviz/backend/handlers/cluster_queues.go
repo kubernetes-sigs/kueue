@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -177,11 +178,22 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 			"conditions":         cq.Status.Conditions,
 			"flavorsUsage":       convertFlavorsUsage(cq.Status.FlavorsUsage),
 			"flavorsReservation": convertFlavorsUsage(cq.Status.FlavorsReservation),
-			"fairSharing":        cq.Status.FairSharing,
+			"fairSharing":        convertFairSharingStatus(cq.Status.FairSharing),
 		},
 		"queues":        queuesUsingClusterQueue,
 		"omittedPanels": omittedPanels,
 	}
 
 	return result, nil
+}
+
+// convertFairSharingStatus serializes weightedShare as a decimal string so
+// int64 values like math.MaxInt64 are not rounded by JSON.parse in the browser.
+func convertFairSharingStatus(fs *kueue.FairSharingStatus) map[string]any {
+	if fs == nil {
+		return nil
+	}
+	return map[string]any{
+		"weightedShare": strconv.FormatInt(fs.WeightedShare, 10),
+	}
 }

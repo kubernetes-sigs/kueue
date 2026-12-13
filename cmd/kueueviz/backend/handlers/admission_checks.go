@@ -78,7 +78,10 @@ func (h *Handlers) fetchAdmissionCheckDetails(ctx context.Context, admissionChec
 		return nil, fmt.Errorf("error fetching admission check %s: %w", admissionCheckName, err)
 	}
 
-	hasClusterQueuesAccess := h.canListClusterResource(ctx, identity, ClusterQueuesGVR())
+	hasClusterQueuesAccess, err := h.canListClusterResource(ctx, identity, ClusterQueuesGVR())
+	if err != nil {
+		return nil, err
+	}
 	queuesUsingCheck := make([]map[string]any, 0)
 	if hasClusterQueuesAccess {
 		cql := &kueue.ClusterQueueList{}

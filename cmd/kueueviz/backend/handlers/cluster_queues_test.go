@@ -18,7 +18,9 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -254,6 +256,7 @@ func TestFetchClusterQueueDetailsSchedulingFields(t *testing.T) {
 			{Name: "prov-check", OnFlavors: []kueue.ResourceFlavorReference{"on-demand"}},
 		},
 	}
+	cq.Status.FairSharing = &kueue.FairSharingStatus{WeightedShare: math.MaxInt64}
 
 	h := New(newFakeClient(t, nil, cq), nil, nil)
 	got, err := h.fetchClusterQueueDetails(t.Context(), "cq-sched", middleware.Identity{})
@@ -261,7 +264,8 @@ func TestFetchClusterQueueDetailsSchedulingFields(t *testing.T) {
 		t.Fatalf("fetchClusterQueueDetails() error = %v", err)
 	}
 
-	spec := got.(map[string]any)["spec"].(map[string]any)
+	result := got.(map[string]any)
+	spec := result["spec"].(map[string]any)
 	if diff := cmp.Diff(cq.Spec.AdmissionChecksStrategy, spec["admissionChecksStrategy"]); diff != "" {
 		t.Errorf("admissionChecksStrategy mismatch (-want,+got):\n%s", diff)
 	}
@@ -273,5 +277,23 @@ func TestFetchClusterQueueDetailsSchedulingFields(t *testing.T) {
 	}
 	if diff := cmp.Diff(cq.Spec.QueueingStrategy, spec["queueingStrategy"]); diff != "" {
 		t.Errorf("queueingStrategy mismatch (-want,+got):\n%s", diff)
+	}
+
+	status := result["status"].(map[string]any)
+	wantFairSharing := map[string]any{"weightedShare": "9223372036854775807"}
+	if diff := cmp.Diff(wantFairSharing, status["fairSharing"]); diff != "" {
+		t.Errorf("status.fairSharing mismatch (-want,+got):\n%s", diff)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	decodedFS := decoded["status"].(map[string]any)["fairSharing"].(map[string]any)
+	if gotShare, ok := decodedFS["weightedShare"].(string); !ok || gotShare != "9223372036854775807" {
+		t.Errorf("JSON weightedShare = %#v (%T), want string %q", decodedFS["weightedShare"], decodedFS["weightedShare"], "9223372036854775807")
 	}
 }

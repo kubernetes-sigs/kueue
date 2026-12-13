@@ -17,11 +17,15 @@ limitations under the License.
 package handlers
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -39,22 +43,61 @@ func makeAdmissionCheck(name, controllerName string) *kueue.AdmissionCheck {
 }
 
 func TestFetchAdmissionChecks(t *testing.T) {
+	acA := makeAdmissionCheck("ac-a", "kueue.x-k8s.io/provisioning-request")
+	acA.Spec.Parameters = &kueue.AdmissionCheckParametersReference{
+		APIGroup: "kueue.x-k8s.io",
+		Kind:     "ProvisioningRequestConfig",
+		Name:     "prc-1",
+	}
+	acA.Status.Conditions = []metav1.Condition{
+		{Type: kueue.AdmissionCheckActive, Status: metav1.ConditionTrue, Reason: "Active", Message: "Ready"},
+	}
+	acB := makeAdmissionCheck("ac-b", "kueue.x-k8s.io/multikueue")
+	boomErr := errors.New("boom")
+
 	tests := map[string]struct {
-		objs      []ctrlclient.Object
-		funcs     *interceptor.Funcs
-		wantNames []string
-		wantErr   bool
+		objs    []ctrlclient.Object
+		funcs   *interceptor.Funcs
+		want    []map[string]any
+		wantErr error
 	}{
 		"returns every admission check": {
-			objs: []ctrlclient.Object{
-				makeAdmissionCheck("ac-a", "kueue.x-k8s.io/provisioning-request"),
-				makeAdmissionCheck("ac-b", "kueue.x-k8s.io/multikueue"),
+			objs: []ctrlclient.Object{acA, acB},
+			want: []map[string]any{
+				{
+					"name": "ac-a",
+					"spec": map[string]any{
+						"controllerName": "kueue.x-k8s.io/provisioning-request",
+						"parameters": map[string]any{
+							"apiGroup": "kueue.x-k8s.io",
+							"kind":     "ProvisioningRequestConfig",
+							"name":     "prc-1",
+						},
+					},
+					"status": map[string]any{
+						"conditions": []any{
+							map[string]any{
+								"type":               "Active",
+								"status":             "True",
+								"reason":             "Active",
+								"message":            "Ready",
+								"lastTransitionTime": nil,
+							},
+						},
+					},
+				},
+				{
+					"name": "ac-b",
+					"spec": map[string]any{
+						"controllerName": "kueue.x-k8s.io/multikueue",
+					},
+					"status": map[string]any{},
+				},
 			},
-			wantNames: []string{"ac-a", "ac-b"},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(boomErr),
+			wantErr: boomErr,
 		},
 	}
 
@@ -62,17 +105,18 @@ func TestFetchAdmissionChecks(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 			got, err := h.fetchAdmissionChecks(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchAdmissionChecks() error = %v, wantErr %v", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("fetchAdmissionChecks() error = %v, want %v", err, tc.wantErr)
+				}
 				return
 			}
-			var gotNames []string
-			for _, item := range toJSONList(t, got) {
-				gotNames = append(gotNames, item["name"].(string))
+			if err != nil {
+				t.Fatalf("fetchAdmissionChecks() unexpected error: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantNames, gotNames); diff != "" {
+			if diff := cmp.Diff(tc.want, toJSONList(t, got), cmpopts.IgnoreMapEntries(func(k string, _ any) bool {
+				return k == "metadata"
+			})); diff != "" {
 				t.Errorf("unexpected admission checks (-want,+got):\n%s", diff)
 			}
 		})
@@ -88,51 +132,92 @@ func TestFetchAdmissionCheckDetails(t *testing.T) {
 		},
 	}
 	cqOther := makeClusterQueue("cq-other", "")
+	sarErr := errors.New("sar failed")
+	boomErr := errors.New("boom")
 
 	tests := map[string]struct {
-		objs              []ctrlclient.Object
-		authorizer        middleware.Authorizer
-		wantClusterQueues []string
-		wantOmitted       []string
-		wantErr           bool
+		objs         []ctrlclient.Object
+		funcs        *interceptor.Funcs
+		authorizer   middleware.Authorizer
+		want         map[string]any
+		wantErr      error
+		wantNotFound bool
 	}{
 		"returns cluster queues referencing the admission check": {
-			objs:              []ctrlclient.Object{ac, cqUsing, cqOther},
-			wantClusterQueues: []string{"cq-using"},
-			wantOmitted:       []string{},
+			objs: []ctrlclient.Object{ac, cqUsing, cqOther},
+			want: map[string]any{
+				"name":     "ac-a",
+				"metadata": ac.ObjectMeta,
+				"spec":     ac.Spec,
+				"status":   ac.Status,
+				"clusterQueues": []map[string]any{
+					{
+						"name":      "cq-using",
+						"onFlavors": []kueue.ResourceFlavorReference{"on-demand"},
+					},
+				},
+				"omittedPanels": []string{},
+			},
 		},
 		"denied clusterqueues access omits clusterQueues panel": {
 			objs: []ctrlclient.Object{ac, cqUsing},
 			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
 				return false, nil
 			}),
-			wantClusterQueues: []string{},
-			wantOmitted:       []string{"clusterQueues"},
+			want: map[string]any{
+				"name":          "ac-a",
+				"metadata":      ac.ObjectMeta,
+				"spec":          ac.Spec,
+				"status":        ac.Status,
+				"clusterQueues": []map[string]any{},
+				"omittedPanels": []string{"clusterQueues"},
+			},
+		},
+		"authorizer error returns service unavailable": {
+			objs: []ctrlclient.Object{ac, cqUsing},
+			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
+				return false, sarErr
+			}),
+			wantErr: errAuthorizationServiceUnavailable,
+		},
+		"clusterqueues list error is returned": {
+			objs: []ctrlclient.Object{ac},
+			funcs: &interceptor.Funcs{
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if _, ok := list.(*kueue.ClusterQueueList); ok {
+						return boomErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+			},
+			wantErr: boomErr,
 		},
 		"missing admission check returns error": {
-			wantErr: true,
+			wantNotFound: true,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			h := New(newFakeClient(t, nil, tc.objs...), nil, tc.authorizer)
+			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 			got, err := h.fetchAdmissionCheckDetails(t.Context(), "ac-a", middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchAdmissionCheckDetails() error = %v, wantErr %v", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("fetchAdmissionCheckDetails() error = %v, want %v", err, tc.wantErr)
+				}
 				return
 			}
-			gotCQs := []string{}
-			for _, q := range got["clusterQueues"].([]map[string]any) {
-				gotCQs = append(gotCQs, q["name"].(string))
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("fetchAdmissionCheckDetails() error = %v, want NotFound error", err)
+				}
+				return
 			}
-			if diff := cmp.Diff(tc.wantClusterQueues, gotCQs); diff != "" {
-				t.Errorf("unexpected clusterQueues (-want,+got):\n%s", diff)
+			if err != nil {
+				t.Fatalf("fetchAdmissionCheckDetails() unexpected error: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantOmitted, got["omittedPanels"]); diff != "" {
-				t.Errorf("unexpected omittedPanels (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(tc.want, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+				t.Errorf("unexpected admission check details (-want,+got):\n%s", diff)
 			}
 		})
 	}
