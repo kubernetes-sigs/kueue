@@ -39,8 +39,11 @@ if ! "${DOCKER}" image inspect "${TRIVY_IMAGE}" >/dev/null 2>&1; then
 fi
 
 # Trivy reads the image from a tarball, so this works with any DOCKER that
-# supports "save" and does not need the Docker socket.
-WORK_DIR=$(mktemp -d)
+# supports "save" and does not need the Docker socket. The work dir is under
+# the gitignored bin/ in the repo, not the system temp dir, so it is also
+# visible to the container on setups that share only $HOME with a VM (Colima).
+mkdir -p "${ROOT_DIR}/bin"
+WORK_DIR=$(mktemp -d "${ROOT_DIR}/bin/trivy.XXXXXX")
 trap 'rm -rf "${WORK_DIR}"' EXIT
 # Run Trivy as the current user, so the files it writes in WORK_DIR can be
 # removed on exit.
