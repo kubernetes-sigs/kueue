@@ -1,6 +1,10 @@
-# Add the visibility-server certs volume configuration
-- op: remove
-  path: /spec/template/spec/volumes/0
+# Add the visibility-server certs volumeMount and volume configuration
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    mountPath: /visibility
+    name: visibility
+    readOnly: true
 
 - op: add
   path: /spec/template/spec/volumes/-

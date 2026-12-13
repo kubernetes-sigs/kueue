@@ -96,8 +96,10 @@ spec:
         - mountPath: /tmp/k8s-webhook-server/serving-certs
           name: cert
           readOnly: true
+        {{- if .Values.enableCertManager }}
         - mountPath: /visibility
           name: visibility
+        {{- end }}
         - mountPath: /visibility-certs
           name: visibility-certs
           readOnly: true
@@ -164,10 +166,6 @@ spec:
             path: tls.crt
           - key: tls.key
             path: tls.key
-      {{- else }}
-      {{- /* Deprecated: unused, kept so a downgraded Kueue can write its self-signed certificate here. Remove in 0.22. */}}
-      - name: visibility
-        emptyDir: {}
       {{- end }}
       - name: visibility-certs
         secret:
