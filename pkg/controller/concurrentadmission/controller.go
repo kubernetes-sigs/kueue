@@ -123,14 +123,8 @@ func (r *variantReconciler) setupWithManager(mgr ctrl.Manager, cfg *configapi.Co
 		WatchesRawSource(source.TypedKind(
 			mgr.GetCache(),
 			&kueue.ClusterQueue{},
-			handler.TypedFuncs[*kueue.ClusterQueue, reconcile.Request]{
-				UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[*kueue.ClusterQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-					for _, req := range r.parentsForClusterQueue(ctx, e.ObjectNew) {
-						q.AddAfter(req, constants.UpdatesBatchPeriod)
-					}
-				},
-			},
-			clusterQueueFlavorsChanged(),
+			r.clusterQueueEventHandler(),
+			clusterQueueWatchPredicate(),
 		)).
 		WithOptions(controller.Options{
 			NeedLeaderElection:      new(false),
@@ -140,9 +134,28 @@ func (r *variantReconciler) setupWithManager(mgr ctrl.Manager, cfg *configapi.Co
 		Complete(r)
 }
 
-func clusterQueueFlavorsChanged() predicate.TypedPredicate[*kueue.ClusterQueue] {
+func (r *variantReconciler) clusterQueueEventHandler() handler.TypedEventHandler[*kueue.ClusterQueue, reconcile.Request] {
+	enqueue := func(ctx context.Context, cq *kueue.ClusterQueue, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		for _, req := range r.parentsForClusterQueue(ctx, cq) {
+			q.AddAfter(req, constants.UpdatesBatchPeriod)
+		}
+	}
+	return handler.TypedFuncs[*kueue.ClusterQueue, reconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[*kueue.ClusterQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[*kueue.ClusterQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.ObjectNew, q)
+		},
+	}
+}
+
+func clusterQueueWatchPredicate() predicate.TypedPredicate[*kueue.ClusterQueue] {
 	return predicate.TypedFuncs[*kueue.ClusterQueue]{
-		CreateFunc:  func(event.TypedCreateEvent[*kueue.ClusterQueue]) bool { return false },
+		// Re-reconcile existing parents when a ClusterQueue is created (for example,
+		// after being deleted and recreated without ConcurrentAdmissionPolicy or
+		// with different flavors).
+		CreateFunc:  func(event.TypedCreateEvent[*kueue.ClusterQueue]) bool { return true },
 		DeleteFunc:  func(event.TypedDeleteEvent[*kueue.ClusterQueue]) bool { return false },
 		GenericFunc: func(event.TypedGenericEvent[*kueue.ClusterQueue]) bool { return false },
 		UpdateFunc: func(e event.TypedUpdateEvent[*kueue.ClusterQueue]) bool {

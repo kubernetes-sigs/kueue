@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,6 +42,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
@@ -3372,7 +3374,7 @@ func TestClusterQueueFlavorsChanged(t *testing.T) {
 	statusOnly := base.DeepCopy()
 	statusOnly.Status.PendingWorkloads = 5
 
-	pred := clusterQueueFlavorsChanged()
+	pred := clusterQueueWatchPredicate()
 
 	updateCases := map[string]struct {
 		old  *kueue.ClusterQueue
@@ -3395,15 +3397,18 @@ func TestClusterQueueFlavorsChanged(t *testing.T) {
 		})
 	}
 
-	ignoredEventCases := map[string]bool{
-		"Create":  pred.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: base}),
-		"Delete":  pred.Delete(event.TypedDeleteEvent[*kueue.ClusterQueue]{Object: base}),
-		"Generic": pred.Generic(event.TypedGenericEvent[*kueue.ClusterQueue]{Object: base}),
+	eventCases := map[string]struct {
+		got  bool
+		want bool
+	}{
+		"Create":  {got: pred.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: base}), want: true},
+		"Delete":  {got: pred.Delete(event.TypedDeleteEvent[*kueue.ClusterQueue]{Object: base}), want: false},
+		"Generic": {got: pred.Generic(event.TypedGenericEvent[*kueue.ClusterQueue]{Object: base}), want: false},
 	}
-	for name, got := range ignoredEventCases {
+	for name, tc := range eventCases {
 		t.Run(name, func(t *testing.T) {
-			if got {
-				t.Errorf("%s() = true, want false", name)
+			if tc.got != tc.want {
+				t.Errorf("%s() = %v, want %v", name, tc.got, tc.want)
 			}
 		})
 	}
@@ -3550,5 +3555,49 @@ func TestGenerateVariantDoesNotShareMetadata(t *testing.T) {
 	}
 	if _, found := spot.Labels[constants.ConcurrentAdmissionParentLabelKey]; found {
 		t.Errorf("spot variant has the %q label", constants.ConcurrentAdmissionParentLabelKey)
+	}
+}
+
+func TestClusterQueueEventHandler(t *testing.T) {
+	ctx := t.Context()
+	lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue("cq").Obj()
+	parent := utiltestingapi.MakeWorkload("parent-wl", "default").
+		Queue(kueue.LocalQueueName("lq")).
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+
+	cl := utiltesting.NewClientBuilder().WithObjects(lq, parent).Build()
+
+	r := &variantReconciler{client: cl}
+	h := r.clusterQueueEventHandler()
+	wantReq := reconcile.Request{Namespace: "default", Name: "parent-wl"}
+
+	for name, trigger := range map[string]func(q workqueue.TypedRateLimitingInterface[reconcile.Request]){
+		"Create": func(q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			h.Create(ctx, event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq}, q)
+		},
+		"Update": func(q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			h.Update(ctx, event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: cq, ObjectNew: cq}, q)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
+
+			trigger(q)
+
+			timer := time.AfterFunc(2*kueueconstants.UpdatesBatchPeriod+time.Second, q.ShutDown)
+			defer timer.Stop()
+
+			got, shutdown := q.Get()
+			if shutdown {
+				t.Fatalf("queue shut down before delivering request")
+			}
+			q.Done(got)
+			if got != wantReq {
+				t.Errorf("enqueued request = %v, want %v", got, wantReq)
+			}
+		})
 	}
 }
