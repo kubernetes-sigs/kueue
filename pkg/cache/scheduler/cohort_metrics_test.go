@@ -2530,6 +2530,39 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				{labels: cohortOnly("root"), count: 0},
 			},
 		},
+		"a resync keeps a zero series that a cluster queue in a sibling cohort holds": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child1").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("child2").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{
+				cq1.Clone().Cohort("child1").Label("team", "alpha").Obj(),
+				cq2.Clone().Cohort("child2").Label("team", "alpha").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ2.Clone().Name("wl2").Label("kind", "training").Obj(),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				for _, wl := range []string{"wl1", "wl2"} {
+					if err := cache.DeleteWorkload(log, workload.NewReference("ns", wl)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cache.ResyncClusterQueueGaugeMetrics("cq1")
+				expectGaugeCount(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, 0, cohortOnly("child1"))
+				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("child2", "alpha", "training"), 0)
+				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("root", "alpha", "training"), 0)
+				cache.ResyncClusterQueueGaugeMetrics("cq2")
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"child1": 0, "child2": 0, "root": 0},
+			wantCounts: []seriesCount{
+				{labels: cohortOnly("child1"), count: 0},
+				{labels: cohortOnly("child2"), count: 0},
+				{labels: cohortOnly("root"), count: 0},
+			},
+		},
 		"a resync under a cohort cycle drops the zero series": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("x").Parent("y").Obj(),
