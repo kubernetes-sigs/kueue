@@ -2646,3 +2646,151 @@ func TestChargesForClaimSpec(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
+	buildMapper := func(excluded ...corev1.ResourceName) *ResourceMapper {
+		t.Helper()
+		mapper := NewResourceMapper()
+		err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{
+			{
+				Name:             "gpu-memory",
+				DeviceClassNames: []corev1.ResourceName{"mig.example.com"},
+				Sources: []configapi.DeviceClassSourceConfig{{
+					Counter: &configapi.DeviceClassCounterSource{
+						Name:   "memory",
+						Driver: "gpu.nvidia.com",
+						DeviceSelector: resourcev1.DeviceSelector{
+							CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+						},
+					},
+				}},
+			},
+			{
+				Name:             "vgpu-mem",
+				DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+				Sources: []configapi.DeviceClassSourceConfig{{
+					Capacity: &configapi.DeviceClassCapacitySource{
+						Name:   "memory",
+						Driver: "gpu.example.com",
+						DeviceSelector: resourcev1.DeviceSelector{
+							CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+						},
+					},
+				}},
+			},
+			{
+				Name:             "gpus",
+				DeviceClassNames: []corev1.ResourceName{"gpu.example.com"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PopulateFromConfiguration() failed: %v", err)
+		}
+		mapper.SetExcludedDeviceClasses(excluded)
+		return mapper
+	}
+
+	buildWorkload := func(dcName string, adminAccess bool) (*kueue.Workload, *resourcev1.ResourceClaimTemplate) {
+		tmpl := utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+			DeviceRequest("req", dcName, 1).
+			Obj()
+		if adminAccess {
+			tmpl.Spec.Spec.Devices.Requests[0].Exactly.AdminAccess = new(true)
+		}
+		wl := utiltestingapi.MakeWorkload("wl", "ns").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				ResourceClaimTemplate("gpu", "tmpl").
+				Obj()).
+			Obj()
+		return wl, tmpl
+	}
+
+	cases := map[string]struct {
+		dcName       string
+		adminAccess  bool
+		excluded     []corev1.ResourceName
+		nilMapper    bool
+		featureGates map[featuregate.Feature]bool
+		wantMsg      string
+	}{
+		"counter DeviceClass with gate enabled returns message": {
+			dcName: "mig.example.com",
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: true,
+				features.KueueDRAIntegrationConsumableCapacity:   false,
+			},
+			wantMsg: `DRA counter-based quota (KueueDRAIntegrationPartitionableDevices) is not supported with MultiKueue (DeviceClass "mig.example.com")`,
+		},
+		"capacity DeviceClass with gate enabled returns message": {
+			dcName: "vgpu.example.com",
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: false,
+				features.KueueDRAIntegrationConsumableCapacity:   true,
+			},
+			wantMsg: `DRA capacity-based quota (KueueDRAIntegrationConsumableCapacity) is not supported with MultiKueue (DeviceClass "vgpu.example.com")`,
+		},
+		"counter DeviceClass with gate disabled returns empty": {
+			dcName: "mig.example.com",
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: false,
+				features.KueueDRAIntegrationConsumableCapacity:   true,
+			},
+		},
+		"capacity DeviceClass with gate disabled returns empty": {
+			dcName: "vgpu.example.com",
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: true,
+				features.KueueDRAIntegrationConsumableCapacity:   false,
+			},
+		},
+		"whole-device DeviceClass with both gates enabled returns empty": {
+			dcName: "gpu.example.com",
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: true,
+				features.KueueDRAIntegrationConsumableCapacity:   true,
+			},
+		},
+		"excluded counter DeviceClass returns empty": {
+			dcName:   "mig.example.com",
+			excluded: []corev1.ResourceName{"mig.example.com"},
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAExcludeDeviceClasses:            true,
+				features.KueueDRAIntegrationPartitionableDevices: true,
+			},
+		},
+		"adminAccess counter DeviceClass returns empty": {
+			dcName:      "mig.example.com",
+			adminAccess: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: true,
+			},
+		},
+		"nil mapper returns empty": {
+			dcName:    "mig.example.com",
+			nilMapper: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.KueueDRAIntegrationPartitionableDevices: true,
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			wl, tmpl := buildWorkload(tc.dcName, tc.adminAccess)
+			cl := utiltesting.NewClientBuilder().WithObjects(tmpl).Build()
+			var mapper *ResourceMapper
+			if !tc.nilMapper {
+				mapper = buildMapper(tc.excluded...)
+			}
+			ctx, _ := utiltesting.ContextWithLog(t)
+			gotMsg, err := CheckUnsupportedMultiKueueDRA(ctx, cl, mapper, wl)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if gotMsg != tc.wantMsg {
+				t.Errorf("CheckUnsupportedMultiKueueDRA() = %q, want %q", gotMsg, tc.wantMsg)
+			}
+		})
+	}
+}

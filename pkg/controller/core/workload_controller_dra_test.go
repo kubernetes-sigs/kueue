@@ -175,6 +175,8 @@ func TestReconcileDRA(t *testing.T) {
 		patchErr          error
 		workload          *kueue.Workload
 		additionalObjects []client.Object
+		resourceFlavors   []*kueue.ResourceFlavor
+		admissionChecks   []*kueue.AdmissionCheck
 		cq                *kueue.ClusterQueue
 		lq                *kueue.LocalQueue
 		wantResult        reconcile.Result
@@ -1331,6 +1333,254 @@ func TestReconcileDRA(t *testing.T) {
 				},
 			},
 		},
+		"MultiKueue workload with partitionable counter DeviceClass is marked Misconfigured": {
+			featureGates: map[featuregate.Feature]bool{
+				features.MultiKueueOrchestratedPreemption:        false,
+				features.KueueDRAIntegrationPartitionableDevices: true,
+			},
+			reconcilerOpts: func() []Option {
+				counterMapper := dra.NewResourceMapper()
+				if err := counterMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+					Name:             "gpu-memory",
+					DeviceClassNames: []corev1.ResourceName{"mig.example.com"},
+					Sources: []configapi.DeviceClassSourceConfig{{
+						Counter: &configapi.DeviceClassCounterSource{
+							Name:   "memory",
+							Driver: "gpu.nvidia.com",
+							DeviceSelector: resourcev1.DeviceSelector{
+								CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+							},
+						},
+					}},
+				}}); err != nil {
+					t.Fatalf("Failed to initialize counter DRA mapper: %v", err)
+				}
+				return []Option{WithDRAMapper(counterMapper), WithResourceSliceAPIAvailable(true)}
+			}(),
+			workload: utiltestingapi.MakeWorkload("wlMultiKueueCounter", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "multikueue-check",
+					State: kueue.CheckStatePending,
+				}).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					ResourceClaimTemplate("gpu", "mig-template").
+					Obj()).
+				Obj(),
+			additionalObjects: []client.Object{
+				utiltesting.MakeResourceClaimTemplate("mig-template", "ns").
+					DeviceRequest("mig-req", "mig.example.com", 1).
+					WithCELSelectors("device.driver == 'gpu.nvidia.com'").
+					Obj(),
+			},
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltestingapi.MakeAdmissionCheck("multikueue-check").
+					ControllerName(kueue.MultiKueueControllerName).
+					Active(metav1.ConditionTrue).
+					Obj(),
+			},
+			resourceFlavors: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("flavor1").Obj(),
+			},
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				Active(metav1.ConditionTrue).
+				AdmissionChecks("multikueue-check").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("flavor1").
+						Resource("gpu-memory", "100Gi").
+						Resource(corev1.ResourceCPU, "10").
+						Obj(),
+				).Obj(),
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wlMultiKueueCounter", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "multikueue-check",
+					State: kueue.CheckStatePending,
+				}).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					ResourceClaimTemplate("gpu", "mig-template").
+					Obj()).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
+					Message: `DRA counter-based quota (KueueDRAIntegrationPartitionableDevices) is not supported with MultiKueue (DeviceClass "mig.example.com")`,
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadInadmissible,
+					Message: `DRA counter-based quota (KueueDRAIntegrationPartitionableDevices) is not supported with MultiKueue (DeviceClass "mig.example.com")`,
+				}).
+				Obj(),
+			wantNoPendingWorkloads: true,
+		},
+		"MultiKueue workload with consumable capacity DeviceClass is marked Misconfigured": {
+			featureGates: map[featuregate.Feature]bool{
+				features.MultiKueueOrchestratedPreemption:      false,
+				features.KueueDRAIntegrationConsumableCapacity: true,
+			},
+			reconcilerOpts: func() []Option {
+				capacityMapper := dra.NewResourceMapper()
+				if err := capacityMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+					Name:             "gpu-mem",
+					DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+					Sources: []configapi.DeviceClassSourceConfig{{
+						Capacity: &configapi.DeviceClassCapacitySource{
+							Name:   "memory",
+							Driver: "gpu.example.com",
+							DeviceSelector: resourcev1.DeviceSelector{
+								CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+							},
+						},
+					}},
+				}}); err != nil {
+					t.Fatalf("Failed to initialize capacity DRA mapper: %v", err)
+				}
+				return []Option{WithDRAMapper(capacityMapper), WithResourceSliceAPIAvailable(true)}
+			}(),
+			workload: utiltestingapi.MakeWorkload("wlMultiKueueCapacity", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "multikueue-check",
+					State: kueue.CheckStatePending,
+				}).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("vgpu", "vgpu-template").
+					Obj()).
+				Obj(),
+			additionalObjects: []client.Object{
+				utiltesting.MakeResourceClaimTemplate("vgpu-template", "ns").
+					DeviceRequest("vgpu-req", "vgpu.example.com", 2).
+					WithCELSelectors("device.driver == 'gpu.example.com'").
+					WithCapacityRequests(map[string]string{"memory": "8Gi"}).
+					Obj(),
+			},
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltestingapi.MakeAdmissionCheck("multikueue-check").
+					ControllerName(kueue.MultiKueueControllerName).
+					Active(metav1.ConditionTrue).
+					Obj(),
+			},
+			resourceFlavors: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("flavor1").Obj(),
+			},
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				Active(metav1.ConditionTrue).
+				AdmissionChecks("multikueue-check").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("flavor1").
+						Resource("gpu-mem", "64Gi").
+						Obj(),
+				).Obj(),
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wlMultiKueueCapacity", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "multikueue-check",
+					State: kueue.CheckStatePending,
+				}).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("vgpu", "vgpu-template").
+					Obj()).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
+					Message: `DRA capacity-based quota (KueueDRAIntegrationConsumableCapacity) is not supported with MultiKueue (DeviceClass "vgpu.example.com")`,
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadInadmissible,
+					Message: `DRA capacity-based quota (KueueDRAIntegrationConsumableCapacity) is not supported with MultiKueue (DeviceClass "vgpu.example.com")`,
+				}).
+				Obj(),
+			wantNoPendingWorkloads: true,
+		},
+		"MultiKueue workload with whole-device DeviceClass still queues when counter gate is enabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.MultiKueueOrchestratedPreemption:        false,
+				features.KueueDRAIntegrationPartitionableDevices: true,
+			},
+			reconcilerOpts: func() []Option {
+				mixedMapper := dra.NewResourceMapper()
+				if err := mixedMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{
+					{
+						Name:             "gpu-memory",
+						DeviceClassNames: []corev1.ResourceName{"mig.example.com"},
+						Sources: []configapi.DeviceClassSourceConfig{{
+							Counter: &configapi.DeviceClassCounterSource{
+								Name:   "memory",
+								Driver: "gpu.nvidia.com",
+								DeviceSelector: resourcev1.DeviceSelector{
+									CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+								},
+							},
+						}},
+					},
+					{
+						Name:             "gpus",
+						DeviceClassNames: []corev1.ResourceName{"gpu.example.com"},
+					},
+				}); err != nil {
+					t.Fatalf("Failed to initialize mixed DRA mapper: %v", err)
+				}
+				return []Option{WithDRAMapper(mixedMapper), WithResourceSliceAPIAvailable(true)}
+			}(),
+			workload: utiltestingapi.MakeWorkload("wlMultiKueueWholeDevice", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "multikueue-check",
+					State: kueue.CheckStatePending,
+				}).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "gpu-template").
+					Obj()).
+				Obj(),
+			additionalObjects: []client.Object{
+				utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").
+					DeviceRequest("gpu-req", "gpu.example.com", 2).
+					Obj(),
+			},
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltestingapi.MakeAdmissionCheck("multikueue-check").
+					ControllerName(kueue.MultiKueueControllerName).
+					Active(metav1.ConditionTrue).
+					Obj(),
+			},
+			resourceFlavors: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("flavor1").Obj(),
+			},
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				Active(metav1.ConditionTrue).
+				AdmissionChecks("multikueue-check").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("flavor1").
+						Resource("gpus", "4").
+						Obj(),
+				).Obj(),
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			wantQueuedRequests: map[corev1.ResourceName]int64{
+				"gpus": 2,
+			},
+			wantInHeap: true,
+		},
 	}
 
 	scenarios := []map[featuregate.Feature]bool{
@@ -1388,6 +1638,12 @@ func TestReconcileDRA(t *testing.T) {
 					})
 				}
 				objs = append(objs, tc.additionalObjects...)
+				for _, rf := range tc.resourceFlavors {
+					objs = append(objs, rf)
+				}
+				for _, ac := range tc.admissionChecks {
+					objs = append(objs, ac)
+				}
 
 				clientBuilder := utiltesting.NewClientBuilder().
 					WithObjects(objs...).
@@ -1442,9 +1698,16 @@ func TestReconcileDRA(t *testing.T) {
 
 				reconciler.clock = fakeClock
 
-				ctxWithLogger, _ := utiltesting.ContextWithLog(t)
+				ctxWithLogger, log := utiltesting.ContextWithLog(t)
 				ctx, ctxCancel := context.WithCancel(ctxWithLogger)
 				defer ctxCancel()
+
+				for _, rf := range tc.resourceFlavors {
+					cqCache.AddOrUpdateResourceFlavor(log, rf)
+				}
+				for _, ac := range tc.admissionChecks {
+					cqCache.AddOrUpdateAdmissionCheck(log, ac)
+				}
 
 				if tc.cq != nil {
 					setupClusterQueue(ctx, t, cl, qManager, cqCache, tc.cq, false)

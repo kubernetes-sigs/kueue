@@ -650,4 +650,6 @@ DRA workloads are supported with [MultiKueue](/docs/concepts/multikueue).
 MultiKueue syncs the workload and its owning job to worker clusters, but `ResourceClaimTemplate` and `DeviceClass` objects are not automatically synced. These must be created on each worker cluster separately.
 For a `firstAvailable` request, create every `DeviceClass` that an alternative names on each worker, even one with no devices there. Otherwise the worker keeps the workload inadmissible.
 
-For device-count mappings, the manager cluster does not need `ResourceSlice` objects, because the worker cluster runs the CEL device availability check. Counter-based and capacity-based mappings still need `ResourceSlice` objects on the manager. Without them, the workload stays inadmissible, so MultiKueue never dispatches it.
+For device-count mappings, the manager cluster does not need `ResourceSlice` objects, because the worker cluster runs the CEL device availability check.
+
+Counter-based (`KueueDRAIntegrationPartitionableDevices`) and capacity-based (`KueueDRAIntegrationConsumableCapacity`) mappings are not supported with MultiKueue. Both need `ResourceSlice` objects on the manager cluster to compute quota charges, and MultiKueue does not sync `ResourceSlice` objects across clusters. Workloads targeting a MultiKueue `ClusterQueue` that reference a counter-backed or capacity-backed `DeviceClass` are marked inadmissible with reason `Misconfigured`.

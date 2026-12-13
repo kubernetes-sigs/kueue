@@ -185,6 +185,19 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 		return true, ctrl.Result{}, nil, r.markDRAInadmissible(ctx, wl, fieldErrs, "Failed to process DRA resources for workload")
 	}
 
+	if skipDeviceCheck {
+		if msg, checkErr := dra.CheckUnsupportedMultiKueueDRA(ctx, r.client, r.draMapper, wl); checkErr != nil {
+			return true, ctrl.Result{}, nil, r.markDRAInadmissible(
+				ctx,
+				wl,
+				field.ErrorList{field.InternalError(field.NewPath("spec", "podSets"), checkErr)},
+				"Failed to check MultiKueue DRA compatibility for workload",
+			)
+		} else if msg != "" {
+			return true, ctrl.Result{}, nil, r.markDRAMisconfigured(ctx, wl, msg)
+		}
+	}
+
 	// Process Extended Resources backed by DRA
 	var replacedExtendedResources map[kueue.PodSetReference]sets.Set[corev1.ResourceName]
 	if features.Enabled(features.KueueDRAIntegrationExtendedResource) {
@@ -301,6 +314,30 @@ func (r *WorkloadReconciler) markDRAInadmissible(ctx context.Context, wl *kueue.
 	}
 	if changed {
 		ctrl.LoggerFrom(ctx).V(3).Info("Workload status updated", "reason", quotaReservedReason, "message", processingErr.Error())
+	}
+	return nil
+}
+
+func (r *WorkloadReconciler) markDRAMisconfigured(ctx context.Context, wl *kueue.Workload, message string) error {
+	quotaReservedReason := workload.UnadmittedWorkloadReasonWithFallback(
+		kueue.WorkloadQuotaReservedReasonMisconfigured,
+		kueue.WorkloadInadmissible,
+	)
+	var changed bool
+	updateErr := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+		updated := workload.UnsetQuotaReservationWithCondition(wl, quotaReservedReason, message, r.clock.Now())
+		requeuedChanged := workload.SetRequeuedCondition(wl, kueue.WorkloadInadmissible, message, false)
+		changed = updated || requeuedChanged
+		return changed, nil
+	})
+	// handleUpdate does not update the queue for DRA workloads, so remove the entry
+	// queued from an earlier successful DRA processing.
+	r.queues.DeleteWorkload(ctrl.LoggerFrom(ctx), workload.Key(wl))
+	if updateErr != nil {
+		return fmt.Errorf("failed to update workload status for unsupported MultiKueue DRA configuration: %w", updateErr)
+	}
+	if changed {
+		ctrl.LoggerFrom(ctx).V(3).Info("Workload status updated", "reason", quotaReservedReason, "message", message)
 	}
 	return nil
 }

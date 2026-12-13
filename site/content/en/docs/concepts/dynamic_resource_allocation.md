@@ -364,6 +364,14 @@ The manager does not check CEL selectors against devices; each worker checks
 its copy of the Workload against its own. A manager can therefore hold quota
 for a Workload whose selectors match no devices on any worker.
 
+Counter-based quota (`KueueDRAIntegrationPartitionableDevices`) and
+capacity-based quota (`KueueDRAIntegrationConsumableCapacity`) are not
+supported with MultiKueue. Both require reading `ResourceSlice` objects on
+the manager cluster to calculate quota charges, and MultiKueue does not sync
+`ResourceSlice` objects from worker clusters. Workloads targeting a MultiKueue
+`ClusterQueue` that reference a counter-backed or capacity-backed `DeviceClass`
+are marked inadmissible with reason `Misconfigured`.
+
 ## Counter-based quota for partitionable devices
 
 {{< feature-state state="beta" for_version="v0.19" >}}
