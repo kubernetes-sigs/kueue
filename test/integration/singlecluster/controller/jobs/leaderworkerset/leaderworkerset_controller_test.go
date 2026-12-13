@@ -17,19 +17,26 @@ limitations under the License.
 package leaderworkerset
 
 import (
+	"context"
+	"sync/atomic"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/leaderworkerset"
@@ -42,6 +49,7 @@ import (
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
+	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -539,5 +547,240 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Expect(createdLWS.Labels).NotTo(gomega.HaveKey(controllerconstants.QueueLabel))
 		})
+	})
+})
+
+var _ = ginkgo.Describe("LeaderWorkerSet controller with Workload creation errors", ginkgo.Label("job:leaderworkerset", "area:jobs"), func() {
+	var (
+		ns                   *corev1.Namespace
+		fl                   *kueue.ResourceFlavor
+		cq                   *kueue.ClusterQueue
+		lq                   *kueue.LocalQueue
+		controllerClient     client.Client
+		workloadCreateFailed atomic.Bool
+	)
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TopologyAwareScheduling, false)
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
+
+		workloadCreateFailed.Store(false)
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "lws-workload-error-")
+
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+			jobframework.WithKubeServerVersion(serverVersionFetcher),
+			jobframework.WithEnabledFrameworks([]string{
+				leaderworkerset.FrameworkName,
+				"pod",
+			}),
+		), framework.WithNewClient(func(config *rest.Config, options client.Options) (client.Client, error) {
+			c, err := client.NewWithWatch(config, options)
+			if err != nil {
+				return nil, err
+			}
+
+			controllerClient = interceptor.NewClient(c, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					wl, isWorkload := obj.(*kueue.Workload)
+					if isWorkload &&
+						wl.Namespace == ns.Name &&
+						wl.Annotations[controllerconstants.ComponentWorkloadIndexAnnotation] == "1" {
+						workloadCreateFailed.Store(true)
+						return apierrors.NewServiceUnavailable("injected failure creating group 1 Workload")
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			return controllerClient, nil
+		}))
+
+		fl = utiltestingapi.MakeResourceFlavor("fl").Obj()
+		behavioral.MustCreate(ctx, k8sClient, fl)
+
+		cq = utiltestingapi.MakeClusterQueue("cq").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(fl.Name).
+				Resource(corev1.ResourceCPU, "9").
+				Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+
+		lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).
+			ClusterQueue(cq.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lq)
+		behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, fl, true)
+	})
+
+	ginkgo.It("Should ungate admitted group Pods when another Workload cannot be created", func() {
+		ginkgo.By("Creating and admitting the Workload of group 0")
+		lws := testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+			Queue(lq.Name).
+			Replicas(1).
+			Size(1).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		workload0Key := types.NamespacedName{
+			Namespace: ns.Name,
+			Name:      leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"),
+		}
+		workload1Key := types.NamespacedName{
+			Namespace: ns.Name,
+			Name:      leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "1"),
+		}
+		workload0 := &kueue.Workload{}
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, workload0Key, workload0)).Should(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(
+				workload0.Status.Conditions, kueue.WorkloadAdmitted,
+			)).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Scaling to two groups and observing the Workload creation failure")
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &leaderworkersetv1.LeaderWorkerSet{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), current)).Should(gomega.Succeed())
+			current.Spec.Replicas = new(int32(2))
+			g.Expect(k8sClient.Update(ctx, current)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		gomega.Eventually(workloadCreateFailed.Load, behavioral.Timeout, behavioral.Interval).
+			Should(gomega.BeTrue())
+
+		ginkgo.By("Creating the StatefulSet normally created by the LWS operator")
+		// envtest does not run the LWS operator or StatefulSet controller.
+		sts := testingstatefulset.MakeStatefulSet(lws.Name, ns.Name).
+			OwnerReferenceWithUID(
+				lws.Name,
+				leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet"),
+				string(lws.UID),
+			).
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			Replicas(2).
+			Template(*lws.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()).
+			PodTemplateSpecLabel("app", lws.Name+"-pod").
+			PodTemplateSpecLabel(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			PodTemplateSpecLabel(leaderworkersetv1.WorkerIndexLabelKey, "0").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		ginkgo.By("Waiting until the controller cache contains the StatefulSet")
+		gomega.Eventually(func(g gomega.Gomega) {
+			cachedSTS := &appsv1.StatefulSet{}
+			g.Expect(controllerClient.Get(ctx, client.ObjectKeyFromObject(sts), cachedSTS)).
+				Should(gomega.Succeed())
+			g.Expect(cachedSTS.UID).Should(gomega.Equal(sts.UID))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Creating gated Pods for both groups")
+		pod0 := testingjobspod.MakePod(lws.Name+"-0", ns.Name).
+			OwnerReferenceWithUID(
+				sts.Name,
+				appsv1.SchemeGroupVersion.WithKind("StatefulSet"),
+				string(sts.UID),
+			).
+			Label("app", lws.Name+"-pod").
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			SuspendedByParent(leaderworkerset.FrameworkName).
+			PodGroupServingAnnotation().
+			KueueSchedulingGate().
+			Obj()
+		pod0.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		behavioral.MustCreate(ctx, k8sClient, pod0)
+
+		pod1 := testingjobspod.MakePod(lws.Name+"-1", ns.Name).
+			OwnerReferenceWithUID(
+				sts.Name,
+				appsv1.SchemeGroupVersion.WithKind("StatefulSet"),
+				string(sts.UID),
+			).
+			Label("app", lws.Name+"-pod").
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "1").
+			Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			SuspendedByParent(leaderworkerset.FrameworkName).
+			PodGroupServingAnnotation().
+			KueueSchedulingGate().
+			Obj()
+		pod1.Spec.RestartPolicy = corev1.RestartPolicyAlways
+		behavioral.MustCreate(ctx, k8sClient, pod1)
+
+		admissionGate := corev1.PodSchedulingGate{
+			Name: constants.SchedulingGateName,
+		}
+		gomega.Expect(pod0.Spec.SchedulingGates).To(gomega.ContainElement(admissionGate))
+		gomega.Expect(pod1.Spec.SchedulingGates).To(gomega.ContainElement(admissionGate))
+		gomega.Expect(pod0.Labels).NotTo(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+		gomega.Expect(pod1.Labels).NotTo(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+
+		ginkgo.By("Ungating the same group 0 Pod despite the Workload creation error")
+		gotPod0 := &corev1.Pod{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod0), gotPod0)).
+				Should(gomega.Succeed())
+			g.Expect(gotPod0.Spec.SchedulingGates).
+				ShouldNot(gomega.ContainElement(admissionGate))
+			g.Expect(gotPod0.UID).Should(gomega.Equal(pod0.UID))
+			g.Expect(gotPod0.Labels).Should(gomega.HaveKeyWithValue(
+				kueueconstants.ManagedByKueueLabelKey,
+				kueueconstants.ManagedByKueueLabelValue,
+			))
+			g.Expect(gotPod0.Annotations).Should(gomega.HaveKeyWithValue(
+				constants.GroupNameAnnotation, workload0Key.Name,
+			))
+			g.Expect(gotPod0.Annotations).Should(gomega.HaveKeyWithValue(
+				controllerconstants.PrebuiltWorkloadAnnotation, workload0Key.Name,
+			))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Adding Kueue metadata to the group 1 Pod while keeping it gated")
+		gotPod1 := &corev1.Pod{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod1), gotPod1)).
+				Should(gomega.Succeed())
+			g.Expect(gotPod1.UID).Should(gomega.Equal(pod1.UID))
+			g.Expect(gotPod1.Labels).Should(gomega.HaveKeyWithValue(
+				kueueconstants.ManagedByKueueLabelKey,
+				kueueconstants.ManagedByKueueLabelValue,
+			))
+			g.Expect(gotPod1.Annotations).Should(gomega.HaveKeyWithValue(
+				constants.GroupNameAnnotation, workload1Key.Name,
+			))
+			g.Expect(gotPod1.Annotations).Should(gomega.HaveKeyWithValue(
+				controllerconstants.PrebuiltWorkloadAnnotation, workload1Key.Name,
+			))
+			g.Expect(gotPod1.Spec.SchedulingGates).
+				Should(gomega.ContainElement(admissionGate))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Keeping group 1 gated while group 0 remains admitted")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, workload1Key, &kueue.Workload{})).
+				Should(utiltesting.BeNotFoundError())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod1), gotPod1)).
+				Should(gomega.Succeed())
+			g.Expect(gotPod1.Spec.SchedulingGates).
+				Should(gomega.ContainElement(admissionGate))
+			g.Expect(k8sClient.Get(ctx, workload0Key, workload0)).
+				Should(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(
+				workload0.Status.Conditions, kueue.WorkloadAdmitted,
+			)).Should(gomega.BeTrue())
+		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 })

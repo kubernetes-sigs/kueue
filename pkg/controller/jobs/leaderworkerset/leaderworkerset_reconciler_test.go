@@ -118,12 +118,12 @@ func TestReconciler(t *testing.T) {
 		// that has not seen an earlier create would.
 		staleWorkloadCache   bool
 		workloadCreateErr    error
+		podPatchErr          error
 		wantLeaderWorkerSets []leaderworkersetv1.LeaderWorkerSet
 		wantWorkloads        []kueue.Workload
 		wantPods             []corev1.Pod
 		wantEvents           []utiltesting.EventRecord
 		wantErr              error
-		podPatchErr          error
 		wantErrs             []error
 	}{
 		"should create prebuilt workload": {
@@ -323,6 +323,17 @@ func TestReconciler(t *testing.T) {
 					KueueSchedulingGate().
 					KueueFinalizer().
 					Obj(),
+				*testingjobspod.MakePod(testLWS+"-1", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "1").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
 			},
 			workloadCreateErr: transientWorkloadCreateErr,
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
@@ -361,9 +372,25 @@ func TestReconciler(t *testing.T) {
 					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
 					Queue("queue").
 					ManagedByKueueLabel().
-					GroupNameAnnotation(workloadName).
+					GroupNameAnnotation(GetWorkloadName(testLWS, testLWS, "0")).
 					GroupTotalCount("1").
-					PrebuiltWorkloadAnnotation(workloadName).
+					PrebuiltWorkloadAnnotation(GetWorkloadName(testLWS, testLWS, "0")).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+				*testingjobspod.MakePod(testLWS+"-1", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "1").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName(testLWS, testLWS, "1")).
+					GroupTotalCount("1").
+					PrebuiltWorkloadAnnotation(GetWorkloadName(testLWS, testLWS, "1")).
 					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
 					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
 					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
