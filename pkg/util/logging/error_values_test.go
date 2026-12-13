@@ -38,27 +38,29 @@ func TestErrorWithValues(t *testing.T) {
 		wrap         func(error) error
 		wantErr      error
 		wantNotFound bool
-		// wantSame expects the error itself, without a wrapper.
-		wantSame bool
+		// wantValues are the log values that the result carries. nil means
+		// that err is returned as is, without a wrapper.
+		wantValues []any
 	}{
 		"nil error stays nil": {
 			keysAndValues: []any{"job", "a"},
 		},
 		"error without values is returned as is": {
-			err:      errLookup,
-			wantErr:  errLookup,
-			wantSame: true,
+			err:     errLookup,
+			wantErr: errLookup,
 		},
 		"error with values preserves message and identity": {
 			err:           errLookup,
 			keysAndValues: []any{"job", "a", "queue", "b"},
 			wantErr:       errLookup,
+			wantValues:    []any{"job", "a", "queue", "b"},
 		},
 		"wrapped API error is still found": {
 			err:           fmt.Errorf("getting Workload: %w", errNotFound),
 			keysAndValues: []any{"job", "a"},
 			wantErr:       errNotFound,
 			wantNotFound:  true,
+			wantValues:    []any{"job", "a"},
 		},
 		"errors.Is still matches after a later wrap": {
 			err:           errLookup,
@@ -66,7 +68,8 @@ func TestErrorWithValues(t *testing.T) {
 			wrap: func(err error) error {
 				return fmt.Errorf("reconciling: %w", err)
 			},
-			wantErr: errLookup,
+			wantErr:    errLookup,
+			wantValues: []any{"job", "a"},
 		},
 	}
 	for name, tc := range testCases {
@@ -75,8 +78,14 @@ func TestErrorWithValues(t *testing.T) {
 			if got != nil && got.Error() != tc.err.Error() {
 				t.Errorf("ErrorWithValues changed the message to %q, want %q", got.Error(), tc.err.Error())
 			}
-			if gotSame := got == tc.err; tc.err != nil && gotSame != tc.wantSame { //nolint:errorlint // checks that the error itself is returned, not a wrapper
-				t.Errorf("ErrorWithValues returned the error itself: %v, want %v", gotSame, tc.wantSame)
+			carrier, gotWrapped := got.(valuesCarrier)
+			if wantWrapped := tc.wantValues != nil; gotWrapped != wantWrapped {
+				t.Errorf("ErrorWithValues wrapped the error: %v, want %v", gotWrapped, wantWrapped)
+			}
+			if gotWrapped {
+				if diff := cmp.Diff(tc.wantValues, carrier.errorValues()); diff != "" {
+					t.Errorf("Unexpected log values (-want +got):\n%s", diff)
+				}
 			}
 			if tc.wrap != nil {
 				got = tc.wrap(got)
