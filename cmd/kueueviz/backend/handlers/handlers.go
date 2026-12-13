@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -204,12 +205,17 @@ func (h *Handlers) InitializeWebSocketRoutes(router gin.IRoutes) {
 	}), h.AdmissionCheckDetailsWebSocketHandler())
 }
 
-func (h *Handlers) canListClusterResource(ctx context.Context, identity middleware.Identity, gvr schema.GroupVersionResource) bool {
+var errAuthorizationServiceUnavailable = errors.New("authorization service unavailable")
+
+func (h *Handlers) canListClusterResource(ctx context.Context, identity middleware.Identity, gvr schema.GroupVersionResource) (bool, error) {
 	if h.authorizer == nil {
-		return true
+		return true, nil
 	}
 	allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", gvr, "", ""))
-	return err == nil && allowed
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errAuthorizationServiceUnavailable, err)
+	}
+	return allowed, nil
 }
 
 func (h *Handlers) InitializeAPIRoutes(router gin.IRoutes, dynamicClient dynamic.Interface) {

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import {
   Typography,
@@ -26,6 +26,7 @@ import {
   TableCell,
   TableContainer,
   TableHead,
+  TablePagination,
   TableRow,
   Box,
   Chip,
@@ -34,7 +35,63 @@ import useWebSocket from "./useWebSocket";
 import "./App.css";
 import ErrorMessage from "./ErrorMessage";
 import { podCount } from "./utils/workloadStatus";
-import { expandTopologyAssignment } from "./utils/topologyAssignment";
+import { expandTopologyAssignmentWindow } from "./utils/topologyAssignment";
+
+export const TOPOLOGY_PAGE_SIZE = 25;
+
+const TopologyAssignmentCell = memo(({ topologyAssignment }) => {
+  const [page, setPage] = useState(0);
+
+  const { levels, rows, totalRows, effectivePage } = useMemo(() => {
+    const first = expandTopologyAssignmentWindow(topologyAssignment, {
+      offset: page * TOPOLOGY_PAGE_SIZE,
+      limit: TOPOLOGY_PAGE_SIZE,
+    });
+    if (first.totalRows === 0) {
+      return { ...first, effectivePage: 0 };
+    }
+    const maxPage = Math.max(0, Math.ceil(first.totalRows / TOPOLOGY_PAGE_SIZE) - 1);
+    if (page <= maxPage) {
+      return { ...first, effectivePage: page };
+    }
+    const clamped = expandTopologyAssignmentWindow(topologyAssignment, {
+      offset: maxPage * TOPOLOGY_PAGE_SIZE,
+      limit: TOPOLOGY_PAGE_SIZE,
+    });
+    return { ...clamped, effectivePage: maxPage };
+  }, [topologyAssignment, page]);
+
+  useEffect(() => {
+    if (effectivePage !== page) {
+      setPage(effectivePage);
+    }
+  }, [effectivePage, page]);
+
+  if (totalRows === 0) {
+    return "-";
+  }
+
+  return (
+    <Box display="flex" flexDirection="column" gap={0.5}>
+      {rows.map((row, idx) => (
+        <Typography variant="body2" key={effectivePage * TOPOLOGY_PAGE_SIZE + idx}>
+          {levels.map((level, lvlIdx) => `${level}=${row.values[lvlIdx]}`).join(", ")} ({row.count})
+        </Typography>
+      ))}
+      {totalRows > TOPOLOGY_PAGE_SIZE && (
+        <TablePagination
+          component="div"
+          count={totalRows}
+          page={effectivePage}
+          rowsPerPage={TOPOLOGY_PAGE_SIZE}
+          rowsPerPageOptions={[]}
+          onPageChange={(_, nextPage) => setPage(nextPage)}
+          size="small"
+        />
+      )}
+    </Box>
+  );
+});
 
 export const formatEventTimestamp = (timestamp) => {
   if (!timestamp) return "N/A";
@@ -78,6 +135,16 @@ const WorkloadDetail = () => {
       setEvents([...eventData].sort(compareEvents));
     }
   }, [eventData]);
+
+  const podSetCounts = useMemo(
+    () =>
+      new Map(
+        (workload?.spec?.podSets || [])
+          .filter((ps) => ps?.name != null)
+          .map((ps) => [ps.name, ps.count]),
+      ),
+    [workload],
+  );
 
   if (workloadError) return <ErrorMessage error={workloadError} />;
   if (!workload) return <CircularProgress />;
@@ -154,11 +221,14 @@ const WorkloadDetail = () => {
             <TableBody>
               {workload.status.admission.podSetAssignments.map((assignment) => {
                 const flavorEntries = Object.entries(assignment.flavors || {});
-                const topo = expandTopologyAssignment(assignment.topologyAssignment);
+                const assignmentCount =
+                  assignment.count ??
+                  (assignment.name != null ? podSetCounts.get(assignment.name) : undefined) ??
+                  'N/A';
                 return (
                   <TableRow key={assignment.name}>
                     <TableCell>{assignment.name}</TableCell>
-                    <TableCell>{assignment.count ?? "N/A"}</TableCell>
+                    <TableCell>{assignmentCount}</TableCell>
                     <TableCell>
                       {flavorEntries.length > 0 ? (
                         <Box display="flex" flexDirection="column" gap={0.5}>
@@ -173,18 +243,7 @@ const WorkloadDetail = () => {
                       )}
                     </TableCell>
                     <TableCell>
-                      {topo.rows.length > 0 ? (
-                        <Box display="flex" flexDirection="column" gap={0.5}>
-                          {topo.rows.map((row, idx) => (
-                            <Typography variant="body2" key={idx}>
-                              {topo.levels.map((level, lvlIdx) => `${level}=${row.values[lvlIdx]}`).join(", ")} (
-                              {row.count})
-                            </Typography>
-                          ))}
-                        </Box>
-                      ) : (
-                        "-"
-                      )}
+                      <TopologyAssignmentCell topologyAssignment={assignment.topologyAssignment} />
                     </TableCell>
                   </TableRow>
                 );

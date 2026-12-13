@@ -359,4 +359,18 @@ describe("ClusterQueueDetail", () => {
     expect(screen.getByRole('link', { name: 'global-check' })).toHaveAttribute('href', '/admission-check/global-check');
     expect(screen.getByText('All flavors')).toBeInTheDocument();
   });
+
+  it('preserves large string weightedShare values without losing digits', () => {
+    render({
+      data: clusterQueue({
+        status: {
+          ...clusterQueue().status,
+          fairSharing: { weightedShare: '9223372036854775807' },
+        },
+      }),
+      error: null,
+    });
+
+    expect(screen.getByText(/Weighted Share:/).parentElement).toHaveTextContent('Weighted Share: 9223372036854775807');
+  });
 });

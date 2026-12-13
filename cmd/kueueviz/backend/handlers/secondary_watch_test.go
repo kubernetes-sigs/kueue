@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"kueueviz/middleware"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
@@ -302,6 +303,43 @@ func TestSecondaryWebSocketInformersRegisterOnlyAllowedWatches(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			runSecondaryWatchCase(t, tc)
+		})
+	}
+}
+
+func TestDetailRoutesCloseWithServiceUnavailableOnSecondaryListAuthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := map[string]struct {
+		path      string
+		secondary schema.GroupVersionResource
+		obj       ctrlclient.Object
+	}{
+		"topology details": {
+			path:      "/ws/topology/topo-a",
+			secondary: ResourceFlavorsGVR(),
+			obj:       makeTopology("topo-a", "kubernetes.io/hostname"),
+		},
+		"admission check details": {
+			path:      "/ws/admission-check/ac-a",
+			secondary: ClusterQueuesGVR(),
+			obj:       makeAdmissionCheck("ac-a", "kueue.x-k8s.io/multikueue"),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+				if attrs.Verb == "list" && attrs.Resource == tc.secondary.Resource {
+					return false, errors.New("sar failed")
+				}
+				return true, nil
+			})
+			handlers := New(newFakeClient(t, nil, tc.obj), nil, authorizer)
+			handlers.heartbeatInterval = 0
+
+			conn := dialWebSocketRoute(t, handlers, tc.path)
+			assertWebSocketClose(t, conn, middleware.WSCloseServiceUnavailable, "authorization service unavailable")
 		})
 	}
 }

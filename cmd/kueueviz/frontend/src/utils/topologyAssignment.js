@@ -14,19 +14,41 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// expandTopologyAssignment decodes Kueue's compressed TopologyAssignment slices
-// into per-domain label values and pod counts for display.
-export const expandTopologyAssignment = (topologyAssignment) => {
+const sliceDomainCount = (slice) =>
+  Math.max(0, Number(slice?.domainCount ?? slice?.podCounts?.individual?.length ?? 0) || 0);
+
+// expandTopologyAssignmentWindow decodes only the [offset, offset + limit)
+// window of Kueue's compressed TopologyAssignment slices, skipping out-of-range
+// slices without allocating rows for them.
+export const expandTopologyAssignmentWindow = (
+  topologyAssignment,
+  { offset = 0, limit = Infinity } = {},
+) => {
   const levels = topologyAssignment?.levels || [];
   const slices = topologyAssignment?.slices || [];
   if (levels.length === 0 || slices.length === 0) {
-    return { levels, rows: [] };
+    return { levels, rows: [], totalRows: 0 };
   }
 
+  const start = Math.max(0, offset);
+  const end = limit === Infinity ? Infinity : start + Math.max(0, limit);
   const rows = [];
+  let totalRows = 0;
+
   for (const slice of slices) {
-    const domainCount = slice?.domainCount ?? slice?.podCounts?.individual?.length ?? 0;
-    for (let domainIdx = 0; domainIdx < domainCount; domainIdx += 1) {
+    const domainCount = sliceDomainCount(slice);
+    const sliceStart = totalRows;
+    const sliceEnd = sliceStart + domainCount;
+    totalRows = sliceEnd;
+
+    if (sliceEnd <= start || sliceStart >= end) {
+      continue;
+    }
+
+    const fromIdx = Math.max(0, start - sliceStart);
+    const toIdx = Math.min(domainCount, end - sliceStart);
+
+    for (let domainIdx = fromIdx; domainIdx < toIdx; domainIdx += 1) {
       const values = levels.map((_, levelIdx) => {
         const levelVal = slice?.valuesPerLevel?.[levelIdx];
         if (levelVal?.universal !== undefined) {
@@ -43,5 +65,12 @@ export const expandTopologyAssignment = (topologyAssignment) => {
     }
   }
 
+  return { levels, rows, totalRows };
+};
+
+// expandTopologyAssignment decodes Kueue's compressed TopologyAssignment slices
+// into per-domain label values and pod counts for display.
+export const expandTopologyAssignment = (topologyAssignment) => {
+  const { levels, rows } = expandTopologyAssignmentWindow(topologyAssignment);
   return { levels, rows };
 };

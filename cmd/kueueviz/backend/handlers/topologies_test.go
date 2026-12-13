@@ -17,11 +17,15 @@ limitations under the License.
 package handlers
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -41,22 +45,42 @@ func makeTopology(name string, levels ...string) *kueue.Topology {
 }
 
 func TestFetchTopologies(t *testing.T) {
+	boomErr := errors.New("boom")
+
 	tests := map[string]struct {
-		objs      []ctrlclient.Object
-		funcs     *interceptor.Funcs
-		wantNames []string
-		wantErr   bool
+		objs    []ctrlclient.Object
+		funcs   *interceptor.Funcs
+		want    []map[string]any
+		wantErr error
 	}{
 		"returns every topology with levels": {
 			objs: []ctrlclient.Object{
 				makeTopology("topo-a", "cloud.com/block", "kubernetes.io/hostname"),
 				makeTopology("topo-b", "kubernetes.io/hostname"),
 			},
-			wantNames: []string{"topo-a", "topo-b"},
+			want: []map[string]any{
+				{
+					"name": "topo-a",
+					"spec": map[string]any{
+						"levels": []any{
+							map[string]any{"nodeLabel": "cloud.com/block"},
+							map[string]any{"nodeLabel": "kubernetes.io/hostname"},
+						},
+					},
+				},
+				{
+					"name": "topo-b",
+					"spec": map[string]any{
+						"levels": []any{
+							map[string]any{"nodeLabel": "kubernetes.io/hostname"},
+						},
+					},
+				},
+			},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(boomErr),
+			wantErr: boomErr,
 		},
 	}
 
@@ -64,17 +88,18 @@ func TestFetchTopologies(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 			got, err := h.fetchTopologies(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchTopologies() error = %v, wantErr %v", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("fetchTopologies() error = %v, want %v", err, tc.wantErr)
+				}
 				return
 			}
-			var gotNames []string
-			for _, item := range toJSONList(t, got) {
-				gotNames = append(gotNames, item["name"].(string))
+			if err != nil {
+				t.Fatalf("fetchTopologies() unexpected error: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantNames, gotNames); diff != "" {
+			if diff := cmp.Diff(tc.want, toJSONList(t, got), cmpopts.IgnoreMapEntries(func(k string, _ any) bool {
+				return k == "metadata"
+			})); diff != "" {
 				t.Errorf("unexpected topologies (-want,+got):\n%s", diff)
 			}
 		})
@@ -88,51 +113,90 @@ func TestFetchTopologyDetails(t *testing.T) {
 	rfOther := makeResourceFlavor("tas-b", map[string]string{"pool": "other"})
 	rfOther.Spec.TopologyName = new(kueue.TopologyReference("topo-other"))
 	rfPlain := makeResourceFlavor("plain", nil)
+	sarErr := errors.New("sar failed")
+	boomErr := errors.New("boom")
 
 	tests := map[string]struct {
-		objs        []ctrlclient.Object
-		authorizer  middleware.Authorizer
-		wantFlavors []string
-		wantOmitted []string
-		wantErr     bool
+		objs         []ctrlclient.Object
+		funcs        *interceptor.Funcs
+		authorizer   middleware.Authorizer
+		want         map[string]any
+		wantErr      error
+		wantNotFound bool
 	}{
 		"returns matching flavors for the topology": {
-			objs:        []ctrlclient.Object{topoA, rfMatch, rfOther, rfPlain},
-			wantFlavors: []string{"tas-a"},
-			wantOmitted: []string{},
+			objs: []ctrlclient.Object{topoA, rfMatch, rfOther, rfPlain},
+			want: map[string]any{
+				"name":     "topo-a",
+				"metadata": topoA.ObjectMeta,
+				"spec":     topoA.Spec,
+				"flavors": []map[string]any{
+					{
+						"name":       "tas-a",
+						"nodeLabels": map[string]string{"pool": "tas"},
+					},
+				},
+				"omittedPanels": []string{},
+			},
 		},
 		"denied resourceflavors access omits flavors panel": {
 			objs: []ctrlclient.Object{topoA, rfMatch},
 			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
 				return false, nil
 			}),
-			wantFlavors: []string{},
-			wantOmitted: []string{"flavors"},
+			want: map[string]any{
+				"name":          "topo-a",
+				"metadata":      topoA.ObjectMeta,
+				"spec":          topoA.Spec,
+				"flavors":       []map[string]any{},
+				"omittedPanels": []string{"flavors"},
+			},
+		},
+		"authorizer error returns service unavailable": {
+			objs: []ctrlclient.Object{topoA, rfMatch},
+			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
+				return false, sarErr
+			}),
+			wantErr: errAuthorizationServiceUnavailable,
+		},
+		"resourceflavors list error is returned": {
+			objs: []ctrlclient.Object{topoA},
+			funcs: &interceptor.Funcs{
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if _, ok := list.(*kueue.ResourceFlavorList); ok {
+						return boomErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+			},
+			wantErr: boomErr,
 		},
 		"missing topology returns error": {
-			wantErr: true,
+			wantNotFound: true,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			h := New(newFakeClient(t, nil, tc.objs...), nil, tc.authorizer)
+			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 			got, err := h.fetchTopologyDetails(t.Context(), "topo-a", middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchTopologyDetails() error = %v, wantErr %v", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("fetchTopologyDetails() error = %v, want %v", err, tc.wantErr)
+				}
 				return
 			}
-			gotFlavors := []string{}
-			for _, f := range got["flavors"].([]map[string]any) {
-				gotFlavors = append(gotFlavors, f["name"].(string))
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("fetchTopologyDetails() error = %v, want NotFound error", err)
+				}
+				return
 			}
-			if diff := cmp.Diff(tc.wantFlavors, gotFlavors); diff != "" {
-				t.Errorf("unexpected flavors (-want,+got):\n%s", diff)
+			if err != nil {
+				t.Fatalf("fetchTopologyDetails() unexpected error: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantOmitted, got["omittedPanels"]); diff != "" {
-				t.Errorf("unexpected omittedPanels (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(tc.want, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+				t.Errorf("unexpected topology details (-want,+got):\n%s", diff)
 			}
 		})
 	}
