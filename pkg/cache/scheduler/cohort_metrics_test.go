@@ -2530,6 +2530,28 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				{labels: cohortOnly("root"), count: 0},
 			},
 		},
+		"a resync under a cohort cycle drops the zero series": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("x").Parent("y").Obj(),
+				utiltestingapi.MakeCohort("y").Obj(),
+			},
+			cqs:       []*kueue.ClusterQueue{cq1.Clone().Cohort("x").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj()},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl1")); err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("y").Parent("x").Obj()); !errors.Is(err, ErrCohortHasCycle) {
+					t.Fatalf("Creating Cohort cycle: got error %v, want %v", err, ErrCohortHasCycle)
+				}
+				cache.ResyncClusterQueueGaugeMetrics("cq1")
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"x": 0, "y": 0},
+			wantCounts: []seriesCount{
+				{labels: cohortOnly("x"), count: 0},
+				{labels: cohortOnly("y"), count: 0},
+			},
+		},
 		"a cohort update keeps the zero series of a finished workload": {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},

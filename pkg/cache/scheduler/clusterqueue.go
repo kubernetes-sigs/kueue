@@ -741,7 +741,8 @@ func (c *clusterQueue) resyncCohortSubtreeAdmittedActiveWorkloads() {
 			labelVals := c.customLabels.CQWorkloadLabelValues(vals)
 			count := ancestor.admittedCountForLabels(vals)
 			if count == 0 {
-				if stillReported == nil {
+				// The subtree walk would not end in a Cohort cycle.
+				if stillReported == nil && !hierarchy.HasCycle(ancestor) {
 					stillReported = ancestor.subtreeSeriesWithCQLabels(cqVals)
 				}
 				if !stillReported.Has(vals) {
