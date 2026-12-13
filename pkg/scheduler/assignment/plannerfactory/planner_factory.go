@@ -23,6 +23,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/native"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/was"
@@ -46,11 +47,12 @@ func NewPlanner(
 		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.ShallowSimulator)
 	case kueue.KubeSchedulerDeepIntegration:
 		if snapshot.UsesDevices(wl.Obj) {
-			err = fmt.Errorf(
-				"workload using DRA devices cannot be admitted by ClusterQueue with %s=%s",
-				kueue.PreferredAssignmentPlannerAnnotation,
-				cq.AssignmentPlanner,
-			)
+			err = &wassim.ErrUnsupportableWorkload{
+				WorkloadName: wl.Obj.Name,
+				Reason:       wassim.ReasonDRADevicesNotSupported,
+				Message: fmt.Sprintf("workload using DRA devices cannot be admitted by ClusterQueue with %s=%s",
+					kueue.PreferredAssignmentPlannerAnnotation, cq.AssignmentPlanner),
+			}
 		} else {
 			planner = was.NewPlanner(wl, snapshot, preemptor)
 		}

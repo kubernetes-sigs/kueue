@@ -44,6 +44,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -530,9 +531,8 @@ func (s *Scheduler) processEntry(
 	// lose to earlier CQs and starve for prolonged periods.
 	fits, err := s.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preemptedWorkloads)
 	if err != nil {
-		log.Error(err, "Failed to re-compute the assignment")
 		e.markSkipped(err.Error())
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
+		e.quotaReservedReason = assignmentFailureReason(log, err, "Failed to re-compute the assignment")
 		return
 	}
 	mode := e.assignment.RepresentativeMode()
@@ -1088,15 +1088,24 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 			}
 		}
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
-		log.Error(err, "Failed to compute the initial assignment")
 		e.inadmissibleMsg = err.Error()
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
+		e.quotaReservedReason = assignmentFailureReason(log, err, "Failed to compute the initial assignment")
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
 		e.recordAssignment(result)
 		return e, true
 	}
 	return e, false
+}
+
+// An unsupported request is a planner limitation, not an internal scheduling error.
+func assignmentFailureReason(log logr.Logger, err error, message string) string {
+	if unsupported, ok := errors.AsType[*wassim.ErrUnsupportableWorkload](err); ok {
+		log.V(3).Info("Assignment planner does not support workload", "reason", unsupported.Reason)
+		return kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner
+	}
+	log.Error(err, message)
+	return kueue.WorkloadQuotaReservedReasonAssignmentError
 }
 
 func (s *Scheduler) updateAssignmentIfNeeded(

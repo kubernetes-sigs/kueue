@@ -1074,6 +1074,10 @@ const (
 	// misconfiguration, such as missing LocalQueue or ClusterQueue.
 	WorkloadQuotaReservedReasonMisconfigured = "Misconfigured"
 
+	// WorkloadQuotaReservedReasonUnsupportedByPlanner indicates that the ClusterQueue's
+	// assignment planner does not support a feature requested by the Workload.
+	WorkloadQuotaReservedReasonUnsupportedByPlanner = "UnsupportedByPlanner"
+
 	// WorkloadQuotaReservedReasonAssignmentError indicates kueue failed to create an assignment
 	// due to an unexpected error propagated from downstream.
 	WorkloadQuotaReservedReasonAssignmentError = "AssignmentError"

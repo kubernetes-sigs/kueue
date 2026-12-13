@@ -2873,7 +2873,7 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "wl-shallow", "", corev1.EventTypeWarning).Obj(),
 			},
 		},
-		"Deep planner rejects DRA workload as AssignmentError while Native and Shallow admit on the same DRA nodes": {
+		"Deep planner rejects DRA workload as UnsupportedByPlanner while Native and Shallow admit on the same DRA nodes": {
 			nodes:           nodes,
 			topologies:      []kueue.Topology{topology},
 			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
@@ -2902,7 +2902,7 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				"cq-deep": {"default/wl-deep"},
 			},
 			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "wl-deep", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-deep", kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner, corev1.EventTypeWarning).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),

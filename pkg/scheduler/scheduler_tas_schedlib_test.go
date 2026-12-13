@@ -39,6 +39,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -2024,7 +2025,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 			},
 			featureGates: deepIntegrationGates,
 		},
-		"preferred topology is admitted on a KueueNative ClusterQueue when deep integration is enabled": {
+		"native planner admits a workload previously unsupported by deep integration": {
 			nodes:           singleNode,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -2041,6 +2042,13 @@ func TestScheduleErrorHandling(t *testing.T) {
 						PreferredTopologyRequest(corev1.LabelHostname).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner,
+						Message:            "preferred topology is not supported by the planner",
+						LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+					}).
 					Obj(),
 			},
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
@@ -2077,7 +2085,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 			},
 			featureGates: deepIntegrationGates,
 		},
-		"preferred topology fails with AssignmentError on a KubeSchedulerDeepIntegration ClusterQueue": {
+		"preferred topology fails with UnsupportedByPlanner on a KubeSchedulerDeepIntegration ClusterQueue": {
 			nodes:           singleNode,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -2107,7 +2115,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
-						Reason:             kueue.WorkloadQuotaReservedReasonAssignmentError,
+						Reason:             kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner,
 						Message:            `virtualization error: unable to build virtual pod groups: workload "wl" is unsupportable by deep WAS: PreferredTopologyNotSupported (podset "main" specified preferred topology, which is not supported with SchedulerLibraryDeepIntegration)`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
@@ -2131,7 +2139,22 @@ func TestScheduleErrorHandling(t *testing.T) {
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner, corev1.EventTypeWarning).Obj(),
+			},
+			checkLogs: func(t *testing.T, entries ktesting.Log) {
+				t.Helper()
+				var found bool
+				for _, entry := range entries {
+					if _, unsupported := errors.AsType[*was.ErrUnsupportableWorkload](entry.Err); unsupported {
+						t.Errorf("unexpected error log for unsupported topology: %s: %v", entry.Message, entry.Err)
+					}
+					if entry.Message == "Assignment planner does not support workload" && entry.Verbosity == 3 {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("missing V(3) log for unsupported topology")
+				}
 			},
 			featureGates: deepIntegrationGates,
 		},

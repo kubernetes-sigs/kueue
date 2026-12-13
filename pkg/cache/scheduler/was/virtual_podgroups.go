@@ -53,6 +53,7 @@ type UnsupportableReason string
 const (
 	ReasonPreferredTopologyNotSupported UnsupportableReason = "PreferredTopologyNotSupported"
 	ReasonHierarchyDepthExceeded        UnsupportableReason = "HierarchyDepthExceeded"
+	ReasonDRADevicesNotSupported        UnsupportableReason = "DRADevicesNotSupported"
 )
 
 type ErrUnsupportableWorkload struct {
