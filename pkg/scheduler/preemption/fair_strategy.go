@@ -140,18 +140,8 @@ func fairPreemptionStrategy(
 
 		revertSimulation()
 
-		// ConfigurablePreemptions candidates are evicted whole, never shrunk.
-		// Skip them during shrinkPass so unshrinkable candidates put back into
-		// the snapshot are not re-evaluated across triggers and do not pollute
-		// PreemptionLimit budgets or BlockingLimit/RetryAt state.
-		if cont && preemptionCtx.shrinkingPlan == nil && features.Enabled(features.ConfigurablePreemptions) {
-			interrupted := preemptionCtx.configurableEvaluator.FindCandidates(
-				preemptionCtx.snapshot,
-				preemptionCtx.frsNeedPreemption,
-				func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
-				yieldAndRecord,
-			)
-			cont = !interrupted
+		if cont {
+			cont = !preemptionCtx.findConfigurableCandidates(allowBorrowing, yieldAndRecord)
 		}
 
 		if cont && log.V(6).Enabled() {

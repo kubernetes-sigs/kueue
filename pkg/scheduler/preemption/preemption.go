@@ -244,6 +244,23 @@ type preemptionCtx struct {
 	shrinkingPlan *partialPlan
 }
 
+// findConfigurableCandidates runs the ConfigurablePreemptions evaluator unless
+// partial preemption is in its shrink pass, where configurable candidates are
+// never shrunk. Putting unshrinkable candidates back into the snapshot during
+// shrinkPass would cause subsequent triggers to re-evaluate them and pollute
+// PreemptionLimit budgets or BlockingLimit/RetryAt state.
+func (p *preemptionCtx) findConfigurableCandidates(allowBorrowing bool, yield func(*Target) bool) (interrupted bool) {
+	if p.shrinkingPlan != nil || !features.Enabled(features.ConfigurablePreemptions) {
+		return false
+	}
+	return p.configurableEvaluator.FindCandidates(
+		p.snapshot,
+		p.frsNeedPreemption,
+		func() bool { return workloadQuotaFits(p, allowBorrowing) },
+		yield,
+	)
+}
+
 type strategyOptions struct {
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
 }
