@@ -5297,6 +5297,7 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 
 		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and waiting for reconciliation", func() {
 			stopManager()
+			// Ensure this is the only Job so the controller-wide reconcile counter reflects it.
 			var jobs batchv1.JobList
 			gomega.Expect(k8sClient.List(ctx, &jobs)).To(gomega.Succeed())
 			gomega.Expect(jobs.Items).To(gomega.HaveLen(1))
