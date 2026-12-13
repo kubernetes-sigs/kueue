@@ -724,23 +724,34 @@ func (c *clusterQueue) reportCohortSubtreeAdmittedActiveWorkloads(vals metrics.C
 }
 
 // resyncCohortSubtreeAdmittedActiveWorkloads re-reports the Workload series of
-// c and drops those at 0. Without Workload labels, reportActiveWorkloads does it.
+// c and drops those at 0 that no other ClusterQueue in the subtree still holds.
+// Without Workload labels, reportActiveWorkloads does it.
 func (c *clusterQueue) resyncCohortSubtreeAdmittedActiveWorkloads() {
 	if !c.customLabels.KindConfigured(cfg.SourceKindWorkload) {
 		return
 	}
-	for vals := range c.admittedLabelVals(c.appliedCustomLabelValues()) {
-		labelVals := c.customLabels.CQWorkloadLabelValues(vals)
-		for ancestor := range c.Parent().PathSelfToRoot() {
-			if count := ancestor.admittedCountForLabels(vals); count > 0 {
-				metrics.ReportCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, count, labelVals, c.roleTracker)
-			} else {
-				metrics.DeleteCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, labelVals, c.roleTracker)
-			}
-		}
-	}
+	cqVals := c.appliedCustomLabelValues()
+	resynced := maps.Collect(c.admittedLabelVals(cqVals))
+	// Dropped first, so the subtree walk below sees only the series others hold.
 	// Safe under the cache read lock that resyncs hold, as the tracker has its own lock.
 	c.admittedWorkloadLabelCounts.DropZeros()
+	for ancestor := range c.Parent().PathSelfToRoot() {
+		var stillReported sets.Set[metrics.CQWorkloadVals]
+		for vals := range resynced {
+			labelVals := c.customLabels.CQWorkloadLabelValues(vals)
+			count := ancestor.admittedCountForLabels(vals)
+			if count == 0 {
+				if stillReported == nil {
+					stillReported = ancestor.subtreeSeriesWithCQLabels(cqVals)
+				}
+				if !stillReported.Has(vals) {
+					metrics.DeleteCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, labelVals, c.roleTracker)
+					continue
+				}
+			}
+			metrics.ReportCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, count, labelVals, c.roleTracker)
+		}
+	}
 }
 
 // podsReadyDelta returns the PodsReadyActiveWorkloads gauge delta for an
