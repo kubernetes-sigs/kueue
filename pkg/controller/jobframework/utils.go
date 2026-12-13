@@ -263,7 +263,7 @@ func NewWorkload(name string, obj client.Object, podSets []kueue.PodSet, labelKe
 	var wfpr *kueue.WaitForPodsReady
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 		var err error
-		wfpr, err = waitforpodsready.ParseValidWaitForPodsReady(obj)
+		wfpr, err = waitforpodsready.ParseWaitForPodsReady(obj)
 		if err != nil {
 			ctrl.Log.WithName("waitforpodsready").V(3).Info(
 				"Invalid WaitForPodsReady annotation; falling back to cluster-level configuration",

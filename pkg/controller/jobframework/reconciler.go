@@ -36,10 +36,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -1684,16 +1682,17 @@ func UpdateWaitForPodsReady(ctx context.Context, c client.Client, r events.Event
 	}
 
 	var event WaitForPodsReadyEvent
+	var invalidErr error
 	if err := clientutil.Patch(ctx, c, wl, func() (bool, error) {
 		var persist bool
-		persist, event = SyncWaitForPodsReady(ctx, obj, wl)
+		persist, event, invalidErr = SyncWaitForPodsReady(ctx, obj, wl)
 		return persist, nil
 	}); err != nil {
 		return fmt.Errorf("updating the WaitForPodsReady of existing workload: %w", err)
 	}
 
 	if event != WaitForPodsReadyEventNone {
-		RecordWaitForPodsReadyUpdateEvent(r, obj, wl, event)
+		RecordWaitForPodsReadyUpdateEvent(r, obj, wl, event, invalidErr)
 	}
 
 	return nil
@@ -1722,11 +1721,12 @@ const (
 // warrants: WaitForPodsReadyEventUpdated or WaitForPodsReadyEventCleared, WaitForPodsReadyEventInvalid
 // when the object's annotation is invalid and was ignored, or WaitForPodsReadyEventNone when the change
 // is silent (for example removing an annotation that is redundant with the spec).
-func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent) {
-	desiredCfg, err := waitforpodsready.ParseValidWaitForPodsReady(obj)
+// With WaitForPodsReadyEventInvalid, invalidErr says why the annotation was ignored.
+func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent, invalidErr error) {
+	desiredCfg, err := waitforpodsready.ParseWaitForPodsReady(obj)
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(3).Info("Invalid WaitForPodsReady annotation; leaving workload WaitForPodsReady unchanged", "error", err)
-		return false, WaitForPodsReadyEventInvalid
+		return false, WaitForPodsReadyEventInvalid, err
 	}
 
 	// Remove the legacy annotation as the configuration moves to the workload spec.
@@ -1747,36 +1747,16 @@ func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Work
 	case persist && wl.Spec.WaitForPodsReady == nil:
 		event = WaitForPodsReadyEventCleared
 	}
-	return persist, event
-}
-
-// invalidWaitForPodsReadyReason describes why the annotation was rejected. Validation errors quote the
-// whole annotation value before their detail, so a long value would push the detail past the Event
-// message limit; the value is on the object anyway, so only the details are kept.
-func invalidWaitForPodsReadyReason(err error) string {
-	var agg utilerrors.Aggregate
-	if !errors.As(err, &agg) {
-		return fmt.Sprint(err)
-	}
-	reasons := make([]string, 0, len(agg.Errors()))
-	for _, e := range agg.Errors() {
-		if fieldErr, ok := errors.AsType[*field.Error](e); ok {
-			reasons = append(reasons, fieldErr.Detail)
-		} else {
-			reasons = append(reasons, e.Error())
-		}
-	}
-	return strings.Join(reasons, ", ")
+	return persist, event, nil
 }
 
 // RecordWaitForPodsReadyUpdateEvent records the given WaitForPodsReady event on obj, describing the
 // resulting workload spec. WaitForPodsReadyEventUpdated implies wl.Spec.WaitForPodsReady is set.
-func RecordWaitForPodsReadyUpdateEvent(r events.EventRecorder, obj client.Object, wl *kueue.Workload, event WaitForPodsReadyEvent) {
+// invalidErr is the reason SyncWaitForPodsReady returned with WaitForPodsReadyEventInvalid.
+func RecordWaitForPodsReadyUpdateEvent(r events.EventRecorder, obj client.Object, wl *kueue.Workload, event WaitForPodsReadyEvent, invalidErr error) {
 	switch event {
 	case WaitForPodsReadyEventInvalid:
-		// Parse again for the reason; obj is unchanged since SyncWaitForPodsReady rejected it.
-		_, err := waitforpodsready.ParseValidWaitForPodsReady(obj)
-		msg := "Ignored invalid WaitForPodsReady annotation: " + invalidWaitForPodsReadyReason(err)
+		msg := fmt.Sprintf("Ignored invalid WaitForPodsReady annotation: %v", invalidErr)
 		r.Eventf(obj, nil, corev1.EventTypeWarning, ReasonInvalidWaitForPodsReady, ReasonInvalidWaitForPodsReady,
 			"%s", api.TruncateEventMessage(msg))
 	case WaitForPodsReadyEventCleared:

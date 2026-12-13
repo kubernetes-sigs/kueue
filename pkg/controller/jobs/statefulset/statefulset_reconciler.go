@@ -365,8 +365,9 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 
 	var waitForPodsReadyUpdated bool
 	var waitForPodsReadyEvent jobframework.WaitForPodsReadyEvent
+	var waitForPodsReadyErr error
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
-		waitForPodsReadyUpdated, waitForPodsReadyEvent = jobframework.SyncWaitForPodsReady(ctx, sts, wl)
+		waitForPodsReadyUpdated, waitForPodsReadyEvent, waitForPodsReadyErr = jobframework.SyncWaitForPodsReady(ctx, sts, wl)
 		shouldUpdate = waitForPodsReadyUpdated || shouldUpdate
 	}
 
@@ -380,7 +381,7 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	if waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
-		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, sts, wl, waitForPodsReadyEvent)
+		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, sts, wl, waitForPodsReadyEvent, waitForPodsReadyErr)
 	}
 	if shouldPutOnHold {
 		hasActivePods, recheckAfter, err := r.hasActiveOwnedPods(ctx, sts, time.Now())
