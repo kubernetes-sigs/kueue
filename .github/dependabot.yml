@@ -97,6 +97,7 @@ updates:
       - "/hack/testing/shellcheck"
       - "/hack/testing/skillsaw"
       - "/hack/testing/spark"
+      - "/hack/testing/trivy"
     schedule:
       interval: "weekly"
       day: "monday"
