@@ -18,7 +18,9 @@ package waitforpodsready
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -101,18 +103,6 @@ func WorkloadLevelWaitForPodsReadyEnabled() bool {
 		!features.Enabled(features.DisableWaitForPodsReady)
 }
 
-// ParseWaitForPodsReady parses the JSON value of the WaitForPodsReadyAnnotation into
-// a WaitForPodsReady.
-func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
-	cfg, err := ParseAnnotation(
-		obj.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation],
-	)
-	if err != nil {
-		return nil, err
-	}
-	return ToWaitForPodsReady(cfg), nil
-}
-
 var annotationPath = field.NewPath("metadata", "annotations").Key(controllerconstants.WaitForPodsReadyAnnotation)
 
 // ValidateWorkloadLevelConfig checks the values of an already parsed
@@ -143,27 +133,33 @@ func ValidateWorkloadLevelConfig(cfg *WorkloadLevelConfig, annotationValue strin
 	return allErrs
 }
 
-// ParseValidWaitForPodsReady returns the WaitForPodsReady configuration from the
+// ParseWaitForPodsReady returns the WaitForPodsReady configuration from the
 // annotation on obj, or an error when the webhook would reject the annotation.
 // An object created while WorkloadLevelWaitForPodsReady was disabled can carry
 // such an annotation, and copying it to the Workload spec would make the API
 // server reject the Workload. The maximum timeout is a webhook policy that the
 // Workload API does not enforce, so it is not checked here.
-func ParseValidWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
+// A validation error lists only the details, without the annotation value,
+// which can be long and is on the object anyway.
+func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
 	annotationValue := obj.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation]
 	cfg, err := ParseAnnotation(annotationValue)
 	if err != nil {
 		return nil, err
 	}
 	if errs := ValidateWorkloadLevelConfig(cfg, annotationValue, nil); len(errs) > 0 {
-		return nil, errs.ToAggregate()
+		details := make([]string, 0, len(errs))
+		for _, e := range errs {
+			details = append(details, e.Detail)
+		}
+		return nil, errors.New(strings.Join(details, ", "))
 	}
-	return ToWaitForPodsReady(cfg), nil
+	return toWaitForPodsReady(cfg), nil
 }
 
-// ToWaitForPodsReady converts a parsed WorkloadLevelConfig into the Workload's
+// toWaitForPodsReady converts a parsed WorkloadLevelConfig into the Workload's
 // WaitForPodsReady spec. It returns nil for a nil config.
-func ToWaitForPodsReady(cfg *WorkloadLevelConfig) *kueue.WaitForPodsReady {
+func toWaitForPodsReady(cfg *WorkloadLevelConfig) *kueue.WaitForPodsReady {
 	if cfg == nil {
 		return nil
 	}
