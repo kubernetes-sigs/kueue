@@ -103,9 +103,10 @@ type ClusterQueueSnapshot struct {
 	// so preemption candidates don't change. A readmission counts only while
 	// its key is in Workloads, so a simulated removal stops counting it.
 	// Workload slices replaced this cycle are no longer counted.
-	admittedThisCycle       map[workload.Reference]*kueue.Workload
-	readmittedThisCycle     map[workload.Reference]*kueue.Workload
-	replacedSlicesThisCycle sets.Set[workload.Reference]
+	admittedThisCycle        map[workload.Reference]*kueue.Workload
+	readmittedThisCycle      map[workload.Reference]*kueue.Workload
+	replacedSlicesThisCycle  sets.Set[workload.Reference]
+	spreadingCycleGeneration uint64
 }
 
 // RGByResource returns the ResourceGroup which contains capacity

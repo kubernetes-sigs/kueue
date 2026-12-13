@@ -22,6 +22,7 @@ import (
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -551,6 +552,425 @@ func TestTopologySpreadCountsSkipped(t *testing.T) {
 			got := cq.topologySpreadCountsForFlavor(incoming, flavor, requests)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("topologySpreadCountsForFlavor() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRecordAdmittedThisCycle(t *testing.T) {
+	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
+	nodes := []*corev1.Node{
+		makeTreeTestNode("n1", "b1", "r1"),
+		makeTreeTestNode("n2", "b2", "r2"),
+	}
+
+	t.Run("fresh admission is counted without mutating Workloads", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
+		log := testr.New(t)
+		tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, nodes, 0))
+		cq := &ClusterQueueSnapshot{
+			Workloads:  make(map[workload.Reference]*workload.Info),
+			TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
+		}
+
+		admitted := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n1"},
+		})
+		cq.RecordAdmittedThisCycle(admitted, nil)
+
+		if got := cq.SpreadingCycleGeneration(); got != 1 {
+			t.Errorf("SpreadingCycleGeneration() = %d, want 1", got)
+		}
+		if len(cq.Workloads) != 0 {
+			t.Errorf("len(cq.Workloads) = %d, want 0", len(cq.Workloads))
+		}
+
+		incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
+			PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
+			Obj()
+		incoming := workload.NewInfo(log, incomingObj)
+		incoming.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
+			spreadKeyForGroupName("group-a"): appMainSpreading(t, treeTestBlockLabel, treeTestRackLabel),
+		}
+		requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
+
+		got := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
+		want := PodSetGroupNameToTreeCount{
+			spreadKeyForGroupName("group-a"): {
+				Total: 1,
+				ByDomain: map[utiltas.TopologyDomainID]int32{
+					"b1":    1,
+					"b1,r1": 1,
+				},
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("topologySpreadCountsForFlavor() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("readmission replaces snapshot entry and stops counting once removed", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
+		log := testr.New(t)
+		tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, nodes, 0))
+
+		original := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n1"},
+		})
+		readmitted := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n2"},
+		})
+		cq := &ClusterQueueSnapshot{
+			Workloads: map[workload.Reference]*workload.Info{
+				workload.Key(original): workload.NewInfo(log, original),
+			},
+			TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
+		}
+		cq.RecordAdmittedThisCycle(readmitted, nil)
+
+		incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
+			PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
+			Obj()
+		incoming := workload.NewInfo(log, incomingObj)
+		incoming.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
+			spreadKeyForGroupName("group-a"): appMainSpreading(t, treeTestBlockLabel),
+		}
+		requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
+
+		got := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
+		want := PodSetGroupNameToTreeCount{
+			spreadKeyForGroupName("group-a"): {
+				Total:    1,
+				ByDomain: map[utiltas.TopologyDomainID]int32{"b2": 1},
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("topologySpreadCountsForFlavor() after readmission mismatch (-want +got):\n%s", diff)
+		}
+
+		// Simulating preemption removes the workload from Workloads; its
+		// readmission record must stop counting once it leaves Workloads.
+		delete(cq.Workloads, workload.Key(original))
+		gotAfterRemoval := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
+		wantAfterRemoval := PodSetGroupNameToTreeCount{
+			spreadKeyForGroupName("group-a"): {
+				Total:    0,
+				ByDomain: map[utiltas.TopologyDomainID]int32{},
+			},
+		}
+		if diff := cmp.Diff(wantAfterRemoval, gotAfterRemoval); diff != "" {
+			t.Errorf("topologySpreadCountsForFlavor() after removal mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("replaced workload slice is counted once through replacement", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
+		log := testr.New(t)
+		tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, nodes, 0))
+
+		oldSlice := makeSpreadCountsWorkload("old", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n1"},
+		})
+		oldInfo := workload.NewInfo(log, oldSlice)
+		growSlice := makeSpreadCountsWorkload("grow", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n1"},
+		})
+		cq := &ClusterQueueSnapshot{
+			Workloads: map[workload.Reference]*workload.Info{
+				workload.Key(oldSlice): oldInfo,
+			},
+			TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
+		}
+		cq.RecordAdmittedThisCycle(growSlice, oldInfo)
+
+		incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
+			PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
+			Obj()
+		incoming := workload.NewInfo(log, incomingObj)
+		incoming.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
+			spreadKeyForGroupName("group-a"): appMainSpreading(t, treeTestBlockLabel),
+		}
+		requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
+
+		got := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
+		want := PodSetGroupNameToTreeCount{
+			spreadKeyForGroupName("group-a"): {
+				Total:    1,
+				ByDomain: map[utiltas.TopologyDomainID]int32{"b1": 1},
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("topologySpreadCountsForFlavor() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("feature gate disabled is a no-op", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, false)
+		cq := &ClusterQueueSnapshot{
+			Workloads: make(map[workload.Reference]*workload.Info),
+		}
+		admitted := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+			{name: "a", group: "group-a", node: "n1"},
+		})
+		cq.RecordAdmittedThisCycle(admitted, nil)
+
+		if got := cq.SpreadingCycleGeneration(); got != 0 {
+			t.Errorf("SpreadingCycleGeneration() = %d, want 0", got)
+		}
+		if len(cq.admittedThisCycle) != 0 || len(cq.readmittedThisCycle) != 0 {
+			t.Errorf("expected no same-cycle records while gate is disabled")
+		}
+	})
+}
+
+func TestCheckTopologySpreading(t *testing.T) {
+	half := resource.MustParse("0.5")
+
+	fullLevels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
+	hostnameLessLevels := []string{treeTestBlockLabel, treeTestRackLabel}
+
+	cases := map[string]struct {
+		gateOff           bool
+		levels            []string
+		existing          []*kueue.Workload
+		admittedThisCycle []*kueue.Workload
+		candidate         *kueue.Workload
+		rules             []utiltas.SpreadingRule
+		placementLevels   []string
+		placementValues   []string
+		want              TopologySpreadingCheckResult
+	}{
+		"feature gate disabled": {
+			gateOff: true,
+			levels:  fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckOk,
+		},
+		"Required rule satisfied when domain is free": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n2"},
+			want:            TopologySpreadingCheckOk,
+		},
+		"Required rule violated after same-cycle admission": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckRequiredViolated,
+		},
+		"Required rule violated after same-cycle second-pass readmission": {
+			levels: fullLevels,
+			existing: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-1", "ns").Label("app", "main").
+					PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).
+					Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("a").Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+					).Obj()).Obj(),
+			},
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("a").Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckRequiredViolated,
+		},
+		"Preferred rule exceeded after same-cycle admission": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModePreferred},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckPreferredExceeded,
+		},
+		"Required rule takes precedence over Preferred rule": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestRackLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModePreferred},
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckRequiredViolated,
+		},
+		"hostname-less topology catches Required violation": {
+			levels: hostnameLessLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkloadAtLevels("wl-1", "ns", "main", hostnameLessLevels, []spreadCountsPodSetPlacement{
+					{name: "a", group: "group-a", values: []string{"b1", "r1"}},
+				}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: hostnameLessLevels,
+			placementValues: []string{"b1", "r1"},
+			want:            TopologySpreadingCheckRequiredViolated,
+		},
+		"node replacement workload skips spreading check": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n2"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				UnhealthyNodes("n1").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("a").Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj(),
+				).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n2"},
+			want:            TopologySpreadingCheckOk,
+		},
+		"PodSet with existing topology assignment is skipped": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("a").Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj(),
+				).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckOk,
+		},
+		"workload excludes itself from counts": {
+			levels: fullLevels,
+			existing: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").RequiredTopologyRequest(treeTestRackLabel).Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckOk,
+		},
+		"PodSet without Required topology request is skipped": {
+			levels: fullLevels,
+			admittedThisCycle: []*kueue.Workload{
+				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{{name: "a", group: "group-a", node: "n1"}}),
+			},
+			candidate: utiltestingapi.MakeWorkload("wl-2", "ns").Label("app", "main").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").UnconstrainedTopologyRequest().Obj()).Obj(),
+			rules: []utiltas.SpreadingRule{
+				{TopologyKey: treeTestBlockLabel, MaxShareAllowingPlacement: half, EnforcementMode: utiltas.TopologySpreadingEnforcementModeRequired},
+			},
+			placementLevels: []string{corev1.LabelHostname},
+			placementValues: []string{"n1"},
+			want:            TopologySpreadingCheckOk,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, !tc.gateOff)
+			log := testr.New(t)
+			tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(tc.levels, []*corev1.Node{
+				makeTreeTestNode("n1", "b1", "r1"),
+				makeTreeTestNode("n2", "b2", "r2"),
+			}, 0))
+			cq := &ClusterQueueSnapshot{
+				Workloads:  make(map[workload.Reference]*workload.Info, len(tc.existing)),
+				TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
+			}
+			for _, wl := range tc.existing {
+				cq.Workloads[workload.Key(wl)] = workload.NewInfo(log, wl)
+			}
+			for _, wl := range tc.admittedThisCycle {
+				cq.RecordAdmittedThisCycle(wl, nil)
+			}
+
+			spec, err := utiltas.NewSpreadingSpec(
+				[]metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"main"}},
+				},
+				tc.rules,
+				"",
+			)
+			if err != nil {
+				t.Fatalf("NewSpreadingSpec() unexpected error: %v", err)
+			}
+			candidate := workload.NewInfo(log, tc.candidate)
+			candidate.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
+				spreadKeyForGroupName("group-a"): spec,
+			}
+			placements := []PodSetTopologyPlacement{
+				{
+					PodSetName: "a",
+					Flavor:     spreadCountsTestFlavor,
+					TopologyAssignment: &utiltas.TopologyAssignment{
+						Levels: tc.placementLevels,
+						Domains: []utiltas.TopologyDomainAssignment{
+							{Values: tc.placementValues, Count: 1},
+						},
+					},
+				},
+			}
+
+			if got := cq.CheckTopologySpreading(candidate, placements); got != tc.want {
+				t.Errorf("CheckTopologySpreading() = %v, want %v", got, tc.want)
 			}
 		})
 	}

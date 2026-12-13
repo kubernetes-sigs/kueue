@@ -77,8 +77,9 @@ const (
 )
 
 var (
-	realClock                  = clock.RealClock{}
-	plannersWithDevicesSupport = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
+	realClock                      = clock.RealClock{}
+	plannersWithDevicesSupport     = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
+	plannersWithNativeTASSpreading = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
 )
 
 type Scheduler struct {
@@ -338,6 +339,10 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	e.FlavorScanState = &e.assignment.FlavorScanState
+	e.spreadingAssumedRemovals = false
+	if e.clusterQueueSnapshot != nil {
+		e.spreadingCycleGen = e.clusterQueueSnapshot.SpreadingCycleGeneration()
+	}
 }
 
 func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemptionLimit) string {
@@ -946,6 +951,14 @@ type entry struct {
 	// refilled marks an entry popped mid-cycle rather than nominated as a
 	// ClusterQueue head; such entries are admitted only on Fit.
 	refilled bool
+	// spreadingCycleGen is cq.SpreadingCycleGeneration() when assignment was
+	// computed. Matching the ClusterQueue's current generation skips spreading
+	// re-checks when no same-cycle admission changed counts since nomination.
+	spreadingCycleGen uint64
+	// spreadingAssumedRemovals marks an assignment computed while earlier
+	// preemptions were simulated out, so live spreading validity must be
+	// re-checked even if spreadingCycleGen has not advanced.
+	spreadingAssumedRemovals bool
 }
 
 // assignmentUsage is what admitting the entry adds to the snapshot while any
@@ -976,20 +989,32 @@ func (e *entry) checkFits(log logr.Logger, snapshot *schdcache.Snapshot, cq *sch
 	return fits(snapshot, cq, &usage, preemptedWorkloads, e.preemptionTargets)
 }
 
-// checkFitsWithDevices is checkFits that, with KueueDRADeviceFeasibility on, also treats
-// devices taken earlier in this cycle as a placement that no longer fits.
-func (e *entry) checkFitsWithDevices(
+// checkFitsWithDevicesAndSpreading is checkFits that, with
+// KueueDRADeviceFeasibility on, treats devices taken earlier in this cycle as
+// a placement that no longer fits, and with TASTopologySpreading on, checks
+// whether same-cycle admissions invalidated topology spreading rules. A
+// Required violation yields FitsCheckNoTAS; a Preferred threshold crossing
+// leaves FitsCheckOk so recomputation can improve placement without rejecting
+// the workload when recomputation is disabled.
+func (e *entry) checkFitsWithDevicesAndSpreading(
 	ctx context.Context,
 	log logr.Logger,
 	snapshot *schdcache.Snapshot,
 	cq *schdcache.ClusterQueueSnapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads,
-) schdcache.FitsCheck {
+) (schdcache.FitsCheck, schdcache.TopologySpreadingCheckResult) {
 	fitsCheck := e.checkFits(log, snapshot, cq, preemptedWorkloads)
-	if fitsCheck == schdcache.FitsCheckOk && features.Enabled(features.KueueDRADeviceFeasibility) && !e.devicesFit(ctx, log, snapshot, cq, preemptedWorkloads) {
-		return schdcache.FitsCheckNoTAS
+	if fitsCheck != schdcache.FitsCheckOk {
+		return fitsCheck, schdcache.TopologySpreadingCheckOk
 	}
-	return fitsCheck
+	if features.Enabled(features.KueueDRADeviceFeasibility) && !e.devicesFit(ctx, log, snapshot, cq, preemptedWorkloads) {
+		return schdcache.FitsCheckNoTAS, schdcache.TopologySpreadingCheckOk
+	}
+	spreadingCheck := e.checkTopologySpreading(snapshot, cq, preemptedWorkloads)
+	if spreadingCheck == schdcache.TopologySpreadingCheckRequiredViolated {
+		return schdcache.FitsCheckNoTAS, spreadingCheck
+	}
+	return fitsCheck, spreadingCheck
 }
 
 // bookUsage commits the entry's usage to the cycle's snapshot. For a workload
@@ -1106,13 +1131,15 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	snapshot *schdcache.Snapshot,
 	cq *schdcache.ClusterQueueSnapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads) (bool, error) {
-	fitsCheck := e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	fitsCheck, spreadingCheck := e.checkFitsWithDevicesAndSpreading(ctx, log, snapshot, cq, preemptedWorkloads)
 	if e.assignment.WaitingForResidualTASPods && fitsCheck == schdcache.FitsCheckNoTAS {
 		return false, nil
 	}
 
 	targetsOverlap := preemptedWorkloads.HasAny(e.preemptionTargets)
-	needsTASRecompute := fitsCheck == schdcache.FitsCheckNoTAS && features.Enabled(features.TASRecomputeAssignmentWithinSchedulingCycle)
+	needsTASRecompute := (fitsCheck == schdcache.FitsCheckNoTAS ||
+		spreadingCheck == schdcache.TopologySpreadingCheckPreferredExceeded) &&
+		features.Enabled(features.TASRecomputeAssignmentWithinSchedulingCycle)
 	needsOverlapRecompute := targetsOverlap && features.Enabled(features.RecomputeAssignmentUponPreemptionTargetsOverlap)
 	// Overlapping targets stay on the overlap path to preserve flavor stickiness.
 	needsLimitsRecompute := features.Enabled(features.ConfigurablePreemptionLimits) &&
@@ -1139,7 +1166,11 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
 		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, cq, preemptedWorkloads)
 	case needsTASRecompute:
-		log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
+		if spreadingCheck == schdcache.TopologySpreadingCheckPreferredExceeded && fitsCheck == schdcache.FitsCheckOk {
+			log.V(3).Info("Re-computing the assignment as topology spreading preference is exceeded")
+		} else {
+			log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
+		}
 	default:
 		// Short-circuit, nothing to recompute.
 		return schdcache.FitsCheckOk == fitsCheck, nil
@@ -1168,6 +1199,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	}
 
 	e.recordAssignment(result)
+	e.spreadingAssumedRemovals = revertRemoval != nil
 	if !needsLimitsRecompute {
 		e.assignment.FlavorScanState.RestoreAfterRecompute(nominationScanState)
 	}
@@ -1178,12 +1210,13 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	// The recomputed Fit assumed earlier preemptions completed. Defer it unless the
 	// assignment already fits (quota and TAS capacity) while those victims still run.
 	if needsLimitsRecompute &&
-		e.assignment.RepresentativeMode() == flavorassigner.Fit &&
-		e.checkFitsWithDevices(ctx, log, snapshot, cq, nil) != schdcache.FitsCheckOk {
-		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
-		e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
+		e.assignment.RepresentativeMode() == flavorassigner.Fit {
+		if liveFits, _ := e.checkFitsWithDevicesAndSpreading(ctx, log, snapshot, cq, nil); liveFits != schdcache.FitsCheckOk {
+			e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+			e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
+		}
 	}
-	fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	fitsCheck, _ = e.checkFitsWithDevicesAndSpreading(ctx, log, snapshot, cq, preemptedWorkloads)
 	log.V(3).Info("Re-computed assignment", "newMode", e.assignment.RepresentativeMode(), "fitsCheck", fitsCheck)
 
 	// Determine the overlap recomputation result for metrics reporting.
@@ -2037,6 +2070,62 @@ func (e *entry) deviceAssignments(log logr.Logger, snapshot *schdcache.Snapshot,
 		return nil
 	}
 	return e.assignment.ToAPI(log, e.Obj)
+}
+
+// checkTopologySpreading checks whether the entry's planned topology
+// placements still satisfy topology spreading rules against the ClusterQueue's
+// current counts, including workloads admitted earlier in this cycle.
+func (e *entry) checkTopologySpreading(
+	snapshot *schdcache.Snapshot,
+	cq *schdcache.ClusterQueueSnapshot,
+	preemptedWorkloads preemption.PreemptedWorkloads,
+) schdcache.TopologySpreadingCheckResult {
+	if !features.Enabled(features.TASTopologySpreading) || len(e.TopologySpreading) == 0 {
+		return schdcache.TopologySpreadingCheckOk
+	}
+	if !plannersWithNativeTASSpreading.Has(cq.AssignmentPlanner) {
+		return schdcache.TopologySpreadingCheckOk
+	}
+	if !e.spreadingAssumedRemovals && e.spreadingCycleGen == cq.SpreadingCycleGeneration() {
+		return schdcache.TopologySpreadingCheckOk
+	}
+	switch e.assignment.RepresentativeMode() {
+	case flavorassigner.Fit:
+	case flavorassigner.Preempt:
+		preemptionTargets, _ := workloadslicing.FindReplacedSliceTarget(e.Obj, e.preemptionTargets)
+		if len(preemptionTargets) == 0 {
+			return schdcache.TopologySpreadingCheckOk
+		}
+		if e.spreadingAssumedRemovals {
+			defer simulatePreemptions(snapshot, preemptedWorkloads, preemptionTargets)()
+		} else {
+			defer simulatePreemptions(snapshot, nil, preemptionTargets)()
+		}
+	default:
+		return schdcache.TopologySpreadingCheckOk
+	}
+	return cq.CheckTopologySpreading(&e.Info, e.topologyPlacements(cq))
+}
+
+func (e *entry) topologyPlacements(cq *schdcache.ClusterQueueSnapshot) []schdcache.PodSetTopologyPlacement {
+	var placements []schdcache.PodSetTopologyPlacement
+	for i := range e.assignment.PodSets {
+		psa := &e.assignment.PodSets[i]
+		if psa.TopologyAssignment == nil {
+			continue
+		}
+		for _, flv := range psa.Flavors {
+			if cq.TASFlavors[flv.Name] != nil {
+				placements = append(placements, schdcache.PodSetTopologyPlacement{
+					PodSetName:         psa.Name,
+					Flavor:             flv.Name,
+					TopologyAssignment: psa.TopologyAssignment,
+				})
+				break
+			}
+		}
+	}
+	return placements
 }
 
 // replacedSlices returns the slice that the entry replaces. The replacement takes over

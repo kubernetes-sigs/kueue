@@ -23,6 +23,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -60,6 +61,35 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 	}
 }
 
+// PodSetTopologyPlacement describes one PodSet's planned TAS flavor and
+// topology assignment, for verifying that a nominated placement still
+// satisfies topology spreading rules later in the scheduling cycle.
+type PodSetTopologyPlacement struct {
+	PodSetName         kueue.PodSetReference
+	Flavor             kueue.ResourceFlavorReference
+	TopologyAssignment *utiltas.TopologyAssignment
+}
+
+// TopologySpreadingCheckResult describes whether a Workload's planned topology
+// placements still satisfy its topology spreading rules against the
+// ClusterQueue's current counts.
+type TopologySpreadingCheckResult int
+
+const (
+	// TopologySpreadingCheckOk indicates every planned placement satisfies
+	// all Required and Preferred spreading rules.
+	TopologySpreadingCheckOk TopologySpreadingCheckResult = iota
+
+	// TopologySpreadingCheckPreferredExceeded indicates no Required rule is
+	// violated, but at least one planned placement now exceeds a Preferred
+	// rule's maxShareAllowingPlacement threshold.
+	TopologySpreadingCheckPreferredExceeded
+
+	// TopologySpreadingCheckRequiredViolated indicates at least one planned
+	// placement now violates a Required spreading rule.
+	TopologySpreadingCheckRequiredViolated
+)
+
 // RecordAdmittedThisCycle makes topology spreading count a Workload admitted
 // earlier in the same cycle, assuming its admission write succeeds. Call it
 // outside removal simulations: it checks Workloads to spot readmissions.
@@ -70,6 +100,7 @@ func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload, repla
 	if !features.Enabled(features.TASTopologySpreading) {
 		return
 	}
+	c.spreadingCycleGeneration++
 	if replacedSlice != nil {
 		if c.replacedSlicesThisCycle == nil {
 			c.replacedSlicesThisCycle = sets.New[workload.Reference]()
@@ -88,6 +119,110 @@ func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload, repla
 		c.admittedThisCycle = make(map[workload.Reference]*kueue.Workload)
 	}
 	c.admittedThisCycle[key] = wl
+}
+
+// SpreadingCycleGeneration returns a monotonically increasing counter that
+// advances each time a Workload is recorded as admitted in this ClusterQueue
+// during the current scheduling cycle.
+func (c *ClusterQueueSnapshot) SpreadingCycleGeneration() uint64 {
+	return c.spreadingCycleGeneration
+}
+
+// CheckTopologySpreading checks whether wl's planned topology placements still
+// satisfy its topology spreading rules against this ClusterQueue's current
+// counts, including workloads admitted earlier in the same scheduling cycle.
+func (c *ClusterQueueSnapshot) CheckTopologySpreading(
+	wl *workload.Info,
+	placements []PodSetTopologyPlacement,
+) TopologySpreadingCheckResult {
+	if !features.Enabled(features.TASTopologySpreading) {
+		return TopologySpreadingCheckOk
+	}
+	if wl == nil || wl.Obj == nil || len(wl.TopologySpreading) == 0 || len(placements) == 0 {
+		return TopologySpreadingCheckOk
+	}
+	// Node replacement repairs an already-admitted Workload without applying
+	// topology spreading (matching findGroupAssignments).
+	if workload.HasUnhealthyNodes(wl.Obj) && wl.Obj.Status.Admission != nil {
+		return TopologySpreadingCheckOk
+	}
+
+	type checkedPlacement struct {
+		placement PodSetTopologyPlacement
+		groupKey  utiltas.PodSetGroupKey
+	}
+	byFlavor := make(map[kueue.ResourceFlavorReference][]checkedPlacement)
+	requestsByFlavor := make(map[kueue.ResourceFlavorReference]FlavorTASRequests)
+
+	for _, p := range placements {
+		if p.TopologyAssignment == nil || len(p.TopologyAssignment.Domains) == 0 {
+			continue
+		}
+		ps := utilpodset.FindPodSetByName(wl.Obj.Spec.PodSets, p.PodSetName)
+		if ps == nil || !isRequired(ps.TopologyRequest) {
+			continue
+		}
+		// Skip PodSets that already held a topology assignment before this
+		// scheduling pass: WorkloadsTopologyRequests leaves them untouched.
+		if existingPSA := findPSA(wl.Obj, ps.Name); existingPSA != nil && existingPSA.TopologyAssignment != nil {
+			continue
+		}
+		groupKey := utiltas.GroupKeyForPodSet(ps)
+		if wl.TopologySpreading[groupKey] == nil {
+			continue
+		}
+		if c.TASFlavors[p.Flavor] == nil {
+			continue
+		}
+		byFlavor[p.Flavor] = append(byFlavor[p.Flavor], checkedPlacement{
+			placement: p,
+			groupKey:  groupKey,
+		})
+		requestsByFlavor[p.Flavor] = append(requestsByFlavor[p.Flavor], TASPodSetRequests{PodSet: ps})
+	}
+	if len(byFlavor) == 0 {
+		return TopologySpreadingCheckOk
+	}
+
+	result := TopologySpreadingCheckOk
+	for flavor, checked := range byFlavor {
+		tasFlavor := c.TASFlavors[flavor]
+		groupCounts := c.topologySpreadCountsForFlavor(wl, flavor, requestsByFlavor[flavor])
+		if len(groupCounts) == 0 {
+			continue
+		}
+		for _, item := range checked {
+			counts := groupCounts[item.groupKey]
+			if counts == nil {
+				continue
+			}
+			rules := tasFlavor.resolveSpreadLevelRules(wl.TopologySpreading[item.groupKey])
+			if len(rules) == 0 {
+				continue
+			}
+			for _, assigned := range item.placement.TopologyAssignment.Domains {
+				assignedDomain := tasFlavor.domainForAssignmentValues(item.placement.TopologyAssignment.Levels, assigned.Values)
+				for d := assignedDomain; d != nil; d = d.parent {
+					rule, ok := rules[len(d.levelValues)-1]
+					if !ok {
+						continue
+					}
+					parentCount := counts.Total
+					if d.parent != nil {
+						parentCount = counts.ByDomain[d.parent.id]
+					}
+					if !rule.ExceedsShare(counts.ByDomain[d.id], parentCount) {
+						continue
+					}
+					if rule.EnforcementMode == utiltas.TopologySpreadingEnforcementModeRequired {
+						return TopologySpreadingCheckRequiredViolated
+					}
+					result = TopologySpreadingCheckPreferredExceeded
+				}
+			}
+		}
+	}
+	return result
 }
 
 // topologySpreadCountsForFlavor counts, for a single flavor, how many
