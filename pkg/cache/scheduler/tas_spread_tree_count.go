@@ -60,6 +60,36 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 	}
 }
 
+// RecordAdmittedThisCycle makes topology spreading count a Workload admitted
+// earlier in the same cycle, assuming its admission write succeeds. Call it
+// outside removal simulations: it checks Workloads to spot readmissions.
+// replacedSlice is the workload slice wl replaces, if any. It stays in
+// Workloads with its usage released, but is no longer counted, so the job is
+// counted once, through wl.
+func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload, replacedSlice *workload.Info) {
+	if !features.Enabled(features.TASTopologySpreading) {
+		return
+	}
+	if replacedSlice != nil {
+		if c.replacedSlicesThisCycle == nil {
+			c.replacedSlicesThisCycle = sets.New[workload.Reference]()
+		}
+		c.replacedSlicesThisCycle.Insert(workload.Key(replacedSlice.Obj))
+	}
+	key := workload.Key(wl)
+	if _, readmitted := c.Workloads[key]; readmitted {
+		if c.readmittedThisCycle == nil {
+			c.readmittedThisCycle = make(map[workload.Reference]*kueue.Workload)
+		}
+		c.readmittedThisCycle[key] = wl
+		return
+	}
+	if c.admittedThisCycle == nil {
+		c.admittedThisCycle = make(map[workload.Reference]*kueue.Workload)
+	}
+	c.admittedThisCycle[key] = wl
+}
+
 // topologySpreadCountsForFlavor counts, for a single flavor, how many
 // Workloads matching each spreading PodSet group's selector already occupy the
 // flavor's domains. Returns nil when spreading applies to none of the PodSets
@@ -112,40 +142,53 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 	for groupKey, counts := range groupCounts {
 		spec := wl.TopologySpreading[groupKey]
 		selector := spec.Selector()
-		for key, existing := range c.Workloads {
+		count := func(key workload.Reference, obj *kueue.Workload) {
 			if key == selfKey {
-				continue
+				return
 			}
-			if existing.Obj.Namespace != wl.Obj.Namespace || !selector.Matches(labels.Set(existing.Obj.Labels)) {
-				continue
+			if obj.Namespace != wl.Obj.Namespace || !selector.Matches(labels.Set(obj.Labels)) {
+				return
 			}
 
-			occupied := tasFlavor.occupiedDomainsForGroup(existing, flavor, groupKey, spec.Rules)
+			occupied := tasFlavor.occupiedDomainsForGroup(obj, flavor, groupKey, spec.Rules)
 			if occupied.Len() == 0 {
-				continue
+				return
 			}
 			counts.Total++
 			for domainID := range occupied {
 				counts.ByDomain[domainID]++
 			}
 		}
+		for key, existing := range c.Workloads {
+			if c.replacedSlicesThisCycle.Has(key) {
+				continue
+			}
+			obj := existing.Obj
+			if readmitted, ok := c.readmittedThisCycle[key]; ok {
+				obj = readmitted
+			}
+			count(key, obj)
+		}
+		for key, admitted := range c.admittedThisCycle {
+			count(key, admitted)
+		}
 	}
 	return groupCounts
 }
 
 func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
-	wl *workload.Info,
+	obj *kueue.Workload,
 	flavor kueue.ResourceFlavorReference,
 	groupKey utiltas.PodSetGroupKey,
 	rules []utiltas.SpreadingRule,
 ) sets.Set[utiltas.TopologyDomainID] {
 	occupied := sets.New[utiltas.TopologyDomainID]()
-	for i := range wl.Obj.Spec.PodSets {
-		ps := &wl.Obj.Spec.PodSets[i]
+	for i := range obj.Spec.PodSets {
+		ps := &obj.Spec.PodSets[i]
 		if utiltas.GroupKeyForPodSet(ps) != groupKey {
 			continue
 		}
-		psa := findPSA(wl.Obj, ps.Name)
+		psa := findPSA(obj, ps.Name)
 		// Tested before the assignment itself so that the ordinary case - a
 		// Workload admitted to some other flavor - stays out of the log below.
 		if psa != nil && !podSetAssignmentUsesFlavor(psa, flavor) {
@@ -153,7 +196,7 @@ func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
 		}
 		if psa == nil || psa.TopologyAssignment == nil {
 			s.log.V(4).Info("Skipping PodSet while counting topology spreading, no topology assignment",
-				"workload", klog.KObj(wl.Obj), "podSet", ps.Name, "resourceFlavor", klog.KRef("", string(flavor)),
+				"workload", klog.KObj(obj), "podSet", ps.Name, "resourceFlavor", klog.KRef("", string(flavor)),
 				"hasPodSetAssignment", psa != nil)
 			continue
 		}
@@ -167,7 +210,7 @@ func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
 			assignedDomain := s.domainForAssignmentValues(psa.TopologyAssignment.Levels, domain.Values)
 			if assignedDomain == nil {
 				s.log.V(4).Info("Skipping domain while counting topology spreading, it is not in the flavor topology",
-					"workload", klog.KObj(wl.Obj), "podSet", ps.Name, "topology", klog.KRef("", string(s.topologyName)),
+					"workload", klog.KObj(obj), "podSet", ps.Name, "topology", klog.KRef("", string(s.topologyName)),
 					"levels", psa.TopologyAssignment.Levels, "values", domain.Values)
 				continue
 			}
