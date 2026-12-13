@@ -40,6 +40,8 @@ const Navbar = () => {
     { label: "Cluster Queues", to: "/cluster-queues" },
     { label: "Cohorts", to: "/cohorts" },
     { label: "Resource Flavors", to: "/resource-flavors" },
+    { label: "Topologies", to: "/topologies" },
+    { label: "Admission Checks", to: "/admission-checks" },
   ];
 
   return (

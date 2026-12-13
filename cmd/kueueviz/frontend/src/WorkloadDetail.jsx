@@ -27,11 +27,14 @@ import {
   TableContainer,
   TableHead,
   TableRow,
+  Box,
+  Chip,
 } from "@mui/material";
 import useWebSocket from "./useWebSocket";
 import "./App.css";
 import ErrorMessage from "./ErrorMessage";
 import { podCount } from "./utils/workloadStatus";
+import { expandTopologyAssignment } from "./utils/topologyAssignment";
 
 export const formatEventTimestamp = (timestamp) => {
   if (!timestamp) return "N/A";
@@ -133,6 +136,150 @@ const WorkloadDetail = () => {
           </Typography>
         </Grid>
       </Grid>
+
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Pod Set Assignments
+      </Typography>
+      {workload.status?.admission?.podSetAssignments?.length > 0 ? (
+        <TableContainer component={Paper}>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Pod Set</TableCell>
+                <TableCell>Count</TableCell>
+                <TableCell>Flavors</TableCell>
+                <TableCell>Topology Assignment</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {workload.status.admission.podSetAssignments.map((assignment) => {
+                const flavorEntries = Object.entries(assignment.flavors || {});
+                const topo = expandTopologyAssignment(assignment.topologyAssignment);
+                return (
+                  <TableRow key={assignment.name}>
+                    <TableCell>{assignment.name}</TableCell>
+                    <TableCell>{assignment.count ?? "N/A"}</TableCell>
+                    <TableCell>
+                      {flavorEntries.length > 0 ? (
+                        <Box display="flex" flexDirection="column" gap={0.5}>
+                          {flavorEntries.map(([resName, flavorName]) => (
+                            <span key={resName}>
+                              {resName}: <Link to={`/resource-flavor/${flavorName}`}>{flavorName}</Link>
+                            </span>
+                          ))}
+                        </Box>
+                      ) : (
+                        "-"
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {topo.rows.length > 0 ? (
+                        <Box display="flex" flexDirection="column" gap={0.5}>
+                          {topo.rows.map((row, idx) => (
+                            <Typography variant="body2" key={idx}>
+                              {topo.levels.map((level, lvlIdx) => `${level}=${row.values[lvlIdx]}`).join(", ")} (
+                              {row.count})
+                            </Typography>
+                          ))}
+                        </Box>
+                      ) : (
+                        "-"
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      ) : (
+        <Typography variant="body2" color="text.secondary">
+          None
+        </Typography>
+      )}
+
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Admission Checks
+      </Typography>
+      {workload.status?.admissionChecks?.length > 0 ? (
+        <TableContainer component={Paper}>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Name</TableCell>
+                <TableCell>State</TableCell>
+                <TableCell>Retry Count</TableCell>
+                <TableCell>Message</TableCell>
+                <TableCell>Last Transition</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {workload.status.admissionChecks.map((check) => (
+                <TableRow key={check.name}>
+                  <TableCell>
+                    <Link to={`/admission-check/${check.name}`}>{check.name}</Link>
+                  </TableCell>
+                  <TableCell>
+                    <Chip
+                      label={check.state || "Unknown"}
+                      size="small"
+                      color={
+                        check.state === "Ready"
+                          ? "success"
+                          : check.state === "Rejected"
+                            ? "error"
+                            : "default"
+                      }
+                      variant="outlined"
+                    />
+                  </TableCell>
+                  <TableCell>{check.retryCount ?? 0}</TableCell>
+                  <TableCell>{check.message || "-"}</TableCell>
+                  <TableCell>{formatEventTimestamp(check.lastTransitionTime)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      ) : (
+        <Typography variant="body2" color="text.secondary">
+          None
+        </Typography>
+      )}
+
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Conditions
+      </Typography>
+      {workload.status?.conditions?.length > 0 ? (
+        <TableContainer component={Paper}>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Type</TableCell>
+                <TableCell>Status</TableCell>
+                <TableCell>Reason</TableCell>
+                <TableCell>Message</TableCell>
+                <TableCell>Last Transition</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {workload.status.conditions.map((cond) => (
+                <TableRow key={cond.type}>
+                  <TableCell>{cond.type}</TableCell>
+                  <TableCell>{cond.status}</TableCell>
+                  <TableCell>{cond.reason || "-"}</TableCell>
+                  <TableCell>{cond.message || "-"}</TableCell>
+                  <TableCell>{formatEventTimestamp(cond.lastTransitionTime)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      ) : (
+        <Typography variant="body2" color="text.secondary">
+          None
+        </Typography>
+      )}
 
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Events

@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -240,5 +241,37 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 				t.Errorf("authorizer called %d times, want %d", authCalls, tc.wantAuthCalls)
 			}
 		})
+	}
+}
+
+func TestFetchClusterQueueDetailsSchedulingFields(t *testing.T) {
+	cq := makeClusterQueue("cq-sched", "team", "on-demand")
+	cq.Spec.QueueingStrategy = kueue.StrictFIFO
+	cq.Spec.StopPolicy = new(kueue.Hold)
+	cq.Spec.FairSharing = &kueue.FairSharing{Weight: resource.NewQuantity(2, resource.DecimalSI)}
+	cq.Spec.AdmissionChecksStrategy = &kueue.AdmissionChecksStrategy{
+		AdmissionChecks: []kueue.AdmissionCheckStrategyRule{
+			{Name: "prov-check", OnFlavors: []kueue.ResourceFlavorReference{"on-demand"}},
+		},
+	}
+
+	h := New(newFakeClient(t, nil, cq), nil, nil)
+	got, err := h.fetchClusterQueueDetails(t.Context(), "cq-sched", middleware.Identity{})
+	if err != nil {
+		t.Fatalf("fetchClusterQueueDetails() error = %v", err)
+	}
+
+	spec := got.(map[string]any)["spec"].(map[string]any)
+	if diff := cmp.Diff(cq.Spec.AdmissionChecksStrategy, spec["admissionChecksStrategy"]); diff != "" {
+		t.Errorf("admissionChecksStrategy mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(cq.Spec.StopPolicy, spec["stopPolicy"]); diff != "" {
+		t.Errorf("stopPolicy mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(cq.Spec.FairSharing, spec["fairSharing"]); diff != "" {
+		t.Errorf("fairSharing mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(cq.Spec.QueueingStrategy, spec["queueingStrategy"]); diff != "" {
+		t.Errorf("queueingStrategy mismatch (-want,+got):\n%s", diff)
 	}
 }

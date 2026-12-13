@@ -137,6 +137,42 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
 			},
 		},
+		"topology details": {
+			path:    "/ws/topology/topo-a",
+			primary: TopologiesGVK(),
+			secondary: []secondaryWatch{
+				{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", ""),
+				middleware.ResourceAccess("list", ResourceFlavorsGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", ""),
+			},
+		},
+		"admission check details": {
+			path:    "/ws/admission-check/ac-a",
+			primary: AdmissionChecksGVK(),
+			secondary: []secondaryWatch{
+				{gvk: ClusterQueuesGVK(), gvr: ClusterQueuesGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
+				middleware.ResourceAccess("list", ClusterQueuesGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
+			},
+		},
 	}
 
 	scenarios := map[string]secondaryWatchScenario{

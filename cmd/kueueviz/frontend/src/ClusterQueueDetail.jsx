@@ -15,6 +15,8 @@ limitations under the License.
 */
 
 import {
+  Box,
+  Chip,
   CircularProgress,
   Grid,
   Paper,
@@ -90,7 +92,14 @@ const ClusterQueueDetail = () => {
             ) : (
               "-"
             )}
-          </Typography>{" "}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Queueing Strategy:</strong>{" "}
+            {clusterQueue.spec?.queueingStrategy || "Default (BestEffortFIFO)"}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Stop Policy:</strong> {clusterQueue.spec?.stopPolicy || "None"}
+          </Typography>
         </Grid>
         <Grid item xs={12} sm={6}>
           <Typography variant="body1">
@@ -101,6 +110,13 @@ const ClusterQueueDetail = () => {
           </Typography>
           <Typography variant="body1">
             <strong>Pending Workloads:</strong> {clusterQueue.status?.pendingWorkloads ?? "N/A"}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Fair Sharing Weight:</strong> {clusterQueue.spec?.fairSharing?.weight ?? "-"}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Weighted Share:</strong>{" "}
+            {clusterQueue.status?.fairSharing?.weightedShare ?? "N/A"}
           </Typography>
         </Grid>
       </Grid>
@@ -382,6 +398,52 @@ const ClusterQueueDetail = () => {
           </TableBody>
         </Table>
       </TableContainer>
+
+      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+        Admission Checks Strategy
+      </Typography>
+      {clusterQueue.spec?.admissionChecksStrategy?.admissionChecks?.length > 0 ? (
+        <TableContainer component={Paper} className="tableContainerWithBorder">
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Admission Check</TableCell>
+                <TableCell>On Flavors</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {clusterQueue.spec.admissionChecksStrategy.admissionChecks.map((rule) => (
+                <TableRow key={rule.name}>
+                  <TableCell>
+                    <Link to={`/admission-check/${rule.name}`}>{rule.name}</Link>
+                  </TableCell>
+                  <TableCell>
+                    {rule.onFlavors?.length > 0 ? (
+                      <Box display="flex" flexWrap="wrap" gap={0.5}>
+                        {rule.onFlavors.map((flavor) => (
+                          <Chip
+                            key={flavor}
+                            label={flavor}
+                            size="small"
+                            variant="outlined"
+                            component={Link}
+                            to={`/resource-flavor/${flavor}`}
+                            clickable
+                          />
+                        ))}
+                      </Box>
+                    ) : (
+                      'All flavors'
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      ) : (
+        <Typography>No admission checks strategy configured.</Typography>
+      )}
     </Paper>
   );
 };
