@@ -43,6 +43,69 @@ import (
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
+func TestDefault(t *testing.T) {
+	testCases := map[string]struct {
+		oldService   *rayv1.RayService
+		newService   *rayv1.RayService
+		manageAll    bool
+		featureGates map[featuregate.Feature]bool
+	}{
+		"managed elastic rayservice adds ElasticJobSchedulingGate": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"non-elastic rayservice does not add ElasticJobSchedulingGate": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Obj(),
+		},
+		"elastic rayservice with ElasticJobsViaWorkloadSlices disabled does not add ElasticJobSchedulingGate": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder().Build()
+			cqCache := schdcache.New(cli)
+			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+			wh := &RayServiceWebhook{
+				client:                     cli,
+				manageJobsWithoutQueueName: tc.manageAll,
+				queues:                     queueManager,
+				cache:                      cqCache,
+			}
+			result := tc.oldService.DeepCopy()
+			if err := wh.Default(ctx, result); err != nil {
+				t.Fatalf("unexpected Default() error: %v", err)
+			}
+			if diff := cmp.Diff(tc.newService, result); diff != "" {
+				t.Errorf("Default() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestValidateCreate(t *testing.T) {
 	tooManyWorkerGroups := testingraycluster.MakeWorkerGroups(jobframework.MaxPodSets)
 	upgradeNone := rayv1.RayServiceUpgradeNone
@@ -53,6 +116,7 @@ func TestValidateCreate(t *testing.T) {
 	elasticServiceWithRequiredTopology := testingrayservice.MakeService("rayservice", "ns").
 		Queue("queue").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SchedulingGate(kueue.ElasticJobSchedulingGate).
 		Obj()
 	elasticServiceWithRequiredTopology.Spec.RayClusterSpec.HeadGroupSpec.Template.Annotations = map[string]string{
 		kueue.PodSetRequiredTopologyAnnotation: "cloud.com/block",
@@ -115,8 +179,20 @@ func TestValidateCreate(t *testing.T) {
 			service: testingrayservice.MakeService("rayservice", "ns").
 				Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+		},
+		"elastic rayservice without ElasticJobSchedulingGate is rejected": {
+			service: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "spec", "schedulingGates"), nil, ""),
+				field.Invalid(headGroupSpecsPath.Child("template", "spec", "schedulingGates"), nil, ""),
+			},
 		},
 		"elastic job with required topology is rejected with ElasticJobsViaWorkloadSlicesWithTAS": {
 			service:      elasticServiceWithRequiredTopology,
@@ -160,6 +236,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				UpgradeStrategy(rayv1.RayServiceNewCluster).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
@@ -168,6 +245,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				UpgradeStrategy(rayv1.RayServiceNewClusterWithIncrementalUpgrade).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
@@ -228,6 +306,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				EnableInTreeAutoscaling().
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{
@@ -241,6 +320,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				EnableInTreeAutoscaling().
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{
@@ -446,6 +526,29 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"removing ElasticJobSchedulingGate from elastic rayservice on update is rejected": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+				field.Invalid(
+					headGroupSpecsPath.Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
 		},
 	}
 

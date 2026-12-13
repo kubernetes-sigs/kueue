@@ -49,6 +49,7 @@ func TestDefault(t *testing.T) {
 		newJob         *rayv1.RayJob
 		manageAll      bool
 		defaultLqExist bool
+		featureGates   map[featuregate.Feature]bool
 	}{
 		"unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
@@ -97,10 +98,47 @@ func TestDefault(t *testing.T) {
 			newJob: testingrayutil.MakeJob("test-job", "").
 				Obj(),
 		},
+		"managed elastic job adds ElasticJobSchedulingGate to head and worker templates": {
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"managed elastic job with nil RayClusterSpec does not fail or mutate": {
+			oldJob: testingrayutil.MakeJob("elastic-job-selector", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ClusterSelector(map[string]string{"ray.io/cluster": "existing-cluster"}).
+				RayClusterSpec(nil).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job-selector", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ClusterSelector(map[string]string{"ray.io/cluster": "existing-cluster"}).
+				RayClusterSpec(nil).
+				Obj(),
+		},
+		"elastic job with ElasticJobsViaWorkloadSlices disabled does not add ElasticJobSchedulingGate": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			builder := utiltesting.NewClientBuilder()
 			cli := builder.Build()
@@ -133,12 +171,14 @@ func TestValidateCreate(t *testing.T) {
 	bigWorkerGroup := testingraycluster.MakeWorkerGroups(jobframework.MaxPodSets)
 	elasticJobWithRequiredTopology := testingrayutil.MakeJob("job", "ns").Queue("queue").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SchedulingGate(kueue.ElasticJobSchedulingGate).
 		Obj()
 	elasticJobWithRequiredTopology.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Annotations = map[string]string{
 		kueue.PodSetRequiredTopologyAnnotation: "cloud.com/block",
 	}
 	elasticJobWithSubmitterRequiredTopology := testingrayutil.MakeJob("job", "ns").Queue("queue").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SchedulingGate(kueue.ElasticJobSchedulingGate).
 		WithSubmissionMode(rayv1.K8sJobMode).
 		WithSubmitterPodTemplate(corev1.PodTemplateSpec{
 			Annotations: map[string]string{
@@ -224,6 +264,7 @@ func TestValidateCreate(t *testing.T) {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				WithEnableAutoscaling(new(true)).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				Obj(),
 			wantErr: nil,
 		},
@@ -231,6 +272,7 @@ func TestValidateCreate(t *testing.T) {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				WithEnableAutoscaling(new(true)).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{
@@ -247,12 +289,30 @@ func TestValidateCreate(t *testing.T) {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				WithEnableAutoscaling(new(true)).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.MultiKueueRayInTreeAutoscaling: true,
 			},
 			wantErr: nil,
+		},
+		"elastic job without ElasticJobSchedulingGate is rejected": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+				field.Invalid(
+					headGroupSpecsPath.Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
 		},
 		"invalid managed - too many worker groups": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -324,6 +384,7 @@ func TestValidateCreate(t *testing.T) {
 		"elastic job with ignored submitter template in SidecarMode is accepted": {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				WithSubmissionMode(rayv1.SidecarMode).
 				WithSubmitterPodTemplate(*elasticJobWithSubmitterRequiredTopology.Spec.SubmitterPodTemplate).
 				Obj(),
@@ -342,6 +403,7 @@ func TestValidateCreate(t *testing.T) {
 		"elastic job with submitter unconstrained topology is accepted": {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				WithSubmissionMode(rayv1.K8sJobMode).
 				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
 					Annotations: map[string]string{
@@ -354,6 +416,7 @@ func TestValidateCreate(t *testing.T) {
 		"elastic job with default submitter template is accepted": {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
 				WithSubmissionMode(rayv1.K8sJobMode).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
@@ -765,6 +828,7 @@ func TestValidateCreate(t *testing.T) {
 func TestValidateUpdate(t *testing.T) {
 	elasticJobWithSubmitterRequiredTopology := testingrayutil.MakeJob("job", "ns").Queue("queue").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SchedulingGate(kueue.ElasticJobSchedulingGate).
 		WithSubmissionMode(rayv1.K8sJobMode).
 		WithSubmitterPodTemplate(corev1.PodTemplateSpec{
 			Annotations: map[string]string{
@@ -774,6 +838,9 @@ func TestValidateUpdate(t *testing.T) {
 		Obj()
 	unsuspendedElasticJob := elasticJobWithSubmitterRequiredTopology.DeepCopy()
 	unsuspendedElasticJob.Spec.Suspend = false
+	ungatedElasticJob := elasticJobWithSubmitterRequiredTopology.DeepCopy()
+	ungatedElasticJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates = nil
+	ungatedElasticJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Spec.SchedulingGates = nil
 
 	testcases := map[string]struct {
 		oldJob               *rayv1.RayJob
@@ -788,6 +855,22 @@ func TestValidateUpdate(t *testing.T) {
 			oldJob:       elasticJobWithSubmitterRequiredTopology,
 			newJob:       unsuspendedElasticJob,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
+		},
+		"removing ElasticJobSchedulingGate from elastic job on update is rejected": {
+			oldJob: elasticJobWithSubmitterRequiredTopology,
+			newJob: ungatedElasticJob,
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+				field.Invalid(
+					headGroupSpecsPath.Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
 		},
 		"invalid unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
