@@ -6,10 +6,21 @@ status: provisional
 creation-date: 2026-12-01
 reviewers:
   - "@mimowo"
-  - TBD
+  - "@amy"
+  - "@j-skiba"
+  - "@sohankunkerkar"
+  - "@ichekrygin"
+  - "@kannon92"
+  - "@kaushik229"
+  - "@mbobrovskyi"
+  - "@kshalot"
+  - "@vladikkuzn"
+  - "@mikeshng"
+  - "@apullo777"
 approvers:
   - "@mimowo"
-  - TBD
+  - "@sohankunkerkar"
+  - "@tenzen-y"
 
 see-also:
   - "/keps/77-dynamically-sized-jobs"
@@ -23,11 +34,11 @@ stage: alpha
 # The most recent milestone for which work toward delivery of this KEP has been
 # done. This can be the current (upcoming) milestone, if it is being actively
 # worked on.
-latest-milestone: "TBD"
+latest-milestone: "v0.22"
 
 # The milestone at which this feature was, or is targeted to be, at each stage.
 milestone:
-  alpha: "TBD"
+  alpha: "v0.22"
   beta: "TBD"
   stable: "TBD"
 
