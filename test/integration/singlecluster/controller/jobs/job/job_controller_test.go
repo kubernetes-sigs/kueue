@@ -3041,6 +3041,19 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 
 			ginkgo.By("deleting the job", func() {
+				ginkgo.DeferCleanup(func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						gotJob := &batchv1.Job{}
+						err := k8sClient.Get(ctx, lookupKey, gotJob)
+						if apierrors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).Should(gomega.Succeed())
+						if controllerutil.RemoveFinalizer(gotJob, metav1.FinalizerOrphanDependents) {
+							g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, gotJob))).Should(gomega.Succeed())
+						}
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
 				gomega.Expect(k8sClient.Delete(ctx, job)).Should(gomega.Succeed())
 			})
 
