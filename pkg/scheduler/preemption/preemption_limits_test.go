@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -602,6 +603,93 @@ func TestWithinPreemptionLimits(t *testing.T) {
 			}
 			if got := preemptor.WithinPreemptionLimits(tc.targets); got != tc.wantWithinLimits {
 				t.Errorf("WithinPreemptionLimits() = %v, want %v", got, tc.wantWithinLimits)
+			}
+		})
+	}
+}
+
+func TestPartialPreemptionShrinkPassSkipsConfigurableEvaluator(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	preemptConfig := utiltestingalpha.MakePreemptionConfig("cfg").
+		Rule("always-low", kueuealpha.Always,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+				LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"tier": "low"}}).Obj(),
+		).
+		Rule("quota-any", kueuealpha.InsufficientQuota,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj(),
+		).Obj()
+	globalLimit := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
+		UID("global-uid").
+		Limit(1).WindowSeconds(60).Obj()
+
+	cases := map[string]struct {
+		fairSharing *config.FairSharing
+	}{
+		"classical":    {},
+		"fair sharing": {fairSharing: &config.FairSharing{}},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionLimits, true)
+
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().WithObjects(preemptConfig).Build()
+			cache := schdcache.New(cl, schdcache.WithFairSharing(tc.fairSharing != nil))
+
+			rf := utiltestingapi.MakeResourceFlavor("default").Obj()
+			cache.AddOrUpdateResourceFlavor(log, rf)
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				Cohort("cohort").
+				Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj(),
+				).Obj()
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding cluster queue: %v", err)
+			}
+			// Higher priority than incoming so classical/fair sharing skips it;
+			// only ConfigurablePreemptions matches it (under both Always and InsufficientQuota).
+			victim := utiltestingapi.MakeWorkload("v-cfg", "default").UID("v-cfg").
+				Priority(100).
+				Label("tier", "low").
+				Request(corev1.ResourceCPU, "1").
+				SimpleReserveQuota("cq", "default", now).Obj()
+			if !cache.AddOrUpdateWorkload(ctx, log, victim) {
+				t.Fatalf("Adding workload failed")
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Taking snapshot: %v", err)
+			}
+
+			tracker := limits.NewPreemptionLimitTracker()
+			tracker.Sync(globalLimit)
+			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, tracker)
+			preemptor.SnapshotPreemptionLimits()
+
+			incoming := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").UID("incoming").
+				Priority(50).
+				Request(corev1.ResourceCPU, "3").Obj())
+			incoming.ClusterQueue = "cq"
+
+			assignment := singlePodSetAssignment(flavorassigner.ResourceAssignment{
+				corev1.ResourceCPU: {Name: "default", Mode: flavorassigner.Preempt},
+			})
+			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *incoming, snapshot, assignment)
+			if targets := preemptor.GetTargetsWithStrategy(ctx, strategies); len(targets) != 0 {
+				t.Fatalf("GetTargetsWithStrategy() = %d targets, want 0", len(targets))
+			}
+			if got := preemptor.TakeBlockingLimit(); got != nil {
+				t.Errorf("TakeBlockingLimit() = %+v, want nil (only 1 candidate with limit=1 must not exhaust limit)", got)
+			}
+			if got := preemptor.TakeRetryAt(); got != nil {
+				t.Errorf("TakeRetryAt() = %v, want nil", got)
 			}
 		})
 	}
