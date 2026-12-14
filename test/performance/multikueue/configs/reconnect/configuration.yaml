@@ -10,7 +10,8 @@ localClientQPS: 1000
 localClientBurst: 1000
 remoteClientQPS: 1000
 remoteClientBurst: 1000
-# The production default. More workers absorb the reconnect burst.
+# controller-runtime's default when groupKindConcurrency is unset; the shipped
+# value of 10 drains the reconnect burst before it delays new Workloads.
 workloadConcurrency: 1
 dispatcher: kueue.x-k8s.io/multikueue-dispatcher-all-at-once
 gcInterval: 1m

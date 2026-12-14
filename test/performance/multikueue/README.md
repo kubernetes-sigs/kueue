@@ -147,54 +147,33 @@ and retries once, like the baseline target. Both use
 [`configs/reconnect/configuration.yaml`](configs/reconnect/configuration.yaml),
 and write the same artifacts as the baseline, plus `queue-depth.csv`.
 
-The scenario runs in three steps:
+`reconnect.workerMinRequestTimeout` sets `--min-request-timeout` on the worker
+API servers only, so their watches end within minutes instead of 30 to 60, and
+the manager reconnects through the production code path for the whole run. The
+manager API server keeps its default, so the runner's own Workload watch is not
+affected. The scenario then runs in two steps:
 
-1. Preload: create `workloadCount` Workloads and wait until all are admitted.
-   They stay admitted because the benchmark runs no Jobs or Pods. The runner
-   then waits until the MultiKueue workload queue has been empty for the events
-   batch period plus one second.
-2. Reconnects: the `reconnect.workerMinRequestTimeout` setting sets
-   `--min-request-timeout` on the worker API servers only. Their watches end
-   as they do on a production worker, but within minutes, so the manager
-   reconnects to each worker through the production code path. The manager API
-   server keeps its default, so the runner's own Workload watch is not affected.
-3. Probes: create one probe Workload every `reconnect.probeInterval`, until
+1. Preload: create `workloadCount` Workloads, wait until all are admitted, and
+   wait until the MultiKueue workload queue stays empty. The Workloads stay
+   admitted because the benchmark runs no Jobs or Pods.
+2. Probes: create one probe Workload every `reconnect.probeInterval` until
    `reconnect.reconnects` reconnects have drained and
-   `reconnect.probesAfterReconnects` has passed. Then wait until every probe is
+   `reconnect.probesAfterReconnects` has passed, then wait until every probe is
    admitted.
 
-The runner samples the in-process controller-runtime metrics every 100 ms.
-Once the MultiKueueClusters are connected, the MultiKueueCluster controller
-reconciles only when the manager reconnects to a worker, so each new
-`controller_runtime_reconcile_total{controller="multikueue_cluster"}` opens a
-reconnect window. The window closes when
-`workqueue_depth{name="multikueue_workload"}` is zero again, at least the events
-batch period plus one second after the last reconnect in it, because the
-resync enqueues its Workloads only after the events batch period. Windows of
-overlapping reconnects are merged.
+A reconnect window starts with a new `multikueue_cluster` reconcile and ends
+when `workqueue_depth{name="multikueue_workload"}` is back to zero. The
+`reconnect` section of the summary reports probe admission latency before,
+during, and after reconnect windows, each window, and the peak queue depth by
+priority: without the low priority, the backlog appears under priority `0`
+instead of `-100`. `queue-depth.csv` holds the sampled queue depth over time.
 
-The `reconnect` section of the summary contains:
-
-- `probeAdmissionMs`: the creation to manager admission latency of the probes
-  (min/avg/P50/P90/P95/P99/max). A probe pending at any time in a reconnect
-  window is `duringReconnect`. The other probes are `beforeReconnect` when
-  created before the first window and `afterReconnect` otherwise.
-- `windows`: the start of each window relative to the start of probing, its
-  drain time, the peak queue depth, and the number of MultiKueue workload
-  reconciles in it.
-- `peakQueueDepth`: the highest sampled depth by the `priority` label. Without
-  the low priority, the reconnect backlog appears under priority `0` instead
-  of `-100`.
-
-`queue-depth.csv` has one row per sample: the time relative to the start of
-probing, the MultiKueueCluster and MultiKueue workload reconcile counts, and
-the queue depth by priority.
-
-The scenario uses `workloadConcurrency: 1`, the production default. With more
-concurrent reconciles, the burst drains before it delays new Workloads, and the
-scenario no longer detects the regression. The preload also reports the usual
-throughput and latency fields, but at this concurrency they are not comparable
-with the baseline.
+The scenario uses `workloadConcurrency: 1`, controller-runtime's default when
+`groupKindConcurrency` is unset. At the shipped value of 10, the burst drains
+before it delays new Workloads in this setup, and the scenario no longer
+detects the regression. The preload also reports the usual throughput and
+latency fields, but at this concurrency they are not comparable with the
+baseline.
 
 The checker requires at least `reconnect.reconnects` windows and
 `minDuringReconnectProbes` probes during reconnects, and fails when the P90
