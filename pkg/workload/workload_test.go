@@ -187,6 +187,14 @@ func TestIsAdmissible(t *testing.T) {
 				Obj(),
 			want: false,
 		},
+		"admission gated workload with feature disabled": {
+			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: false},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Annotation(constants.AdmissionGatedByAnnotation, "example.com/gate").
+				Obj(),
+			want: true,
+		},
 		"waiting for replacement pods": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
