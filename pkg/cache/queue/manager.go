@@ -1091,6 +1091,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
 }
 
 // heads returns the heads of the queues and ready second-pass workloads.
+// Keep the ready-work sources in sync with HasReadyHeadsForTest.
 func (m *Manager) heads() []Head {
 	var heads []Head
 	for _, wInfo := range m.secondPassQueue.takeAllReady() {
