@@ -80,7 +80,9 @@ type WorkloadVirtualPodGroups struct {
 // schedulingGroupName identifies a virtual PodGroup or CompositePodGroup within a workload's hierarchy.
 type schedulingGroupName string
 
-// virtualGroupName generates a unique group name, truncating wlName if needed while keeping groupID and the hash suffix
+// virtualGroupName generates a unique group name of at most maxPodNameLength
+// characters, preserving the hash suffix and truncating wlName (and groupID if
+// needed) so the result never exceeds maxPodNameLength.
 func virtualGroupName(prefix, wlName, groupID string) schedulingGroupName {
 	h := sha1.New()
 	if groupID != "" {
@@ -90,18 +92,41 @@ func virtualGroupName(prefix, wlName, groupID string) schedulingGroupName {
 	}
 	hash := hex.EncodeToString(h.Sum(nil))[:hashLength]
 
-	var suffix string
-	if groupID != "" {
-		suffix = fmt.Sprintf("-%s-%s", groupID, hash)
-	} else {
-		suffix = fmt.Sprintf("-%s", hash)
-	}
 	basePrefix := fmt.Sprintf("virtual-%s-", prefix)
-	maxWlLen := maxPodNameLength - len(basePrefix) - len(suffix)
+	hashSuffix := "-" + hash
+	maxBodyLen := maxPodNameLength - len(basePrefix) - len(hashSuffix)
+	if maxBodyLen <= 0 {
+		return schedulingGroupName(basePrefix + hash)
+	}
+
+	if groupID == "" {
+		if len(wlName) > maxBodyLen {
+			wlName = strings.TrimRight(wlName[:maxBodyLen], ".-")
+		}
+		if wlName == "" {
+			return schedulingGroupName(basePrefix + hash)
+		}
+		return schedulingGroupName(basePrefix + wlName + hashSuffix)
+	}
+
+	// Reserve room for "-" + groupID inside the body when possible, truncating wlName first.
+	maxWlLen := maxBodyLen - len(groupID) - 1
+	if maxWlLen <= 0 {
+		if len(groupID) > maxBodyLen {
+			groupID = strings.TrimRight(groupID[:maxBodyLen], ".-")
+		}
+		if groupID == "" {
+			return schedulingGroupName(basePrefix + hash)
+		}
+		return schedulingGroupName(basePrefix + groupID + hashSuffix)
+	}
 	if len(wlName) > maxWlLen {
 		wlName = strings.TrimRight(wlName[:maxWlLen], ".-")
 	}
-	return schedulingGroupName(fmt.Sprintf("%s%s%s", basePrefix, wlName, suffix))
+	if wlName == "" {
+		return schedulingGroupName(basePrefix + groupID + hashSuffix)
+	}
+	return schedulingGroupName(fmt.Sprintf("%s%s-%s%s", basePrefix, wlName, groupID, hashSuffix))
 }
 
 // newVPG creates a leaf virtual PodGroup with gang count and optional topology constraint
