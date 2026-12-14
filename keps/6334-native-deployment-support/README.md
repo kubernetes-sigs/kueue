@@ -9,19 +9,14 @@
   - [User Stories](#user-stories)
     - [Story 1: Rollouts keep the quota the Deployment already holds](#story-1-rollouts-keep-the-quota-the-deployment-already-holds)
     - [Story 2: A replica floor under preemption](#story-2-a-replica-floor-under-preemption)
-    - [Story 3: Preemption respects PodDisruptionBudgets](#story-3-preemption-respects-poddisruptionbudgets)
-    - [Story 4: Large scale-ups admitted as one decision](#story-4-large-scale-ups-admitted-as-one-decision)
+    - [Story 3: Large scale-ups admitted as one decision](#story-3-large-scale-ups-admitted-as-one-decision)
   - [Scenarios](#scenarios)
     - [Scenario 1: Image-only rollout with a competing pending workload](#scenario-1-image-only-rollout-with-a-competing-pending-workload)
     - [Scenario 2: Rollout that increases requests](#scenario-2-rollout-that-increases-requests)
     - [Scenario 3: Preemption by a higher-priority workload](#scenario-3-preemption-by-a-higher-priority-workload)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
-    - [A PodDisruptionBudget can keep a preemptor pending indefinitely](#a-poddisruptionbudget-can-keep-a-preemptor-pending-indefinitely)
-    - [A PodDisruptionBudget can delay evictions that aren't preemption](#a-poddisruptionbudget-can-delay-evictions-that-arent-preemption)
-    - [A user can block other users' workloads with a PodDisruptionBudget](#a-user-can-block-other-users-workloads-with-a-poddisruptionbudget)
-    - [A shrunk Deployment can block node drains for longer](#a-shrunk-deployment-can-block-node-drains-for-longer)
-    - [Pods selected by more than one PodDisruptionBudget can't be evicted](#pods-selected-by-more-than-one-poddisruptionbudget-cant-be-evicted)
+    - [Without partial preemption, a native-mode Deployment is preempted as one unit](#without-partial-preemption-a-native-mode-deployment-is-preempted-as-one-unit)
     - [A Deployment can reach the PodSet limit](#a-deployment-can-reach-the-podset-limit)
     - [A Deployment owner can make kueue-controller-manager do more work](#a-deployment-owner-can-make-kueue-controller-manager-do-more-work)
     - [Preemption right after a scale-up or rollout step evicts the Deployment whole](#preemption-right-after-a-scale-up-or-rollout-step-evicts-the-deployment-whole)
@@ -38,7 +33,6 @@
     - [Handling](#handling)
   - [Preemption](#preemption)
     - [Evicting Pods](#evicting-pods)
-    - [Choosing victims](#choosing-victims)
     - [Choosing which Pods to evict](#choosing-which-pods-to-evict)
   - [Partial Preemption](#partial-preemption)
   - [MultiKueue](#multikueue)
@@ -53,6 +47,7 @@
   - [Graduation Criteria](#graduation-criteria)
     - [Alpha](#alpha)
     - [Beta](#beta)
+    - [GA](#ga)
 - [Open Questions](#open-questions)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
@@ -79,12 +74,9 @@ separate Workloads by Kueue. This has some downsides for long running services, 
   pending workload can take it before the new pods are admitted.
 - During Kueue preemption, it is possible that all pods belonging to a particular Deployment get
   preempted.
-- Kueue preemption deletes pods rather than evicting them through the Eviction API, so a
-  PodDisruptionBudget set for the Deployment doesn't apply.
 
 This KEP changes the Deployment integration so that Deployments managed by Kueue keep the
-behaviour users expect from Kubernetes: rollouts that don't lose capacity, and disruptions that
-respect PodDisruptionBudgets.
+behaviour users expect from Kubernetes: rollouts that don't lose capacity.
 
 See [#6334](https://github.com/kubernetes-sigs/kueue/issues/6334) and
 [#6475](https://github.com/kubernetes-sigs/kueue/pull/6475) for earlier discussion.
@@ -95,8 +87,8 @@ KEP supersedes that item.
 ### Goals
 
 - Rollouts don't give up quota the Deployment already holds.
-- Kueue preemption shrinks a Deployment instead of removing all of its replicas.
-- Kueue preemption respects a Deployment's PodDisruptionBudgets.
+- Kueue preemption can shrink a Deployment to a replica floor instead of removing all of its
+  replicas.
 - A scale-up of many replicas is admitted as one decision, not one Workload per replica.
 - Any change to a running Deployment's spec that the API server accepts is supported, without
   Kueue rejecting it or disrupting running replicas. The changes Kueue rejects, and those that
@@ -111,15 +103,18 @@ KEP supersedes that item.
 - ReplicaSets that no Deployment owns. Native mode uses a ReplicaSet only to group a
   Deployment's Pods by shape. Standalone ReplicaSets keep using the Pod-based integration, as
   today; a native integration for them can be proposed separately.
+- Guaranteeing that Kueue respects PodDisruptionBudgets. As for other jobs, a partial-preemption
+  shrink goes through the Eviction API, but a whole eviction deletes the Pods (see
+  [Evicting Pods](#evicting-pods)). PDB support is left to a separate KEP that covers all job
+  integrations.
 
 ## Proposal
 
 This KEP proposes extending the existing Deployment integration with a native mode, in which Kueue
 manages a Deployment as a whole rather than one Workload per Pod. A Deployment opts in with the
 `kueue.x-k8s.io/elastic-job: "true"` annotation, and Kueue creates one elastic Workload for it.
-Kueue preempts it with partial preemption ([KEP-975](/keps/975-partial-preemption)): it shrinks the
-Deployment by only as many Pods as the preemptor needs, never below a replica floor the owner can
-set, and respects the Deployment's PodDisruptionBudget. See [Opt-in](#opt-in) and
+A Deployment can also opt into partial preemption ([KEP-975](/keps/975-partial-preemption)), so
+that Kueue shrinks it towards a replica floor before evicting it whole. See [Opt-in](#opt-in) and
 [Design Details](#design-details).
 
 ### User Stories
@@ -166,12 +161,14 @@ spec:
 #### Story 2: A replica floor under preemption
 
 As a service owner, I want my Deployment to keep at least N replicas when Kueue preempts it, so
-that preemption reduces capacity without causing an outage. I set a replica floor of N, and a
-PodDisruptionBudget that keeps N available.
+that preemption reduces capacity without causing an outage. I opt into partial preemption and set
+a replica floor of N.
 
 Today each replica is its own Workload, and Kueue chooses preemption victims among Pods without
-regard to the Deployment they belong to, so a single preemption can remove every replica. See
-[Partial Preemption](#partial-preemption) and [Choosing victims](#choosing-victims).
+regard to the Deployment they belong to, so a single preemption can remove every replica. With
+partial preemption, Kueue first shrinks the Deployment to its floor, and evicts it whole only if
+the preemptor still doesn't fit, as KEP-975 does for other jobs. See
+[Partial Preemption](#partial-preemption).
 
 ```yaml
 apiVersion: apps/v1
@@ -182,66 +179,14 @@ metadata:
     kueue.x-k8s.io/queue-name: user-queue
   annotations:
     kueue.x-k8s.io/elastic-job: "true"
+    kueue.x-k8s.io/partial-preemption: "true"
     kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "2"   # keep at least 2 replicas
 spec:
   replicas: 4
-  selector:
-    matchLabels:
-      app: web
   # ...
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: web
-spec:
-  minAvailable: 2          # keep at least 2 available
-  selector:
-    matchLabels:
-      app: web
 ```
 
-#### Story 3: Preemption respects PodDisruptionBudgets
-
-As a service owner, I want Kueue preemption to honour my PDB, the same way node drains and the
-descheduler do.
-
-Today the Pod integration stops a preempted Pod by deleting it, which doesn't go through the
-Eviction API, so PDBs don't apply. See [Evicting Pods](#evicting-pods) and
-[Choosing victims](#choosing-victims).
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web
-  labels:
-    kueue.x-k8s.io/queue-name: user-queue
-  annotations:
-    kueue.x-k8s.io/elastic-job: "true"
-spec:
-  replicas: 4
-  selector:
-    matchLabels:
-      app: web
-  template:
-    metadata:
-      labels:
-        app: web
-    # ...
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: web
-spec:
-  minAvailable: 2          # keep at least 2 available
-  selector:
-    matchLabels:
-      app: web
-```
-
-#### Story 4: Large scale-ups admitted as one decision
+#### Story 3: Large scale-ups admitted as one decision
 
 As a service owner, I want a scale-up of many replicas to be admitted as one decision, without one
 Workload object per replica.
@@ -271,14 +216,10 @@ native mode would behave.
 
 Unless a scenario says otherwise, it uses one ClusterQueue with 2 CPU of nominal quota,
 `withinClusterQueue: LowerPriority`, and a Deployment `web` with 4 replicas requesting 500m CPU
-each, so `web` fills the ClusterQueue. `web` has a PodDisruptionBudget with `minAvailable: 2`.
+each, so `web` fills the ClusterQueue.
 
 The native-mode walkthroughs assume the `ElasticDeployments` feature gate, which this KEP adds, and
-the `PartialPreemption` feature gate (KEP-975, Alpha), which it requires, and the
-`kueue.x-k8s.io/elastic-job: "true"` annotation on `web` (see [Opt-in](#opt-in)). Scenario 3 also
-assumes a floor of 2 on `web`, with
-`kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "2"` (see
-[Partial Preemption](#partial-preemption)).
+the `kueue.x-k8s.io/elastic-job: "true"` annotation (see [Opt-in](#opt-in)).
 
 #### Scenario 1: Image-only rollout with a competing pending workload
 
@@ -313,16 +254,21 @@ take it, and the rollout needs only the net 100m once quota frees up elsewhere.
 
 #### Scenario 3: Preemption by a higher-priority workload
 
-With all 4 `web` replicas running, a higher-priority Job that requests 2 CPU is created.
+Here the ClusterQueue has 4 CPU. `web` and a second Deployment, `api`, created after it, each run
+4 replicas of 500m at the same low priority. A higher-priority Job that requests 2 CPU is created.
+This scenario also assumes the `PartialPreemption` feature gate (KEP-975, Alpha) is enabled, and 
+that both the Deployments have opted into partial preemption with a floor of 2 
+(see [Partial Preemption](#partial-preemption)).
 
-**Today:** Kueue preempts all 4 `web` Workloads in one cycle. Their Pods are deleted rather than
-evicted, so the PodDisruptionBudget (`minAvailable: 2`) has no effect. The ReplicaSet recreates
-the Pods, which stay gated, and `web` stays at 0 of 4 replicas until the Job finishes.
+**Today:** Kueue needs 4 Pod Workloads as victims, and among Workloads of the same priority it
+preempts the most recently admitted first, so it preempts all 4 `api` Workloads and deletes their
+Pods. The ReplicaSet recreates them, they stay gated, and `api` stays at 0 of 4 replicas until the
+Job finishes.
 
-**Native mode:** shrinking `web` to its floor of 2, which its PDB also allows, frees 1 CPU. The
-Job needs 2 CPU. `web` isn't a candidate for whole eviction, because its PDB keeps 2 Pods
-available (see [Choosing victims](#choosing-victims)). So Kueue doesn't preempt `web`, the Job
-stays pending, and all 4 `web` replicas keep running.
+**Native mode:** Kueue first shrinks both Deployments to their floor of 2, which frees the 2 CPU
+the Job needs, so it evicts neither whole. Each keeps 2 of 4 replicas, and the removed replicas
+come back through one scale-up slice per Deployment when quota frees up. If the Job needed more
+than the floors allow, Kueue would evict a Deployment whole, as KEP-975 does for any job.
 
 ### Notes/Constraints/Caveats
 
@@ -337,59 +283,16 @@ stays pending, and all 4 `web` replicas keep running.
 
 ### Risks and Mitigations
 
-#### A PodDisruptionBudget can keep a preemptor pending indefinitely
+#### Without partial preemption, a native-mode Deployment is preempted as one unit
 
-Kueue removes a native-mode Deployment's preempted Pods through the Eviction API, so its PDB will
-keep a preemptor pending when the preemptor needs more replicas' quota than the PDB allows Kueue to
-evict, unless it is reclaiming borrowed quota. This is the intended trade-off: a PDB expresses how
-much disruption the service accepts.
+A native-mode Deployment is one Workload, so, like any other multi-Pod job, Kueue preempts it
+whole: when a preemptor needs only part of its quota, every replica is evicted. When the preemptor
+needs all of the Deployment's quota, the result is the same as with the Pod-based integration.
 
-_Mitigation_: Kueue won't start a preemption that the PDB's budget can't satisfy (see
-[Choosing victims](#choosing-victims)), so the Deployment doesn't lose replicas while the
-preemptor waits.
-
-#### A PodDisruptionBudget can delay evictions that aren't preemption
-
-The Deployment integration uses the Eviction API for most evictions (see
-[Evicting Pods](#evicting-pods)), including those that aren't preemption: the eviction after an
-admission check becomes `Rejected` or `Retry`, for example a ProvisioningRequest whose capacity is
-revoked, and the eviction after a `waitForPodsReady` timeout. A PDB can refuse these too, so the
-Pods stay running and the Workload stays `Evicted` and keeps its quota until the PDB lets them go.
-For preemption, Kueue chooses victims the PDB allows; for these evictions, it can only wait. No
-other integration honours PDBs when it evicts a Workload whole today. This is the same trade-off
-as `kubectl drain`, which also waits for PDBs.
-
-_Mitigation_: Kueue records an event naming the PDB that refused the eviction.
-
-#### A user can block other users' workloads with a PodDisruptionBudget
-
-A user can create a PDB that allows no disruption, such as `maxUnavailable: 0`. Kueue then can't
-shrink the Deployment or evict it whole, so no higher-priority workload in its ClusterQueue,
-including other tenants', can preempt it.
-
-_Mitigation_: reclaim of borrowed quota, `HoldAndDrain` and deactivation by a user ignore the PDB
-and delete the Pods (see [Evicting Pods](#evicting-pods)), so a PDB can't keep borrowed quota or
-block an admin, and only protects a Deployment within its ClusterQueue's own quota. Within it, this
-is the owner's explicit choice, and is accepted in Alpha. For Beta, a timeout after which Kueue
-deletes Pods whose eviction a PDB keeps refusing bounds how long a Deployment can block others
-(see [Graduation Criteria](#beta)).
-
-#### A shrunk Deployment can block node drains for longer
-
-A drain waits while a PDB has no disruptions left. After Kueue shrinks a Deployment, its
-replacement Pods stay gated until quota frees up, so the budget doesn't recover and a drain can
-wait that long. This is how any Deployment behaves when its replacements can't be scheduled, as
-in a full cluster.
-
-_Mitigation_: none.
-
-#### Pods selected by more than one PodDisruptionBudget can't be evicted
-
-The Eviction API refuses them, as it does for `kubectl drain`. Victim selection skips them, but an
-eviction that isn't preemption, after an admission check or a `waitForPodsReady` timeout, would
-wait on them indefinitely.
-
-_Mitigation_: Kueue records an event naming the PDBs.
+_Mitigation_: opt the Deployment into partial preemption (see
+[Partial Preemption](#partial-preemption)), so that Kueue frees only what the preemptor needs, down
+to the floor. KEP-975 lists the risks of partial preemption, such as a PodDisruptionBudget that
+refuses a shrink, and they apply unchanged.
 
 #### A Deployment can reach the PodSet limit
 
@@ -413,26 +316,12 @@ a finished Workload in etcd and in Kueue's informer cache. The slice lookups lis
 a job, finished ones included, on every Deployment reconcile and, through the elastic-job
 ungater, on every Pod event, so the cost of those events grows with the Deployment's history.
 
-The integration also watches the Deployment's PDBs and writes `status.podDisruptionBudgets` on its
-Workload when a budget changes, for example on every Pod that becomes ready or not ready. The
-write is skipped when the reported values don't change.
-
-Evictions also cost one API call per Pod: Kubernetes has no batch eviction, and deleting Pods in
-bulk skips PodDisruptionBudgets. Evicting a 500-replica Deployment whole takes 500 calls, and
-each eviction a PDB refuses is retried until the Pod can go. The Pod-based integration already
-deletes one Pod per Workload, so the number of calls is the same as today; the retries are new.
-
 The work is bounded:
 
 - A Deployment has at most one pending slice. A later change updates that slice in place instead
   of adding another, so new Workloads grow with admitted steps, not with edits.
 - A slice has at most 18 PodSets.
 - Same-shape rollouts with `Recreate` or `maxSurge: 0` create no slice.
-- For preemption, victim selection counts only Pods the PDB allows evicting now (see
-  [Choosing victims](#choosing-victims)), so few evictions are refused. Refused evictions, more
-  likely for evictions that aren't preemption, are retried with backoff. All calls go through
-  kueue-controller-manager's client rate limit (`clientConnection.qps` and `burst`, 1000 by
-  default).
 
 _Mitigation_: Kueue adds indexes of unfinished slices, by slice-chain name and by owner, and the
 frequent lookups use them; only the lookups that need finished slices keep the existing indexes,
@@ -440,7 +329,7 @@ such as the ProvisioningRequest controller's lookup of the slice just replaced, 
 finalization of a job's Workloads. Admins can also set
 `objectRetentionPolicies.workloads.afterFinished`, which deletes finished Workloads after a
 delay; it applies to all finished Workloads, not only slices. Garbage collection of finished
-slices is a Beta criterion (see [Graduation Criteria](#beta)).
+slices is a GA criterion (see [Graduation Criteria](#ga)).
 
 #### Preemption right after a scale-up or rollout step evicts the Deployment whole
 
@@ -657,7 +546,8 @@ fit, until it does. With the same shape there is no new slice: the new Pods take
 
   This is the not-ready budget of
   [KEP-15423](/keps/15423-wait-for-pods-ready-max-not-ready), with the budget taken from
-  `maxUnavailable`. Honouring KEP-15423's annotation to override it is a Beta criterion.
+  `maxUnavailable`. Honouring KEP-15423's annotation to override it is left to
+  [Future Work](#future-work).
 
   For example, with 4 replicas, `maxUnavailable: 1` and a shrink target of 2, one ready Pod is
   enough. So a rollout whose new Pods crash-loop within `maxUnavailable` keeps `PodsReady=True`,
@@ -715,13 +605,6 @@ Native mode needs these changes in Kueue core:
 - **Ungating order:** When more Pods are gated than the slice admits, the elastic-job ungater
   will release the newest ReplicaSet's Pods first, so that a rollout moves forward. Today it orders
   them by topology rank or by name.
-- **PDB-aware victim selection:** Today the scheduler doesn't consider PodDisruptionBudgets. In
-  native mode, it reads the Workload's new `status.podDisruptionBudgets` field, which the
-  Deployment integration keeps up to date, to limit the shrink pass, the whole-eviction pass, and
-  KEP-975's fallback to the whole-eviction planner (see [Choosing victims](#choosing-victims) and
-  [API](#api)). The scheduler itself never reads PDBs or Pods.
-  [KEP-5273](https://github.com/kubernetes-sigs/kueue/pull/18930), PDB-aware victim selection for
-  Pod-based Deployments, needs the same input, so the field is designed to serve both.
 
 ### Deployment and Pod changes
 
@@ -784,26 +667,25 @@ Native mode needs these changes in Kueue core:
 Native mode needs two things:
 
 - The Kueue admin enables the `ElasticDeployments` feature gate (Alpha, off by default). It
-  requires `ElasticJobsViaWorkloadSlices` (Beta, on by default since v0.18) and `PartialPreemption`
-  (Alpha since v0.21, off by default). Kueue declares these as feature gate dependencies, like
-  other gates that build on another, so it doesn't start with `ElasticDeployments` on and either
-  of them off.
+  requires `ElasticJobsViaWorkloadSlices` (Beta, on by default since v0.18). Kueue declares this
+  as a feature gate dependency, like other gates that build on another, so it doesn't start with
+  `ElasticDeployments` on and `ElasticJobsViaWorkloadSlices` off.
 - Each Deployment opts in with the `kueue.x-k8s.io/elastic-job: "true"` annotation. Deployments
   without it keep using the Pod-based integration.
 
-Every native-mode Deployment uses partial preemption, so it needs no
-`kueue.x-k8s.io/partial-preemption` annotation. A replica floor is optional, and is 0 when unset,
-so Kueue takes only the Pods a preemptor needs (see [Partial Preemption](#partial-preemption)).
+Partial preemption is optional, as for other jobs. It needs the `PartialPreemption` feature gate
+(Alpha since v0.21, off by default) and the KEP-975 annotations on the Deployment (see
+[Partial Preemption](#partial-preemption)). Without it, preemption evicts the Deployment whole.
 
 #### API
 
-Native mode adds no new fields on the Deployment. It uses these annotations on the Deployment's
-metadata:
+Native mode adds no new fields. It uses these annotations on the Deployment's metadata:
 
 | Annotation | Values | Meaning |
 |---|---|---|
 | `kueue.x-k8s.io/elastic-job` | `"true"` | Opts the Deployment into native mode |
-| `kueue.x-k8s.io/podset-partial-preemption-min-retained-count` | non-negative integer | Optional. The Deployment's floor, 0 when unset (see [Partial Preemption](#partial-preemption)) |
+| `kueue.x-k8s.io/partial-preemption` | `"true"` | Opts into partial preemption (KEP-975) |
+| `kueue.x-k8s.io/podset-partial-preemption-min-retained-count` | non-negative integer | The Deployment's floor (see [Partial Preemption](#partial-preemption)) |
 
 Kueue also sets these annotations itself; users don't set them:
 
@@ -816,60 +698,6 @@ Kueue also sets these annotations itself; users don't set them:
 Kueue also adds the `ReachedPodsReady` Workload condition, which partial preemption reads (see
 [Readiness](#readiness)).
 
-Native mode adds one Workload status field, which the Deployment integration sets and the
-scheduler reads to choose victims (see [Choosing victims](#choosing-victims)):
-
-```go
-type WorkloadStatus struct {
-	// ...
-
-	// podDisruptionBudgets reports the PodDisruptionBudgets that limit how many of the
-	// Workload's Pods Kueue can evict now. The job integration sets it, and the scheduler
-	// reads it when it chooses preemption victims. It is set for the Workload of a
-	// native-mode Deployment while the PartialPreemption gate is on. When unset, a
-	// PodDisruptionBudget doesn't limit how many of the Workload's Pods Kueue evicts.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=8
-	PodDisruptionBudgets []WorkloadPodDisruptionBudget `json:"podDisruptionBudgets,omitempty"`
-
-	// unevictablePods is the number of the Workload's quota-holding Pods that the
-	// Eviction API refuses whatever the budget, for example because more than one
-	// PodDisruptionBudget selects them. Kueue doesn't count them as freeable.
-	// It is set only together with podDisruptionBudgets.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	UnevictablePods *int32 `json:"unevictablePods,omitempty"`
-}
-
-type WorkloadPodDisruptionBudget struct {
-	// name is the name of a PodDisruptionBudget, in the Workload's namespace, that
-	// selects some of the Workload's Pods. The scheduler charges evictions from all
-	// Workloads that report the same name against one budget.
-	// +required
-	// +kubebuilder:validation:MaxLength=253
-	Name string `json:"name"`
-
-	// disruptionsAllowed is the PodDisruptionBudget's status.disruptionsAllowed when
-	// the job integration last observed it.
-	// +required
-	// +kubebuilder:validation:Minimum=0
-	DisruptionsAllowed int32 `json:"disruptionsAllowed"`
-
-	// pods is the number of the Workload's quota-holding Pods that this
-	// PodDisruptionBudget selects and that use up its budget when evicted. Pods in phase
-	// Pending or terminating, and unready Pods the budget's unhealthyPodEvictionPolicy lets
-	// go, aren't counted.
-	// +required
-	// +kubebuilder:validation:Minimum=0
-	Pods int32 `json:"pods"`
-}
-```
-
-Quota-holding Pods that no reported PDB counts are freeable without a limit. The field is in
-status, so only kueue-controller-manager, which can write Workload status, sets it.
-
 #### Validation
 
 Kueue's Deployment webhook will:
@@ -877,8 +705,8 @@ Kueue's Deployment webhook will:
 - reject a new Deployment with `kueue.x-k8s.io/elastic-job` while the `ElasticDeployments` gate is
   off (see [Handling](#handling));
 - reject adding or removing `kueue.x-k8s.io/elastic-job` on an existing Deployment;
-- reject `kueue.x-k8s.io/partial-preemption: "false"` on a native-mode Deployment, since native mode
-  always uses partial preemption; `"true"` is accepted and has no effect;
+- reject a `kueue.x-k8s.io/partial-preemption` value other than `"true"` or `"false"`, and changing
+  it while the Deployment's Workload has quota reserved, as KEP-975 does for jobs;
 - reject changing the queue name once the Deployment's Workload has quota reserved (see
   [Deployment and Pod changes](#deployment-and-pod-changes));
 - reject a floor that isn't a non-negative integer, as KEP-975 does. The floor can change, and the
@@ -901,148 +729,41 @@ Kueue's Deployment webhook will:
   SparkApplications, the `ElasticDeployments` gate is checked only when a Deployment is created.
   With the gate off, Kueue rejects new Deployments with the `elastic-job` annotation, and existing
   native-mode Deployments keep working in native mode until they're deleted.
-- **Turning `PartialPreemption` off.** Kueue doesn't start with `PartialPreemption` off while
-  `ElasticDeployments` is on, so an admin turns both off, and the rule above applies. Existing
-  native-mode Deployments then keep running, but Kueue no longer shrinks them, as KEP-975 does
-  with its gate off: the integration clears `status.podDisruptionBudgets`, the scheduler ignores
-  any value left, and preemption evicts the Deployment whole and deletes its Pods. Other evictions
-  delete the Pods too.
+- **Turning `PartialPreemption` off.** As in KEP-975, Kueue ignores the partial-preemption
+  annotations, and preemption evicts a native-mode Deployment whole.
 
 ### Preemption
 
 #### Evicting Pods
 
-Today, Kueue uses the Eviction API only when partial preemption (KEP-975) shrinks a Workload. When
-it evicts a Workload whole, the job is stopped and its Pods are deleted, so PodDisruptionBudgets
-don't apply. Kueue core decides that a Workload is evicted, and the integration decides how its
-Pods are removed, so this KEP doesn't change those eviction paths in Kueue core.
-
-In native mode, how the Deployment integration removes Pods depends on why Kueue evicts the
-Workload:
-
-| Why Kueue removes the Pods | How | PDB checked |
-|---|---|---|
-| Preemption, whether Kueue shrinks the Workload or evicts it whole | Eviction API | Yes |
-| An admission check becomes `Rejected` (which also deactivates the Workload) or `Retry` (which requeues it) | Eviction API | Yes |
-| A `waitForPodsReady` timeout | Eviction API | Yes |
-| Kueue reclaims quota the Deployment's ClusterQueue borrowed in the cohort | Delete | No |
-| The ClusterQueue or LocalQueue has `stopPolicy: HoldAndDrain` | Delete | No |
-| A user deactivates the Workload (`spec.active: false`) | Delete | No |
-| Any eviction, on the worker, of a Deployment dispatched by MultiKueue | Delete | No |
-
-The reclaim, `HoldAndDrain` and deactivation rows delete the Pods so that a PDB can't keep borrowed
-quota or block an admin; the last row is explained in [MultiKueue](#multikueue). While a PDB refuses
-an eviction, the Pod keeps running and the Workload keeps its quota; for preemption, this keeps the
-preemptor pending, as in KEP-975's request/release model.
-
-Kueue's own deactivations, after a rejected admission check or when `waitForPodsReady` requeues
-reach their limit, still go through the Eviction API. The `Evicted` condition's reason tells them
-apart: `Deactivated` for a user's deactivation, and `Deactivated` followed by the cause for Kueue's
-own, for example `DeactivatedDueToAdmissionCheck`.
-
-The integration chooses how to remove the Pods from the current state each time it retries, not
-from the reason recorded when the Workload was evicted. So a `HoldAndDrain` or a user's
-deactivation that comes after an eviction a PDB is refusing switches the remaining Pods to
-deletion, even though Kueue doesn't rewrite the `Evicted` reason.
-
-While a PDB refuses an eviction, the Workload shows what Kueue shows today for any eviction whose
-job is still active: `Evicted` is `True`, and the Workload keeps its quota until the job is no
-longer active. A native-mode Deployment is active while any of its Pods is running. Kueue retries
-the refused evictions and records an event on the Workload and on the Deployment that names the
-PDB and the number of Pods it refused.
-
-#### Choosing victims
-
-A victim whose PDB refuses its evictions never frees its quota, so Kueue takes a native-mode
-Deployment's PDBs into account when it chooses victims. It doesn't when it reclaims the
-Deployment's borrowed quota (see [Evicting Pods](#evicting-pods)).
-
-The scheduler doesn't read PDBs or Pods. The Deployment integration reports each PDB's
-`status.disruptionsAllowed`, the number of Pods that can be evicted right now, in the Workload's
-`status.podDisruptionBudgets` (see [API](#api)), and the scheduler reads that field. Any
-integration that sets the field gets the same victim selection.
-
-| Deployment | Shrink pass | Whole-eviction pass |
-|---|---|---|
-| No floor, no PDB | Down to 0 if the preemptor needs it | Not needed: the shrink pass can already free everything |
-| Floor, no PDB | Down to its floor | Candidate |
-| With a PDB | Down to whichever keeps more: the floor or the PDB | Candidate only if its PDBs let all its Pods go |
-
-A Deployment shrunk to 0 holds no quota. Its Workload stays admitted with a count of 0, and the
-replicas come back through a scale-up slice when quota frees up. A Deployment evicted whole goes
-back through admission instead. Only a PDB that keeps a Pod available stops preemption from taking
-every replica.
-
-For a Deployment with a PDB:
-
-- **Shrink pass.** The floor is the fewest replicas the owner accepts, fixed on the Workload, and
-  0 when unset. `disruptionsAllowed` is how many Pods can go right now. Kueue frees at most the
-  smaller of `count - minRetainedCount` and what the PDBs allow. For example, with 4 replicas, a
-  floor of 2 and `minAvailable: 3`, Kueue shrinks by 1; with a floor of 3 and `minAvailable: 1`,
-  also by 1; with no floor and `minAvailable: 2`, by up to 2.
-- **Whole-eviction pass.** Only a PDB that keeps no Pod available, such as `minAvailable: 0`, lets
-  all Pods go. So a Deployment whose PDB keeps a Pod available is never evicted whole, also when
-  it is at its floor, and also in KEP-975's fallback to the whole-eviction planner.
-
-When the candidates free enough quota, fill-back ([KEP-975](/keps/975-partial-preemption)) raises
-each shrink target to the largest count that still lets the preemptor fit, so Kueue takes only the
-Pods it needs, as the Pod-based integration does today. If they can't free enough together, Kueue
-doesn't preempt, and the preemptor stays pending.
-
-Details:
-
-- `disruptionsAllowed` can drop after Kueue decides, for example during a concurrent node drain or
-  right after a user edits the PDB, and the reported value can lag the PDB by one reconcile. A refused eviction is then handled as
-  described in [Evicting Pods](#evicting-pods). If this happens during a whole eviction, for
-  example because a user edits the PDB or a second PDB starts selecting the Pods, some Pods can be
-  evicted while the rest are refused. The Workload keeps its quota, and its gated replacements
-  can't restore the budget. The Beta timeout covers this case (see [Graduation Criteria](#beta)).
-- One PDB can select the Pods of several Deployments. Each Workload reports the PDB by name, so
-  within one preemption the scheduler charges the evictions from all of them against that PDB's
-  budget once.
-- The Eviction API rejects a Pod that more than one PDB selects with an error, not a retryable
-  refusal, so the integration reports such Pods as unevictable and Kueue doesn't count them as
-  freeable.
-- Some Pods can be evicted without using up the budget, and the integration doesn't count them
-  against it: Pods in phase `Pending` or already terminating, and unready Pods when the PDB's
-  `unhealthyPodEvictionPolicy` is `AlwaysAllow` or, with the default `IfHealthyBudget`, while the
-  PDB has its desired number of healthy Pods and that number is above 0. For a policy it doesn't
-  recognise, the integration counts unready Pods against the budget. `unhealthyPodEvictionPolicy`
-  is GA in every Kubernetes version Kueue supports.
-- Kueue can already create evictions; it will also need permission to list and watch
-  PodDisruptionBudgets.
-- [KEP-5273](https://github.com/kubernetes-sigs/kueue/pull/18930) proposes best-effort PDB-aware
-  victim selection for Pod-based Deployments. Native mode's PDB handling is stricter: it doesn't
-  start a preemption the budget can't satisfy. If both merge, victim selection uses one PDB
-  accounting for both modes, and each mode keeps its own rule for Pods it can't evict.
+Native mode doesn't change how Kueue removes Pods. When partial preemption (KEP-975) shrinks the
+Workload, the integration evicts the Pods above the target through the Eviction API, as KEP-975
+does for other jobs. When Kueue evicts the Workload whole, for preemption or any other reason, the
+integration deletes the Deployment's Pods, as other integrations stop their jobs, so
+PodDisruptionBudgets don't apply (see [Non-Goals](#non-goals)). The ReplicaSets recreate the Pods,
+and they stay gated until the Workload is admitted again.
 
 #### Choosing which Pods to evict
 
-When partial preemption shrinks a PodSet, the integration picks the Pods to evict from the same set
-victim selection counted as freeable: Pods that hold quota and that their PDBs allow evicting now
-(see [Choosing victims](#choosing-victims)). Within that set, it picks them the way the
-ReplicaSet controller does when it scales down: unscheduled, pending and unready Pods first,
+When partial preemption shrinks a PodSet, the integration picks the Pods that hold quota the way
+the ReplicaSet controller does when it scales down: unscheduled, pending and unready Pods first,
 honouring `controller.kubernetes.io/pod-deletion-cost`. A PodSet can hold Pods of more than one
 ReplicaSet; among ready Pods, those of older ReplicaSets are picked first, so the new version's
-ready Pods keep running. So if a PDB covers only the older ReplicaSet and has no budget left, the
-newer ReplicaSet's Pods are evicted rather than the protected ones.
+ready Pods keep running.
 
 ### Partial Preemption
 
-Every native-mode Deployment uses partial preemption, without the
-`kueue.x-k8s.io/partial-preemption` annotation that KEP-975 needs for other jobs. A Deployment can
-set a floor with `kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "N"`, the number of
-replicas partial preemption keeps for the whole Deployment. The annotation is set on the
-Deployment's metadata rather than its Pod template, so that changing it doesn't trigger a rollout.
+A Deployment opts in with the KEP-975 annotations, set on the Deployment's metadata rather than its
+Pod template, so that changing them doesn't trigger a rollout:
 
-This amends [KEP-975](/keps/975-partial-preemption) for native-mode Deployments in three ways:
+- `kueue.x-k8s.io/partial-preemption: "true"`;
+- `kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "N"`, the Deployment's floor: the
+  number of replicas partial preemption keeps for the whole Deployment.
 
-- the opt-in comes with native mode, not from the `partial-preemption` annotation;
-- a missing floor means 0, so Kueue may shrink the Deployment as far as the preemptor needs. In
-  KEP-975, a missing minimum means the PodSet isn't shrunk;
-- the floor is Deployment-wide and set on the Deployment's metadata. In KEP-975, it is set on the
-  Pod template and applies to one PodSet. Kueue's Deployment webhook rejects the KEP-975
-  annotations on the Pod template of a native-mode Deployment.
+This amends [KEP-975](/keps/975-partial-preemption), where the annotations are set on the Pod
+template and the minimum applies to one PodSet. Kueue's Deployment webhook rejects these
+annotations on the Pod template of a native-mode Deployment. As in KEP-975, a Deployment that opts
+in without a floor isn't shrunk.
 
 The integration splits the floor N into each PodSet's `minRetainedCount`, which is what partial
 preemption enforces: with one PodSet it is N, and with more, see
@@ -1086,14 +807,10 @@ cluster, whose Deployment controller runs its rollouts.
 - **Slices share one remote object.** The slices of a chain share the worker's Deployment, so
   MultiKueue doesn't delete it while another slice of the chain still runs there, and it removes
   the worker's copies of replaced slices that were never admitted.
-- **Preemption.** In Alpha, a Deployment that MultiKueue dispatches is preempted whole, and
-  neither its floor nor its PDBs apply. On the manager, an eviction deletes the worker's copy. On
-  the worker, KEP-975 Alpha evicts a dispatched Workload whole. A PDB on the manager selects no
-  Pods, and MultiKueue doesn't copy PDBs to workers. So Stories 2 and 3 don't hold under
-  MultiKueue in Alpha; Stories 1 and 4 do. The integration doesn't set
-  `status.podDisruptionBudgets` for a dispatched Workload, and on the worker it deletes a
-  dispatched Deployment's Pods instead of evicting them, so a PDB there can't refuse an eviction
-  that the worker's scheduler didn't account for.
+- **Preemption.** In Alpha, a Deployment that MultiKueue dispatches is preempted whole, and its
+  floor doesn't apply. On the manager, an eviction deletes the worker's copy. On the worker,
+  KEP-975 Alpha evicts a dispatched Workload whole. So Story 2 doesn't hold under MultiKueue in
+  Alpha; Stories 1 and 3 do.
 
 See open questions [2 to 4 and 6](#open-questions).
 
@@ -1114,7 +831,7 @@ general is still open (#14201), but nothing in Alpha depends on it. Two caveats:
 - Claims in `spec.scheduling.resourceClaims` aren't in the Pod template, so Kueue doesn't charge
   quota for them.
 
-Deferred to Beta, together with KEP-6276's Beta; both need native mode to read `spec.scheduling`:
+Deferred to GA, once KEP-6276 supports them; both need native mode to read `spec.scheduling`:
 
 - Gangs with `RollingUpdate`, where two revisions overlap and each needs its own PodSet so that
   each gang is admitted as a whole.
@@ -1125,17 +842,22 @@ Deferred to Beta, together with KEP-6276's Beta; both need native mode to read `
 | Feature (gate) | Maturity | Effect on native mode |
 |---|---|---|
 | Workload Slices (`ElasticJobsViaWorkloadSlices`) | Beta, on by default | Required: native mode builds on slices |
-| Partial preemption (`PartialPreemption`) | Alpha, off by default | Required: every native-mode Deployment uses partial preemption. With the gate turned off, existing native-mode Deployments are evicted whole and their Pods deleted (see [Handling](#handling)). Alpha shrinks at most one PodSet per Workload, and never one with a topology assignment ([#20004](https://github.com/kubernetes-sigs/kueue/issues/20004)) |
+| Partial preemption (`PartialPreemption`) | Alpha, off by default | Optional: a Deployment opts in with the KEP-975 annotations on its metadata, and the floor is Deployment-wide (see [Partial Preemption](#partial-preemption)). Without it, preemption evicts the Deployment whole. Alpha shrinks at most one PodSet per Workload, and never one with a topology assignment ([#20004](https://github.com/kubernetes-sigs/kueue/issues/20004)) |
 | Partial scale-up (`ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`) | Alpha, off by default | Not supported in native mode yet (see [Future Work](#future-work)) |
 | `waitForPodsReady` | On by default since v0.19 | Evicts a Workload whole if it isn't ready in time; a native-mode Deployment is ready once it has the availability its rollout strategy promises (see [Readiness](#readiness)) |
-| Not-ready budget for Pod groups (`WaitForPodsReadyMaxNotReady`, [KEP-15423](/keps/15423-wait-for-pods-ready-max-not-ready)) | Alpha, off by default | Not used in Alpha: native mode takes its not-ready budget from `maxUnavailable`. Honouring KEP-15423's annotation is a Beta criterion |
+| Not-ready budget for Pod groups (`WaitForPodsReadyMaxNotReady`, [KEP-15423](/keps/15423-wait-for-pods-ready-max-not-ready)) | Alpha, off by default | Not used in Alpha: native mode takes its not-ready budget from `maxUnavailable`. Honouring KEP-15423's annotation is future work (see [Future Work](#future-work)) |
 | Topology Aware Scheduling with slices (`ElasticJobsViaWorkloadSlicesWithTAS`) | Alpha, off by default | Elastic Workloads support only unconstrained topology |
 | ProvisioningRequest admission checks with slices (`ElasticJobsViaWorkloadSlicesForProvisioningRequests`) | Alpha, off by default | Lets slices use ProvisioningRequest admission checks |
-| MultiKueue | | One worker per Deployment, with a paused management copy. Preempted whole in Alpha, without its floor or PDBs (see [MultiKueue](#multikueue)) |
-| Workload-Aware Scheduling for Deployments (`WorkloadWithDeployment`, Kubernetes) | Alpha, off by default | Gangs require `Recreate`, so a gang Deployment has one live PodSet; gangs with `RollingUpdate` are deferred to Beta (see [Workload-Aware Scheduling](#workload-aware-scheduling)) |
+| MultiKueue | | One worker per Deployment, with a paused management copy. Preempted whole in Alpha, without its floor (see [MultiKueue](#multikueue)) |
+| Workload-Aware Scheduling for Deployments (`WorkloadWithDeployment`, Kubernetes) | Alpha, off by default | Gangs require `Recreate`, so a gang Deployment has one live PodSet; gangs with `RollingUpdate` are deferred to GA (see [Workload-Aware Scheduling](#workload-aware-scheduling)) |
 
 ### Future Work
 
+- **Overriding the not-ready budget.** Native mode could honour KEP-15423's
+  `kueue.x-k8s.io/pod-group-max-not-ready-count` annotation, with the `WaitForPodsReadyMaxNotReady`
+  gate, to override the `maxUnavailable`-based budget (see [Readiness](#readiness)). This needs a
+  decision on whether the annotation goes on the Pod template, as for StatefulSets, or on the
+  Deployment's metadata, so that changing it doesn't roll out the Pods.
 - **Partial scale-up.** [KEP-12100](/keps/12100-partial-scaleup-for-elasticjob) lets Kueue admit
   part of a scale-up when the whole increase doesn't fit, and queues a probe Workload for the rest.
   To decide which PodSets get less than they asked for, it starts from the last PodSet, assuming
@@ -1166,9 +888,8 @@ Unit tests cover each rule in Design Details, with its examples as test cases:
   after a completed shrink.
 - **Ungater:** matching Pods to PodSets, release order, and flavor node labels and tolerations.
 - **Readiness:** the `PodsReady` rule, including R = 0, and `ReachedPodsReady`.
-- **Preemption:** the eviction path for each case in [Evicting Pods](#evicting-pods); reporting
-  `status.podDisruptionBudgets`; victim selection from that field alone, including KEP-975's
-  fallback planner; and choosing Pods to evict.
+- **Preemption:** Pods deleted on whole eviction and evicted through the Eviction API on a shrink,
+  and choosing Pods to evict.
 - **Webhooks:** every rule in [Validation](#validation), and the Deployment and Pod webhook changes.
 - **Lookups:** the indexes of unfinished slices.
 
@@ -1207,19 +928,15 @@ these scenarios run real rollouts. In addition:
 - **Readiness.** New Pods that crash-loop within `maxUnavailable` don't evict the Deployment. A
   preemption right after a rollout step shrinks the Deployment to its floor instead of evicting it
   whole.
-- **Preemption and PDBs.** Preemption that respects the replica floor and PDB budgets (Scenario 3).
-  Each row of the table in [Choosing victims](#choosing-victims): with a PDB, the Deployment keeps
-  at least what its floor and PDB keep; without one, a preemptor that needs all its quota evicts
-  it whole. Without a floor, Kueue takes only the Pods the preemptor needs.
-  An eviction a PDB refuses: the Workload keeps its quota, and events are recorded. Reclaim of
-  borrowed quota, `HoldAndDrain` and deactivation by a user remove a Deployment's Pods despite its
-  PDB; Kueue's own deactivation goes through the Eviction API.
+- **Preemption.** Scenario 3: with partial preemption, both Deployments are shrunk to their floor
+  and neither is evicted whole. A preemptor that needs more than the floors allow evicts a
+  Deployment whole, and so does any preemption of a Deployment that didn't opt into partial
+  preemption.
 - **Floors during a rollout.** Scaling down mid-rollout, then preempting, keeps at least N Pods.
 - **Opt-in.** A Deployment that already had the annotation when the gate was turned on stays on
   the Pod-based integration. With `ElasticDeployments` turned off, new native-mode Deployments are
-  rejected, and existing ones keep working; with `PartialPreemption` off too, they are evicted
-  whole, with their Pods deleted. Kueue doesn't start with `ElasticDeployments` on and
-  `PartialPreemption` off.
+  rejected, and existing ones keep working. With `PartialPreemption` off, opted-in Deployments are
+  evicted whole.
 - **MultiKueue.** The management copy is created paused. The worker copy is capped at the admitted
   count, and a shape change is synced only once its slice is admitted. A scale-up stays on the
   chain's worker. Readiness and rollout progress come from the worker-status annotation, and a
@@ -1232,9 +949,7 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 
 #### e2e tests
 
-- A rolling update and a preemption of a Deployment with a PodDisruptionBudget, on a kind
-  cluster. The integration suite runs the Deployment and ReplicaSet controllers but not the
-  disruption controller, which computes a PDB's `disruptionsAllowed`.
+- A rolling update and a partial preemption of a Deployment, on a kind cluster.
 - Released Pods run on the nodes of their assigned flavor, which needs kube-scheduler and real
   nodes.
 - A rollout of a Deployment dispatched by MultiKueue, on a management and a worker cluster.
@@ -1243,17 +958,14 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 
 #### Alpha
 
-- The `ElasticDeployments` feature gate, off by default, which requires `PartialPreemption`.
+- The `ElasticDeployments` feature gate, off by default.
 - One Workload per Deployment, with replacement slices that add or remove PodSets.
-- Partial preemption for every native-mode Deployment, with a floor of 0 when unset.
-- The Eviction API for evictions of native-mode Deployments, except in the cases listed in
-  Evicting Pods, and PDB-aware victim selection through the Workload's
-  `status.podDisruptionBudgets` field.
+- Optional partial preemption, with a Deployment-wide floor.
 - Readiness based on the Deployment's availability, and readiness carried over to replacement
   slices for partial preemption (see [Readiness](#readiness)).
 - Indexes of unfinished slices for the frequent slice lookups (see
   [Risks and Mitigations](#risks-and-mitigations)).
-- Events for refused evictions and for the PodSet limit.
+- An event for the PodSet limit.
 - Unit and integration tests.
 - Documentation and examples.
 
@@ -1262,23 +974,18 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 - Events on the Deployment that show how many replicas are waiting for quota, and in which
   ClusterQueue.
 - The one-shrinkable-PodSet workaround replaced once KEP-975 supports multiple shrinkable PodSets.
-- A timeout after which Kueue deletes the Pods of a Deployment whose eviction a PDB keeps refusing,
-  aligned with the timeout [KEP-975](/keps/975-partial-preemption) lists as future work. It covers
-  a whole eviction that a PDB refuses partway, a shrink refused after a race, evictions that
-  aren't preemption, and PDBs that allow no disruption.
-- Honouring KEP-15423's `kueue.x-k8s.io/pod-group-max-not-ready-count` annotation, with the
-  `WaitForPodsReadyMaxNotReady` gate, to override the `maxUnavailable`-based not-ready budget (see
-  [Readiness](#readiness)). This includes deciding whether the annotation goes on the Pod template,
-  as for StatefulSets, or on the Deployment's metadata, so that changing it doesn't roll out the
-  Pods.
-- Partial preemption and PDBs for Deployments that MultiKueue dispatches, together with KEP-975's
-  MultiKueue Beta criterion, including where the PDB lives and which cluster chooses victims (see
-  [MultiKueue](#multikueue)).
+- Respecting PodDisruptionBudgets for native-mode Deployments, through the separate KEP for all
+  job integrations (see [Non-Goals](#non-goals)).
+- Partial preemption for Deployments that MultiKueue dispatches, together with KEP-975's
+  MultiKueue Beta criterion (see [MultiKueue](#multikueue)).
+- Feedback from Alpha users.
+
+#### GA
+
 - Gang Deployments with `RollingUpdate`, and charging for `spec.scheduling.resourceClaims`, once
   KEP-6276 supports them (see [Workload-Aware Scheduling](#workload-aware-scheduling)).
 - Garbage collection of finished slices for native-mode Deployments, aligned with KEP-77's GA
-  item, revisited with Alpha feedback on etcd and cache growth.
-- Feedback from Alpha users.
+  item, revisited with Alpha and Beta feedback on etcd and cache growth.
 
 ## Open Questions
 
@@ -1299,8 +1006,8 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 - 2026-12-10: Reviewers agree on a Workload per Deployment.
 - 2026-12-11: A Workload per ReplicaSet moved to Alternatives; MultiKueue and Workload-Aware
   Scheduling sections added.
-- 2026-12-13: Kueue respects PDBs when it preempts native-mode Deployments; every native-mode Deployment
- uses partial preemption, with a floor of 0 when unset.
+- 2026-12-14: PodDisruptionBudget support left to a separate KEP for all job integrations; partial
+  preemption stays optional for native-mode Deployments.
 
 ## Drawbacks
 
@@ -1313,15 +1020,9 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
 - A PodSet stands for a scheduling shape, not for one object. Pods of several ReplicaSets can share
   a PodSet whose template is only the newest ReplicaSet's, so Kueue has to order releases and
   evictions by ReplicaSet.
-- Two Deployment integrations coexist, Pod-based and native, with different admission, preemption
-  and PDB behaviour, and users choose per Deployment.
-- Native mode depends on partial preemption, which is Alpha: it can't be used without the
-  `PartialPreemption` gate, and it amends KEP-975's opt-in and missing-minimum rules for
-  native-mode Deployments.
-- Adds PodDisruptionBudgets to Kueue's preemption. The scheduler gets a new input, a Workload
-  status field the Deployment integration keeps up to date from PDBs, and the shrink and
-  whole-eviction passes get new limits. The integration has to watch PDBs and write that status as
-  their budgets change.
+- Two Deployment integrations coexist, Pod-based and native, with different admission and
+  preemption behaviour, and users choose per Deployment. Without partial preemption, a native-mode
+  Deployment is preempted whole, as other multi-Pod jobs are.
 
 ## Alternatives
 
@@ -1359,4 +1060,4 @@ Where the two differ:
 | Partial preemption mid-rollout (KEP-975 Alpha) | Works: one PodSet per Workload | Only the largest PodSet is shrinkable |
 | Flavor after a rollout | New ReplicaSet can stay on a fallback flavor | New shape tries the Deployment's flavor first |
 | What a PodSet represents | One ReplicaSet | One shape |
-| Kueue core changes | None to Workload Slices; coordination between Workloads; PDB-aware victim selection | Replacement slices that add or remove PodSets; PDB-aware victim selection; existing fixes |
+| Kueue core changes | None to Workload Slices; coordination between Workloads | Replacement slices that add or remove PodSets; existing fixes |
