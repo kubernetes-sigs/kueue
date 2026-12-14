@@ -59,16 +59,24 @@ func EffectivePriority(_ logr.Logger, w *kueue.Workload) int64 {
 // priority class. If not specified, the priority will be default or
 // zero if there is no default.
 func GetPriorityFromPriorityClass(ctx context.Context, client client.Client, priorityClass string) (*kueue.PriorityClassRef, int32, error) {
-	if len(priorityClass) == 0 {
-		return getDefaultPriority(ctx, client)
+	pc, err := GetPodPriorityClass(ctx, client, priorityClass)
+	if err != nil || pc == nil {
+		return nil, constants.DefaultPriority, err
 	}
-
-	pc := &schedulingv1.PriorityClass{}
-	if err := client.Get(ctx, types.NamespacedName{Name: priorityClass}, pc); err != nil {
-		return nil, 0, err
-	}
-
 	return kueue.NewPodPriorityClassRef(pc.Name), pc.Value, nil
+}
+
+// GetPodPriorityClass resolves the named class or the cluster-wide default.
+// It returns nil if neither is specified.
+func GetPodPriorityClass(ctx context.Context, cl client.Client, name string) (*schedulingv1.PriorityClass, error) {
+	if name == "" {
+		return getDefaultPriorityClass(ctx, cl)
+	}
+	pc := &schedulingv1.PriorityClass{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: name}, pc); err != nil {
+		return nil, err
+	}
+	return pc, nil
 }
 
 // GetPriorityFromWorkloadPriorityClass returns the priority of the named
@@ -80,17 +88,6 @@ func GetPriorityFromWorkloadPriorityClass(ctx context.Context, client client.Cli
 		return nil, 0, err
 	}
 	return kueue.NewWorkloadPriorityClassRef(wpc.Name), wpc.Value, nil
-}
-
-func getDefaultPriority(ctx context.Context, client client.Client) (*kueue.PriorityClassRef, int32, error) {
-	dpc, err := getDefaultPriorityClass(ctx, client)
-	if err != nil {
-		return nil, 0, err
-	}
-	if dpc != nil {
-		return kueue.NewPodPriorityClassRef(dpc.Name), dpc.Value, nil
-	}
-	return nil, constants.DefaultPriority, nil
 }
 
 func getDefaultPriorityClass(ctx context.Context, client client.Client) (*schedulingv1.PriorityClass, error) {

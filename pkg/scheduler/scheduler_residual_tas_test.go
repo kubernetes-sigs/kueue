@@ -406,3 +406,92 @@ func TestMultiVictimPreemptionWithResidualTASPods(t *testing.T) {
 		})
 	}
 }
+
+func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
+	gpu := corev1.ResourceName("nvidia.com/gpu")
+	const rack = "example.com/rack"
+	cases := map[string]struct {
+		priority     int32
+		workloadName string
+		policy       *corev1.PreemptionPolicy
+		count        int
+		quota        string
+		wantFit      bool
+	}{
+		"lower priority unmanaged pod":  {priority: -50, count: 2, quota: "8", wantFit: true},
+		"same priority unmanaged pod":   {count: 2, quota: "8"},
+		"pod with a workload reference": {priority: -50, workloadName: "old", count: 2, quota: "8"},
+		"preemption disabled":           {priority: -50, policy: new(corev1.PreemptNever), count: 2, quota: "8"},
+		"cannot place entire job":       {priority: -50, count: 3, quota: "12"},
+		"insufficient quota":            {priority: -50, count: 2, quota: "4"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewFakeClient()
+			cache := schdcache.New(cl)
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(rack, corev1.LabelHostname).Obj())
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").TopologyName("topology").Obj())
+			for _, node := range []string{"a", "b"} {
+				cache.TASCache().SyncNode(testingnode.MakeNode(node).
+					Label(rack, "rack-1").Label(corev1.LabelHostname, node).
+					StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).
+					Ready().Obj())
+			}
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(gpu, tc.quota).Obj()).Obj()
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+			pod := testingpod.MakePod("verify", "outside").
+				NodeName("a").Request(gpu, "4").Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj()
+			pod.Spec.Priority = &tc.priority
+			if tc.workloadName != "" {
+				pod.Annotations[kueue.WorkloadAnnotation] = tc.workloadName
+			}
+			cache.TASCache().UpdateTASPodUsage(pod, log)
+
+			podSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
+				Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
+			podSet.Template.Spec.PreemptionPolicy = tc.policy
+			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("train", "ns").PodSets(*podSet).Obj())
+			wl.ClusterQueue = "cq"
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			s := New(nil, cache, cl, &utiltesting.EventRecorder{})
+			plan, err := s.computeAssignmentPlan(ctx, log, wl, snap)
+			if err != nil {
+				t.Fatalf("assignment plan: %v", err)
+			}
+			if got := plan.CanFit(); got != tc.wantFit {
+				t.Fatalf("CanFit() = %t, want %t: %s", got, tc.wantFit, plan.Assignment.Message())
+			}
+			if len(plan.PreemptionTargets) != 0 {
+				t.Errorf("expected no Kueue preemption targets, got %v", plan.PreemptionTargets)
+			}
+			if tc.wantFit {
+				cqSnapshot := snap.ClusterQueue(wl.ClusterQueue)
+				e := entry{Info: *wl, assignment: *plan.Assignment, clusterQueueSnapshot: cqSnapshot}
+				fits, err := s.updateAssignmentIfNeeded(ctx, log, &e, snap, cqSnapshot, preemption.PreemptedWorkloads{})
+				if err != nil || !fits {
+					t.Fatalf("admission recheck: fits=%t, error=%v", fits, err)
+				}
+				// The next check on the same snapshot must still see the real
+				// occupancy if the incoming Pods can no longer preempt.
+				blocked := wl.Obj.DeepCopy()
+				blocked.Spec.PodSets[0].Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+				blockedInfo := workload.NewInfo(log, blocked)
+				blockedInfo.ClusterQueue = wl.ClusterQueue
+				next, err := s.computeAssignmentPlan(ctx, log, blockedInfo, snap)
+				if err != nil {
+					t.Fatalf("assignment after simulation: %v", err)
+				}
+				if next.CanFit() {
+					t.Error("the snapshot lost the unmanaged Pod's original usage")
+				}
+			}
+		})
+	}
+}

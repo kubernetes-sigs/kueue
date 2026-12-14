@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -56,7 +57,7 @@ type nativePlanner struct {
 
 // Plan builds an assignment plan using kueue-native algorithms.
 // As of right now, this implementation is expected to never return an Error-Plan.
-func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignment, _ ...assignment.PlannerOption) assignment.Plan {
+func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignment, options ...assignment.PlannerOption) assignment.Plan {
 	log := log.FromContext(ctx)
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	preTASMode := asgn.RepresentativeMode()
@@ -68,6 +69,16 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 	arm := asgn.RepresentativeMode()
 	if arm != flavorassigner.Fit && p.deferForResidualTASPods(ctx, asgn, preTASMode) {
 		return assignment.Plan{Assignment: asgn}
+	}
+
+	if arm != flavorassigner.Fit && preTASMode == flavorassigner.Fit {
+		var opts assignment.PlannerOptions
+		for _, option := range options {
+			option(&opts)
+		}
+		if opts.Client != nil && p.fitAfterUnmanagedPodPreemption(ctx, asgn, opts.Client) {
+			return assignment.Plan{Assignment: asgn}
+		}
 	}
 
 	if arm == flavorassigner.Preempt {
@@ -147,6 +158,47 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	asgn.SetRepresentativeMode(flavorassigner.DeferredFit)
 	asgn.WaitingForResidualTASPods = true
 	asgn.WaitingForDeallocatingDevices = onlyDevices
+	return true
+}
+
+// fitAfterUnmanagedPodPreemption leaves actual Pod preemption to kube-scheduler.
+func (p *nativePlanner) fitAfterUnmanagedPodPreemption(ctx context.Context, asgn *flavorassigner.Assignment, cl client.Client) bool {
+	if !features.Enabled(features.TASResidualPodAccounting) || workload.HasUnhealthyNodes(p.wl.Obj) {
+		return false
+	}
+	log := log.FromContext(ctx)
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	tasRequests := asgn.WorkloadsTopologyRequests(log, p.wl, cq)
+	if len(tasRequests) == 0 {
+		return false
+	}
+	for i := range asgn.PodSets {
+		if asgn.PodSets[i].Status.IsError() {
+			return false
+		}
+	}
+	revert, found := p.snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, p.wl.Obj, cl)
+	defer revert()
+	if !found {
+		return false
+	}
+	result := asgn.FindTopologyAssignments(ctx, cq, tasRequests, p.topologyOpts(schdcache.WithWorkloadInfo(p.wl))...)
+	if result.Failure() != nil {
+		return false
+	}
+	// Only admit if the probe placed every PodSet with Pods to start.
+	for _, ps := range asgn.PodSets {
+		if ps.Count > 0 && result[ps.Name].TopologyAssignment == nil {
+			return false
+		}
+	}
+	for i := range asgn.PodSets {
+		asgn.PodSets[i].Status = flavorassigner.Status{}
+	}
+	asgn.NoFitReason = ""
+	asgn.UpdateForTASResult(log, cq, p.wl, result)
+	asgn.SetRepresentativeMode(flavorassigner.Fit)
+	asgn.NeedsUnmanagedPodPreemption = true
 	return true
 }
 

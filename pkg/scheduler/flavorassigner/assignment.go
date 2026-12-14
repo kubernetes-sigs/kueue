@@ -44,6 +44,9 @@ type Assignment struct {
 	// snapshot still charges them, so recomputing against it must not replace the
 	// deferred assignment.
 	WaitingForResidualTASPods bool
+	// NeedsUnmanagedPodPreemption marks a fit that assumed kube-scheduler could
+	// preempt unmanaged Pods. Check it again before booking the placement.
+	NeedsUnmanagedPodPreemption bool
 	// WaitingForDeallocatingDevices refines WaitingForResidualTASPods, and is set only
 	// with it: the wait is only for DRA devices that the ResourceClaim controller is
 	// deallocating, with no bound Pods left to leave.
