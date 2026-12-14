@@ -98,6 +98,7 @@ type Scheduler struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	headsForTest                        func(context.Context) []qcache.Head
 
 	// schedulingCycle identifies the number of scheduling
 	// attempts since the last restart.
@@ -390,7 +391,12 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 
 	// 1. Get the heads from the queues, including their desired clusterQueue.
 	// This operation blocks while the queues are empty.
-	heads := s.queues.Heads(ctx)
+	var heads []qcache.Head
+	if s.headsForTest != nil {
+		heads = s.headsForTest(ctx)
+	} else {
+		heads = s.queues.Heads(ctx)
+	}
 	// If there are no elements, it means that the program is finishing.
 	if len(heads) == 0 {
 		return wait.KeepGoing

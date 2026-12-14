@@ -79,6 +79,15 @@ const (
 	queueingTimeout = time.Second
 )
 
+// useNonBlockingHeads makes each scheduling cycle attempt the queues once.
+func useNonBlockingHeads(s *Scheduler) {
+	s.headsForTest = func(ctx context.Context) []qcache.Head {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return s.queues.Heads(ctx)
+	}
+}
+
 var cmpDump = cmp.Options{
 	cmpopts.SortSlices(func(a, b string) bool { return a < b }),
 	// Queue dumps have no defined order: DumpInadmissible iterates a map, DumpActive
@@ -354,6 +363,9 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						schedulerOpts = append(schedulerOpts, WithPreemptionLimitTracker(tracker))
 					}
 					scheduler := New(qManager, cqCache, cl, recorder, schedulerOpts...)
+					if cfg.schedulingTimeout == 0 {
+						useNonBlockingHeads(scheduler)
+					}
 					wg := sync.WaitGroup{}
 					scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
 						func() { wg.Add(1) },
