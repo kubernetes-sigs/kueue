@@ -149,7 +149,7 @@ bogged down.
 
 #### Story 1
 
-As a cluster adminstration, I want to use an external certificate service for all certificates. 
+As a cluster administrator, I want to use an external certificate service for all certificates. 
 I want to use external certificates for webhooks and metrics.
 I am concerned with turning off tls verification for prometheus and I want to validate the certificates.
 

@@ -297,6 +297,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: JobsWatchWorkloadPriorityClasses
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.22"
 - name: KubeRayEvictOnInconsistentTopologyRequest
   versionedSpecs:
   - default: false
@@ -921,6 +927,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: ValidateEffectiveRequestsOnPodTemplateUpdate
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.22"
 - name: ValidateRayAndSparkJobUpdates
   versionedSpecs:
   - default: true

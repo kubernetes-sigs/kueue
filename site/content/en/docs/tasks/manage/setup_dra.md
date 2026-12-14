@@ -29,12 +29,6 @@ Make sure the following conditions are met:
   for production).
 - [Kueue is installed](/docs/installation).
 
-{{% alert title="Warning" color="warning" %}}
-In Kueue 0.18, the DRA feature gates were renamed to avoid conflicts with upstream
-Kubernetes feature gates: `DynamicResourceAllocation` is now `KueueDRAIntegration`,
-and `DRAExtendedResources` is now `KueueDRAIntegrationExtendedResource`.
-{{% /alert %}}
-
 ## Choose a quota accounting path
 
 Kueue supports four modes for accounting DRA devices in quota. Choose the
@@ -45,7 +39,7 @@ one that matches your device type and how your users submit workloads:
 | ResourceClaimTemplate | Device count | References a `ResourceClaimTemplate` | Yes (v0.18+) | `deviceClassMappings` required |
 | Extended resource | Device count | Uses `resources.requests` (e.g., `nvidia.com/gpu: 1`) | Yes (v0.19+) | No mapping needed |
 | Counter-based (PD) | Counter value (e.g., GPU memory) | References a `ResourceClaimTemplate` | Yes (v0.19+) | `deviceClassMappings` with `counter` source |
-| Capacity-based (CC) | Capacity dimension (e.g., GPU memory) | References a `ResourceClaimTemplate` with `capacity.requests` | No (Alpha in v0.19) | `deviceClassMappings` with `capacity` source |
+| Capacity-based (CC) | Capacity dimension (e.g., GPU memory) | References a `ResourceClaimTemplate` with `capacity.requests` | Yes (v0.21+) | `deviceClassMappings` with `capacity` source |
 
 ## Set up the ResourceClaimTemplate path
 
@@ -232,8 +226,9 @@ Use this path when your users submit workloads using the standard
 with `spec.extendedResourceName` exists in the cluster. Both
 `KueueDRAIntegration` and `KueueDRAIntegrationExtendedResource` feature gates
 are enabled by default since v0.19. The Kubernetes cluster also needs the
-`DRAExtendedResource` feature gate enabled on kube-apiserver and kube-scheduler
-(beta in Kubernetes 1.36).
+`DRAExtendedResource` feature gate on kube-apiserver, kube-controller-manager,
+kube-scheduler, and kubelet.
+It is enabled by default from Kubernetes 1.36 and GA in 1.37.
 
 ### 1. Verify the DeviceClass
 

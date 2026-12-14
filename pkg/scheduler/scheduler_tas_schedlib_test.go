@@ -372,10 +372,7 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulerLibraryIntegration: true,
-				features.TASLeaderPodSetFeasibility:  true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 		},
 		"SchedulerLibraryIntegration enabled: admission check PodSetUpdates nodeSelector reaches the simulated pod": {
 			nodes: []corev1.Node{
@@ -448,6 +445,8 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			featureGates: map[featuregate.Feature]bool{
 				features.SchedulerLibraryIntegration: true,
 			},
@@ -787,11 +786,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 			// Kept apart from that case rather than folded into it: this case turns
 			// SchedulerLibraryIntegration on, and that case is the only cover for the
 			// recompute with SchedulerLibraryIntegration off.
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
-				features.SchedulerLibraryIntegration:                     true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -914,7 +909,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
-						Message:            "couldn't assign flavors to pod set one: topology \"tas-single-level\" doesn't allow to fit any of 1 pod(s); all pods must fit in a single \"kubernetes.io/hostname\" topology domain. Total nodes: 2; excluded: resource \"cpu\": 2. Pending the preemption of 1 workload(s)",
+						Message:            `couldn't assign flavors to pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: resource "cpu": 2. Pending the preemption of 1 workload(s)`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -945,7 +940,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
-						Message:            "couldn't assign flavors to pod set one: topology \"tas-single-level\" doesn't allow to fit any of 1 pod(s); all pods must fit in a single \"kubernetes.io/hostname\" topology domain. Total nodes: 2; excluded: resource \"cpu\": 2. Pending the preemption of 1 workload(s)",
+						Message:            `couldn't assign flavors to pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: resource "cpu": 2. Pending the preemption of 1 workload(s)`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -2871,8 +2866,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 				"cq-native": {"default/preemptor-native"},
 				"cq-was":    {"default/preemptor-was"},
 			},
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-native"},
-			eventCmpOpts:             cmp.Options{eventIgnoreMessage},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "victim-native", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "victim-native", "Preempted", corev1.EventTypeNormal).Obj(),
@@ -3019,8 +3013,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-native": {"default/preemptor-native"},
 			},
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-native", "default/victim-was"},
-			eventCmpOpts:             cmp.Options{eventIgnoreMessage},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "victim-native", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "victim-native", "Preempted", corev1.EventTypeNormal).Obj(),
@@ -3032,12 +3025,11 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			},
 		},
 		"shared flavor preemption contention: WAS and native preemptors target the same victim, higher-priority WAS wins": {
-			featureGates:             deepGates,
-			nodes:                    nodes,
-			topologies:               []kueue.Topology{topology},
-			resourceFlavors:          resourceFlavors,
-			clusterQueues:            makeCQsWithQuota("4", "4", "2", "2"),
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-shared", "default/victim-shared"},
+			featureGates:    deepGates,
+			nodes:           nodes,
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   makeCQsWithQuota("4", "4", "2", "2"),
 			workloads: []kueue.Workload{
 				*overlapPreemptorNative.Clone().Obj(),
 				*overlapPreemptorWAS.Clone().Obj(),

@@ -269,7 +269,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 					kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
 				))
 				cond := apimeta.FindStatusCondition(latestDQO.Status.Conditions, kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed)
-				g.Expect(cond.Message).Should(gomega.ContainSubstring("\"transition-cp\" is not synchronized"))
+				g.Expect(cond.Message).Should(gomega.ContainSubstring(`"transition-cp" is not synchronized`))
 				g.Expect(latestDQO.Status.EffectiveCapacity).Should(gomega.BeNil())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -495,7 +495,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 					kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
 				))
 				cond := apimeta.FindStatusCondition(latestDQO.Status.Conditions, kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed)
-				g.Expect(cond.Message).Should(gomega.ContainSubstring("CapacityProvider \"late-cp\" not found"))
+				g.Expect(cond.Message).Should(gomega.ContainSubstring(`CapacityProvider "late-cp" not found`))
 				g.Expect(latestDQO.Status.EffectiveCapacity).Should(gomega.BeNil())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -1492,6 +1492,101 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 				))
 				expectClusterQueueOwnedBy(g, cqYKey, dqo.Name, wantQuotaA)
 				expectClusterQueueOwnedBy(g, cqXKey, childDQO.Name, wantQuotaB)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("Should distribute to a ClusterQueue once an external controller releases its effective quota", func() {
+		cp := utiltestingalpha.MakeCapacityProvider("external-release-cp").
+			ControllerName("example.com/test-provider").
+			OrchestratedFlavors("f1").
+			Capacity(
+				utiltestingalpha.MakeNormalizedCapacity().
+					Flavors(
+						utiltestingalpha.MakeNormalizedCapacityFlavor("f1").
+							Resource(corev1.ResourceCPU, "100").
+							Obj(),
+					).
+					Obj(),
+			).
+			Condition(metav1.Condition{
+				Type:    kueuealpha.CapacityProviderCapacitySynchronized,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueuealpha.CapacityProviderReasonSynchronized,
+				Message: "Capacity synchronized successfully",
+			}).
+			Obj()
+		cps = append(cps, cp)
+		createCapacityProvider(ctx, k8sClient, cp)
+
+		rootCohort = utiltestingapi.MakeCohort("external-release-root").Obj()
+		behavioral.MustCreate(ctx, k8sClient, rootCohort)
+		cq = utiltestingapi.MakeClusterQueue("external-release-cq").
+			Cohort(kueue.CohortReference(rootCohort.Name)).
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj(),
+			).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+		cqKey := types.NamespacedName{Name: cq.Name}
+
+		ginkgo.By("Setting an effective quota owned by an external controller", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, cqKey, &latest)).Should(gomega.Succeed())
+				latest.Status.EffectiveQuotas = utiltestingapi.MakeEffectiveQuotaStatus().
+					APIGroup("example.com").
+					Kind("QuotaSyncer").
+					Name("external").
+					ResourceGroups(utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj(),
+					)).
+					ExpirationTime(time.Now().Add(time.Hour)).
+					Obj()
+				g.Expect(k8sClient.Status().Update(ctx, &latest)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, cqKey, &latest)).Should(gomega.Succeed())
+				g.Expect(latest.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(
+					kueue.EffectiveQuotaActive,
+					kueue.EffectiveQuotaActiveReasonIssued,
+				))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		dqo = utiltestingalpha.MakeDynamicQuotaOrchestrator("external-release-dqo").
+			DiscoveryProvider(cp.Name, nil).
+			SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, rootCohort.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, dqo)
+		dqoKey := types.NamespacedName{Name: dqo.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			latest := &kueuealpha.DynamicQuotaOrchestrator{}
+			g.Expect(k8sClient.Get(ctx, dqoKey, latest)).Should(gomega.Succeed())
+			g.Expect(latest.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(
+				kueuealpha.DynamicQuotaOrchestratorDistributed,
+				kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
+			))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Clearing the external effective quota", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, cqKey, &latest)).Should(gomega.Succeed())
+				latest.Status.EffectiveQuotas = nil
+				g.Expect(k8sClient.Status().Update(ctx, &latest)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				latest := &kueuealpha.DynamicQuotaOrchestrator{}
+				g.Expect(k8sClient.Get(ctx, dqoKey, latest)).Should(gomega.Succeed())
+				g.Expect(latest.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(
+					kueuealpha.DynamicQuotaOrchestratorDistributed,
+					kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed,
+				))
+				expectClusterQueueOwnedBy(g, cqKey, dqo.Name, utiltestingapi.ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "100").Obj(),
+				))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})

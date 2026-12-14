@@ -183,7 +183,6 @@ var _ = ginkgo.Describe("DRA Excluded DeviceClasses Integration", func() {
 	})
 
 	ginkgo.It("Should reject a firstAvailable request mixing an excluded and a mapped class", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegrationPrioritizedList, true)
 		behavioral.MustCreate(ctx, k8sClient, utiltesting.MakeResourceClaimTemplate("nic-or-gpu", ns.Name).
 			DeviceRequests(testingdra.MakeFirstAvailableRequest("dev",
 				testingdra.MakeDeviceSubRequest("nic", nicClass, 1).Obj(),

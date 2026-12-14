@@ -34,8 +34,6 @@ integrations:
   - "deployment"
   - "statefulset"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   ConcurrentAdmission: true
 tls:
   minVersion: "VersionTLS12"

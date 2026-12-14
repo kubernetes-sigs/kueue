@@ -142,6 +142,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",cluster="the name of the worker cluster",reason="the eviction reason reported by the worker cluster",replica_role="one of `leader`, `follower`, or `standalone`"
 	MultiKueueWorkloadsEvictedTotal *prometheus.CounterVec
 
+	// +metricsdoc:group=health
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",dispatcher="the name of the MultiKueue dispatcher that nominated the worker clusters",replica_role="one of `leader`, `follower`, or `standalone`"
+	MultiKueueWorkloadNominationRounds *prometheus.HistogramVec
+
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	AdmissionCyclePreemptionSkips *prometheus.GaugeVec
@@ -271,6 +275,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	ReplacedWorkloadSlicesTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue, or empty when the pod group has no queue name or its LocalQueue or ClusterQueue is not found",replica_role="one of `leader`, `follower`, or `standalone`"
+	ExcessPodsDeletedTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=localqueue
 	// +metricsdoc:labels=name="the name of the LocalQueue",namespace="the namespace of the LocalQueue",reason="eviction or preemption reason",underlying_cause="root cause for eviction",priority_class="the priority class name",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -495,6 +503,18 @@ The label 'result' can have the following values:
 			Help:      `The total number of remote workload evictions on a worker cluster, per 'cluster_queue', 'cluster' and 'reason'. A workload may be counted more than once if it is re-admitted and evicted again.`,
 		}, []string{"cluster_queue", "cluster", "reason", "replica_role"},
 	)
+
+	MultiKueueWorkloadNominationRounds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: constants.MultiKueueName,
+			Name:      "workload_nomination_rounds",
+			Help: `The number of nomination rounds a workload went through before a worker cluster admitted it, per 'cluster_queue' and 'dispatcher'. A nomination round is a change of the workload's nominated worker clusters, so the metric covers every dispatcher, including external ones. The AllAtOnce dispatcher reports 1 unless the connected worker clusters change while the workload waits.
+A workload is observed once per admission, so it is observed again if it is evicted and re-admitted. Rounds are tracked in memory, so a workload that is being dispatched while the manager restarts is not observed, or is observed with fewer rounds.`,
+			// Rounds are small integers, so exponential buckets would merge adjacent values.
+			Buckets: prometheus.LinearBuckets(1, 1, 10),
+		}, []string{"cluster_queue", "dispatcher", "replica_role"},
+	)
+
 	AdmissionCyclePreemptionSkips = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
@@ -848,6 +868,14 @@ The label 'underlying_cause' can have the following values:
 			Subsystem: constants.KueueName,
 			Name:      "replaced_workload_slices_total",
 			Help:      `The number of replaced workload slices per 'cluster_queue'`,
+		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
+	ExcessPodsDeletedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "excess_pods_deleted_total",
+			Help:      `The number of Pods deleted per 'cluster_queue' because their pod group, or one of its PodSets, had more Pods than declared`,
 		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 
@@ -1220,6 +1248,18 @@ func ReportMultiKueueWorkloadEvicted(cqName kueue.ClusterQueueReference, cluster
 	MultiKueueWorkloadsEvictedTotal.WithLabelValues(string(cqName), cluster, reason, roletracker.GetRole(tracker)).Inc()
 }
 
+func ReportMultiKueueWorkloadNominationRounds(cqName kueue.ClusterQueueReference, dispatcherName string, rounds int, tracker *roletracker.RoleTracker) {
+	MultiKueueWorkloadNominationRounds.WithLabelValues(string(cqName), dispatcherName, roletracker.GetRole(tracker)).Observe(float64(rounds))
+}
+
+// ClearMultiKueueClusterMetrics drops the workload counters reported for a worker
+// cluster, across all ClusterQueues. Called when the cluster is removed.
+func ClearMultiKueueClusterMetrics(cluster string) {
+	MultiKueueWorkloadsDispatchedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+	MultiKueueWorkloadsAdmittedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+	MultiKueueWorkloadsEvictedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+}
+
 func RecordWorkloadCreationLatency(jobKind string, latency time.Duration, tracker *roletracker.RoleTracker) {
 	WorkloadCreationLatency.WithLabelValues(jobKind, roletracker.GetRole(tracker)).Observe(latency.Seconds())
 }
@@ -1403,6 +1443,11 @@ func ReportReplacedWorkloadSlices(cqName kueue.ClusterQueueReference, customLabe
 	ReplacedWorkloadSlicesTotal.WithLabelValues(labels...).Inc()
 }
 
+func ReportExcessPodDeleted(cqName kueue.ClusterQueueReference, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
+	ExcessPodsDeletedTotal.WithLabelValues(labels...).Inc()
+}
+
 func ReportLocalQueueEvictedWorkloads(lq LocalQueueReference, reason, underlyingCause string, priorityClass string, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(lq.Name), lq.Namespace, reason, underlyingCause, priorityClass, roletracker.GetRole(tracker)}, customLabelValues...)
 	LocalQueueEvictedWorkloadsTotal.WithLabelValues(labels...).Inc()
@@ -1468,19 +1513,22 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ReplacedWorkloadSlicesTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	ExcessPodsDeletedTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	// Histogram vec, not cleared by gauge cleanup above.
 	WorkloadEvictionLatencySeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PodSchedulingGateRemovalSeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 }
 
-// ClearDeletedClusterQueueMetrics also clears the MultiKueue counters, which
-// carry no ClusterQueue custom labels and so must survive a label resync.
+// ClearDeletedClusterQueueMetrics also clears the MultiKueue counters and the
+// nomination rounds histogram, which carry no ClusterQueue custom labels and so
+// must survive a label resync.
 func ClearDeletedClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	ClearClusterQueueMetrics(cq)
 	lbls := prometheus.Labels{"cluster_queue": string(cq)}
 	MultiKueueWorkloadsDispatchedTotal.DeletePartialMatch(lbls)
 	MultiKueueWorkloadsAdmittedTotal.DeletePartialMatch(lbls)
 	MultiKueueWorkloadsEvictedTotal.DeletePartialMatch(lbls)
+	MultiKueueWorkloadNominationRounds.DeletePartialMatch(lbls)
 }
 
 // ClearLocalQueueGaugeMetrics removes the LocalQueue-scoped gauges for lq.
@@ -1871,6 +1919,7 @@ func Register() {
 		MultiKueueWorkloadsDispatchedTotal,
 		MultiKueueWorkloadsAdmittedTotal,
 		MultiKueueWorkloadsEvictedTotal,
+		MultiKueueWorkloadNominationRounds,
 		AdmissionCyclePreemptionSkips,
 		PreemptionTargetRecomputationsTotal,
 		TASNodeReplacementsTotal,
@@ -1889,6 +1938,7 @@ func Register() {
 		AdmittedUntilReadyWaitTime,
 		EvictedWorkloadsTotal,
 		ReplacedWorkloadSlicesTotal,
+		ExcessPodsDeletedTotal,
 		EvictedWorkloadsOnceTotal,
 		PreemptedWorkloadsTotal,
 		PartiallyPreemptedWorkloadsTotal,

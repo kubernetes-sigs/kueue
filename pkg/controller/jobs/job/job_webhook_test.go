@@ -104,7 +104,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"invalid partial admission annotation (badValue)": {
@@ -124,7 +124,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "2147483648").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "2147483648", "strconv.ParseInt: parsing \"2147483648\": value out of range"),
+				field.Invalid(minPodsCountAnnotationsPath, "2147483648", `strconv.ParseInt: parsing "2147483648": value out of range`),
 			},
 		},
 		"valid partial admission annotation": {
@@ -143,7 +143,7 @@ func TestValidateCreate(t *testing.T) {
 				Indexed(true).
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(syncCompletionAnnotationsPath, "-", "strconv.ParseBool: parsing \"-\": invalid syntax"),
+				field.Invalid(syncCompletionAnnotationsPath, "-", `strconv.ParseBool: parsing "-": invalid syntax`),
 			},
 		},
 		"valid sync completions annotation, wrong completions count": {
@@ -221,7 +221,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(prebuiltWorkloadAnnotationPath, "workload name", utiltesting.InvalidRFC1123Message),
 			},
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"valid prebuilt workload annotation, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
@@ -230,14 +229,12 @@ func TestValidateCreate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Indexed(true).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"different prebuilt workload label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
 				PrebuiltWorkloadLabel("workload-label").
 				PrebuiltWorkloadAnnotation("workload-annotation").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"invalid maximum execution time": {
 			job: testingutil.MakeJob("job", "default").
@@ -503,7 +500,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "this is an invalid value").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
+				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", `must be a domain-prefixed path (such as "acme.io/foo")`),
 			},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
@@ -1006,7 +1003,6 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "new-workload").
 				Obj(),
 			wantValidationErrs: apivalidation.ValidateImmutableField("new-workload", "old-workload", prebuiltWorkloadAnnotationPath),
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"migrate from label to annotation, WorkloadIdentifierAnnotations enabled": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1018,7 +1014,6 @@ func TestValidateUpdate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"immutable queue name not suspend": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1067,7 +1062,7 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"immutable max exec time while unsuspended": {

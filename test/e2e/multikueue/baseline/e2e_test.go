@@ -1332,7 +1332,7 @@ func ensurePodWorkloadsRunning(deployment *appsv1.Deployment, managerNs corev1.N
 			// Through checking the assigned cluster we can discern which client to use
 			workerClusterName := e2e.GetMultiKueueClusterNameFromAdmissionCheckMessage(admissionCheck.Message)
 			if workerClusterName == "" {
-				ginkgo.Fail(fmt.Sprintf("Could not find Worker Cluster for multikueue admission check message: \"%s\"", admissionCheck.Message))
+				ginkgo.Fail(fmt.Sprintf("Could not find Worker Cluster for multikueue admission check message: %q", admissionCheck.Message))
 			}
 			workerCluster, ok := kubernetesClients[workerClusterName]
 			if !ok {

@@ -15,14 +15,14 @@ limitations under the License.
 */
 
 import { Alert, CircularProgress, FormControl, InputLabel, MenuItem, Paper, Select, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, Box } from '@mui/material';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import 'react-toastify/dist/ReactToastify.css';
 import useWebSocket from './useWebSocket';
 import './App.css';
 import ErrorMessage from './ErrorMessage';
 import ViewYamlButton from './ViewYamlButton';
-import { getWorkloadStatus, podCount } from './utils/workloadStatus';
+import { getPreemptionReason, getWorkloadStatus, hasTrueCondition, podCount } from './utils/workloadStatus';
 
 const Workloads = () => {
   const [selectedNamespace, setSelectedNamespace] = useState('');
@@ -137,8 +137,8 @@ const Workloads = () => {
                     </TableCell>
                     <TableCell><Link to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}>{workload.spec.queueName}</Link></TableCell>
                     <TableCell>{getWorkloadStatus(workload)}</TableCell>
-                    <TableCell>{workload.preemption?.preempted ? "Yes" : "No"}</TableCell>
-                    <TableCell>{workload.preemption?.reason || "N/A"}</TableCell>
+                    <TableCell>{hasTrueCondition(workload, 'Preempted') ? "Yes" : "No"}</TableCell>
+                    <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
                     <TableCell>{workload.spec.priority}</TableCell>
                     <TableCell>{workload.spec.priorityClassName}</TableCell>
                     <TableCell align="right">

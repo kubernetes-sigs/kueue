@@ -71,23 +71,15 @@ func isAdminAccessRequest(req *resourcev1.ExactDeviceRequest) bool {
 	return req.AdminAccess != nil && *req.AdminAccess
 }
 
-// claimCharges is the quota cost of one ResourceClaimSpec.
-type claimCharges struct {
-	// perDeviceClass counts Exactly requests by DeviceClass; the caller maps them.
-	perDeviceClass resources.Requests
-	// perLogicalResource holds firstAvailable charges, which arrive mapped.
-	perLogicalResource map[corev1.ResourceName]resources.Amount
-}
+const deviceClassNotFoundError = "deviceClassNotFound"
 
 // chargesForClaimSpec classifies every request in the provided ResourceClaimSpec
-// and returns what it costs. Returns field errors for unsupported request features
-// (AllocationMode All, and FirstAvailable unless the prioritized-list gate is on).
-// AdminAccess requests and requests for excluded DeviceClasses are skipped (zero quota).
-func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper) (claimCharges, field.ErrorList) {
-	charges := claimCharges{
-		perDeviceClass:     resources.NewRequests(),
-		perLogicalResource: map[corev1.ResourceName]resources.Amount{},
-	}
+// and returns its logical resource charges. Returns field errors for unsupported
+// request features (AllocationMode All, FirstAvailable unless the prioritized-list
+// gate is on, or unmapped DeviceClasses). AdminAccess requests and requests for
+// excluded, counter-configured, or capacity-configured DeviceClasses are skipped.
+func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
+	charges := map[corev1.ResourceName]resources.Amount{}
 	if claimSpec == nil {
 		return charges, nil
 	}
@@ -106,32 +98,32 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 					selectorsPath := devicesRequestsPath.Index(i).Child("firstAvailable").Index(k).Child("selectors")
 					if err := validateCELSelectors(req.FirstAvailable[k].Selectors, selectorsPath); err != nil {
 						allErrs = append(allErrs, field.Invalid(selectorsPath, nil, err.Error()))
-						return claimCharges{}, allErrs
+						return nil, allErrs
 					}
 				}
 				continue
 			}
 			if !features.Enabled(features.KueueDRAIntegrationPrioritizedList) {
 				allErrs = append(allErrs, field.Invalid(devicesRequestsPath.Index(i), nil, "FirstAvailable device selection is not supported"))
-				return claimCharges{}, allErrs
+				return nil, allErrs
 			}
 			logical, count, errs := chargeForFirstAvailable(&claimSpec.Devices.Requests[i], mapper, devicesRequestsPath.Index(i))
 			if len(errs) > 0 {
-				return claimCharges{}, append(allErrs, errs...)
+				return nil, append(allErrs, errs...)
 			}
-			charges.perLogicalResource[logical] = charges.perLogicalResource[logical].AddInt64(count)
+			charges[logical] = charges[logical].AddInt64(count)
 			continue
 		}
 
 		if req.Exactly == nil {
 			allErrs = append(allErrs, field.Invalid(devicesRequestsPath.Index(i), nil, "Exactly must be set if FirstAvailable is nil"))
-			return claimCharges{}, allErrs
+			return nil, allErrs
 		}
 
 		selectorsPath := devicesRequestsPath.Index(i).Child("exactly", "selectors")
 		if err := validateCELSelectors(req.Exactly.Selectors, selectorsPath); err != nil {
 			allErrs = append(allErrs, field.Invalid(selectorsPath, nil, err.Error()))
-			return claimCharges{}, allErrs
+			return nil, allErrs
 		}
 
 		if mapper.isExcluded(corev1.ResourceName(req.Exactly.DeviceClassName)) {
@@ -146,7 +138,7 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 				allErrs,
 				field.Invalid(devicesRequestsPath.Index(i).Child("exactly", "allocationMode"), resourcev1.DeviceAllocationModeAll, "AllocationMode 'All' is not supported"),
 			)
-			return claimCharges{}, allErrs
+			return nil, allErrs
 		case req.Exactly.AllocationMode == resourcev1.DeviceAllocationModeExactCount:
 			dcName = req.Exactly.DeviceClassName
 			q = req.Exactly.Count
@@ -159,15 +151,26 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 					fmt.Sprintf("unsupported allocation mode: %s", req.Exactly.AllocationMode),
 				),
 			)
-			return claimCharges{}, allErrs
+			return nil, allErrs
 		}
 
 		dc := corev1.ResourceName(dcName)
 		if dc == "" {
 			continue
 		}
+		logical, found := mapper.Lookup(dc)
+		if !found {
+			allErrs = append(allErrs, field.NotFound(devicesRequestsPath.Index(i).Child("exactly", "deviceClassName"), dc).WithOrigin(deviceClassNotFoundError))
+			return nil, allErrs
+		}
+		if features.Enabled(features.KueueDRAIntegrationPartitionableDevices) && len(mapper.getCounterConfigs(dc)) > 0 {
+			continue
+		}
+		if features.Enabled(features.KueueDRAIntegrationConsumableCapacity) && len(mapper.getCapacityConfigs(dc)) > 0 {
+			continue
+		}
 		// Counts are user-controlled up to MaxInt64, and the sum is exact.
-		charges.perDeviceClass.Set(dc, charges.perDeviceClass.ResourceValue(dc).AddInt64(q))
+		charges[logical] = charges[logical].AddInt64(q)
 	}
 	return charges, nil
 }
@@ -317,6 +320,13 @@ func GetResourceRequestsForResourceClaimTemplates(
 			if len(fieldErrs) > 0 {
 				// Prefix the field paths with the podset and resource claim context
 				for _, fieldErr := range fieldErrs {
+					if fieldErr.Origin == deviceClassNotFoundError {
+						allErrs = append(allErrs, field.NotFound(
+							field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).Child("resourceClaimTemplateName"),
+							fmt.Sprintf("DeviceClass %s is not mapped in DRA configuration for podset %s", fieldErr.BadValue, ps.Name),
+						))
+						continue
+					}
 					allErrs = append(allErrs, &field.Error{
 						Type:     fieldErr.Type,
 						Field:    field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).String() + "." + fieldErr.Field,
@@ -347,28 +357,8 @@ func GetResourceRequestsForResourceClaimTemplates(
 				}
 			}
 
-			// firstAvailable charges arrive mapped. Emit them as whole units like the
-			// Exactly count below; a formatter would read a resource named cpu in milli.
-			for logical, amount := range charges.perLogicalResource {
+			for logical, amount := range charges {
 				aggregated = utilresource.MergeResourceListKeepSum(aggregated, corev1.ResourceList{logical: resource.MustParse(amount.String())})
-			}
-
-			for dc, qty := range charges.perDeviceClass.Iter() {
-				logical, found := mapper.Lookup(dc)
-				if !found {
-					allErrs = append(allErrs, field.NotFound(
-						field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).Child("resourceClaimTemplateName"),
-						fmt.Sprintf("DeviceClass %s is not mapped in DRA configuration for podset %s", dc, ps.Name),
-					))
-					return nil, allErrs
-				}
-				if features.Enabled(features.KueueDRAIntegrationPartitionableDevices) && len(mapper.getCounterConfigs(dc)) > 0 {
-					continue
-				}
-				if features.Enabled(features.KueueDRAIntegrationConsumableCapacity) && len(mapper.getCapacityConfigs(dc)) > 0 {
-					continue
-				}
-				aggregated = utilresource.MergeResourceListKeepSum(aggregated, corev1.ResourceList{logical: resource.MustParse(qty.String())})
 			}
 		}
 

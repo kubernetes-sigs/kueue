@@ -18,6 +18,7 @@ package dra
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -474,6 +475,117 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
+		ginkgo.It("Should admit a pending workload once its ResourceClaimTemplate is recreated with a count that fits", func() {
+			ginkgo.By("Creating a ResourceClaimTemplate that exceeds quota")
+			rct := utiltesting.MakeResourceClaimTemplate("device-template-recreated", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 12).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rct)
+
+			ginkgo.By("Creating a workload that references the ResourceClaimTemplate")
+			wl := utiltestingapi.MakeWorkload("test-wl-template-recreated", ns.Name).
+				Queue("test-lq").
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						ResourceClaimTemplate("device-template", "device-template-recreated").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Verifying workload is evaluated with 12 devices")
+			behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl),
+				metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
+					Message: fmt.Sprintf(
+						"couldn't assign flavors to pod set main: insufficient quota for foo in flavor %s, previously considered podsets requests (0) + current podset request (12) > maximum capacity (10)",
+						resourceFlavor.Name,
+					),
+				},
+			)
+
+			ginkgo.By("Recreating the ResourceClaimTemplate with a count that fits the quota")
+			behavioral.ExpectObjectToBeDeleted(ctx, managerClient, rct, true)
+			rct = utiltesting.MakeResourceClaimTemplate("device-template-recreated", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 2).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rct)
+
+			ginkgo.By("Verifying workload is admitted with the new count")
+			behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl,
+				utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("foo", kueue.ResourceFlavorReference(resourceFlavor.Name), "2").
+						Obj()).
+					Obj(),
+			)
+		})
+
+		ginkgo.It("Should evaluate a pending workload with the new count once its ResourceClaimTemplate is recreated with a larger one", func() {
+			ginkgo.By("Admitting a workload that leaves 1 device of quota free")
+			blockerRCT := utiltesting.MakeResourceClaimTemplate("device-template-blocker", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 9).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, blockerRCT)
+			blocker := utiltestingapi.MakeWorkload("test-wl-blocker", ns.Name).
+				Queue("test-lq").
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						ResourceClaimTemplate("device-template", "device-template-blocker").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, blocker)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, blocker)
+
+			ginkgo.By("Creating a workload whose ResourceClaimTemplate asks for 2 devices")
+			rct := utiltesting.MakeResourceClaimTemplate("device-template-grown", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 2).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rct)
+			wl := utiltestingapi.MakeWorkload("test-wl-template-grown", ns.Name).
+				Queue("test-lq").
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						ResourceClaimTemplate("device-template", "device-template-grown").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Verifying workload waits for 1 more device")
+			behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl),
+				metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					Message: fmt.Sprintf("couldn't assign flavors to pod set main: insufficient unused quota for foo in flavor %s, 1 more needed", resourceFlavor.Name),
+				},
+			)
+
+			ginkgo.By("Recreating the ResourceClaimTemplate with 12 devices")
+			behavioral.ExpectObjectToBeDeleted(ctx, managerClient, rct, true)
+			rct = utiltesting.MakeResourceClaimTemplate("device-template-grown", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 12).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rct)
+
+			ginkgo.By("Verifying workload is evaluated with 12 devices")
+			behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl),
+				metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
+					Message: fmt.Sprintf(
+						"couldn't assign flavors to pod set main: insufficient quota for foo in flavor %s, previously considered podsets requests (0) + current podset request (12) > maximum capacity (10)",
+						resourceFlavor.Name,
+					),
+				},
+			)
+		})
+
 		ginkgo.It("Should handle unmapped device classes with proper error", framework.SlowSpec, func() {
 			ginkgo.By("Creating the unmapped DeviceClass")
 			unmappedDeviceClass := testingdra.MakeDeviceClass("unmapped.example.com").Obj()
@@ -842,7 +954,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-selector-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"test-driver\"").
+				WithCELSelectors(`device.driver == "test-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -925,7 +1037,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selector that matches no devices")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-reject-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"nonexistent-driver\"").
+				WithCELSelectors(`device.driver == "nonexistent-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1113,7 +1225,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors that match no devices on the manager")
 			rct := utiltesting.MakeResourceClaimTemplate("mk-cel-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"worker-driver\"").
+				WithCELSelectors(`device.driver == "worker-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1169,7 +1281,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors that match no devices on the manager")
 			rct := utiltesting.MakeResourceClaimTemplate("mk-late-cel-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"worker-driver\"").
+				WithCELSelectors(`device.driver == "worker-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 

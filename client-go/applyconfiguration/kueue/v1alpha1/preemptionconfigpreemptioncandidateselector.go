@@ -30,36 +30,29 @@ import (
 // All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).
 type PreemptionConfigPreemptionCandidateSelectorApplyConfiguration struct {
 	// scope specifies the queue or cohort relation boundary of candidates to the preemptor workload.
-	//
 	Scope *kueuev1alpha1.PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
 	// Accepts all if not set.
-	//
 	ClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"clusterQueueSelector,omitempty"`
 	// labelSelector defines label selector constraints on candidate Workloads.
 	// Accepts all if not set.
-	//
 	LabelSelector *v1.LabelSelectorApplyConfiguration `json:"labelSelector,omitempty"`
 	// numericLabels defines rules for filtering candidates using custom numeric labels on the Workload resource.
 	// Multiple numeric labels are joined using AND-rule (all have to be satisfied).
 	// Accepts all if not set.
-	//
 	NumericLabels []PreemptionConfigNumericLabelConstraintApplyConfiguration `json:"numericLabels,omitempty"`
 	// priority defines the requirements for the priority of candidates.
 	// Workloads not matching those requirements will not be considered as preemption candidates.
 	// If nil, no priority requirements are enforced.
-	//
 	Priority *PreemptionConfigPriorityConstraintApplyConfiguration `json:"priority,omitempty"`
 	// priorityClassSelector filters candidate workloads by their priority class
 	// (matched against spec.priorityClassRef).
 	// Accepts all if not set.
-	//
 	PriorityClassSelector *PreemptionConfigPriorityClassSelectorApplyConfiguration `json:"priorityClassSelector,omitempty"`
 	// timeConstraints defines time-based constraints (such as cumulative execution
 	// duration or elapsed duration since creation) for preemption candidates.
 	// Workloads not matching these constraints will not be considered as preemption candidates.
 	// If not specified, no time constraints are enforced.
-	//
 	TimeConstraints *PreemptionConfigTimeConstraintsApplyConfiguration `json:"timeConstraints,omitempty"`
 }
 

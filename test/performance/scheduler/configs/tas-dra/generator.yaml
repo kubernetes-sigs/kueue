@@ -7,11 +7,11 @@
 # Devices: 8 per node, 5,120 in total. Small and medium pods claim 1, large pods 2.
 # Device quota is twice the CPU quota and no workload needs more than 2 devices
 # per CPU, so CPU stays the binding quota, as in configs/tas.
-# Devices are never allocated (there is no kube-scheduler), so the run measures
-# the cost of the check, not device contention.
+# There is no kube-scheduler, so claims are never allocated. Kueue still holds
+# the devices of admitted Workloads, which can limit later admissions.
 # Devices carry no attributes and the DeviceClass selects on the driver only, so
 # each device is cheaper to evaluate than a real GPU with attributes and an
-# attribute-based selector.
+# attribute-based selector. configs/tas-dra-attributes adds both.
 # Topology configuration
 topology:
   name: "default-topology"

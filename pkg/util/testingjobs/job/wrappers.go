@@ -246,6 +246,19 @@ func (j *JobWrapper) Request(r corev1.ResourceName, v string) *JobWrapper {
 	return j
 }
 
+// PodLevelRequest adds a pod-level resource request to the pod template spec.
+func (j *JobWrapper) PodLevelRequest(r corev1.ResourceName, v string) *JobWrapper {
+	podSpec := &j.Spec.Template.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Requests == nil {
+		podSpec.Resources.Requests = corev1.ResourceList{}
+	}
+	podSpec.Resources.Requests[r] = resource.MustParse(v)
+	return j
+}
+
 // Limit adds a resource limit to the default container.
 func (j *JobWrapper) Limit(r corev1.ResourceName, v string) *JobWrapper {
 	j.Spec.Template.Spec.Containers[0].Resources.Limits[r] = resource.MustParse(v)
@@ -304,6 +317,12 @@ func (j *JobWrapper) StartTime(t time.Time) *JobWrapper {
 	return j
 }
 
+// CompletionTime sets the .status.completionTime
+func (j *JobWrapper) CompletionTime(t time.Time) *JobWrapper {
+	j.Status.CompletionTime = &metav1.Time{Time: t}
+	return j
+}
+
 // Active sets the .status.active
 func (j *JobWrapper) Active(c int32) *JobWrapper {
 	j.Status.Active = c
@@ -325,6 +344,12 @@ func (j *JobWrapper) Succeeded(c int32) *JobWrapper {
 // Ready sets the .status.ready
 func (j *JobWrapper) Ready(c int32) *JobWrapper {
 	j.Status.Ready = &c
+	return j
+}
+
+// Terminating sets the .status.terminating
+func (j *JobWrapper) Terminating(c int32) *JobWrapper {
+	j.Status.Terminating = &c
 	return j
 }
 

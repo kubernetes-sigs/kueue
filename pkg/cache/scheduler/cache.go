@@ -181,6 +181,8 @@ type Cache struct {
 	draBackedResources *dra.ExtendedResourceCache
 	// draSelectorsCache is the Cache's own, built lazily on first use.
 	draSelectorsCache schddra.CELCache
+	// draCountCache is the Cache's own, so that the Pod counts of a snapshot serve the next.
+	draCountCache schddra.CountCache
 	// deviceTaintRulesServed is whether the cluster serves DeviceTaintRules, decided at startup.
 	deviceTaintRulesServed bool
 
@@ -233,7 +235,6 @@ func (c *Cache) newClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) (*clust
 		resourceNode:        NewResourceNode(),
 		tasCache:            &c.tasCache,
 		AdmissionScope:      cq.Spec.AdmissionScope,
-		resourceFormatter:   c.resourceFormatter,
 		roleTracker:         c.roleTracker,
 		lqMetrics:           c.lqMetrics,
 		customLabels:        c.customLabels,
@@ -532,7 +533,6 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 			admittedUsage:      make(resources.FlavorResourceQuantities),
 			labels:             q.GetLabels(),
 			customLabels:       c.customLabels,
-			resourceFormatter:  c.resourceFormatter,
 		}
 		qImpl.customLabels.LQStore(qKey, q.GetLabels(), q.Annotations)
 		qImpl.resetFlavorsAndResources(cqImpl.resourceNode.Usage, cqImpl.AdmittedUsage)
@@ -817,6 +817,22 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	c.RLock()
 	defer c.RUnlock()
+	return c.clusterQueueForLocalQueueWithoutLock(lqKey)
+}
+
+// RecordClusterQueueMetricsForLocalQueue calls record with the name of the
+// ClusterQueue that holds the LocalQueue, or "" when none does. It holds the
+// read lock during record, so a ClusterQueue that is removed from the cache
+// before its metrics are cleared cannot be recorded again after the clear.
+// record must not call the Cache.
+func (c *Cache) RecordClusterQueueMetricsForLocalQueue(lqKey queue.LocalQueueReference, record func(kueue.ClusterQueueReference)) {
+	c.RLock()
+	defer c.RUnlock()
+	cqName, _ := c.clusterQueueForLocalQueueWithoutLock(lqKey)
+	record(cqName)
+}
+
+func (c *Cache) clusterQueueForLocalQueueWithoutLock(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	for name, cq := range c.hm.ClusterQueues() {
 		if _, ok := cq.localQueues[lqKey]; ok {
 			return name, true

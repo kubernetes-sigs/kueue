@@ -27,6 +27,24 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 )
 
+// SubtreeRootRefWrapper wraps a CapacityDistributionSubtreeRootRef.
+type SubtreeRootRefWrapper struct {
+	kueuealpha.CapacityDistributionSubtreeRootRef
+}
+
+// MakeSubtreeRootRef creates a subtree root reference wrapper.
+func MakeSubtreeRootRef(kind kueuealpha.SubtreeRootRefKind, name string) *SubtreeRootRefWrapper {
+	return &SubtreeRootRefWrapper{
+		Kind: kind,
+		Name: name,
+	}
+}
+
+// Obj returns the subtree root reference.
+func (w *SubtreeRootRefWrapper) Obj() *kueuealpha.CapacityDistributionSubtreeRootRef {
+	return &w.CapacityDistributionSubtreeRootRef
+}
+
 // DynamicQuotaOrchestratorWrapper wraps a DynamicQuotaOrchestrator.
 type DynamicQuotaOrchestratorWrapper struct {
 	kueuealpha.DynamicQuotaOrchestrator
@@ -359,6 +377,15 @@ func (pc *PreemptionConfigWrapper) Label(k, v string) *PreemptionConfigWrapper {
 		pc.Labels = make(map[string]string)
 	}
 	pc.Labels[k] = v
+	return pc
+}
+
+// Annotation sets an annotation of the PreemptionConfig.
+func (pc *PreemptionConfigWrapper) Annotation(k, v string) *PreemptionConfigWrapper {
+	if pc.Annotations == nil {
+		pc.Annotations = make(map[string]string)
+	}
+	pc.Annotations[k] = v
 	return pc
 }
 

@@ -117,9 +117,22 @@ const (
 	// use "<revision>/<groupIndex>" and values are non-negative integers.
 	GroupRestartCountsAnnotationKey string = "leaderworkerset.sigs.k8s.io/group-restart-counts"
 
+	// GroupRestartChargedLeadersAnnotationKey is set on a LeaderWorkerSet and stores
+	// a JSON map from revision/group keys to a 16-character hexadecimal token
+	// of the leader UID last charged against the restart budget. It is updated
+	// atomically with GroupRestartCountsAnnotationKey.
+	GroupRestartChargedLeadersAnnotationKey string = "leaderworkerset.sigs.k8s.io/group-restart-charged-leaders"
+
 	// GroupRecreatePendingAnnotationKey is set on a leader Pod when a group
 	// recreation has been triggered but deferred by restartBackoff.
 	GroupRecreatePendingAnnotationKey string = "leaderworkerset.sigs.k8s.io/group-recreate-pending"
+
+	// WorkerUIDsAnnotationKey records the leader's revision and a digest and
+	// count of its worker Pod UIDs. Recreation policies use it to detect
+	// missing or replaced workers across controller restarts.
+	// RecreateGroupAfterStart records the group once all members have left
+	// Pending. A replacement leader establishes its own record.
+	WorkerUIDsAnnotationKey string = "leaderworkerset.sigs.k8s.io/worker-uids"
 
 	// GroupRestartBudgetExhaustedAnnotationKey is set on a leader Pod after its
 	// group exhausts maxGroupRestarts.
@@ -147,6 +160,30 @@ const (
 	// PodTerminationPolicy so that controllers can tell the termination policy
 	// even if the LeaderWorkerSet object is being deleted.
 	PodTerminationPolicyAnnotationKey string = "leaderworkerset.sigs.k8s.io/pod-termination-policy"
+
+	// AutoComputeDomainAnnotationKey opts a LeaderWorkerSet (or DisaggregatedSet
+	// role) into per-replica NVIDIA DRA ComputeDomain management when set to
+	// AutoComputeDomainEnabled ("enabled").
+	AutoComputeDomainAnnotationKey string = "leaderworkerset.sigs.k8s.io/auto-compute-domain"
+	AutoComputeDomainEnabled       string = "enabled"
+	AutoComputeDomainDisabled      string = "disabled"
+
+	// ComputeDomainContainersAnnotationKey optionally specifies a comma-separated
+	// list of container names on a PodTemplateSpec that should receive the
+	// injected ComputeDomain ResourceClaim instead of auto-detecting nvidia.com/gpu.
+	ComputeDomainContainersAnnotationKey string = "leaderworkerset.sigs.k8s.io/compute-domain-containers"
+
+	// ComputeDomainPrefixAnnotationKey is controller-managed on leader pod
+	// templates when replica-level auto-compute-domain is enabled.
+	ComputeDomainPrefixAnnotationKey string = "leaderworkerset.sigs.k8s.io/compute-domain-prefix"
+
+	// ComputeDomainNameAnnotationKey records the resolved per-replica
+	// ComputeDomain name on a leader Pod and its worker StatefulSet pod template.
+	ComputeDomainNameAnnotationKey string = "leaderworkerset.sigs.k8s.io/compute-domain-name"
+
+	// ComputeDomainProtectionFinalizer prevents a managed ComputeDomain from being
+	// deleted while any Pod still references its ResourceClaimTemplate.
+	ComputeDomainProtectionFinalizer string = "leaderworkerset.sigs.k8s.io/compute-domain-protection"
 )
 
 // GroupReadyConditionType is the pod readiness gate condition set on leader pods when
@@ -206,6 +243,15 @@ type LeaderWorkerSetSpec struct {
 	// networkConfig defines the network configuration of the group
 	// +optional
 	NetworkConfig *NetworkConfig `json:"networkConfig,omitempty"`
+
+	// placementPolicy defines the topology placement of each group and, in
+	// subGroup, of each subgroup. It replaces the
+	// leaderworkerset.sigs.k8s.io/exclusive-topology and
+	// leaderworkerset.sigs.k8s.io/subgroup-exclusive-topology annotations, and
+	// setting a level in both with different values is rejected. Changing the
+	// effective placement creates a new revision.
+	// +optional
+	PlacementPolicy *PlacementPolicy `json:"placementPolicy,omitempty"`
 
 	// scheduling defines Workload-Aware Scheduling for this LeaderWorkerSet.
 	// This field is immutable.
@@ -529,6 +575,59 @@ const (
 	SubGroupPolicyTypeLeaderExcluded SubGroupPolicyType = "LeaderExcluded"
 )
 
+// PlacementPolicy defines the topology placement of the pods in each group,
+// and optionally in each subgroup.
+// +kubebuilder:validation:XValidation:rule="self.type != 'ExclusiveTopology' || (has(self.topology) && size(self.topology) > 0)",message="topology is required when type is ExclusiveTopology"
+// +kubebuilder:validation:XValidation:rule="self.type == 'ExclusiveTopology' || !has(self.topology) || size(self.topology) == 0",message="topology must be empty when type is None"
+type PlacementPolicy struct {
+	// type selects the group level placement guarantee. Defaults to None.
+	// +kubebuilder:default=None
+	// +kubebuilder:validation:Enum={None,ExclusiveTopology}
+	// +optional
+	Type PlacementType `json:"type,omitempty"`
+
+	// topology is the node label key that defines the topology domain of a
+	// group, for example a rack, a block or a zone. Required when type is
+	// ExclusiveTopology.
+	// +optional
+	Topology string `json:"topology,omitempty"`
+
+	// subGroup defines the topology placement of each subgroup within a group.
+	// It requires leaderWorkerTemplate.subGroupPolicy.
+	// +optional
+	SubGroup *SubGroupPlacementPolicy `json:"subGroup,omitempty"`
+}
+
+// SubGroupPlacementPolicy defines the topology placement of the pods in each
+// subgroup.
+// +kubebuilder:validation:XValidation:rule="self.type != 'ExclusiveTopology' || (has(self.topology) && size(self.topology) > 0)",message="topology is required when type is ExclusiveTopology"
+// +kubebuilder:validation:XValidation:rule="self.type == 'ExclusiveTopology' || !has(self.topology) || size(self.topology) == 0",message="topology must be empty when type is None"
+type SubGroupPlacementPolicy struct {
+	// type selects the subgroup level placement guarantee. Defaults to None.
+	// +kubebuilder:default=None
+	// +kubebuilder:validation:Enum={None,ExclusiveTopology}
+	// +optional
+	Type PlacementType `json:"type,omitempty"`
+
+	// topology is the node label key that defines the topology domain of a
+	// subgroup. Required when type is ExclusiveTopology.
+	// +optional
+	Topology string `json:"topology,omitempty"`
+}
+
+// PlacementType defines the topology placement guarantee.
+type PlacementType string
+
+const (
+	// PlacementNone injects no placement affinity.
+	PlacementNone PlacementType = "None"
+
+	// PlacementExclusiveTopology places all pods of a group, or of a subgroup,
+	// in one topology domain and keeps the pods of other groups, or subgroups,
+	// out of that domain.
+	PlacementExclusiveTopology PlacementType = "ExclusiveTopology"
+)
+
 type NetworkConfig struct {
 	// subdomainPolicy determines the policy that will be used when creating
 	// the headless service, defaults to shared
@@ -575,15 +674,26 @@ type RollingUpdateConfiguration struct {
 	Partition *int32 `json:"partition,omitempty"`
 
 	// maxUnavailable is the maximum number of replicas that can be unavailable during the update.
-	// Value can be an absolute number (ex: 5) or a percentage of total replicas at the start of update (ex: 10%).
+	// Value can be an absolute number (ex: 5) or a percentage of desired spec.replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding down.
-	// This can not be 0 if MaxSurge is 0.
+	// This can not be 0 if MaxSurge is 0. If a percentage rounds down to 0 while
+	// MaxSurge also resolves to 0, a value of 1 is used.
 	// By default, a fixed value of 1 is used.
 	// Example: when this is set to 30%, the old replicas can be scaled down by 30%
 	// immediately when the rolling update starts. Once new replicas are ready, old replicas
 	// can be scaled down further, followed by scaling up the new replicas, ensuring
 	// that at least 70% of original number of replicas are available at all times
 	// during the update.
+	// During a combined template update and scale-up (or a scale-up during an active
+	// rollout), the controller paces disruption against
+	// max(0, min(baselineReplicas, spec.replicas) - maxUnavailable). Here
+	// baselineReplicas is the non-surge replica count from before the rollout. For
+	// this floor, a percentage maxUnavailable resolves against
+	// min(baselineReplicas, spec.replicas). Pending additions do not consume the
+	// disruption budget of existing groups, while Ready additions and surge groups
+	// grant replacement credit. A superseding template update raises
+	// baselineReplicas to the count of Ready groups (up to spec.replicas) to protect
+	// Ready additions.
 	//
 	// +kubebuilder:validation:XIntOrString
 	// +kubebuilder:default=1
@@ -591,8 +701,7 @@ type RollingUpdateConfiguration struct {
 
 	// maxSurge is the maximum number of replicas that can be scheduled above the original number of
 	// replicas.
-	// Value can be an absolute number (ex: 5) or a percentage of total replicas at
-	// the start of the update (ex: 10%).
+	// Value can be an absolute number (ex: 5) or a percentage of desired spec.replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
 	// By default, a value of 0 is used.
 	// Example: when this is set to 30%, the new replicas can be scaled up by 30%

@@ -640,6 +640,7 @@ func (c *Controller) buildPodTemplate(
 		// Deep-copy: podset.Merge mutates in place and ps.Template aliases wl.Spec.PodSets.
 		Template: *ps.Template.DeepCopy(),
 	}
+	admissioncheck.PreparePodSpecForPodTemplate(&pt.Template.Spec)
 	if err := ctrl.SetControllerReference(wl, pt, c.client.Scheme()); err != nil {
 		return nil, err
 	}

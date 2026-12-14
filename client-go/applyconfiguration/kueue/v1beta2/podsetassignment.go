@@ -40,7 +40,6 @@ type PodSetAssignmentApplyConfiguration struct {
 	// This field will not change in case of quota reclaim.
 	// Value could be missing for Workloads created before this field was added,
 	// in that case spec.podSets[*].count value will be used.
-	//
 	Count *int32 `json:"count,omitempty"`
 	// topologyAssignment indicates the topology assignment divided into
 	// topology domains corresponding to the lowest level of the topology.
@@ -153,7 +152,6 @@ type PodSetAssignmentApplyConfiguration struct {
 	// roots: [1, 2]
 	// podCounts:
 	// universal: 1
-	//
 	TopologyAssignment *TopologyAssignmentApplyConfiguration `json:"topologyAssignment,omitempty"`
 	// delayedTopologyRequest indicates the topology assignment is delayed.
 	// Topology assignment might be delayed in case there is ProvisioningRequest
@@ -161,7 +159,6 @@ type PodSetAssignmentApplyConfiguration struct {
 	// Kueue schedules the second pass of scheduling for each workload with at
 	// least one PodSet which has delayedTopologyRequest=true and without
 	// topologyAssignment.
-	//
 	DelayedTopologyRequest *kueuev1beta2.DelayedTopologyRequestState `json:"delayedTopologyRequest,omitempty"`
 	// partialPreemption describes an in-progress partial preemption of this
 	// PodSet. Only Kueue sets it. Kueue releases the quota of the Pods in
@@ -170,7 +167,6 @@ type PodSetAssignmentApplyConfiguration struct {
 	//
 	// This field is alpha-level. Kueue sets it only when the PartialPreemption
 	// feature gate is enabled.
-	//
 	PartialPreemption *PodSetPartialPreemptionStatusApplyConfiguration `json:"partialPreemption,omitempty"`
 }
 

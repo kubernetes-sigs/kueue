@@ -390,7 +390,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync creates missing remote rayservice, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersRayServices: []rayv1.RayService{
 				*rayServiceBuilder.DeepCopy(),
 			},

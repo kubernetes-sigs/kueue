@@ -42,6 +42,7 @@ import (
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
+	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -389,6 +390,62 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 		behavioral.MustCreate(ctx, k8sClient, lws)
 
 		behavioral.ExpectLQWorkloadCreationLatencyMetric(lq, "LeaderWorkerSet", 1)
+	})
+
+	ginkgo.It("Should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+		lws := testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			WorkloadPriorityClass("missing-wpc").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+			behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, lws.Name, "missing-wpc")
+		})
+
+		ginkgo.By("checking the workload appears once the class is created", func() {
+			wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wpc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+			})
+			behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, types.NamespacedName{Name: leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"), Namespace: ns.Name})
+		})
+	})
+
+	ginkgo.It("Should not create a Workload for an unmanaged LeaderWorkerSet when the class is created", ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+		lws := testinglws.MakeLeaderWorkerSet("unmanaged-lws", ns.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			WorkloadPriorityClass("unmanaged-wpc").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		// The cache gets LeaderWorkerSets in creation order: once the managed one below
+		// has a Workload, the class handler can list this one too.
+		managedLWS := testinglws.MakeLeaderWorkerSet("managed-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, managedLWS)
+		managedWlKey := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(managedLWS.UID, managedLWS.Name, "0"), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, managedWlKey, &kueue.Workload{})).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		wpc := utiltestingapi.MakeWorkloadPriorityClass("unmanaged-wpc").PriorityValue(1000).Obj()
+		behavioral.MustCreate(ctx, k8sClient, wpc)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+		})
+		wlKey := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"), Namespace: ns.Name}
+		// Long enough for the class event to reach the controller and a reconcile to run.
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.When("the ResourceFlavor has a taint", func() {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -144,8 +145,9 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 		return pc
 	}
 	testCases := map[string]struct {
-		event any
-		want  bool
+		featureGates map[featuregate.Feature]bool
+		event        any
+		want         bool
 	}{
 		"create": {
 			event: event.TypedCreateEvent[*kueuealpha.PreemptionConfig]{Object: config(1).Obj()},
@@ -158,14 +160,51 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 			},
 			want: true,
 		},
-		"update without a spec change": {
+		"update that changes a label while PreemptionLimits are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: false},
 			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
 				ObjectOld: config(1).Obj(),
-				ObjectNew: func() *kueuealpha.PreemptionConfig {
-					pc := config(1).Obj()
-					pc.Labels = map[string]string{"team": "ml"}
-					return pc
-				}(),
+				ObjectNew: config(1).Label("team", "ml").Obj(),
+			},
+			want: false,
+		},
+		"update that adds a label": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Obj(),
+				ObjectNew: config(1).Label("team", "ml").Obj(),
+			},
+			want: true,
+		},
+		"update that removes a label": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Obj(),
+			},
+			want: true,
+		},
+		"update that changes a label value": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "stable").Obj(),
+			},
+			want: true,
+		},
+		"update that only changes an annotation": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "canary").Annotation("note", "unrelated").Obj(),
+			},
+			want: false,
+		},
+		"update without any change": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "canary").Obj(),
 			},
 			want: false,
 		},
@@ -181,6 +220,7 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			r := &PreemptionConfigReconciler{}
 			var got bool
 			switch e := tc.event.(type) {

@@ -168,6 +168,19 @@ func TestAuthMiddlewareFlow(t *testing.T) {
 			wantCalls:   0,
 			wantWWWAuth: true,
 		},
+		"missing token with a WebSocket upgrade header on a non-WebSocket route": {
+			headers:     map[string]string{"Upgrade": "websocket"},
+			wantStatus:  http.StatusUnauthorized,
+			wantCalls:   0,
+			wantWWWAuth: true,
+		},
+		"invalid token with a WebSocket upgrade header on a non-WebSocket route": {
+			headers:     map[string]string{"Authorization": "Bearer bad-token", "Upgrade": "websocket"},
+			authed:      false,
+			wantStatus:  http.StatusUnauthorized,
+			wantCalls:   1,
+			wantWWWAuth: true,
+		},
 	}
 
 	for name, tc := range tests {

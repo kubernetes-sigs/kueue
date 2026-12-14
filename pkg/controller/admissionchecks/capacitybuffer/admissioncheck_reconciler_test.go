@@ -83,7 +83,7 @@ func TestACReconcile(t *testing.T) {
 					Type:               kueue.AdmissionCheckActive,
 					Status:             metav1.ConditionFalse,
 					Reason:             "BadParametersRef",
-					Message:            "capacitybufferconfigs.kueue.x-k8s.io \"missing-a\" not found",
+					Message:            `capacitybufferconfigs.kueue.x-k8s.io "missing-a" not found`,
 					ObservedGeneration: 1,
 					LastTransitionTime: newTransition,
 				}).
@@ -145,7 +145,7 @@ func TestACReconcile(t *testing.T) {
 					Type:               kueue.AdmissionCheckActive,
 					Status:             metav1.ConditionFalse,
 					Reason:             "BadParametersRef",
-					Message:            "capacitybufferconfigs.kueue.x-k8s.io \"missing-a\" not found",
+					Message:            `capacitybufferconfigs.kueue.x-k8s.io "missing-a" not found`,
 					ObservedGeneration: 1,
 					LastTransitionTime: previousTransition,
 				}).
@@ -158,7 +158,7 @@ func TestACReconcile(t *testing.T) {
 					Type:               kueue.AdmissionCheckActive,
 					Status:             metav1.ConditionFalse,
 					Reason:             "BadParametersRef",
-					Message:            "capacitybufferconfigs.kueue.x-k8s.io \"missing-b\" not found",
+					Message:            `capacitybufferconfigs.kueue.x-k8s.io "missing-b" not found`,
 					ObservedGeneration: 2,
 					LastTransitionTime: previousTransition,
 				}).
@@ -204,7 +204,7 @@ func TestACReconcile(t *testing.T) {
 					Type:               kueue.AdmissionCheckActive,
 					Status:             metav1.ConditionFalse,
 					Reason:             "BadParametersRef",
-					Message:            "capacitybufferconfigs.kueue.x-k8s.io \"missing-a\" not found",
+					Message:            `capacitybufferconfigs.kueue.x-k8s.io "missing-a" not found`,
 					ObservedGeneration: 1,
 					LastTransitionTime: previousTransition,
 				}).
@@ -247,7 +247,7 @@ func TestACReconcile(t *testing.T) {
 					Type:               kueue.AdmissionCheckActive,
 					Status:             metav1.ConditionFalse,
 					Reason:             "BadParametersRef",
-					Message:            "capacitybufferconfigs.kueue.x-k8s.io \"missing-b\" not found",
+					Message:            `capacitybufferconfigs.kueue.x-k8s.io "missing-b" not found`,
 					ObservedGeneration: 2,
 					LastTransitionTime: newTransition,
 				}).

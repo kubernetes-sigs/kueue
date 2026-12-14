@@ -46,13 +46,13 @@ func TestNativeNodeEvaluatorReadyNodes(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		readyNodes     sets.Set[string]
+		nodesSnapshot  *nodesSnapshot
 		candidates     []candidateSpec
 		wantIDs        []utiltas.TopologyDomainID
 		wantTotalNodes int
 	}{
-		"excludes nodes not in readyNodes without counting them in TotalNodes": {
-			readyNodes: sets.New("n-ready"),
+		"excludes unschedulable and not-ready nodes without counting them in TotalNodes": {
+			nodesSnapshot: &nodesSnapshot{unschedulableOrNotReadyNodes: sets.New("n-unschedulable", "n-not-ready")},
 			candidates: []candidateSpec{
 				{id: "n-ready", node: nReady, expectScored: true},
 				{id: "n-unschedulable", node: nUnschedulable},
@@ -61,8 +61,8 @@ func TestNativeNodeEvaluatorReadyNodes(t *testing.T) {
 			wantIDs:        []utiltas.TopologyDomainID{"n-ready"},
 			wantTotalNodes: 1,
 		},
-		"keeps non-leaf nil-node candidates regardless of readyNodes": {
-			readyNodes: sets.New("n-ready"),
+		"keeps non-leaf nil-node candidates regardless of unschedulableOrNotReadyNodes": {
+			nodesSnapshot: &nodesSnapshot{unschedulableOrNotReadyNodes: sets.New("n-not-ready")},
 			candidates: []candidateSpec{
 				{id: "rack-1", node: nil},
 				{id: "n-ready", node: nReady, expectScored: true},
@@ -71,8 +71,16 @@ func TestNativeNodeEvaluatorReadyNodes(t *testing.T) {
 			wantIDs:        []utiltas.TopologyDomainID{"rack-1", "n-ready"},
 			wantTotalNodes: 2,
 		},
-		"empty readyNodes excludes all node candidates": {
-			readyNodes: sets.New[string](),
+		"all nodes unschedulable or not-ready excludes all node candidates": {
+			nodesSnapshot: &nodesSnapshot{unschedulableOrNotReadyNodes: sets.New("n-ready", "n-unschedulable")},
+			candidates: []candidateSpec{
+				{id: "n-ready", node: nReady},
+				{id: "n-unschedulable", node: nUnschedulable},
+			},
+			wantIDs:        nil,
+			wantTotalNodes: 0,
+		},
+		"nil nodesSnapshot excludes all node candidates": {
 			candidates: []candidateSpec{
 				{id: "n-ready", node: nReady},
 				{id: "n-unschedulable", node: nUnschedulable},
@@ -98,7 +106,7 @@ func TestNativeNodeEvaluatorReadyNodes(t *testing.T) {
 				candidates = append(candidates, mc)
 			}
 
-			evaluator := newNativeNodeEvaluator(tc.readyNodes)
+			evaluator := newNativeNodeEvaluator(tc.nodesSnapshot)
 			stats := &simulator.NodeExclusionStats{}
 			matched, err := evaluator.FindFeasibleNodes(ctx, slices.Values(candidates), &simulator.PodRequirements{}, stats)
 			if err != nil {

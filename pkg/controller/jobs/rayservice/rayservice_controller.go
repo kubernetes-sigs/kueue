@@ -23,7 +23,7 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -111,7 +111,7 @@ func (j *RayService) IsSuspended() bool {
 }
 
 func (j *RayService) IsActive() bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
 }
 
 func (j *RayService) Suspend() {
@@ -209,7 +209,7 @@ func (j *RayService) SetManagedBy(managedBy *string) {
 }
 
 func (j *RayService) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
 }
 
 func (j *RayService) GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error) {

@@ -297,12 +297,12 @@ func (fp *FileProcessor) processPostOperations(data []byte, fileOps FileOperatio
 func (fp *FileProcessor) prepareFile(fileOps FileOperations) ([]byte, error) {
 	data, err := os.ReadFile(fileOps.Path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read file '%s': %v", fileOps.Path, err)
+		return nil, fmt.Errorf("failed to read file '%s': %w", fileOps.Path, err)
 	}
 
 	data, err = fp.yq.FormatYAML(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to format YAML for file '%s': %v", fileOps.Path, err)
+		return nil, fmt.Errorf("failed to format YAML for file '%s': %w", fileOps.Path, err)
 	}
 
 	return data, nil

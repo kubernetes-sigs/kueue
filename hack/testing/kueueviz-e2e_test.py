@@ -25,6 +25,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 60
+# Fake compiler lifetime must stay well above SUBPROCESS_TIMEOUT so a missed
+# group signal cannot race the unittest deadline by exiting "naturally".
+COMPILER_SLEEP_SECONDS = 3600
 
 
 def timeout_output(output, encoding):
@@ -40,7 +43,7 @@ class KueueVizE2ETest(unittest.TestCase):
             root = Path(temp)
             scripts = root / "hack/testing"
             scripts.mkdir(parents=True)
-            for name in ("backend", "local", "rbac-bypass"):
+            for name in ("backend", "local", "rbac-bypass", "common"):
                 filename = f"e2e-kueueviz-{name}.sh"
                 shutil.copy2(ROOT / "hack/testing" / filename, scripts / filename)
             for directory in ("cmd/kueueviz/backend/bin", "cmd/kueueviz/frontend",
@@ -89,9 +92,32 @@ kill() {
     builtin kill "$@"
 }
 ''')
+            # Shared by the make stub and fake backend: only those install a
+            # custom SIGTERM handler that must run while a FIFO open would block.
+            # Default SIGTERM still kills other stubs during a blocking open().
+            fifo_helper = '''
+# Blocking FIFO open() defers a pending SIGTERM until the syscall returns.
+# Do the open/read/write on a daemon thread and join with a short timeout so
+# the main thread can run the handler.
+def fifo_exchange(path, mode, data=None):
+    box, err = [], []
+    def worker():
+        try:
+            with open(path, mode) as pipe:
+                box.append(pipe.write(data) if mode == "w" else pipe.read())
+        except Exception as exc:
+            err.append(exc)
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.05)
+    if err:
+        raise err[0]
+    return box[0]
+'''
             stub = root / "bin/stub"
             stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, signal, subprocess, sys
+import json, os, pathlib, signal, subprocess, sys, threading
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
@@ -99,6 +125,7 @@ with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
 failure = os.environ["VIZ_TEST_FAILURE"]
 ready = pathlib.Path(os.environ["VIZ_TEST_BACKEND_READY"])
 acknowledged = ready.with_suffix(".ack")
+''' + fifo_helper + '''
 def wait_for_backend():
     if not acknowledged.exists():
         with ready.open() as pipe:
@@ -123,18 +150,18 @@ elif name == "make":
     assert args[-1] == "test-kueueviz-backend"
     assert os.environ.get("GOMAXPROCS", "unset") == os.environ["VIZ_TEST_EXPECTED_GOMAXPROCS"]
     pathlib.Path(os.environ["VIZ_TEST_WORKER_GROUP"]).write_text(str(os.getpgrp()))
-    child = subprocess.Popen(["sleep", "60"])
+    child = subprocess.Popen(["sleep", str(int(os.environ["VIZ_TEST_COMPILER_SLEEP"]))])
     pathlib.Path(os.environ["VIZ_TEST_COMPILER_PID"]).write_text(str(child.pid))
     def stopped(*_):
         # The suite must signal the entire group, not just Make. If the compiler
         # never receives the signal, this wait exposes the leaked descendant.
+        # Use os._exit: sys.exit during a WeakSet cleanup callback from the FIFO
+        # helper thread is ignored, so make would hang on tests.release.
         child.wait()
-        sys.exit(143)
+        os._exit(143)
     signal.signal(signal.SIGTERM, stopped)
-    with open(os.environ["VIZ_TEST_TESTS_STARTED"], "w") as pipe:
-        pipe.write("started\\n")
-    with open(os.environ["VIZ_TEST_TESTS_RELEASE"]) as pipe:
-        assert pipe.read() == "ready\\n"
+    fifo_exchange(os.environ["VIZ_TEST_TESTS_STARTED"], "w", "started\\n")
+    assert fifo_exchange(os.environ["VIZ_TEST_TESTS_RELEASE"], "r") == "ready\\n"
     child.terminate()
     child.wait()
     if failure == "backend_tests":
@@ -142,7 +169,7 @@ elif name == "make":
     pathlib.Path(os.environ["VIZ_TEST_TESTS_DONE"]).touch()
 elif name == "npm":
     if args[:2] == ["run", "dev"]:
-        os.execlp("sleep", "sleep", "60")
+        os.execlp("sleep", "sleep", os.environ["VIZ_TEST_COMPILER_SLEEP"])
     if args[:2] == ["run", "cypress:run"]:
         wait_for_backend()
         if failure == "backend_exit":
@@ -190,7 +217,7 @@ elif name == "kubectl":
         print("https://api.example.test")
     elif args[:2] == ["get", "pod"]:
         sys.exit(1)
-    elif args[0] == "apply":
+    elif args[0] == "apply" or (args[0] == "create" and args[-2:] == ["-f", "-"]):
         sys.stdin.read()
 elif name == "curl":
     wait_for_backend()
@@ -214,16 +241,20 @@ elif name == "curl":
             os.mkfifo(tests_release)
             backend = root / "backend-template"
             backend.write_text('''#!/usr/bin/env python3
-import os, pathlib, signal, sys
+import os, pathlib, signal, sys, threading, time
 failure = os.environ["VIZ_TEST_FAILURE"]
 is_rbac = os.environ.get("KUEUEVIZ_AUTH_MODE") == "TokenReview"
 race_failures = ("rbac_race",) if is_rbac else ("backend_race", "backend_already_exited")
 status = 66 if failure in race_failures else 0
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
+''' + fifo_helper + '''
+# os._exit: sys.exit during WeakSet cleanup from the FIFO helper is ignored.
+signal.signal(signal.SIGTERM, lambda *_: os._exit(status))
 pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).write_text(str(os.getpid()))
-with open(os.environ["VIZ_TEST_BACKEND_READY"], "w") as pipe:
-    pipe.write("ready\\n")
-signal.pause()
+fifo_exchange(os.environ["VIZ_TEST_BACKEND_READY"], "w", "ready\\n")
+# Do not block in signal.pause(): a SIGTERM just before pause() is queued and
+# never delivered. A short sleep loop lets the handler run.
+while True:
+    time.sleep(0.05)
 ''')
             env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
                    "ARTIFACTS": str(root / "artifacts"), "KIND_CLUSTER_NAME": "test",
@@ -235,6 +266,7 @@ signal.pause()
                    "VIZ_TEST_TESTS_RELEASE": str(tests_release),
                    "VIZ_TEST_TESTS_DONE": str(root / "tests.done"),
                    "VIZ_TEST_COMPILER_PID": str(root / "compiler.pid"),
+                   "VIZ_TEST_COMPILER_SLEEP": str(COMPILER_SLEEP_SECONDS),
                    "VIZ_TEST_WORKER_GROUP": str(root / "worker.group"),
                    "VIZ_TEST_SCRIPT": script,
                    "VIZ_TEST_FRONTEND_PID": str(root / "frontend.pid"),
@@ -308,6 +340,8 @@ signal.pause()
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(events, ["create", "prepare", "load", "deploy", "artifacts", "cleanup"])
                     self.assertIn("SECURE: the backend denied", result.stdout)
+                    for namespace in ("kueueviz-pagination-a", "kueueviz-pagination-b"):
+                        self.assertIn(["kubectl", "create", "namespace", namespace], commands)
                     self.assertTrue(any(c[:3] == ["kubectl", "auth", "can-i"] for c in commands))
                     self.assertTrue(any(c[:3] == ["kubectl", "get", "pod"] and
                                         "--kubeconfig=/dev/null" in c for c in commands))
@@ -475,7 +509,7 @@ pathlib.Path(os.environ["PROJECT_DIR"], "build-flags").write_text(
                 shutil.copy2(ROOT / "hack/testing/retry.sh", retry)
                 stub = root / "bin/stub"
                 stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, signal, sys
+import json, os, pathlib, signal, sys, time
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
@@ -511,7 +545,9 @@ if name == "npm" and args[:2] == ["run", "serve"]:
         pipe.write("ready\\n")
     if failure == "serve_start":
         sys.exit(status)
-    signal.pause()
+    # signal.pause() can miss a SIGTERM that arrives just before it blocks.
+    while True:
+        time.sleep(0.05)
 if (name == "npm" and args == ["test"] and failure == "unit" or
     name == "npm" and args == ["run", "build"] and failure == "build" or
     name == "curl" and failure == "health" or

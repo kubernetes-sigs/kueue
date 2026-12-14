@@ -29,28 +29,22 @@ import (
 // PreemptionLimitSpec defines the desired state of PreemptionLimit
 type PreemptionLimitSpecApplyConfiguration struct {
 	// aggregation specifies the grouping level for counting preemption events under this limit.
-	//
 	Aggregation *kueuev1alpha1.PreemptionLimitAggregation `json:"aggregation,omitempty"`
 	// configSelector selects PreemptionConfigs to which this limit applies.
 	// An empty selector ({}) matches all PreemptionConfigs.
-	//
 	ConfigSelector *v1.LabelSelectorApplyConfiguration `json:"configSelector,omitempty"`
 	// preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
 	// If not set, this limit applies to preempting workloads from all ClusterQueues.
-	//
 	PreemptorClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"preemptorClusterQueueSelector,omitempty"`
 	// preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
 	// If not set, this limit applies to preemptee workloads from all ClusterQueues.
-	//
 	PreempteeClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"preempteeClusterQueueSelector,omitempty"`
 	// limit defines how many preemption events can occur within the given time window.
 	// An event is defined as a confirmed (preemptor, preemptee) eviction pair.
 	// Setting limit to 0 blocks all matching preemptions under this limit.
-	//
 	Limit *int32 `json:"limit,omitempty"`
 	// windowSeconds specifies the sliding time window duration, in seconds.
 	// Must be between 1 (to prevent sub-second thrashing) and 604800 (7 days), inclusive.
-	//
 	WindowSeconds *int32 `json:"windowSeconds,omitempty"`
 }
 

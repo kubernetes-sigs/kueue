@@ -2323,13 +2323,17 @@ a count next to it. Three things bound the total.
 - A Pod that neither names a claim nor requests a DRA-backed extended resource skips the
   allocator and does not build the device state. Extended resources that a device plugin
   serves do not count.
-- Kueue keeps each count for the rest of the cycle, per node and set of claims, until a
-  device in one of the node's pools is taken or given back. Workloads with the same claims
-  count each node once. The counts are kept apart from the feasible nodes cached per
-  Workload and PodSet, because Workloads with the same claims share them.
+- Kueue keeps each count, per node and set of claim specs, across scheduling cycles. A
+  count is reused only if the node's labels, the DeviceClasses, the ResourceSlices in the
+  pools the node can use, and the devices and capacity taken in those pools are all as
+  they were when the Pods were counted. The slices include any taints Kueue adds from
+  DeviceTaintRules. A count expires after a short time, and Kueue keeps a bounded number
+  of them across all nodes. Workloads with the same claim specs share these counts, so the
+  counts are kept apart from the feasible nodes cached per Workload and PodSet.
 - With `TASCacheNodeMatchResults` on, the default, the feasible nodes for a Workload's
-  PodSet are reused until the devices or the simulated Pods change. A PodSet group placed
-  after an earlier group of the same Workload took devices does not reuse them.
+  PodSet are reused within the cycle until the devices or the simulated Pods change. A
+  PodSet group placed after an earlier group of the same Workload took devices does not
+  reuse them.
 
 The allocator computes the counters left in a pool once and keeps them. So on a node whose
 pools use shared counters, as partitionable devices do, Kueue builds a new allocator from
@@ -2367,7 +2371,8 @@ scheduling pass only; the second pass, once quota is reserved, runs the check as
 
 - reads the Kubernetes DRA gates from Kueue's own process, not from the API server, and
   does not check that the two agree or enforce a minimum Kubernetes version
-- device state read once per scheduling cycle, not cached across cycles
+- rebuilds device state when first needed in each scheduling cycle; the counts of Pods
+  that fit on a node can still be reused in later cycles ([Cost](#cost))
 - a ClusterQueue that uses the scheduler library's assignment planner, which
   `SchedulerLibraryDeepIntegration` allows, places Workloads without the check
 - a Workload that preemption only shrinks, with `PartialPreemption`, keeps all its devices,
@@ -3005,15 +3010,16 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
   - lists and copies every ResourceSlice, ResourceClaim and DeviceClass, and every
     DeviceTaintRule while `KueueDRAIntegrationDeviceTaints` is on, once a Workload that
     uses devices is checked
-  - allocates once for each Pod that fits on a node, to count them
+  - allocates once for each Pod that fits on a node, to count them, unless it reuses a
+    cached count ([Cost](#cost))
   - allocates once for each Pod it places for a PodSet group that a later group follows,
     and twice for each Pod of a Workload it admits without preemption: once to check and
     once to take their devices
   - allocates once for each Pod of an admitted Workload that is not bound yet, to take its
     devices
 
-  Options include keeping these objects, the counts and the taken devices across cycles,
-  and counting the matching devices directly for requests without constraints or counters
+  Options include keeping these objects and the taken devices across cycles, and counting
+  the matching devices directly for requests without constraints or counters
 
 ##### KueueDRAIntegrationDeviceTaints
 

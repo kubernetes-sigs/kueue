@@ -469,6 +469,7 @@ rules:
       - sparkoperator.k8s.io
     resources:
       - sparkapplications/finalizers
+      - sparkapplications/status
     verbs:
       - get
       - update

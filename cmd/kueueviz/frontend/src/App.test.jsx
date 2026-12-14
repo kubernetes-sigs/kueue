@@ -17,7 +17,6 @@ limitations under the License.
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import React from 'react';
 import { cleanup, render, screen } from '@testing-library/react';
 import App from './App';
 

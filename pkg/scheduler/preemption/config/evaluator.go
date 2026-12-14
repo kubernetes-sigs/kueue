@@ -68,9 +68,9 @@ type PreemptionEvaluator struct {
 	// blockingLimit holds information about the preemption limit blocking the
 	// selection of some candidates. If multiple PreemptionLimits are blocking
 	// selection, it contains the limit expected to unlock candidates at the
-	// earliest possible time. If selection is blocked and the limit is not
-	// expected to elapse at any point, RetryAt is nil; otherwise
-	// retryAt <= blockingLimit.RetryAt.
+	// earliest possible time (breaking ties by lexicographically smallest limit
+	// name). If selection is blocked and the limit is not expected to elapse at
+	// any point, RetryAt is nil; otherwise retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
 }
 

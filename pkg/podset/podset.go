@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -266,7 +267,8 @@ func RestorePodSpec(meta *metav1.ObjectMeta, spec *corev1.PodSpec, info PodSetIn
 		spec.NodeSelector = maps.Clone(info.NodeSelector)
 		changed = true
 	}
-	if !slices.Equal(spec.Tolerations, info.Tolerations) {
+	// Toleration.TolerationSeconds is a pointer, so compare values, not addresses.
+	if !equality.Semantic.DeepEqual(spec.Tolerations, info.Tolerations) {
 		spec.Tolerations = slices.Clone(info.Tolerations)
 		changed = true
 	}
@@ -282,7 +284,7 @@ func BadPodSetsInfoLenError(want, got int) error {
 }
 
 func BadPodSetsUpdateError(update string, err error) error {
-	return fmt.Errorf("%w: conflict for %v: %v", ErrInvalidPodSetUpdate, update, err)
+	return fmt.Errorf("%w: conflict for %v: %w", ErrInvalidPodSetUpdate, update, err)
 }
 
 func IsPermanent(e error) bool {

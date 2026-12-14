@@ -174,7 +174,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		pod := pods[i]
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
-			podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+			podSetName := utilpod.PodSetName(pod)
 			update, err := admissionUpdateForPodSet(active, podSetName)
 			if err != nil {
 				return false, err
@@ -294,7 +294,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 		if utilpod.IsTerminated(p) {
 			continue
 		}
-		ps := kueue.PodSetReference(p.Labels[constants.PodSetLabel])
+		ps := utilpod.PodSetName(p)
 		if utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) {
 			update, found := admissionUpdates[ps]
 			if !found {

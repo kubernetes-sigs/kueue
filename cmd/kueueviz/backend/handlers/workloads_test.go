@@ -37,14 +37,14 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func makeWorkloadObj(namespace, name, queueName string, conditions ...metav1.Condition) *kueueapi.Workload {
-	return &kueueapi.Workload{
+func makeWorkloadObj(namespace, name, queueName string, conditions ...metav1.Condition) *kueue.Workload {
+	return &kueue.Workload{
 		Namespace: namespace, Name: name,
-		Spec:   kueueapi.WorkloadSpec{QueueName: kueueapi.LocalQueueName(queueName)},
-		Status: kueueapi.WorkloadStatus{Conditions: conditions},
+		Spec:   kueue.WorkloadSpec{QueueName: kueue.LocalQueueName(queueName)},
+		Status: kueue.WorkloadStatus{Conditions: conditions},
 	}
 }
 
@@ -86,7 +86,7 @@ func TestFetchWorkloads(t *testing.T) {
 			}
 
 			var gotNames []string
-			for _, wl := range got.(*kueueapi.WorkloadList).Items {
+			for _, wl := range got.(*kueue.WorkloadList).Items {
 				gotNames = append(gotNames, wl.Namespace+"/"+wl.Name)
 			}
 			if diff := cmp.Diff(tc.want, gotNames); diff != "" {
@@ -98,12 +98,12 @@ func TestFetchWorkloads(t *testing.T) {
 
 func TestFetchWorkloadDetails(t *testing.T) {
 	preempted := metav1.Condition{
-		Type:   kueueapi.WorkloadPreempted,
+		Type:   kueue.WorkloadPreempted,
 		Status: metav1.ConditionTrue,
 		Reason: "InClusterQueue",
 	}
 	admittedWorkload := makeWorkloadObj("ns-1", "wl-1", "lq-1")
-	admittedWorkload.Status.Admission = &kueueapi.Admission{ClusterQueue: "cq-admitted"}
+	admittedWorkload.Status.Admission = &kueue.Admission{ClusterQueue: "cq-admitted"}
 	workloadWithoutQueue := admittedWorkload.DeepCopy()
 	workloadWithoutQueue.Spec.QueueName = ""
 	workloadWithoutAdmissionClusterQueue := admittedWorkload.DeepCopy()
@@ -257,7 +257,7 @@ func TestFetchWorkloadDetails(t *testing.T) {
 		"admission is used when the local queue is missing": {
 			objs: []ctrlclient.Object{func() ctrlclient.Object {
 				wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
-				wl.Status.Admission = &kueueapi.Admission{ClusterQueue: "cq-a"}
+				wl.Status.Admission = &kueue.Admission{ClusterQueue: "cq-a"}
 				return wl
 			}()},
 			workloadName:         "wl-1",
@@ -268,7 +268,7 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			objs: []ctrlclient.Object{makeWorkloadObj("ns-1", "wl-1", "lq-1")},
 			funcs: &interceptor.Funcs{
 				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-					if _, ok := obj.(*kueueapi.LocalQueue); ok {
+					if _, ok := obj.(*kueue.LocalQueue); ok {
 						return errors.New("boom")
 					}
 					return c.Get(ctx, key, obj, opts...)
@@ -297,7 +297,7 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			localQueueGets := 0
 			funcs := &interceptor.Funcs{
 				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-					if _, ok := obj.(*kueueapi.LocalQueue); ok {
+					if _, ok := obj.(*kueue.LocalQueue); ok {
 						localQueueGets++
 					}
 					if tc.funcs != nil && tc.funcs.Get != nil {
@@ -380,7 +380,7 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 	var localQueueGets atomic.Int32
 	client := newFakeClient(t, &interceptor.Funcs{
 		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-			if _, ok := obj.(*kueueapi.LocalQueue); ok {
+			if _, ok := obj.(*kueue.LocalQueue); ok {
 				localQueueGets.Add(1)
 			}
 			return c.Get(ctx, key, obj, opts...)

@@ -23,7 +23,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -84,7 +84,7 @@ func (m *IntegrationManager) setupControllers(ctx context.Context, mgr ctrl.Mana
 				return fmt.Errorf("%s: %w: %w", fwkNamePrefix, errFailedMappingResource, err)
 			}
 			if err := restMappingExists(mgr, gvk); err != nil {
-				if !meta.IsNoMatchError(err) {
+				if !apimeta.IsNoMatchError(err) {
 					return fmt.Errorf("%s: %w", fwkNamePrefix, err)
 				}
 				// Webhook must be registered now; controller can be registered later.
@@ -161,7 +161,7 @@ func WaitForAPI(ctx context.Context, mgr ctrl.Manager, log logr.Logger, gvk sche
 			rateLimiter.Forget(item)
 			action()
 			return
-		} else if !meta.IsNoMatchError(err) {
+		} else if !apimeta.IsNoMatchError(err) {
 			log.Error(err, "Failed to get REST mapping for gvk", "gvk", gvk)
 		}
 		select {

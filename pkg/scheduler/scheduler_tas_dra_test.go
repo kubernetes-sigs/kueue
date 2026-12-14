@@ -1726,10 +1726,9 @@ func TestScheduleForTASDRA(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "wl", "", corev1.EventTypeWarning).Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegration:                         true,
-				features.KueueDRADeviceFeasibility:                   true,
-				features.TASNodeFeasibilityForAllLevels:              true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
+				features.KueueDRAIntegration:            true,
+				features.KueueDRADeviceFeasibility:      true,
+				features.TASNodeFeasibilityForAllLevels: true,
 			},
 		},
 		"an admitted Workload's Pod holds its GPU before allocation: admitted onto the other node": {
