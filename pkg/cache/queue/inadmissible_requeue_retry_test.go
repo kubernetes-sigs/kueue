@@ -180,24 +180,32 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	if got := m.getClusterQueue("cq-b").workloads.GetActive(workload.Key(wlB)); got == nil {
 		t.Error("successful Cohort child must advance despite a failing neighbor")
 	}
-	if got := reads["ns-a"]; got != 1 {
-		t.Errorf("Namespace reads after failure = %d, want 1", got)
+	if diff := cmp.Diff(1, reads["ns-a"]); diff != "" {
+		t.Errorf("Namespace reads for ns-a after failure (-want,+got):\n%s", diff)
 	}
-	if active, inadmissible := m.getClusterQueue("cq-a").Pending(); active != 0 || inadmissible != 2 {
-		t.Errorf("Failed child has %d active and %d inadmissible workloads, want 0 and 2", active, inadmissible)
+	active, inadmissible := m.getClusterQueue("cq-a").Pending()
+	if diff := cmp.Diff(0, active); diff != "" {
+		t.Errorf("Active workloads in cq-a after failure (-want,+got):\n%s", diff)
 	}
-	if got := r.queue.NumRequeues(req); got != 1 {
-		t.Errorf("partially failed Cohort: NumRequeues = %d, want 1", got)
+	if diff := cmp.Diff(2, inadmissible); diff != "" {
+		t.Errorf("Inadmissible workloads in cq-a after failure (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(1, r.queue.NumRequeues(req)); diff != "" {
+		t.Errorf("NumRequeues after partial failure (-want,+got):\n%s", diff)
 	}
 	r.reconcile(ctx, req)
-	if active, inadmissible := m.getClusterQueue("cq-a").Pending(); active != 2 || inadmissible != 0 {
-		t.Errorf("Retried child has %d active and %d inadmissible workloads, want 2 and 0", active, inadmissible)
+	active, inadmissible = m.getClusterQueue("cq-a").Pending()
+	if diff := cmp.Diff(2, active); diff != "" {
+		t.Errorf("Active workloads in cq-a after retry (-want,+got):\n%s", diff)
 	}
-	if got := r.queue.NumRequeues(req); got != 0 {
-		t.Errorf("successful Cohort retry: NumRequeues = %d, want 0", got)
+	if diff := cmp.Diff(0, inadmissible); diff != "" {
+		t.Errorf("Inadmissible workloads in cq-a after retry (-want,+got):\n%s", diff)
 	}
-	if reads["ns-a"] != 2 || reads["ns-b"] != 1 {
-		t.Errorf("Namespace reads = %v, want ns-a=2 and ns-b=1", reads)
+	if diff := cmp.Diff(0, r.queue.NumRequeues(req)); diff != "" {
+		t.Errorf("NumRequeues after successful retry (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(map[string]int{"ns-a": 2, "ns-b": 1}, reads); diff != "" {
+		t.Errorf("Namespace reads after retry (-want,+got):\n%s", diff)
 	}
 }
 
@@ -301,12 +309,12 @@ func TestInadmissibleRequeueSharedNamespace(t *testing.T) {
 
 	req := requeueRequest{Cohort: "root"}
 	r.reconcile(ctx, req)
-	if reads != 1 {
-		t.Errorf("Namespace reads across the cohort tree = %d, want 1", reads)
+	if diff := cmp.Diff(1, reads); diff != "" {
+		t.Errorf("Namespace reads across the cohort tree (-want,+got):\n%s", diff)
 	}
 	want := map[kueue.ClusterQueueReference][]workload.Reference{"cq-a": {workload.Key(a)}}
 	if diff := cmp.Diff(want, m.Dump()); diff != "" {
-		t.Errorf("Active workloads before label change (-want +got):\n%s", diff)
+		t.Errorf("Active workloads before label change (-want,+got):\n%s", diff)
 	}
 
 	ns.Labels = map[string]string{"team": "blue"}
@@ -316,7 +324,7 @@ func TestInadmissibleRequeueSharedNamespace(t *testing.T) {
 	r.reconcile(ctx, req)
 	want["cq-b"] = []workload.Reference{workload.Key(b)}
 	if diff := cmp.Diff(want, m.Dump()); diff != "" {
-		t.Errorf("Active workloads after label change (-want +got):\n%s", diff)
+		t.Errorf("Active workloads after label change (-want,+got):\n%s", diff)
 	}
 }
 
