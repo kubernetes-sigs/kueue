@@ -130,14 +130,10 @@ For this target, the summary is written to
 
 ## Worker reconnect scenario
 
-A worker reconnect is routine on a production manager. The API server ends
-each watch that requests no timeout after `--min-request-timeout` to twice that
-value, 30 to 60 minutes by default. MultiKueue reconnects to the whole worker
-when any one of its watches ends, requeues every Workload of that worker, and
-the new watches replay an `ADDED` event for every remote object. New Workloads
-must not wait behind this burst. The scenario guards that: it fails when the
-reconnect resync or the replayed events delay new Workloads again, for example
-because they are enqueued at the default priority instead of the low priority.
+A worker reconnect is routine: by default the API server ends MultiKueue's
+watches every 30 to 60 minutes. Each reconnect requeues the Workloads of that
+worker. This scenario measures how long new Workloads take to be admitted while
+that requeue runs, and fails when they wait behind it.
 
 ```bash
 make run-performance-multikueue-reconnect
