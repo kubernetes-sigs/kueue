@@ -6816,18 +6816,17 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("does not block a Workload that fits elsewhere while waiting for a deactivated bound Pod", func() {
-					makeWorkload := func(name string, priority int32, cpu string) *kueue.Workload {
-						return utiltestingapi.MakeWorkload(name, ns.Name).
-							Priority(priority).
-							PodSets(*utiltestingapi.MakePodSet("worker", 1).
-								RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, cpu).Obj()).
-							Queue(kueue.LocalQueueName(localQueue.Name)).Obj()
-					}
-					old := makeWorkload("deactivated", 1, "5")
+					old := utiltestingapi.MakeWorkload("deactivated", ns.Name).Priority(1).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, old)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, old)
 					// healthy leaves 1 CPU free on the other node.
-					healthy := makeWorkload("healthy", 2, "4")
+					healthy := utiltestingapi.MakeWorkload("healthy", ns.Name).Priority(2).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, healthy)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, healthy)
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), old)).To(gomega.Succeed())
@@ -6862,7 +6861,10 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						}`, node, map[string]string{"x1": "x2", "x2": "x1"}[node])))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-					incoming := makeWorkload("incoming", 3, "5")
+					incoming := utiltestingapi.MakeWorkload("incoming", ns.Name).Priority(3).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, incoming)
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(incoming), incoming)).To(gomega.Succeed())
@@ -6872,7 +6874,10 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 					ginkgo.By("admitting a Workload that fits on the other node while the old Pod is still bound")
-					bystander := makeWorkload("bystander", 1, "1")
+					bystander := utiltestingapi.MakeWorkload("bystander", ns.Name).Priority(1).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "1").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, bystander)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, bystander)
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
@@ -6884,14 +6889,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, incoming, healthy, bystander)
 				})
 
-				makeHostnameWorkload := func(name string, priority int32, cpu string) *kueue.Workload {
-					return utiltestingapi.MakeWorkload(name, ns.Name).
-						Priority(priority).
-						PodSets(*utiltestingapi.MakePodSet("worker", 1).
-							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, cpu).Obj()).
-						Queue(kueue.LocalQueueName(localQueue.Name)).Obj()
-				}
-				// heldPods are the Pods that makeHeldBoundPod keeps bound with a finalizer.
+				// heldPods are the Pods that the specs below keep bound with a finalizer.
 				var heldPods []*corev1.Pod
 				// This runs before the namespace is deleted, also when the spec fails midway.
 				ginkgo.AfterEach(func() {
@@ -6910,86 +6908,67 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					}
 					heldPods = nil
 				})
-				// makeHeldBoundPod creates a running Pod of the Workload on the node. A
-				// finalizer keeps the Pod bound after its deletion, as a Pod whose process
-				// does not exit would be.
-				makeHeldBoundPod := func(name string, wl *kueue.Workload, node string) *corev1.Pod {
-					ginkgo.GinkgoHelper()
-					pod := testingpod.MakePod(name, ns.Name).
-						NodeName(node).StatusPhase(corev1.PodRunning).
-						TerminationGracePeriod(0).
-						Request(corev1.ResourceCPU, "5").
-						Annotation(kueue.WorkloadAnnotation, wl.Name).
-						Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
-						Finalizer("kueue.x-k8s.io/residual-wait-test").Obj()
-					behavioral.MustCreate(ctx, k8sClient, pod)
-					heldPods = append(heldPods, pod)
-					integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
-					return pod
-				}
-				// deleteHeldPod deletes the Pod, which stays bound until releaseHeldPod.
-				deleteHeldPod := func(pod *corev1.Pod) {
-					ginkgo.GinkgoHelper()
-					gomega.Expect(k8sClient.Delete(ctx, pod)).To(gomega.Succeed())
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
-						g.Expect(pod.DeletionTimestamp).NotTo(gomega.BeNil())
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				}
-				releaseHeldPod := func(pod *corev1.Pod) {
-					ginkgo.GinkgoHelper()
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
-						pod.Finalizers = nil
-						g.Expect(k8sClient.Update(ctx, pod)).To(gomega.Succeed())
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
-				}
-				expectWaitingForResidualPods := func(wl *kueue.Workload, waiting bool) {
-					ginkgo.GinkgoHelper()
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
-						condition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
-						g.Expect(condition).NotTo(gomega.BeNil())
-						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
-						if waiting {
-							g.Expect(condition.Message).To(gomega.ContainSubstring("bound Pods from released TAS reservations"))
-						} else {
-							g.Expect(condition.Message).NotTo(gomega.ContainSubstring("bound Pods from released TAS reservations"))
-						}
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				}
-				// preemptVictimWithHeldPod makes high preempt low, and wait, as the
-				// preemptor of the ClusterQueue, for low's deleted bound Pod. high cannot
-				// preempt mid, which leaves 1 CPU free on the other node.
-				preemptVictimWithHeldPod := func() (high, mid *kueue.Workload, lowPod *corev1.Pod) {
-					ginkgo.GinkgoHelper()
-					low := makeHostnameWorkload("low", 1, "5")
+
+				ginkgo.It("keeps a preemptor waiting for the bound Pod of its victim at the head of the ClusterQueue", func() {
+					ginkgo.By("admitting low, and mid, which leaves 1 CPU free on the other node")
+					low := utiltestingapi.MakeWorkload("low", ns.Name).Priority(1).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, low)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, low)
-					mid = makeHostnameWorkload("mid", 5, "4")
+					// high cannot preempt mid.
+					mid := utiltestingapi.MakeWorkload("mid", ns.Name).Priority(5).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, mid)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, mid)
+
+					ginkgo.By("creating a running Pod of low that a finalizer keeps bound after its deletion, as a Pod whose process does not exit would be")
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(low), low)).To(gomega.Succeed())
 					lowNode := utiltas.InternalFrom(low.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains[0].Values[0]
-					lowPod = makeHeldBoundPod("low-bound-pod", low, lowNode)
+					lowPod := testingpod.MakePod("low-bound-pod", ns.Name).
+						NodeName(lowNode).StatusPhase(corev1.PodRunning).
+						TerminationGracePeriod(0).
+						Request(corev1.ResourceCPU, "5").
+						Annotation(kueue.WorkloadAnnotation, low.Name).
+						Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+						Finalizer("kueue.x-k8s.io/residual-wait-test").Obj()
+					behavioral.MustCreate(ctx, k8sClient, lowPod)
+					heldPods = append(heldPods, lowPod)
+					integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, lowPod)
 
-					high = makeHostnameWorkload("high", 3, "5")
+					ginkgo.By("making high preempt low and wait, as the preemptor of the ClusterQueue, for low's Pod")
+					high := utiltestingapi.MakeWorkload("high", ns.Name).Priority(3).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, high)
 					behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, low)
 					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, low)
 					// Until now low's reservation covered the Pod, so the snapshot could not
 					// show the Pod's usage; high waiting for the Pod shows it.
-					expectWaitingForResidualPods(high, true)
-					deleteHeldPod(lowPod)
-					return high, mid, lowPod
-				}
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(high), high)).To(gomega.Succeed())
+						condition := apimeta.FindStatusCondition(high.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(condition).NotTo(gomega.BeNil())
+						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(condition.Message).To(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				ginkgo.It("keeps a preemptor waiting for the bound Pod of its victim at the head of the ClusterQueue", func() {
-					high, mid, lowPod := preemptVictimWithHeldPod()
+					ginkgo.By("deleting low's Pod, which stays bound")
+					gomega.Expect(k8sClient.Delete(ctx, lowPod)).To(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPod), lowPod)).To(gomega.Succeed())
+						g.Expect(lowPod.DeletionTimestamp).NotTo(gomega.BeNil())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-					// The bystander fits on the other node.
-					bystander := makeHostnameWorkload("bystander", 0, "1")
+					ginkgo.By("keeping a Workload that fits on the other node behind the preemptor")
+					bystander := utiltestingapi.MakeWorkload("bystander", ns.Name).Priority(0).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "1").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, bystander)
 					gomega.Consistently(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bystander), bystander)).To(gomega.Succeed())
@@ -7001,7 +6980,12 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					gomega.Expect(apimeta.IsStatusConditionTrue(mid.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 
 					ginkgo.By("admitting the preemptor once the Pod leaves")
-					releaseHeldPod(lowPod)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPod), lowPod)).To(gomega.Succeed())
+						lowPod.Finalizers = nil
+						g.Expect(k8sClient.Update(ctx, lowPod)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lowPod, true)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, mid, high, bystander)
 				})
 
@@ -7010,18 +6994,85 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					ginkgo.DeferCleanup(func() { residualTASPodDeletionTolerance = 0 })
 					fwk.StopManager(ctx)
 					fwk.StartManager(ctx, cfg, managerSetup())
-					high, mid, lowPod := preemptVictimWithHeldPod()
 
-					// The bystander fits on the other node.
-					bystander := makeHostnameWorkload("bystander", 0, "1")
+					ginkgo.By("admitting low, and mid, which leaves 1 CPU free on the other node")
+					low := utiltestingapi.MakeWorkload("low", ns.Name).Priority(1).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
+					behavioral.MustCreate(ctx, k8sClient, low)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, low)
+					// high cannot preempt mid.
+					mid := utiltestingapi.MakeWorkload("mid", ns.Name).Priority(5).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj()).Obj()
+					behavioral.MustCreate(ctx, k8sClient, mid)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, mid)
+
+					ginkgo.By("creating a running Pod of low that a finalizer keeps bound after its deletion, as a Pod whose process does not exit would be")
+					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(low), low)).To(gomega.Succeed())
+					lowNode := utiltas.InternalFrom(low.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains[0].Values[0]
+					lowPod := testingpod.MakePod("low-bound-pod", ns.Name).
+						NodeName(lowNode).StatusPhase(corev1.PodRunning).
+						TerminationGracePeriod(0).
+						Request(corev1.ResourceCPU, "5").
+						Annotation(kueue.WorkloadAnnotation, low.Name).
+						Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+						Finalizer("kueue.x-k8s.io/residual-wait-test").Obj()
+					behavioral.MustCreate(ctx, k8sClient, lowPod)
+					heldPods = append(heldPods, lowPod)
+					integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, lowPod)
+
+					ginkgo.By("making high preempt low and wait, as the preemptor of the ClusterQueue, for low's Pod")
+					high := utiltestingapi.MakeWorkload("high", ns.Name).Priority(3).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
+					behavioral.MustCreate(ctx, k8sClient, high)
+					behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, low)
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, low)
+					// Until now low's reservation covered the Pod, so the snapshot could not
+					// show the Pod's usage; high waiting for the Pod shows it.
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(high), high)).To(gomega.Succeed())
+						condition := apimeta.FindStatusCondition(high.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(condition).NotTo(gomega.BeNil())
+						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(condition.Message).To(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					ginkgo.By("deleting low's Pod, which stays bound")
+					gomega.Expect(k8sClient.Delete(ctx, lowPod)).To(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPod), lowPod)).To(gomega.Succeed())
+						g.Expect(lowPod.DeletionTimestamp).NotTo(gomega.BeNil())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					ginkgo.By("admitting a Workload that fits on the other node once the Pod is stuck")
+					bystander := utiltestingapi.MakeWorkload("bystander", ns.Name).Priority(0).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "1").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, bystander)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, bystander)
-					expectWaitingForResidualPods(high, false)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(high), high)).To(gomega.Succeed())
+						condition := apimeta.FindStatusCondition(high.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(condition).NotTo(gomega.BeNil())
+						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(condition.Message).NotTo(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(mid), mid)).To(gomega.Succeed())
 					gomega.Expect(apimeta.IsStatusConditionTrue(mid.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 
 					ginkgo.By("admitting the preemptor once the Pod leaves")
-					releaseHeldPod(lowPod)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPod), lowPod)).To(gomega.Succeed())
+						lowPod.Finalizers = nil
+						g.Expect(k8sClient.Update(ctx, lowPod)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lowPod, true)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, mid, high, bystander)
 				})
 
@@ -7032,16 +7083,37 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					ginkgo.DeferCleanup(func() { residualTASPodDeletionTolerance = 0 })
 					fwk.StopManager(ctx)
 					fwk.StartManager(ctx, cfg, managerSetup())
-					old := makeHostnameWorkload("deactivated", 1, "5")
+
+					ginkgo.By("admitting the Workload to deactivate, and healthy, which takes the other node")
+					old := utiltestingapi.MakeWorkload("deactivated", ns.Name).Priority(1).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, old)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, old)
-					// incoming cannot preempt healthy, which takes the other node.
-					healthy := makeHostnameWorkload("healthy", 5, "5")
+					// incoming cannot preempt healthy.
+					healthy := utiltestingapi.MakeWorkload("healthy", ns.Name).Priority(5).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, healthy)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, healthy)
+
+					ginkgo.By("creating a running Pod of the Workload that a finalizer keeps bound after its deletion, as a Pod whose process does not exit would be")
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), old)).To(gomega.Succeed())
 					node := utiltas.InternalFrom(old.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains[0].Values[0]
-					pod := makeHeldBoundPod("deactivated-bound-pod", old, node)
+					pod := testingpod.MakePod("deactivated-bound-pod", ns.Name).
+						NodeName(node).StatusPhase(corev1.PodRunning).
+						TerminationGracePeriod(0).
+						Request(corev1.ResourceCPU, "5").
+						Annotation(kueue.WorkloadAnnotation, old.Name).
+						Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+						Finalizer("kueue.x-k8s.io/residual-wait-test").Obj()
+					behavioral.MustCreate(ctx, k8sClient, pod)
+					heldPods = append(heldPods, pod)
+					integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
+
+					ginkgo.By("deactivating the Workload while its Pod is still running")
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(old), old)).To(gomega.Succeed())
 						old.Spec.Active = new(false)
@@ -7063,14 +7135,41 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						}`, node, map[string]string{"x1": "x2", "x2": "x1"}[node])))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-					incoming := makeHostnameWorkload("incoming", 3, "5")
+					ginkgo.By("making incoming wait for the Pod")
+					incoming := utiltestingapi.MakeWorkload("incoming", ns.Name).Priority(3).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "5").Obj()).Obj()
 					behavioral.MustCreate(ctx, k8sClient, incoming)
-					expectWaitingForResidualPods(incoming, true)
-					deleteHeldPod(pod)
-					expectWaitingForResidualPods(incoming, false)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(incoming), incoming)).To(gomega.Succeed())
+						condition := apimeta.FindStatusCondition(incoming.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(condition).NotTo(gomega.BeNil())
+						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(condition.Message).To(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					ginkgo.By("deleting the Pod, which stays bound, and retrying incoming once the Pod is stuck")
+					gomega.Expect(k8sClient.Delete(ctx, pod)).To(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+						g.Expect(pod.DeletionTimestamp).NotTo(gomega.BeNil())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(incoming), incoming)).To(gomega.Succeed())
+						condition := apimeta.FindStatusCondition(incoming.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(condition).NotTo(gomega.BeNil())
+						g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(condition.Message).NotTo(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 					ginkgo.By("admitting the waiting Workload once the Pod leaves")
-					releaseHeldPod(pod)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+						pod.Finalizers = nil
+						g.Expect(k8sClient.Update(ctx, pod)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, incoming, healthy)
 				})
 
