@@ -2455,6 +2455,82 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 	}
 }
 
+// Balanced placement recomputes the domain counts while pruning, and the inner
+// slice layers of a multi-layer request have to round them down there too, as
+// they do when the counts are first filled in. Otherwise a rack whose nodes
+// cannot hold whole inner slices looks large enough to take the PodSet alone,
+// and the descent comes back with fewer Pods than the PodSet has.
+func TestBalancedPlacementRespectsInnerSliceLayers(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
+	const blockLabel = "cloud.provider.com/topology-block"
+	const rackLabel = "cloud.provider.com/topology-rack"
+	block := blockLabel
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	// Rack r1 has six CPUs, but in pairs per node it holds only four Pods.
+	nodes := []*corev1.Node{
+		node.MakeNode("n1").
+			Label(blockLabel, "b1").
+			Label(rackLabel, "r1").
+			Label(corev1.LabelHostname, "n1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("3"),
+				corev1.ResourcePods: resource.MustParse("20"),
+			}).Ready().Obj(),
+		node.MakeNode("n2").
+			Label(blockLabel, "b1").
+			Label(rackLabel, "r1").
+			Label(corev1.LabelHostname, "n2").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("3"),
+				corev1.ResourcePods: resource.MustParse("20"),
+			}).Ready().Obj(),
+		node.MakeNode("n3").
+			Label(blockLabel, "b1").
+			Label(rackLabel, "r2").
+			Label(corev1.LabelHostname, "n3").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("2"),
+				corev1.ResourcePods: resource.MustParse("20"),
+			}).Ready().Obj(),
+	}
+
+	tree := newTopologyTree([]string{blockLabel, rackLabel, corev1.LabelHostname}, nodes, 0)
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
+
+	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
+	tasRequests := TASPodSetRequests{
+		PodSet: &kueue.PodSet{
+			Name: "ps",
+			TopologyRequest: &kueue.PodSetTopologyRequest{
+				Preferred: &block,
+				PodsetSliceRequiredTopologyConstraints: []kueue.PodsetSliceRequiredTopologyConstraint{
+					{Topology: rackLabel, Size: 2},
+					{Topology: corev1.LabelHostname, Size: 2},
+				},
+			},
+		},
+		SinglePodRequests: oneCPU,
+		Count:             6,
+	}
+
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
+	if reason != "" {
+		t.Fatalf("findTopologyAssignment() = %q, want the six Pods to fit across both racks", reason)
+	}
+	want := &tas.TopologyAssignment{
+		Levels: []string{corev1.LabelHostname},
+		Domains: []tas.TopologyDomainAssignment{
+			{Values: []string{"n1"}, Count: 2},
+			{Values: []string{"n2"}, Count: 2},
+			{Values: []string{"n3"}, Count: 2},
+		},
+	}
+	if diff := cmp.Diff(want, assignments["ps"]); diff != "" {
+		t.Errorf("findTopologyAssignment() unexpected assignment (-want,+got):\n%s", diff)
+	}
+}
+
 // A TopologyAssignment recovered from a Workload is keyed by the domain it
 // names, so it must not be charged to a leaf which is a node of the same name.
 // Only a Topology of a single level can collide: below that, domain IDs join
