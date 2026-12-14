@@ -40,7 +40,7 @@ from api import (
     ReleaseAPIHandler,
     ReleaseContext,
     Version,
-    parse_pr_ref_text,
+    is_valid_repo_slug,
 )
 from chatops_commands import parse_chatops_command
 from cli import CLIHandler
@@ -91,8 +91,29 @@ def _parse_owners_aliases_stdlib(owners_aliases: str, authorized_aliases: tuple[
 
 
 @functools.lru_cache(maxsize=4)
-def _load_owners_aliases_text(owners_file: Path) -> str:
-    return owners_file.read_text(encoding="utf-8")
+def _load_authorized_humans(
+    owners_file: Path = OWNERS_ALIASES_PATH,
+    aliases: tuple[str, ...] = AUTHORIZED_RELEASE_ALIASES,
+) -> frozenset[str]:
+    owners_text = owners_file.read_text(encoding="utf-8")
+    try:
+        import yaml
+    except ImportError:
+        return _parse_owners_aliases_stdlib(owners_text, aliases)
+
+    document: Any = yaml.safe_load(owners_text)
+    if not isinstance(document, dict) or not isinstance(document.get("aliases"), dict):
+        raise ValueError("OWNERS_ALIASES must contain an aliases mapping.")
+    alias_map = document["aliases"]
+    members: set[str] = set()
+    for alias in aliases:
+        if alias not in alias_map:
+            raise ValueError(f"Alias {alias!r} not listed in OWNERS_ALIASES.")
+        entries = alias_map[alias]
+        if not isinstance(entries, list) or not all(isinstance(member, str) for member in entries):
+            raise ValueError(f"OWNERS_ALIASES alias {alias!r} must contain a list of names.")
+        members.update(entries)
+    return frozenset(members)
 
 
 def _is_authorized_human(
@@ -100,13 +121,7 @@ def _is_authorized_human(
     owners_file: Path = OWNERS_ALIASES_PATH,
     aliases: tuple[str, ...] = AUTHORIZED_RELEASE_ALIASES,
 ) -> bool:
-    owners_text = _load_owners_aliases_text(owners_file)
-    try:
-        import authorize_release_actor
-
-        return authorize_release_actor.is_authorized(actor, owners_text, list(aliases))
-    except ImportError:
-        return actor in _parse_owners_aliases_stdlib(owners_text, aliases)
+    return actor in _load_authorized_humans(owners_file, aliases)
 
 
 def validate_author(
@@ -249,15 +264,20 @@ def command_succeeded_in_comments(
 
 
 def extract_pr_from_script_output(stdout: str, default_repo: str) -> Optional[PullRequestRef]:
-    """Extract the created or reused PR reference from a local release script's stdout."""
-    urls = PR_URL_RE.findall(stdout)
-    if urls:
-        repo, num = urls[-1]
-        return PullRequestRef(repo=repo, number=int(num))
-    reused = REUSE_PR_RE.findall(stdout)
-    if reused:
-        return PullRequestRef(repo=default_repo, number=int(reused[-1]))
-    return None
+    """Extract the last valid created or reused PR reference from a local release script's stdout."""
+    best: Optional[tuple[int, PullRequestRef]] = None
+    for match in PR_URL_RE.finditer(stdout):
+        repo = match.group(1)
+        if is_valid_repo_slug(repo):
+            cand = (match.start(), PullRequestRef(repo=repo, number=int(match.group(2))))
+            if best is None or cand[0] > best[0]:
+                best = cand
+    if is_valid_repo_slug(default_repo):
+        for match in REUSE_PR_RE.finditer(stdout):
+            cand = (match.start(), PullRequestRef(repo=default_repo, number=int(match.group(1))))
+            if best is None or cand[0] > best[0]:
+                best = cand
+    return best[1] if best is not None else None
 
 
 class PendingStepHandle(ABC):
@@ -496,10 +516,10 @@ class ChatOpsStep(Step):
         if (
             not isinstance(self.success_markers, tuple)
             or not self.success_markers
-            or not all(isinstance(m, str) for m in self.success_markers)
+            or not all(isinstance(m, str) and m.strip() for m in self.success_markers)
             or not isinstance(self.failure_markers, tuple)
             or not self.failure_markers
-            or not all(isinstance(m, str) for m in self.failure_markers)
+            or not all(isinstance(m, str) and m.strip() for m in self.failure_markers)
         ):
             errors.append(f"ChatOps step [{self.id}] must define non-empty status markers.")
         return errors

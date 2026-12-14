@@ -94,8 +94,6 @@ from api import (
     DEFAULT_API_URL,
     DEFAULT_REPO,
     DEFAULT_RETRY_ATTEMPTS,
-    PR_REF_RE,
-    PR_URL_RE,
     GitHubClient,
     IssueComment,
     PullRequestRef,
@@ -103,18 +101,14 @@ from api import (
     ReleaseContext,
     Version,
     parse_pr_ref_text,
-    parse_utc_timestamp,
     parse_version,
 )
 from cli import (
     AbortRelease,
     CLIHandler,
-    LocalScriptResult,
     TerminalCLIHandler,
     WaitCommand,
-    parse_wait_command,
 )
-from mark_step_done import LOG_MARKER_START
 from release_graph import (
     CHECKLIST_LINE_RE,
     REPO_ROOT,
@@ -128,26 +122,22 @@ from release_graph import (
     verify_issue_matches_template,
 )
 from step import (
-    CHATOPS_START_TIMEOUT_SECONDS,
-    CHATOPS_START_WARN_SECONDS,
     ChatOpsHandle,
     ChatOpsStep,
     LocalScriptStep,
-    ManualStep,
     PendingStepHandle,
     PrereqStep,
     PRHandle,
     PRStep,
     Step,
     command_succeeded_in_comments,
-    comment_triggers_command,
-    extract_pr_from_script_output,
-    find_command_result_comment,
-    find_pending_command_comment,
-    parse_result_comment,
 )
 
 DEFAULT_POLL_INTERVAL = 30
+
+
+class IssueVerificationError(RuntimeError):
+    """Raised when startup release issue verification fails."""
 
 
 @dataclass
@@ -370,13 +360,6 @@ def verify_issue(
     ]
 
 
-def extract_pr_ref(
-    issue_body: str, step_id: str, kueue_repo: str, graph: ReleaseGraph
-) -> Optional[PullRequestRef]:
-    """Extract a PR reference from a checklist line in `issue_body`."""
-    return parse_initial_issue_state(issue_body, graph, kueue_repo).pr_ref(step_id)
-
-
 def is_latest_semver(version: Version, published_tags: list[str]) -> bool:
     """Return True if `version` is >= every valid semver tag in `published_tags`."""
     for tag in published_tags:
@@ -455,11 +438,12 @@ class ReleaseCoordinator:
                         self._initial_state.checked_steps.add(sid)
                     self.cli.info("✅ Confirmed unchecked steps as done — proceeding.")
                 else:
-                    self.cli.info("\n❌ Release issue verification failed:")
-                    for desc in descriptions:
-                        self.cli.info(f"   - {desc}")
-                    self.cli.info("\nFix the above issues (or pass --skip-readiness-check) and re-run.")
-                    sys.exit(1)
+                    details = "\n".join(f"   - {desc}" for desc in descriptions)
+                    raise IssueVerificationError(
+                        "Release issue verification failed:\n"
+                        f"{details}\n\n"
+                        "Fix the above issues (or pass --skip-readiness-check) and re-run."
+                    )
             else:
                 self.cli.info("✅ Release issue verification passed.")
 
@@ -754,7 +738,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if args.poll_interval < 0:
+    is_default_api = args.api_url.rstrip("/") == DEFAULT_API_URL
+    if args.poll_interval < (1 if is_default_api else 0):
+        if is_default_api:
+            parser.error("--poll-interval must be >= 1 when using the default GitHub API.")
         parser.error("--poll-interval must be >= 0.")
     if args.retry_attempts < 0:
         parser.error("--retry-attempts must be >= 0.")
@@ -763,11 +750,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ValueError as err:
         parser.error(str(err))
 
-    api = GitHubClient(
-        repo=args.repo,
-        api_url=args.api_url,
-        retry_attempts=args.retry_attempts,
-    )
+    try:
+        api = GitHubClient(
+            repo=args.repo,
+            api_url=args.api_url,
+            retry_attempts=args.retry_attempts,
+        )
+    except ValueError as err:
+        parser.error(str(err))
+    except RuntimeError as err:
+        print(f"\n❌ {err}", file=sys.stderr)
+        return 1
     cli = TerminalCLIHandler(
         repo_root=REPO_ROOT,
         is_mock_api=api.is_mock_api,

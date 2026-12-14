@@ -299,7 +299,6 @@ function prepare_local_branch() {
 
 # $1 - base branch
 # $2 - remote branch
-# $3 - pr name
 function find_open_pr() {
   local rel
   rel="$(basename "$1")"
@@ -336,10 +335,10 @@ function make_pr() {
   rel="$(basename "$1")"
 
   local existing_pr
-  existing_pr="$(find_open_pr "$1" "$2" "$3")"
+  existing_pr="$(find_open_pr "$1" "$2")"
   if [[ -n "${existing_pr}" ]]; then
     echo
-    echo "+++ Reusing existing open PR #${existing_pr} (${3}); skipping gh pr create."
+    echo "+++ Reusing existing open PR #${existing_pr} (https://github.com/${MAIN_REPO_ORG}/${MAIN_REPO_NAME}/pull/${existing_pr}) (${3}); skipping gh pr create."
     return 0
   fi
 

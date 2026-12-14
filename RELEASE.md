@@ -59,6 +59,7 @@ release coordinator script ([`hack/releasing/coordinator/coordinator.py`](hack/r
 ```
 
 Prerequisites:
+- Python 3.10+.
 - Authenticated GitHub CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN` exported in your environment.
 - `GITHUB_USER` set in your environment (optional; if unset, the coordinator resolves your GitHub login via `GET /user`).
 - An open release tracking issue created from the current **New Release** template (`.github/ISSUE_TEMPLATE/NEW_RELEASE.md`) with pre-flight steps 1–4 completed (or pass `--skip-readiness-check`).

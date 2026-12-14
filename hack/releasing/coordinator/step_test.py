@@ -31,6 +31,8 @@ from api import IssueComment, PullRequestRef, ReleaseContext, parse_version
 import release_graph as rg
 import step
 from test_helpers import (
+    AUTHORIZED_TEST_ACTOR,
+    REPO_ROOT,
     FakeCLIHandler,
     FakeReleaseAPIHandler,
     make_ready_body,
@@ -91,6 +93,22 @@ class StepTests(unittest.TestCase):
                 "kubernetes-sigs/kueue",
             ),
             PullRequestRef("kubernetes-sigs/kueue", 19255),
+        )
+        # Later reuse line wins over an earlier unrelated PR URL (L6).
+        self.assertEqual(
+            step.extract_pr_from_script_output(
+                "See https://github.com/kubernetes-sigs/kueue/pull/100\n"
+                "+++ Reusing existing open PR #19255 (Prepare release v0.20.8); skipping gh pr create.\n",
+                "kubernetes-sigs/kueue",
+            ),
+            PullRequestRef("kubernetes-sigs/kueue", 19255),
+        )
+        # Invalid dot-segment repo URLs are ignored (New-L2).
+        self.assertIsNone(
+            step.extract_pr_from_script_output(
+                "https://github.com/../evil/pull/1\n",
+                "kubernetes-sigs/kueue",
+            )
         )
         self.assertIsNone(step.extract_pr_from_script_output("no pr here\n", "kubernetes-sigs/kueue"))
 
@@ -233,14 +251,14 @@ class StepTests(unittest.TestCase):
 
         api = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
         api.issue_comments = [
-            IssueComment(id=1, body="/sync-release-notes\n/tag-release", created_at=t0, author="mimowo")
+            IssueComment(id=1, body="/sync-release-notes\n/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
         ]
         cli = FakeCLIHandler()
         step_6.execute(ctx, api=api, cli=cli, now=t0 + timedelta(seconds=5))
         self.assertEqual(api.comments_posted, ["/tag-release"])
 
         api2 = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
-        api2.issue_comments = [IssueComment(id=2, body="/tag-release", created_at=t0, author="mimowo")]
+        api2.issue_comments = [IssueComment(id=2, body="/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR)]
         handle, _ = step_6.execute(ctx, api=api2, cli=cli, now=t0 + timedelta(seconds=5))
         self.assertEqual(api2.comments_posted, [])
         assert handle is not None
@@ -326,12 +344,18 @@ class StepTests(unittest.TestCase):
 
     def test_validate_author_rejects_spoofed_bot_and_unauthorized_human_comments(self) -> None:
         self.assertTrue(step.validate_author("github-actions[bot]", allow_bot=True))
-        self.assertFalse(step.validate_author("mimowo", allow_bot=True))
-        self.assertTrue(step.validate_author("mimowo", allow_human=True))
+        self.assertFalse(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_bot=True))
+        self.assertTrue(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_human=True))
         self.assertFalse(step.validate_author("untrusted-user", allow_human=True))
         self.assertTrue(step.validate_author("github-actions[bot]", allow_bot=True, allow_human=True))
-        self.assertTrue(step.validate_author("mimowo", allow_bot=True, allow_human=True))
+        self.assertTrue(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_bot=True, allow_human=True))
         self.assertFalse(step.validate_author("untrusted-user", allow_bot=True, allow_human=True))
+
+        # Sync check: AUTHORIZED_RELEASE_ALIASES matches release-utils.yml (New-L3).
+        workflow_text = (REPO_ROOT / ".github" / "workflows" / "release-utils.yml").read_text(encoding="utf-8")
+        self.assertIn("aliases: |", workflow_text)
+        for alias in step.AUTHORIZED_RELEASE_ALIASES:
+            self.assertIn(f"\n            {alias}\n", workflow_text)
 
         ctx = self._make_context()
         graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
@@ -351,11 +375,21 @@ class StepTests(unittest.TestCase):
             id=3,
             body="❌ See https://github.com/kubernetes-sigs/kueue/actions/runs/123",
             created_at=t0 + timedelta(seconds=10),
-            author="mimowo",
+            author=AUTHORIZED_TEST_ACTOR,
         )
         self.assertIsNone(step.parse_result_comment(spoofed_ok))
         self.assertFalse(step.is_workflow_failure_comment(human_fail))
         self.assertFalse(step.command_succeeded_in_comments([spoofed_ok], step_6))
+
+        # Empty status markers are rejected by ChatOpsStep.validate() (New-L2).
+        bad_markers = step.ChatOpsStep(
+            id="6",
+            description="Tag",
+            marker="tag-release",
+            command="tag-release",
+            success_markers=("",),
+        )
+        self.assertTrue(any("status markers" in e for e in bad_markers.validate()))
 
     def test_command_succeeded_uses_latest_run_and_krew_skipped_succeeds(self) -> None:
         ctx = self._make_context()
@@ -369,7 +403,7 @@ class StepTests(unittest.TestCase):
         # Prior success followed by a newer authorized trigger -> latest run has NOT succeeded.
         comments = [
             make_result_comment(1, "tag-release", "✅ Tagged", created_at=t0),
-            IssueComment(id=2, body="/tag-release", created_at=t0 + timedelta(seconds=5), author="mimowo"),
+            IssueComment(id=2, body="/tag-release", created_at=t0 + timedelta(seconds=5), author=AUTHORIZED_TEST_ACTOR),
         ]
         self.assertFalse(step.command_succeeded_in_comments(comments, step_6))
 
@@ -389,7 +423,7 @@ class StepTests(unittest.TestCase):
 
         # Bot unauthorized reply also does NOT clear a pending authorized trigger comment.
         pending_with_unauth = [
-            IssueComment(id=10, body="/tag-release", created_at=t0, author="mimowo"),
+            IssueComment(id=10, body="/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR),
             IssueComment(id=11, body="/tag-release", created_at=t0 + timedelta(seconds=2), author="stranger"),
             make_result_comment(
                 12,

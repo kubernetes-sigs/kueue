@@ -18,12 +18,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
 import sys
-from typing import Optional, Union
+from typing import Optional
 import unicodedata
 
 _COORDINATOR_DIR = Path(__file__).resolve().parent
@@ -32,7 +32,7 @@ for _p in (str(_COORDINATOR_DIR), str(_RELEASING_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from api import VERSION_RE, Version, parse_version
+from api import Version
 from mark_step_done import LOG_MARKER_START
 from step import (
     VALID_APPLIES_TO,
@@ -88,8 +88,8 @@ def build_release_graph(
     When `version` is provided, only steps applicable to that release version are
     kept, preserving their original checklist IDs (e.g. '8.2.1') and resolving
     their `required_steps` transitively across any skipped steps. When `version`
-    is None, all leaf steps are kept with transitive resolution across optional
-    steps.
+    is None, all validated leaf steps are returned without version filtering or
+    transitive dependency resolution.
     """
     raw_steps: dict[str, Step] = {}
     template_step_ids: set[str] = set()
@@ -128,8 +128,6 @@ def build_release_graph(
 
         path = step_key(step_id)
 
-        if step_id in raw_steps:
-            raise ValueError(f"Duplicate step ID [{step_id}] in release template.")
         if path in group_prefixes:
             raise ValueError(
                 f"Step [{step_id}] collides with existing group [{step_id}] (cannot be both leaf and group)."
@@ -247,7 +245,7 @@ class ReleaseGraph(dict[str, Step]):
             return ["Release graph is empty."]
 
         for step_id, step in self.items():
-            if step.applies_to not in VALID_APPLIES_TO:
+            if not isinstance(step.applies_to, str) or step.applies_to not in VALID_APPLIES_TO:
                 errors.append(f"Step [{step_id}] has invalid applies_to {step.applies_to!r}.")
             if not isinstance(step.description, str) or not step.description.strip():
                 errors.append(f"Step [{step_id}] has an empty description.")

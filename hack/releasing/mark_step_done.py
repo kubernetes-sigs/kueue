@@ -35,11 +35,12 @@ def mark_step_done(issue_body: str, command: str) -> str:
     Bodies without the marker (e.g. issues created from an older template)
     are returned unchanged.
     """
-    log_start = issue_body.find(LOG_MARKER_START)
-    if log_start == -1:
-        checklist, rest = issue_body, ""
-    else:
-        checklist, rest = issue_body[:log_start], issue_body[log_start:]
+    cut = len(issue_body)
+    for stop_marker in (LOG_MARKER_START, "<!-- release-changelog-start -->", "## Changelog"):
+        idx = issue_body.find(stop_marker)
+        if idx != -1 and idx < cut:
+            cut = idx
+    checklist, rest = issue_body[:cut], issue_body[cut:]
 
     marker = STEP_MARKER.format(command)
     lines = checklist.splitlines(keepends=True)

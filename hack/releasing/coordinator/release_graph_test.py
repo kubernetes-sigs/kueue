@@ -199,6 +199,10 @@ class ReleaseGraphTests(unittest.TestCase):
             rg.build_release_graph(
                 '- [ ] **[1]** A <!-- step-meta:{"kind":"manual","confirm_message":123} -->\n'
             )
+        with self.assertRaisesRegex(ValueError, r"invalid applies_to"):
+            rg.build_release_graph(
+                '- [ ] **[1]** A <!-- step-meta:{"kind":"prereq","applies_to":{}} -->\n'
+            )
 
         bad_graph = rg.ReleaseGraph(
             {

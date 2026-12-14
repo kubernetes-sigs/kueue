@@ -26,7 +26,6 @@ from mark_step_done import LOG_MARKER_END, LOG_MARKER_START, mark_step_done
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-utils.yml"
 
 
 def template_markers() -> list[str]:
@@ -101,6 +100,16 @@ class MarkStepDoneTest(unittest.TestCase):
     def test_issue_from_older_template_is_not_changed(self) -> None:
         old_template = re.sub(r" <!-- step:[a-z-]+ -->", "", TEMPLATE_PATH.read_text())
         self.assertEqual(mark_step_done(old_template, "tag-release"), old_template)
+
+    def test_changelog_section_is_not_changed(self) -> None:
+        body = (
+            "- [ ] **[6]** Tag <!-- step:tag-release -->\n"
+            "\n## Changelog\n"
+            "- [ ] Example bullet <!-- step:tag-release -->\n"
+        )
+        updated = mark_step_done(body, "tag-release")
+        self.assertIn("- [x] **[6]** Tag <!-- step:tag-release -->", updated)
+        self.assertIn("- [ ] Example bullet <!-- step:tag-release -->", updated)
 
 
 class CommandLineTest(unittest.TestCase):

@@ -18,11 +18,15 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from datetime import timedelta
+import io
+import os
 from pathlib import Path
 import sys
 from typing import Optional
 import unittest
+from unittest import mock
 
 _COORDINATOR_DIR = Path(__file__).resolve().parent
 _RELEASING_DIR = _COORDINATOR_DIR.parent
@@ -30,9 +34,11 @@ for _p in (str(_COORDINATOR_DIR), str(_RELEASING_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from cli import LocalScriptResult, parse_wait_command
 import coordinator as rc
 from mark_step_done import mark_step_done
 from test_helpers import (
+    AUTHORIZED_TEST_ACTOR,
     TEMPLATE_PATH,
     FakeCLIHandler,
     FakeReleaseAPIHandler,
@@ -112,10 +118,10 @@ class CoordinatorHelperTests(unittest.TestCase):
     def test_extract_pr_ref_ignores_example_comment(self) -> None:
         body = TEMPLATE_PATH.read_text()
         graph = rc.build_release_graph(body, rc.parse_version("v0.20.8"))
-        self.assertIsNone(rc.extract_pr_ref(body, "5.2", "kubernetes-sigs/kueue", graph))
+        self.assertIsNone(rc.parse_initial_issue_state(body, graph, "kubernetes-sigs/kueue").pr_ref("5.2"))
         updated = body.replace("<!-- PREPARE_PULL_RELEASE -->", "#19201")
         self.assertEqual(
-            rc.extract_pr_ref(updated, "5.2", "kubernetes-sigs/kueue", graph),
+            rc.parse_initial_issue_state(updated, graph, "kubernetes-sigs/kueue").pr_ref("5.2"),
             rc.PullRequestRef("kubernetes-sigs/kueue", 19201),
         )
 
@@ -148,7 +154,7 @@ class CoordinatorFlowTests(unittest.TestCase):
                     id=api.next_comment_id(),
                     body=body,
                     created_at=api.clock,
-                    author="mimowo",
+                    author=AUTHORIZED_TEST_ACTOR,
                 )
                 api.issue_comments.append(posted)
                 api.active_workflow_runs.append("9001")
@@ -158,18 +164,18 @@ class CoordinatorFlowTests(unittest.TestCase):
 
         api.post_comment = post_with_async_draft  # type: ignore[method-assign]
 
-        def fake_run_script(cmd: list[str], env: dict[str, str]) -> rc.LocalScriptResult:
-            self.assertEqual(env.get("GITHUB_USER"), "mimowo")
+        def fake_run_script(cmd: list[str], env: dict[str, str]) -> LocalScriptResult:
+            self.assertEqual(env.get("GITHUB_USER"), AUTHORIZED_TEST_ACTOR)
             api.events.append(f"script:{Path(cmd[0]).name}")
             if "prepare_pull.sh" in cmd[0] and "--target" in cmd and "release" in cmd:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19201\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19201\n")
             if "promote_pull.sh" in cmd[0]:
                 self.assertTrue(draft_state["in_progress"])
                 self.assertFalse(draft_state["completed"])
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes/k8s.io/pull/7900\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes/k8s.io/pull/7900\n")
             if "prepare_pull.sh" in cmd[0] and "--target" in cmd and "main" in cmd:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19202\n")
-            return rc.LocalScriptResult(0, "")
+                return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19202\n")
+            return LocalScriptResult(0, "")
 
         def advance_async_draft(_timeout: float) -> Optional[rc.WaitCommand]:
             if (
@@ -222,18 +228,18 @@ class CoordinatorFlowTests(unittest.TestCase):
             published_tags=["v0.20.8"],
         )
 
-        def fake_run_script(cmd: list[str], _env: dict[str, str]) -> rc.LocalScriptResult:
+        def fake_run_script(cmd: list[str], _env: dict[str, str]) -> LocalScriptResult:
             if "prepare_pull.sh" in cmd[0] and "release" in cmd:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/20101\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/20101\n")
             if "promote_pull.sh" in cmd[0]:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes/k8s.io/pull/8101\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes/k8s.io/pull/8101\n")
             if "prepare_pull.sh" in cmd[0] and "main" in cmd:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/20102\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/20102\n")
             if "milestone_pull.sh" in cmd[0]:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes/test-infra/pull/30222\n")
+                return LocalScriptResult(0, "https://github.com/kubernetes/test-infra/pull/30222\n")
             if "ci_pull.sh" in cmd[0]:
-                return rc.LocalScriptResult(0, "https://github.com/kubernetes/test-infra/pull/37948\n")
-            return rc.LocalScriptResult(0, "")
+                return LocalScriptResult(0, "https://github.com/kubernetes/test-infra/pull/37948\n")
+            return LocalScriptResult(0, "")
 
         cli = FakeCLIHandler(run_script_fn=fake_run_script)
         coord = rc.ReleaseCoordinator(
@@ -272,9 +278,9 @@ class CoordinatorFlowTests(unittest.TestCase):
         api.pr_states[("kubernetes-sigs/kueue", 19501)] = ["MERGED"]
 
         queued_cmds: list[Optional[rc.WaitCommand]] = [
-            rc.parse_wait_command("help"),
-            rc.parse_wait_command("status"),
-            rc.parse_wait_command("step 5.2 --set-pr #19501"),
+            parse_wait_command("help"),
+            parse_wait_command("status"),
+            parse_wait_command("step 5.2 --set-pr #19501"),
         ]
         cli = FakeCLIHandler(wait_fn=lambda _t: queued_cmds.pop(0) if queued_cmds else None)
         coord = rc.ReleaseCoordinator(version=v, api=api, cli=cli, graph=graph, poll_interval=1)
@@ -297,7 +303,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(any("Updated tracked PR to kubernetes-sigs/kueue#19501" in m for m in cli.messages))
         self.assertTrue(any("19501 is merged" in m for m in cli.messages))
 
-        cli_quit = FakeCLIHandler(wait_fn=lambda _t: rc.parse_wait_command("q"))
+        cli_quit = FakeCLIHandler(wait_fn=lambda _t: parse_wait_command("q"))
         coord_quit = rc.ReleaseCoordinator(version=v, api=api, cli=cli_quit, graph=graph, poll_interval=1)
         coord_quit.context = coord.context
         coord_quit._pending_steps["5.2"] = rc.PRHandle(
@@ -315,7 +321,7 @@ class CoordinatorFlowTests(unittest.TestCase):
             fail_once_commands={"tag-release"},
         )
         cli = FakeCLIHandler(
-            run_script_fn=lambda cmd, _env: rc.LocalScriptResult(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
                 0,
                 "https://github.com/kubernetes/k8s.io/pull/7900\n"
                 if "promote" in cmd[0]
@@ -371,9 +377,8 @@ class CoordinatorFlowTests(unittest.TestCase):
             cli=cli_no,
             poll_interval=0,
         )
-        with self.assertRaises(SystemExit) as cm:
+        with self.assertRaisesRegex(rc.IssueVerificationError, "Release issue verification failed"):
             coord_no.run()
-        self.assertEqual(cm.exception.code, 1)
         self.assertEqual(len(cli_no.unchecked_prompts), 1)
         self.assertTrue(any("[1]" in item for item in cli_no.unchecked_prompts[0]))
 
@@ -465,6 +470,32 @@ class CoordinatorFlowTests(unittest.TestCase):
         assert isinstance(recovered, rc.PRHandle)
         self.assertEqual(recovered.pr, rc.PullRequestRef("kubernetes-sigs/kueue", 19501))
         self.assertTrue(changed)
+
+    def test_main_handles_cli_validation_and_missing_token_cleanly(self) -> None:
+        # L2: --poll-interval 0 is rejected on default GitHub API.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--poll-interval", "0"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # New-L1: Invalid --repo / --api-url exit cleanly with code 2 via parser.error.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--repo", "../bad", "--api-url", "http://127.0.0.1:8787"])
+        self.assertEqual(cm.exception.code, 2)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--api-url", "file:///etc/passwd"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # New-L1: Missing GitHub token on default API returns 1 cleanly (no raw traceback).
+        err_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("api.subprocess.run", side_effect=FileNotFoundError("gh")),
+            redirect_stderr(err_buf),
+        ):
+            code = rc.main(["v0.20.8"])
+        self.assertEqual(code, 1)
+        self.assertIn("Unable to obtain GitHub token", err_buf.getvalue())
 
 
 if __name__ == "__main__":

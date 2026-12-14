@@ -32,9 +32,11 @@ for _p in (str(_COORDINATOR_DIR), str(_RELEASING_DIR)):
 from api import IssueComment, PullRequestRef, ReleaseAPIHandler, Version
 from cli import AbortRelease, CLIHandler, LocalScriptResult, WaitCommand
 from mark_step_done import mark_step_done
+from step import _load_authorized_humans
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
+AUTHORIZED_TEST_ACTOR = sorted(_load_authorized_humans())[0]
 
 
 def make_ready_body(patch: bool = True) -> str:
@@ -126,7 +128,7 @@ class FakeReleaseAPIHandler(ReleaseAPIHandler):
             id=self.next_comment_id(),
             body=body,
             created_at=self.clock,
-            author="mimowo",
+            author=AUTHORIZED_TEST_ACTOR,
         )
         self.issue_comments.append(posted)
         if not self.auto_complete_commands:
@@ -176,7 +178,7 @@ class FakeReleaseAPIHandler(ReleaseAPIHandler):
         self.closed = True
 
     def current_user(self) -> str:
-        return "mimowo"
+        return AUTHORIZED_TEST_ACTOR
 
 
 class FakeCLIHandler(CLIHandler):
