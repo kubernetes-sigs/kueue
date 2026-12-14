@@ -59,6 +59,8 @@ aliases:
     - vladikkuzn
   ray-integration-approvers:
     - mbobrovskyi
+  ray-integration-reviewers:
+    - kevin85421
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
