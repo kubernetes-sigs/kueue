@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -35,6 +37,47 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
+
+func TestReplacedSliceExecutionTimeMetric(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	metrics.ClearClusterQueueMetrics("cq")
+	t.Cleanup(func() { metrics.ClearClusterQueueMetrics("cq") })
+
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	replaced := utiltestingapi.MakeWorkload("old", "ns").
+		ReserveQuotaAt(admission, now.Add(-50*time.Second)).
+		AdmittedAt(true, now.Add(-50*time.Second)).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadFinished,
+			Status:             metav1.ConditionTrue,
+			Reason:             kueue.WorkloadSliceReplaced,
+			LastTransitionTime: metav1.NewTime(now),
+		}).Obj()
+	final := utiltestingapi.MakeWorkload("new", "ns").
+		ReserveQuotaAt(admission, now).
+		PastAdmittedTime(50).
+		AdmittedAt(true, now).
+		FinishedAt(now.Add(30 * time.Second)).Obj()
+
+	reconciler := &WorkloadReconciler{cache: schdcache.New(nil)}
+	reconciler.reportFinishedWorkload(logr.Discard(), replaced)
+	reconciler.reportFinishedWorkload(logr.Discard(), final)
+
+	observer, err := metrics.ExecutionTimeSeconds.GetMetricWithLabelValues("cq", "", "standalone")
+	if err != nil {
+		t.Fatalf("Get execution time metric: %v", err)
+	}
+	var metric dto.Metric
+	if err := observer.(prometheus.Metric).Write(&metric); err != nil {
+		t.Fatalf("Read execution time metric: %v", err)
+	}
+	if got := metric.GetHistogram().GetSampleCount(); got != 1 {
+		t.Errorf("Execution time sample count = %d, want 1", got)
+	}
+	if got := metric.GetHistogram().GetSampleSum(); got != 80 {
+		t.Errorf("Execution time sample sum = %v, want 80", got)
+	}
+}
 
 // The LocalQueue delete event clears the LocalQueue metrics, so a Workload event
 // handled after it must not record them again. The ClusterQueue metric shows that

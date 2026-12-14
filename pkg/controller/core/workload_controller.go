@@ -2110,6 +2110,10 @@ func (r *WorkloadReconciler) reportFinishedWorkload(log logr.Logger, wl *kueue.W
 	cqCustomLabels := r.customLabels.CQGet(cqName)
 	metrics.IncrementFinishedWorkloadTotal(cqName, priorityClassName, cqCustomLabels, r.roleTracker)
 	totalExecutionTime := workload.TotalExecutionTime(wl)
+	if workloadslicing.IsReplaced(wl.Status) {
+		// The replacement carries this time and reports it when it finishes.
+		totalExecutionTime = nil
+	}
 	if totalExecutionTime != nil {
 		metrics.ReportExecutionTime(cqName, priorityClassName, *totalExecutionTime, cqCustomLabels, r.roleTracker)
 	}

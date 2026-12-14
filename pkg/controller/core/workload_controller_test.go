@@ -2340,7 +2340,7 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
-		"replacement slice keeps cumulative execution time": {
+		"admitted workload with max execution time and past admitted time": {
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 				MaximumExecutionTimeSeconds(60).
