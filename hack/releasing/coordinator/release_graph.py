@@ -32,58 +32,23 @@ for _p in (str(_COORDINATOR_DIR), str(_RELEASING_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from api import VERSION_RE, Version, parse_version
 from mark_step_done import LOG_MARKER_START
 from step import (
-    STEP_CLASSES,
     VALID_APPLIES_TO,
-    VALID_STEP_KINDS,
-    ChatOpsStep,
-    LocalScriptStep,
-    ManualStep,
-    PrereqStep,
     Step,
-    WaitPrStep,
+    StepKind,
+    create_step,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
 
-VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 CHECKLIST_LINE_RE = re.compile(r"^[ \t]*[-*][ \t]+\[([ xX])\][ \t]+(.*)$")
 STEP_ID_RE = re.compile(r"^\*\*\[(\d+(?:\.\d+)*)\]\*\*[ \t]*")
 STEP_MARKER_RE = re.compile(r"<!--\s*step:([a-z0-9-]+)\s*-->")
 STEP_META_RE = re.compile(r"<!--\s*step-meta:(\{.*?\})\s*-->")
 EXAMPLE_HINT_RE = re.compile(r"<!--\s*(example\s+[^>]+?)\s*-->")
-
-
-@dataclass(frozen=True)
-class Version:
-    major: int
-    minor: int
-    patch: int
-
-    @property
-    def raw(self) -> str:
-        return f"v{self.major}.{self.minor}.{self.patch}"
-
-    @property
-    def is_patch(self) -> bool:
-        return self.patch > 0
-
-    @property
-    def is_major_or_minor(self) -> bool:
-        return self.patch == 0
-
-    @property
-    def tuple(self) -> tuple[int, int, int]:
-        return (self.major, self.minor, self.patch)
-
-
-def parse_version(raw: str) -> Version:
-    match = VERSION_RE.match(raw.strip())
-    if not match:
-        raise ValueError(f"Invalid release version {raw!r}. Expected format: vX.Y.Z (e.g. v0.20.8).")
-    return Version(int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
 def checklist_section(issue_body: str) -> str:
@@ -100,20 +65,6 @@ def step_key(step_id: str) -> tuple[int, ...]:
     return tuple(int(part) for part in step_id.split("."))
 
 
-def _require_str_tuple(
-    meta: dict[str, object],
-    field_name: str,
-    step_id: str,
-    default: tuple[str, ...],
-) -> tuple[str, ...]:
-    if field_name not in meta:
-        return default
-    raw = meta[field_name]
-    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
-        raise ValueError(f"Step [{step_id}] field {field_name!r} must be a list of strings.")
-    return tuple(raw)
-
-
 def _require_optional_str(
     meta: dict[str, object],
     field_name: str,
@@ -125,20 +76,6 @@ def _require_optional_str(
     val = meta[field_name]
     if not isinstance(val, str):
         raise ValueError(f"Step [{step_id}] field {field_name!r} must be a string.")
-    return val
-
-
-def _require_bool(
-    meta: dict[str, object],
-    field_name: str,
-    step_id: str,
-    default: bool,
-) -> bool:
-    if field_name not in meta:
-        return default
-    val = meta[field_name]
-    if not isinstance(val, bool):
-        raise ValueError(f"Step [{step_id}] field {field_name!r} must be a boolean.")
     return val
 
 
@@ -168,6 +105,8 @@ def build_release_graph(
         if not id_match:
             raise ValueError(f"Checklist item is missing numeric **[N]** prefix: {line!r}")
         step_id = id_match.group(1)
+        if step_id in template_step_ids:
+            raise ValueError(f"Duplicate step ID [{step_id}] in release template.")
         template_step_ids.add(step_id)
 
         line_markers = STEP_MARKER_RE.findall(text)
@@ -209,17 +148,11 @@ def build_release_graph(
             raise ValueError(f"Step [{step_id}] has invalid step-meta JSON: {err}") from err
         if not isinstance(meta, dict):
             raise ValueError(f"Step [{step_id}] step-meta must be a JSON object.")
-        kind = _require_optional_str(meta, "kind", step_id, "") or ""
-        raw_cmd = meta.get("command")
-        if isinstance(raw_cmd, list):
-            if not all(isinstance(part, str) for part in raw_cmd):
-                raise ValueError(f"Step [{step_id}] field 'command' list must contain only strings.")
-            command: Optional[Union[str, tuple[str, ...]]] = tuple(raw_cmd)
-        elif raw_cmd is None or isinstance(raw_cmd, str):
-            command = raw_cmd
-        else:
-            raise ValueError(f"Step [{step_id}] field 'command' must be a string or list of strings.")
-
+        raw_kind = _require_optional_str(meta, "kind", step_id, "") or ""
+        try:
+            step_kind = StepKind(raw_kind)
+        except ValueError as err:
+            raise ValueError(f"Step [{step_id}] has invalid kind {raw_kind!r}.") from err
         meta_marker = _require_optional_str(meta, "marker", step_id)
         if meta_marker:
             if meta_marker in seen_markers and seen_markers[meta_marker] != step_id:
@@ -232,29 +165,13 @@ def build_release_graph(
         example_match = EXAMPLE_HINT_RE.search(text)
         cleaned_text = re.sub(r"<!--.*?-->", "", STEP_ID_RE.sub("", text)).strip().rstrip(":")
 
-        step_cls = STEP_CLASSES.get(kind, Step)
-        raw_steps[step_id] = step_cls(
-            id=step_id,
-            kind=kind,
-            description=_require_optional_str(meta, "description", step_id) or cleaned_text,
+        raw_steps[step_id] = create_step(
+            step_kind,
+            step_id,
+            meta,
+            description=cleaned_text,
             marker=marker,
-            command=command,
-            pr_example_hint=_require_optional_str(meta, "pr_example_hint", step_id)
-            or (example_match.group(1) if example_match else None),
-            pr_default_repo=_require_optional_str(meta, "pr_default_repo", step_id),
-            text_hints=_require_str_tuple(meta, "text_hints", step_id, ()),
-            wait_for_user_confirm=_require_bool(
-                meta, "wait_for_user_confirm", step_id, kind in ("local_script", "manual")
-            ),
-            confirm_message=_require_optional_str(meta, "confirm_message", step_id),
-            applies_to=_require_optional_str(meta, "applies_to", step_id, "all") or "all",
-            optional=_require_bool(meta, "optional", step_id, False),
-            only_if_latest=_require_bool(meta, "only_if_latest", step_id, False),
-            required_steps=_require_str_tuple(meta, "required_steps", step_id, ()),
-            close_issue_after=_require_bool(meta, "close_issue_after", step_id, False),
-            success_markers=_require_str_tuple(meta, "success_markers", step_id, ("✅",)),
-            failure_markers=_require_str_tuple(meta, "failure_markers", step_id, ("❌",)),
-            in_progress_markers=_require_str_tuple(meta, "in_progress_markers", step_id, ("🔄",)),
+            pr_example_hint=example_match.group(1) if example_match else None,
         )
 
     release_graph = ReleaseGraph(
@@ -289,8 +206,8 @@ def verify_issue_matches_template(
     except ValueError as err:
         raise ValueError(f"Issue body inconsistent with Release template: {err}") from err
 
-    norm_issue = {sid: replace(step, pr_example_hint=None) for sid, step in issue_graph.items()}
-    norm_template = {sid: replace(step, pr_example_hint=None) for sid, step in template_graph.items()}
+    norm_issue = {sid: step.normalized_for_template() for sid, step in issue_graph.items()}
+    norm_template = {sid: step.normalized_for_template() for sid, step in template_graph.items()}
 
     issue_ids = list(norm_issue.keys())
     template_ids = list(norm_template.keys())
@@ -330,16 +247,18 @@ class ReleaseGraph(dict[str, Step]):
             return ["Release graph is empty."]
 
         for step_id, step in self.items():
-            if step.kind not in VALID_STEP_KINDS:
-                errors.append(f"Step [{step_id}] has invalid kind {step.kind!r}.")
             if step.applies_to not in VALID_APPLIES_TO:
                 errors.append(f"Step [{step_id}] has invalid applies_to {step.applies_to!r}.")
-            if not step.description.strip():
+            if not isinstance(step.description, str) or not step.description.strip():
                 errors.append(f"Step [{step_id}] has an empty description.")
 
-            errors.extend(step.validate_kind(step_id))
+            errors.extend(step.validate())
 
+            if not isinstance(step.required_steps, tuple):
+                continue
             for req_id in step.required_steps:
+                if not isinstance(req_id, str) or not req_id.strip():
+                    continue
                 req_step = self.get(req_id)
                 if req_step is None:
                     errors.append(f"Step [{step_id}] requires unknown or non-leaf step [{req_id}].")

@@ -25,6 +25,10 @@ inputs:
     description: 'If true, check the release checklist item tagged with <!-- step:<command> --> in the issue body.'
     required: false
     default: 'false'
+  result:
+    description: 'Command outcome recorded in the issue comment marker: success, fail, or unauthorized.'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -40,6 +44,7 @@ runs:
         INPUT_CLEANUP: ${{ inputs.cleanup }}
         INPUT_KEEP_HISTORY: ${{ inputs.keep-history }}
         INPUT_MARK_DONE: ${{ inputs.mark-done }}
+        INPUT_RESULT: ${{ inputs.result }}
       run: |
         if [[ "$INPUT_CLEANUP" != "true" && "$INPUT_CLEANUP" != "false" ]]; then
           echo "Error: cleanup parameter must be either 'true' or 'false'." >&2
@@ -53,6 +58,11 @@ runs:
 
         if [[ "$INPUT_MARK_DONE" != "true" && "$INPUT_MARK_DONE" != "false" ]]; then
           echo "Error: mark-done parameter must be either 'true' or 'false'." >&2
+          exit 1
+        fi
+
+        if [ -n "$INPUT_RESULT" ] && [[ "$INPUT_RESULT" != "success" && "$INPUT_RESULT" != "fail" && "$INPUT_RESULT" != "unauthorized" ]]; then
+          echo "Error: result parameter must be one of 'success', 'fail', 'unauthorized', or empty." >&2
           exit 1
         fi
 
@@ -101,5 +111,6 @@ runs:
         gh issue edit "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body-file "$NEW_BODY_FILE"
 
         if [ "$INPUT_CLEANUP" = "false" ] && [ "$INPUT_KEEP_HISTORY" = "true" ] && [ -n "$INPUT_MESSAGE" ]; then
-          gh issue comment "$ISSUE_NUMBER" --body "$INPUT_MESSAGE"
+          RESULT_TAG="<!-- release-result command=\"${INPUT_COMMAND}\" result=\"${INPUT_RESULT}\" -->"
+          gh issue comment "$ISSUE_NUMBER" --body "$(printf '%s\n\n%s' "$INPUT_MESSAGE" "$RESULT_TAG")"
         fi

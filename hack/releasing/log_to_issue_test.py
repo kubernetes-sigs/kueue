@@ -122,7 +122,7 @@ class WorkflowTest(unittest.TestCase):
                 'case "$1 $2" in\n'
                 '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
                 '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
-                '  "issue comment") ;;\n'
+                '  "issue comment") printf "%s" "$5" > "$GH_DIR/comment.md" ;;\n'
                 '  *) exit 1 ;;\n'
                 'esac\n'
             )
@@ -135,7 +135,8 @@ class WorkflowTest(unittest.TestCase):
                      "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
                      "GITHUB_RUN_ID": "1", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
                      "INPUT_MESSAGE": "✅ Release published.", "INPUT_CLEANUP": "false",
-                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true"},
+                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true",
+                     "INPUT_RESULT": "success"},
                 text=True, capture_output=True,
             )
             self.assertEqual(0, result.returncode, result.stderr)
@@ -143,6 +144,9 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn(LARGE_ISSUE_PADDING, updated)
             self.assertIn("Command: /publish-release", updated)
             self.assertEqual(1, len(checked_lines(updated)))
+            comment = (root / "comment.md").read_text()
+            self.assertIn("✅ Release published.", comment)
+            self.assertIn('<!-- release-result command="publish-release" result="success" -->', comment)
 
     def test_release_pin_cli_arguments_and_failures(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
@@ -192,6 +196,42 @@ class WorkflowTest(unittest.TestCase):
     def job_steps(self, job_name: str) -> dict[str, dict]:
         job = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"][job_name]
         return {step["name"]: step for step in job["steps"]}
+
+    def test_report_parse_failure_passes_command(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        step_list = workflow["jobs"]["authorize"]["steps"]
+        step_names = [step["name"] for step in step_list]
+        self.assertLess(
+            step_names.index("Extract Command"),
+            step_names.index("Verify Actor Authorization"),
+        )
+        steps = self.job_steps("authorize")
+        self.assertEqual(
+            steps["Report Parse Failure"]["with"].get("command"),
+            "${{ steps.parse.outputs.command || steps.extract_command.outputs.command }}",
+        )
+        self.assertEqual(
+            steps["Report Parse Failure"]["with"].get("result"),
+            "${{ steps.auth.outcome == 'failure' && 'unauthorized' || 'fail' }}",
+        )
+
+    def test_report_result_steps_define_result_outcome(self) -> None:
+        jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                if not str(step.get("uses", "")).endswith("report-result"):
+                    continue
+                step_with = step.get("with", {})
+                if step_with.get("cleanup") is True or step_with.get("keep-history") is False:
+                    continue
+                with self.subTest(job=job_name, step=step["name"]):
+                    result = str(step_with.get("result", ""))
+                    if step["name"] == "Report Success":
+                        self.assertEqual(result, "success")
+                    elif step["name"] == "Report Parse Failure":
+                        self.assertIn("unauthorized", result)
+                    else:
+                        self.assertIn("fail", result)
 
     def test_create_draft_release_step_ids(self) -> None:
         steps = self.job_steps("create-draft-release")

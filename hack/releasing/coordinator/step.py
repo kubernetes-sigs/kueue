@@ -19,76 +19,122 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, fields, replace
+from datetime import datetime
+from enum import Enum
+import functools
 from pathlib import Path
 import re
-import shlex
 import sys
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import Any, ClassVar, Optional
 
 _RELEASING_DIR = str(Path(__file__).resolve().parent.parent)
 if _RELEASING_DIR not in sys.path:
     sys.path.insert(0, _RELEASING_DIR)
 
+from api import (
+    PR_URL_RE,
+    IssueComment,
+    PullRequestRef,
+    ReleaseAPIHandler,
+    ReleaseContext,
+    Version,
+    parse_pr_ref_text,
+)
 from chatops_commands import parse_chatops_command
+from cli import CLIHandler
 
-if TYPE_CHECKING:
-    from coordinator import GitHubClient, ReleaseCoordinator
-    from release_graph import Version
-
-VALID_STEP_KINDS = frozenset({"prereq", "chatops", "local_script", "wait_pr", "manual"})
 VALID_APPLIES_TO = frozenset({"all", "patch", "major_minor"})
+REPO_ROOT = Path(__file__).resolve().parents[3]
+OWNERS_ALIASES_PATH = REPO_ROOT / "OWNERS_ALIASES"
+WORKFLOW_BOT_AUTHORS = frozenset({"github-actions[bot]"})
+AUTHORIZED_RELEASE_ALIASES = ("release-team", "kueue-approvers")
 
-# Historic release-utils.yml startup latency (comment -> first "🔄" Release Log entry)
-# is ~19-39s (median ~28s). Warn at 90s (~3x median) and time out at 300s (5 min).
+# Historic release-utils.yml startup latency (comment -> workflow pickup) is ~19-39s
+# (median ~28s). Warn at 90s (~3x median) and time out at 300s (5 min) when no active
+# release-utils.yml workflow run or result comment exists.
 CHATOPS_START_WARN_SECONDS = 90
 CHATOPS_START_TIMEOUT_SECONDS = 300
 
-PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
-PR_REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+RESULT_TAG_RE = re.compile(
+    r'<!--\s*release-result\s+command="(?P<command>[^"]*)"(?:\s+result="(?P<result>[^"]*)")?(?:\s+[^>]*)?\s*-->'
+)
 FAILURE_COMMENT_RUN_RE = re.compile(r"/actions/runs/\d+")
+REUSE_PR_RE = re.compile(r"Reusing existing open PR #(\d+)")
 
 
-class AbortRelease(Exception):
-    """Raised when the operator chooses to quit the coordinator."""
+def _parse_owners_aliases_stdlib(owners_aliases: str, authorized_aliases: tuple[str, ...]) -> frozenset[str]:
+    """Minimal stdlib fallback parser for OWNERS_ALIASES when PyYAML is unavailable."""
+    members: set[str] = set()
+    in_aliases = False
+    current_alias: Optional[str] = None
+    for raw_line in owners_aliases.splitlines():
+        stripped = raw_line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        text = stripped.strip()
+        if indent == 0:
+            in_aliases = text == "aliases:"
+            current_alias = None
+            continue
+        if not in_aliases:
+            continue
+        if text.endswith(":") and not text.startswith("-"):
+            current_alias = text[:-1].strip()
+        elif text.startswith("-") and current_alias in authorized_aliases:
+            member = text[1:].strip().strip("'\"")
+            if member:
+                members.add(member)
+    return frozenset(members)
 
 
-@dataclass
-class ReleaseLogEntry:
-    title: str
-    timestamp: Optional[str]
-    run_id: Optional[str]
-    action_link: Optional[str]
-    body: str
+@functools.lru_cache(maxsize=4)
+def _load_owners_aliases_text(owners_file: Path) -> str:
+    return owners_file.read_text(encoding="utf-8")
+
+
+def _is_authorized_human(
+    actor: str,
+    owners_file: Path = OWNERS_ALIASES_PATH,
+    aliases: tuple[str, ...] = AUTHORIZED_RELEASE_ALIASES,
+) -> bool:
+    owners_text = _load_owners_aliases_text(owners_file)
+    try:
+        import authorize_release_actor
+
+        return authorize_release_actor.is_authorized(actor, owners_text, list(aliases))
+    except ImportError:
+        return actor in _parse_owners_aliases_stdlib(owners_text, aliases)
+
+
+def validate_author(
+    author: str,
+    *,
+    allow_bot: bool = False,
+    allow_human: bool = False,
+    authorized_humans: Optional[Collection[str]] = None,
+) -> bool:
+    """Return True if `author` is an authorized workflow bot and/or release human."""
+    if not author:
+        return False
+    if allow_bot and author in WORKFLOW_BOT_AUTHORS:
+        return True
+    if allow_human:
+        if authorized_humans is not None:
+            return author in authorized_humans
+        return _is_authorized_human(author)
+    return False
 
 
 @dataclass(frozen=True)
-class IssueComment:
-    """Minimal representation of a GitHub issue comment."""
+class ParsedResultComment:
+    """Structured metadata parsed from a `<!-- release-result ... -->` bot comment."""
 
-    id: int
-    body: str
-    created_at: Optional[datetime]
-    author: str = ""
-
-
-def parse_utc_timestamp(raw: Optional[str]) -> Optional[datetime]:
-    """Parse a GitHub ISO-8601 or Release Log UTC timestamp into a timezone-aware UTC datetime."""
-    if not raw:
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        pass
-    try:
-        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    command: str
+    result: str  # "success" | "fail" | "unauthorized" | ""
+    comment: IssueComment
 
 
 def comment_triggers_command(body: str, command: str) -> bool:
@@ -96,193 +142,158 @@ def comment_triggers_command(body: str, command: str) -> bool:
     return parse_chatops_command(body) == command
 
 
+def parse_result_comment(comment: IssueComment) -> Optional[ParsedResultComment]:
+    """Extract `<!-- release-result ... -->` metadata from an authorized bot comment, if present."""
+    if not validate_author(comment.author, allow_bot=True):
+        return None
+    match = RESULT_TAG_RE.search(comment.body)
+    if not match:
+        return None
+    return ParsedResultComment(
+        command=match.group("command").strip(),
+        result=(match.group("result") or "").strip().lower(),
+        comment=comment,
+    )
+
+
 def is_workflow_failure_comment(comment: IssueComment) -> bool:
-    """Return True if an issue comment looks like a workflow failure report (e.g. validation failure)."""
-    return "❌" in comment.body and bool(FAILURE_COMMENT_RUN_RE.search(comment.body))
+    """Return True if an authorized bot comment looks like a workflow failure report."""
+    return (
+        validate_author(comment.author, allow_bot=True)
+        and "❌" in comment.body
+        and bool(FAILURE_COMMENT_RUN_RE.search(comment.body))
+    )
 
 
-def find_failure_comment_after(
+def _is_comment_after(
+    comment: IssueComment,
+    after_comment: Optional[IssueComment],
+    after_time: Optional[datetime],
+) -> bool:
+    if after_comment is not None and comment.id and after_comment.id:
+        return comment.id > after_comment.id
+    if after_time is not None:
+        return comment.created_at is not None and comment.created_at >= after_time
+    return True
+
+
+def find_command_result_comment(
     comments: list[IssueComment],
+    command: str,
+    *,
     after_comment: Optional[IssueComment] = None,
     after_time: Optional[datetime] = None,
-) -> Optional[IssueComment]:
-    """Return the latest workflow failure comment posted after `after_comment` or `after_time`."""
+) -> Optional[ParsedResultComment]:
+    """Return the latest non-unauthorized result or validation-failure comment for `command`."""
     for comment in reversed(comments):
-        if after_comment is not None and comment.id and after_comment.id:
-            if comment.id <= after_comment.id:
+        if not _is_comment_after(comment, after_comment, after_time):
+            if after_comment is not None and comment.id and after_comment.id and comment.id <= after_comment.id:
                 break
-        elif after_time is not None:
-            if comment.created_at is None or comment.created_at < after_time:
-                continue
+            continue
+        parsed = parse_result_comment(comment)
+        if parsed is not None:
+            if parsed.command == command and parsed.result != "unauthorized":
+                return parsed
+            continue
         if is_workflow_failure_comment(comment):
+            return ParsedResultComment(command=command, result="fail", comment=comment)
+    return None
+
+
+def find_pending_command_comment(
+    comments: list[IssueComment],
+    command: str,
+    *,
+    authorized_humans: Optional[Collection[str]] = None,
+) -> Optional[IssueComment]:
+    """Return the latest authorized `/<command>` comment with no subsequent non-unauthorized result."""
+    for comment in reversed(comments):
+        parsed = parse_result_comment(comment)
+        if parsed is not None and parsed.command == command:
+            if parsed.result == "unauthorized":
+                continue
+            return None
+        if (
+            validate_author(comment.author, allow_human=True, authorized_humans=authorized_humans)
+            and comment_triggers_command(comment.body, command)
+        ):
             return comment
     return None
 
 
-def _has_other_in_progress_chatops(state: ReleaseIssue, command: str) -> bool:
-    """Return True if a different ChatOps command currently has an active 🔄 Release Log entry."""
-    own_title = command_log_title(command)
-    for title, entry in state.log_entries.items():
-        if title == own_title:
-            continue
-        if "🔄" in entry.body:
-            return True
+def command_succeeded_in_comments(
+    comments: list[IssueComment],
+    step: ChatOpsStep,
+    *,
+    authorized_humans: Optional[Collection[str]] = None,
+) -> bool:
+    """Return True if the latest authorized run of `step.command` in issue comments succeeded."""
+    for comment in reversed(comments):
+        parsed = parse_result_comment(comment)
+        if parsed is not None:
+            if parsed.command != step.command or parsed.result == "unauthorized":
+                continue
+            if parsed.result == "fail":
+                return False
+            if parsed.result == "success":
+                return True
+            if any(m in comment.body for m in step.failure_markers):
+                return False
+            return any(m in comment.body for m in step.success_markers)
+        if (
+            validate_author(comment.author, allow_human=True, authorized_humans=authorized_humans)
+            and comment_triggers_command(comment.body, step.command)
+        ):
+            return False
     return False
 
 
-def find_unlogged_command_comment(
-    comments: list[IssueComment],
-    command: str,
-    before_entry: Optional[ReleaseLogEntry],
-    before_auth: Optional[ReleaseLogEntry],
-) -> Optional[IssueComment]:
-    """Return the latest `/<command>` comment posted after the last logged run, if any."""
-    cutoffs: list[datetime] = []
-    for entry in (before_entry, before_auth):
-        if entry is None:
-            continue
-        parsed = parse_utc_timestamp(entry.timestamp)
-        if parsed is None:
-            # A prior log entry exists without a parseable timestamp; cannot safely prove a comment is newer.
-            return None
-        cutoffs.append(parsed)
-    cutoff = max(cutoffs) if cutoffs else None
-
-    for comment in reversed(comments):
-        if not comment_triggers_command(comment.body, command):
-            continue
-        if cutoff is None:
-            return comment
-        if comment.created_at is not None and comment.created_at > cutoff:
-            return comment
+def extract_pr_from_script_output(stdout: str, default_repo: str) -> Optional[PullRequestRef]:
+    """Extract the created or reused PR reference from a local release script's stdout."""
+    urls = PR_URL_RE.findall(stdout)
+    if urls:
+        repo, num = urls[-1]
+        return PullRequestRef(repo=repo, number=int(num))
+    reused = REUSE_PR_RE.findall(stdout)
+    if reused:
+        return PullRequestRef(repo=default_repo, number=int(reused[-1]))
     return None
-
-
-@dataclass(frozen=True)
-class PullRequestRef:
-    repo: str
-    number: int
-
-    @property
-    def display(self) -> str:
-        return f"{self.repo}#{self.number}"
-
-
-@dataclass(frozen=True)
-class ParsedStepState:
-    """Parsed per-step state extracted once from the release issue body."""
-
-    checked: bool = False
-    pr_ref: Optional[PullRequestRef] = None
-
-
-@dataclass(frozen=True)
-class ReleaseIssue:
-    """Release issue metadata and parsed checklist / Release Log snapshot."""
-
-    number: int = 0
-    title: str = ""
-    url: str = ""
-    steps: dict[str, ParsedStepState] = field(default_factory=dict)
-    log_entries: dict[str, ReleaseLogEntry] = field(default_factory=dict)
-
-    def is_checked(self, step_id: str) -> bool:
-        state = self.steps.get(step_id)
-        return bool(state and state.checked)
-
-    def pr_ref(self, step_id: str) -> Optional[PullRequestRef]:
-        state = self.steps.get(step_id)
-        return state.pr_ref if state else None
-
-    def log_entry(self, title: str) -> Optional[ReleaseLogEntry]:
-        return self.log_entries.get(title)
-
-
-def command_log_title(command: str) -> str:
-    return command.replace("-", " ").capitalize()
-
-
-def parse_pr_ref_text(text: str, default_repo: str) -> Optional[PullRequestRef]:
-    url_match = PR_URL_RE.search(text)
-    if url_match:
-        return PullRequestRef(repo=url_match.group(1), number=int(url_match.group(2)))
-    ref_match = PR_REF_RE.search(text)
-    if ref_match:
-        repo = ref_match.group(1) or default_repo
-        return PullRequestRef(repo=repo, number=int(ref_match.group(2)))
-    bare_num = re.fullmatch(r"\s*(\d+)\s*", text)
-    if bare_num:
-        return PullRequestRef(repo=default_repo, number=int(bare_num.group(1)))
-    return None
-
-
-def entry_is_newer(
-    current: ReleaseLogEntry, previous: Optional[ReleaseLogEntry]
-) -> bool:
-    if previous is None:
-        return True
-    if current.run_id and previous.run_id and current.run_id != previous.run_id:
-        return True
-    if current.timestamp and previous.timestamp and current.timestamp != previous.timestamp:
-        return True
-    return current.body != previous.body
-
-
-def chatops_log_succeeded(release_issue: ReleaseIssue, step: Step) -> bool:
-    """Return True if the active Release Log already reports success for a ChatOps-backed step."""
-    if step.kind == "chatops" and isinstance(step.command, str):
-        command = step.command
-    elif step.kind == "prereq" and step.marker:
-        command = step.marker
-    else:
-        return False
-
-    entry = release_issue.log_entry(command_log_title(command))
-    if entry is None:
-        return False
-    if any(m in entry.body for m in step.in_progress_markers):
-        return False
-    if any(m in entry.body for m in step.failure_markers):
-        return False
-    return any(m in entry.body for m in step.success_markers)
 
 
 class PendingStepHandle(ABC):
-    """Interface for asynchronous release steps tracked in `ReleaseCoordinator._pending_steps`."""
+    """Represents an asynchronous step currently in flight."""
 
     step_id: str
     step: Step
 
     @abstractmethod
     def wait_message(self) -> str:
-        """Single-operation waiting banner."""
+        """Human-readable status line while awaiting completion."""
 
     @abstractmethod
     def completed_message(self, detail: Optional[str] = None) -> str:
-        """Completion message printed when this step finishes."""
+        """Human-readable confirmation line once completed."""
 
     @abstractmethod
-    def check(self, gh: GitHubClient, state: ReleaseIssue) -> tuple[str, Optional[str]]:
-        """Evaluate handle status against latest issue state: ('done'|'failed'|'pending', detail)."""
+    def check(self, **kwargs: Any) -> tuple[str, Optional[str]]:
+        """Evaluate step progress; returns `(status, detail)` where status is 'pending'|'done'|'failed'."""
 
     @abstractmethod
-    def retry(self, coordinator: ReleaseCoordinator) -> Optional[PendingStepHandle]:
-        """Handle failure interactively and return a replacement handle or None if resolved."""
+    def retry(self, ctx: ReleaseContext, **kwargs: Any) -> Optional[PendingStepHandle]:
+        """Attempt recovery after a failure and return a replacement handle, or None if resolved."""
 
 
 @dataclass
 class ChatOpsHandle(PendingStepHandle):
+    """Tracks an in-flight ChatOps command via issue comments and active workflow runs."""
+
     step_id: str
     step: ChatOpsStep
     command: str
-    before_entry: Optional[ReleaseLogEntry]
-    before_auth_entry: Optional[ReleaseLogEntry]
-    attached: bool = False
     trigger_comment: Optional[IssueComment] = None
     trigger_time: Optional[datetime] = None
     start_warn_seconds: float = CHATOPS_START_WARN_SECONDS
     start_timeout_seconds: float = CHATOPS_START_TIMEOUT_SECONDS
-    now_fn: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
     unlogged_elapsed_seconds: float = 0.0
     _last_check_time: Optional[datetime] = None
     _warned_start_delay: bool = False
@@ -295,163 +306,134 @@ class ChatOpsHandle(PendingStepHandle):
 
     def check(
         self,
-        gh: GitHubClient,
-        state: ReleaseIssue,
         *,
+        ctx: ReleaseContext,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        now: datetime,
         other_chatops_active: bool = False,
+        **_kwargs: Any,
     ) -> tuple[str, Optional[str]]:
-        """Evaluate this ChatOpsHandle against the latest ReleaseIssue state."""
-        if state.is_checked(self.step_id):
-            return "done", None
+        """Evaluate this ChatOps command from append-only comments and active workflow runs."""
+        comments = api.list_issue_comments(ctx.issue_number)
+        result = find_command_result_comment(
+            comments,
+            self.command,
+            after_comment=self.trigger_comment,
+            after_time=self.trigger_time,
+        )
+        if result is not None:
+            body = result.comment.body
+            if result.result == "fail":
+                return "failed", f"/{self.command} reported failure.\n{body}"
+            if result.result == "success":
+                return "done", None
+            if any(m in body for m in self.step.failure_markers):
+                return "failed", f"/{self.command} reported failure.\n{body}"
+            if any(m in body for m in self.step.success_markers):
+                return "done", None
 
-        auth_entry = state.log_entry("Authorization")
-        if auth_entry and entry_is_newer(auth_entry, self.before_auth_entry):
-            if "❌" in auth_entry.body:
-                return "failed", f"{auth_entry.body}\nRun: {auth_entry.action_link or 'n/a'}"
+        # No result comment yet: check whether release-utils.yml has an active run for this issue.
+        active_runs = api.list_active_workflow_runs(ctx.issue_title)
+        workflow_active = bool(active_runs) or other_chatops_active
 
-        title = command_log_title(self.command)
-        entry = state.log_entry(title)
-        if not entry or (not self.attached and not entry_is_newer(entry, self.before_entry)):
-            return self._check_unlogged(gh, state, other_chatops_active=other_chatops_active)
+        if self._last_check_time is None:
+            if not workflow_active and self.trigger_time is not None:
+                self.unlogged_elapsed_seconds += max(0.0, (now - self.trigger_time).total_seconds())
+            self._last_check_time = now
+        else:
+            delta = max(0.0, (now - self._last_check_time).total_seconds())
+            self._last_check_time = now
+            if not workflow_active:
+                self.unlogged_elapsed_seconds += delta
 
-        if any(m in entry.body for m in self.step.in_progress_markers):
-            if entry.run_id:
-                status, conclusion = gh.get_run_status(entry.run_id)
-                if status == "completed" and conclusion != "success":
-                    return (
-                        "failed",
-                        f"Workflow run {entry.action_link or entry.run_id} ended with "
-                        f"conclusion={conclusion!r}.",
-                    )
-            return "pending", None
-
-        if any(m in entry.body for m in self.step.failure_markers):
+        if self.unlogged_elapsed_seconds >= self.start_timeout_seconds:
             return (
                 "failed",
-                f"/{self.command} reported failure.\nRun: {entry.action_link or 'n/a'}\n{entry.body}",
+                f"Timed out after {int(self.unlogged_elapsed_seconds)}s waiting for "
+                f"'/{self.command}' to start or post a result comment (no active "
+                "release-utils.yml workflow run found). Check the GitHub Actions tab before retrying.",
             )
 
-        if any(m in entry.body for m in self.step.success_markers):
-            return "done", None
+        if not self._warned_start_delay and self.unlogged_elapsed_seconds >= self.start_warn_seconds:
+            self._warned_start_delay = True
+            cli.warn(
+                f"⚠️ Step [{self.step_id}]: '/{self.command}' has no active workflow run or "
+                f"result comment after {int(self.unlogged_elapsed_seconds)}s "
+                f"(normal startup is ~30s; will time out at {int(self.start_timeout_seconds)}s)."
+            )
 
         return "pending", None
 
-    def _check_unlogged(
+    def retry(
         self,
-        gh: GitHubClient,
-        state: ReleaseIssue,
+        ctx: ReleaseContext,
         *,
-        other_chatops_active: bool = False,
-    ) -> tuple[str, Optional[str]]:
-        """Check for failure comments or startup delay/timeout when no Release Log entry exists yet."""
-        if self.trigger_comment is not None or self.trigger_time is not None:
-            comments = gh.list_issue_comments(state.number)
-            failure_comment = find_failure_comment_after(
-                comments,
-                after_comment=self.trigger_comment,
-                after_time=self.trigger_time,
-            )
-            if failure_comment is not None:
-                return (
-                    "failed",
-                    f"/{self.command} failed before logging to Release Log:\n{failure_comment.body}",
-                )
-
-            queued_behind_other = other_chatops_active or _has_other_in_progress_chatops(state, self.command)
-            now = self.now_fn()
-            if self._last_check_time is None:
-                if not queued_behind_other and self.trigger_time is not None:
-                    self.unlogged_elapsed_seconds += max(0.0, (now - self.trigger_time).total_seconds())
-                self._last_check_time = now
-            else:
-                delta = max(0.0, (now - self._last_check_time).total_seconds())
-                self._last_check_time = now
-                if not queued_behind_other:
-                    self.unlogged_elapsed_seconds += delta
-
-            if self.unlogged_elapsed_seconds >= self.start_timeout_seconds:
-                return (
-                    "failed",
-                    f"Timed out after {int(self.unlogged_elapsed_seconds)}s waiting for "
-                    f"'/{self.command}' to appear in the Release Log (no in-progress, success, "
-                    "or failure entry found). Check the GitHub Actions tab before retrying.",
-                )
-
-            if not self._warned_start_delay and self.unlogged_elapsed_seconds >= self.start_warn_seconds:
-                self._warned_start_delay = True
-                print(
-                    f"⚠️ Step [{self.step_id}]: '/{self.command}' has not appeared in the "
-                    f"Release Log after {int(self.unlogged_elapsed_seconds)}s "
-                    f"(normal startup is ~30s; will time out at {int(self.start_timeout_seconds)}s)."
-                )
-
-        return "pending", None
-
-    def retry(self, coordinator: ReleaseCoordinator) -> Optional[PendingStepHandle]:
-        return self.step.retry(coordinator, self.step_id)
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        now: datetime,
+        **_kwargs: Any,
+    ) -> Optional[ChatOpsHandle]:
+        return self.step.retry(ctx, api=api, cli=cli, now=now)
 
 
 @dataclass
-class PrWaitHandle(PendingStepHandle):
+class PRHandle(PendingStepHandle):
+    """Tracks an open pull request until it is merged or closed."""
+
     step_id: str
-    step: WaitPrStep
+    step: PRStep
     pr: PullRequestRef
-    last_issue_pr: Optional[PullRequestRef]
 
     def wait_message(self) -> str:
         return f"⏳ Step [{self.step_id}]: Waiting for PR {self.pr.display} to merge..."
 
     def completed_message(self, detail: Optional[str] = None) -> str:
-        return detail or f"✅ Step [{self.step_id}] is now checked off — continuing."
+        return detail or f"✅ Step [{self.step_id}]: PR {self.pr.display} is merged."
 
-    def check(self, gh: GitHubClient, state: ReleaseIssue) -> tuple[str, Optional[str]]:
-        """Evaluate this PrWaitHandle against the latest ReleaseIssue and GitHub PR state."""
-        if state.is_checked(self.step_id):
-            return "done", f"✅ Step [{self.step_id}] is now checked off — continuing."
+    def set_pr(self, pr: PullRequestRef) -> None:
+        self.pr = pr
 
-        updated_issue_pr = state.pr_ref(self.step_id)
-        if updated_issue_pr != self.last_issue_pr:
-            old_label = self.last_issue_pr.display if self.last_issue_pr else "none"
-            new_label = updated_issue_pr.display if updated_issue_pr else "none"
-            return (
-                "failed",
-                f"PR reference in issue #{state.number} changed from "
-                f"{old_label} to {new_label} (currently tracking {self.pr.display}).",
-            )
-
-        pr_state, url = gh.get_pr_state(self.pr)
+    def check(self, *, api: ReleaseAPIHandler, **_kwargs: Any) -> tuple[str, Optional[str]]:
+        """Poll GitHub PR merge state directly."""
+        pr_state, url = api.get_pr_state(self.pr)
         if pr_state == "MERGED":
             return "done", f"✅ Step [{self.step_id}]: PR {url} is merged."
         if pr_state == "CLOSED":
             return "failed", f"PR {url} was closed without being merged."
         return "pending", None
 
-    def retry(self, coordinator: ReleaseCoordinator) -> Optional[PendingStepHandle]:
-        return self.step.retry(coordinator, self)
+    def retry(
+        self,
+        ctx: ReleaseContext,
+        *,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        **_kwargs: Any,
+    ) -> Optional[PRHandle]:
+        return self.step.retry(ctx, api=api, cli=cli, previous_pr=self.pr)
 
 
-@dataclass(frozen=True)
-class Step:
-    """Declarative definition of a single release checklist step."""
+@dataclass(frozen=True, kw_only=True)
+class Step(ABC):
+    """Declarative base definition shared across all release checklist steps."""
 
-    kind: str  # "prereq" | "chatops" | "local_script" | "wait_pr" | "manual"
     description: str
     id: str = ""
     marker: Optional[str] = None
-    command: Optional[Union[str, tuple[str, ...]]] = None
-    pr_example_hint: Optional[str] = None
-    pr_default_repo: Optional[str] = None
     text_hints: tuple[str, ...] = ()
-    wait_for_user_confirm: bool = False
     confirm_message: Optional[str] = None
     applies_to: str = "all"  # "all" | "patch" | "major_minor"
     optional: bool = False
     only_if_latest: bool = False
     required_steps: tuple[str, ...] = ()
     close_issue_after: bool = False
-    success_markers: tuple[str, ...] = ("✅",)
-    failure_markers: tuple[str, ...] = ("❌",)
-    in_progress_markers: tuple[str, ...] = ("🔄",)
+
+    KIND: ClassVar[str] = ""
+
+    def normalized_for_template(self) -> Step:
+        """Return a normalized copy for issue-vs-template structural comparison."""
+        return self
 
     def is_applicable(self, version: Version) -> bool:
         if self.applies_to == "patch":
@@ -460,380 +442,380 @@ class Step:
             return version.is_major_or_minor
         return True
 
-    def validate_kind(self, step_id: str) -> list[str]:
-        """Validate kind-specific invariants for this step."""
-        return []
-
-    def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
-    ) -> Optional[PendingStepHandle]:
-        """Execute this step and return a pending handle if asynchronous completion must be awaited."""
-        raise NotImplementedError(f"Step [{step_id or self.id}] has unsupported kind {self.kind!r}.")
-
-
-@dataclass(frozen=True)
-class PrereqStep(Step):
-    """Pre-flight prerequisite step verified before execution starts."""
-
-    def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
-    ) -> Optional[PendingStepHandle]:
-        return None
-
-
-@dataclass(frozen=True)
-class ChatOpsStep(Step):
-    """ChatOps command step posted on the release issue and awaited asynchronously."""
-
-    def validate_kind(self, step_id: str) -> list[str]:
+    def validate(self) -> list[str]:
+        """Validate common and subclass-specific invariants for this step."""
         errors: list[str] = []
-        if not isinstance(self.command, str) or not self.command.strip():
-            errors.append(f"ChatOps step [{step_id}] must define a non-empty string command.")
-        if not self.marker:
-            errors.append(f"ChatOps step [{step_id}] must have a <!-- step:... --> marker.")
-        if not self.success_markers or not self.failure_markers or not self.in_progress_markers:
-            errors.append(f"ChatOps step [{step_id}] must define non-empty status markers.")
+        for flag_name in ("optional", "only_if_latest", "close_issue_after"):
+            if not isinstance(getattr(self, flag_name), bool):
+                errors.append(f"Step [{self.id}] field {flag_name!r} must be a boolean.")
+        for tuple_name in ("required_steps", "text_hints"):
+            val = getattr(self, tuple_name)
+            if not isinstance(val, tuple) or not all(
+                isinstance(item, str) and item.strip() for item in val
+            ):
+                errors.append(
+                    f"Step [{self.id}] field {tuple_name!r} must be a list of non-empty strings."
+                )
+        for opt_str_name in ("confirm_message", "marker"):
+            val = getattr(self, opt_str_name)
+            if val is not None and not isinstance(val, str):
+                errors.append(f"Step [{self.id}] field {opt_str_name!r} must be a string.")
         return errors
 
-    def is_entry_in_progress(self, gh: GitHubClient, entry: Optional[ReleaseLogEntry]) -> bool:
-        if not entry or not any(m in entry.body for m in self.in_progress_markers):
-            return False
-        if entry.run_id:
-            status, _conclusion = gh.get_run_status(entry.run_id)
-            if status == "completed":
-                return False
-        return True
+    @abstractmethod
+    def execute(
+        self, ctx: ReleaseContext, **kwargs: Any
+    ) -> tuple[Optional[PendingStepHandle], Optional[PullRequestRef]]:
+        """Execute this step; return `(pending_handle_or_None, produced_pr_or_None)`."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PrereqStep(Step):
+    """Pre-flight prerequisite step verified at startup."""
 
     def execute(
+        self, ctx: ReleaseContext, **_kwargs: Any
+    ) -> tuple[Optional[PendingStepHandle], Optional[PullRequestRef]]:
+        return None, None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChatOpsStep(Step):
+    """ChatOps command step posted on the release issue and verified via comments."""
+
+    command: str
+    success_markers: tuple[str, ...] = ("✅",)
+    failure_markers: tuple[str, ...] = ("❌",)
+
+    def validate(self) -> list[str]:
+        errors = super().validate()
+        if not isinstance(self.command, str) or not self.command.strip():
+            errors.append(f"ChatOps step [{self.id}] must define a non-empty string command.")
+        if not self.marker:
+            errors.append(f"ChatOps step [{self.id}] must have a <!-- step:... --> marker.")
+        if (
+            not isinstance(self.success_markers, tuple)
+            or not self.success_markers
+            or not all(isinstance(m, str) for m in self.success_markers)
+            or not isinstance(self.failure_markers, tuple)
+            or not self.failure_markers
+            or not all(isinstance(m, str) for m in self.failure_markers)
+        ):
+            errors.append(f"ChatOps step [{self.id}] must define non-empty status markers.")
+        return errors
+
+    def _is_already_published(self, ctx: ReleaseContext, api: ReleaseAPIHandler, cli: CLIHandler) -> bool:
+        if self.command != "publish-release":
+            return False
+        if ctx.version.raw in api.list_published_release_tags():
+            cli.info(
+                f"✅ Step [{self.id}]: Release {ctx.version.raw} is already published on GitHub — "
+                "skipping `/publish-release`."
+            )
+            return True
+        return False
+
+    def _post_command(
         self,
-        coordinator: ReleaseCoordinator,
-        step_id: Optional[str] = None,
-        *,
-        allow_attach_unlogged: bool = True,
+        ctx: ReleaseContext,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        now: datetime,
     ) -> ChatOpsHandle:
-        assert isinstance(self.command, str)
-        sid = step_id or self.id
         command = self.command
-        title = command_log_title(command)
-        before_entry = coordinator.release_issue.log_entry(title)
-        before_auth = coordinator.release_issue.log_entry("Authorization")
-        if self.is_entry_in_progress(coordinator.gh, before_entry):
-            run_info = f" (run #{before_entry.run_id})" if before_entry and before_entry.run_id else ""
-            print(f"\nℹ️ Step [{sid}]: `/{command}` is already in progress{run_info}.")
-            return ChatOpsHandle(
-                step_id=sid,
-                step=self,
-                command=command,
-                before_entry=before_entry,
-                before_auth_entry=before_auth,
-                attached=True,
-                now_fn=coordinator.now_fn,
-            )
-        if allow_attach_unlogged:
-            pending_comment = find_unlogged_command_comment(
-                coordinator.gh.list_issue_comments(coordinator.release_issue.number),
-                command,
-                before_entry,
-                before_auth,
-            )
-            if pending_comment is not None:
-                when = (
-                    f" at {pending_comment.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}"
-                    if pending_comment.created_at
-                    else ""
-                )
-                print(
-                    f"\nℹ️ Step [{sid}]: Found pending `/{command}` comment{when} — "
-                    "waiting for Release Log update instead of reposting."
-                )
-                return ChatOpsHandle(
-                    step_id=sid,
-                    step=self,
-                    command=command,
-                    before_entry=before_entry,
-                    before_auth_entry=before_auth,
-                    attached=False,
-                    trigger_comment=pending_comment,
-                    trigger_time=pending_comment.created_at or coordinator.now_fn(),
-                    now_fn=coordinator.now_fn,
-                )
-        print(f"\n▶ Step [{sid}]: Posting `/{command}` on #{coordinator.release_issue.number}...")
-        posted_comment = coordinator.gh.post_comment(coordinator.release_issue.number, f"/{command}")
+        cli.info(f"\n▶ Step [{self.id}]: Posting `/{command}` on #{ctx.issue_number}...")
+        posted_comment = api.post_comment(ctx.issue_number, f"/{command}")
         trigger_time = (
             posted_comment.created_at
             if posted_comment is not None and posted_comment.created_at is not None
-            else coordinator.now_fn()
+            else now
         )
         return ChatOpsHandle(
-            step_id=sid,
+            step_id=self.id,
             step=self,
             command=command,
-            before_entry=before_entry,
-            before_auth_entry=before_auth,
             trigger_comment=posted_comment,
             trigger_time=trigger_time,
-            now_fn=coordinator.now_fn,
         )
 
-    def retry(self, coordinator: ReleaseCoordinator, step_id: str) -> Optional[ChatOpsHandle]:
-        state = coordinator.sync_release_issue()
-        if state.is_checked(step_id):
-            print(f"✅ Step [{step_id}] is already checked off on the issue — skipping.")
+    def execute(
+        self,
+        ctx: ReleaseContext,
+        *,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        now: datetime,
+        **_kwargs: Any,
+    ) -> tuple[Optional[ChatOpsHandle], None]:
+        command = self.command
+        if self._is_already_published(ctx, api, cli):
+            return None, None
+
+        comments = api.list_issue_comments(ctx.issue_number)
+        pending_comment = find_pending_command_comment(comments, command)
+        if pending_comment is not None:
+            when = (
+                f" at {pending_comment.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+                if pending_comment.created_at
+                else ""
+            )
+            cli.info(
+                f"\nℹ️ Step [{self.id}]: Found pending `/{command}` comment{when} — "
+                "waiting for result comment instead of reposting."
+            )
+            return (
+                ChatOpsHandle(
+                    step_id=self.id,
+                    step=self,
+                    command=command,
+                    trigger_comment=pending_comment,
+                    trigger_time=pending_comment.created_at or now,
+                ),
+                None,
+            )
+
+        return self._post_command(ctx, api, cli, now), None
+
+    def retry(
+        self,
+        ctx: ReleaseContext,
+        *,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        now: datetime,
+        **_kwargs: Any,
+    ) -> Optional[ChatOpsHandle]:
+        if self._is_already_published(ctx, api, cli):
             return None
-        if chatops_log_succeeded(state, self):
-            print(f"✅ Step [{step_id}] is already succeeded in Release Log — skipping.")
+        comments = api.list_issue_comments(ctx.issue_number)
+        if command_succeeded_in_comments(comments, self):
+            cli.info(f"✅ Step [{self.id}] already succeeded in issue comments — skipping.")
             return None
-        return self.execute(coordinator, step_id, allow_attach_unlogged=False)
+        return self._post_command(ctx, api, cli, now)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LocalScriptStep(Step):
     """Local script step run interactively on the operator's machine."""
 
-    def validate_kind(self, step_id: str) -> list[str]:
+    command: tuple[str, ...]
+
+    def validate(self) -> list[str]:
+        errors = super().validate()
         if (
             not isinstance(self.command, tuple)
             or not self.command
-            or not all(isinstance(part, str) for part in self.command)
+            or not all(isinstance(part, str) and part.strip() for part in self.command)
         ):
-            return [f"Local script step [{step_id}] must define a non-empty string command list."]
-        return []
-
-    def _confirm_run(
-        self,
-        coordinator: ReleaseCoordinator,
-        step_id: str,
-        message: str,
-        display_cmd: str,
-    ) -> str:
-        """Prompt before running a local script; returns 'run', 'manual', or 'skip'."""
-        prompt = (
-            "[Enter] Run command | [m] Already ran manually | [s] Skip | [q] Quit: "
-            if self.optional
-            else "[Enter] Run command | [m] Already ran manually | [q] Quit: "
-        )
-        allowed = "'m', 's', or 'q'" if self.optional else "'m' or 'q'"
-        while True:
-            coordinator.notify(f"\n⏸ Step [{step_id}]: {message}\n  Command: {display_cmd}")
-            ans = coordinator.input_fn(prompt).strip().lower()
-            if ans in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            if self.optional and ans in ("s", "skip"):
-                return "skip"
-            if ans in ("m", "manual"):
-                return "manual"
-            if ans == "":
-                return "run"
-            print(f"Please press Enter to run, or enter {allowed}.")
+            errors.append(f"Local script step [{self.id}] must define a non-empty command tuple.")
+        return errors
 
     def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
-    ) -> None:
-        assert isinstance(self.command, tuple)
-        sid = step_id or self.id
-        cmd = [coordinator.format(part) for part in self.command]
-        env = {"GITHUB_USER": coordinator.github_user}
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-        display_cmd = f"{env_prefix} {' '.join(shlex.quote(c) for c in cmd)}"
-        message = coordinator.format(self.confirm_message or self.description)
+        self,
+        ctx: ReleaseContext,
+        *,
+        cli: CLIHandler,
+        github_user: str,
+        **_kwargs: Any,
+    ) -> tuple[None, Optional[PullRequestRef]]:
+        cmd = [ctx.format(part) for part in self.command]
+        description = ctx.format(self.description)
 
         while True:
-            if self.wait_for_user_confirm:
-                choice = self._confirm_run(coordinator, sid, message, display_cmd)
-                if choice == "skip":
-                    print(f"↪ Skipping step [{sid}].")
-                    return
-                if choice == "manual":
-                    print(f"↪ Continuing past step [{sid}].")
-                    coordinator.sync_release_issue()
-                    return
+            decision = cli.confirm_local_script(
+                self.id, description, cmd, github_user, optional=self.optional
+            )
+            if decision == "skip":
+                cli.info(f"↪ Skipping local script for step [{self.id}].")
+                return None, None
 
-            rc = coordinator.run_local_fn(cmd, env)
-            if rc == 0:
-                print(f"✅ Step [{sid}] command exited 0.")
-                # Local scripts inject the newly opened PR reference into the issue body.
-                coordinator.sync_release_issue()
-                return
-            action = coordinator.prompt_on_failure(
-                sid,
-                f"Local command exited with status {rc}.",
+            cli.info(f"▶ Running: {' '.join(cmd)}")
+            result = cli.run_local_script(cmd, {"GITHUB_USER": github_user})
+            if result.returncode == 0:
+                captured_pr = extract_pr_from_script_output(result.stdout, ctx.repo)
+                if captured_pr is not None:
+                    cli.info(f"✅ Step [{self.id}] completed (detected PR {captured_pr.display}).")
+                else:
+                    cli.info(f"✅ Step [{self.id}] completed.")
+                return None, captured_pr
+
+            action = cli.prompt_on_failure(
+                self.id,
+                f"Local script exited with code {result.returncode}.",
                 allow_skip=self.optional,
             )
             if action == "skip":
-                return
+                return None, None
 
 
-@dataclass(frozen=True)
-class WaitPrStep(Step):
-    """Pull-request merge wait step delegated as a pending handle while open."""
+@dataclass(frozen=True, kw_only=True)
+class PRStep(Step):
+    """Step that tracks a pull request until it is merged."""
 
-    def validate_kind(self, step_id: str) -> list[str]:
-        if not self.pr_default_repo or not self.pr_default_repo.strip():
-            return [f"PR wait step [{step_id}] must define pr_default_repo."]
-        return []
+    pr_default_repo: str
+    pr_example_hint: Optional[str] = None
+
+    def normalized_for_template(self) -> PRStep:
+        return replace(self, pr_example_hint=None)
+
+    def validate(self) -> list[str]:
+        errors = super().validate()
+        if not isinstance(self.pr_default_repo, str) or not self.pr_default_repo.strip():
+            errors.append(f"PR step [{self.id}] must define 'pr_default_repo'.")
+        if self.pr_example_hint is not None and not isinstance(self.pr_example_hint, str):
+            errors.append(f"PR step [{self.id}] field 'pr_example_hint' must be a string.")
+        return errors
+
+    def _lookup_pr(self, step_prs: Mapping[str, PullRequestRef]) -> Optional[PullRequestRef]:
+        # Prefer an explicit PR for this step (from startup issue body or --set-pr),
+        # otherwise inherit the PR produced by its parent LocalScriptStep in required_steps.
+        if self.id in step_prs:
+            return step_prs[self.id]
+        for req_id in self.required_steps:
+            if req_id in step_prs:
+                return step_prs[req_id]
+        return None
 
     def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
-    ) -> Optional[PrWaitHandle]:
-        assert self.pr_default_repo is not None
-        sid = step_id or self.id
-        default_repo = coordinator.format(self.pr_default_repo)
-        description = coordinator.format(self.description)
-        last_issue_pr = coordinator.release_issue.pr_ref(sid)
-        pr = last_issue_pr
-
+        self,
+        ctx: ReleaseContext,
+        *,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        step_prs: Mapping[str, PullRequestRef],
+        **_kwargs: Any,
+    ) -> tuple[Optional[PRHandle], None]:
+        default_repo = ctx.format(self.pr_default_repo)
+        description = ctx.format(self.description)
+        pr = self._lookup_pr(step_prs)
         if pr is None:
-            pr = self._prompt_for_pr(
-                coordinator,
-                sid,
-                description,
+            pr = cli.prompt_for_pr(
+                self.id,
+                f"\n⏸ Step [{self.id}]: No PR reference recorded for {description}.",
                 default_repo,
-                f"\n⏸ Step [{sid}]: Could not find PR reference in issue #{coordinator.release_issue.number} "
-                f"for {description}.",
+                optional=self.optional,
             )
             if pr is None:
-                return None
-            last_issue_pr = coordinator.release_issue.pr_ref(sid)
+                return None, None
+        return self._resolve_pr_to_pending(ctx, api, cli, pr), None
 
-        return self._resolve_pr_to_pending(coordinator, sid, pr, last_issue_pr)
-
-    def retry(self, coordinator: ReleaseCoordinator, handle: PrWaitHandle) -> Optional[PrWaitHandle]:
-        assert self.pr_default_repo is not None
-        sid = handle.step_id
-        default_repo = coordinator.format(self.pr_default_repo)
-        description = coordinator.format(self.description)
-        state = coordinator.sync_release_issue()
-        if state.is_checked(sid):
-            print(f"✅ Step [{sid}] is now checked off — continuing.")
+    def retry(
+        self,
+        ctx: ReleaseContext,
+        *,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+        previous_pr: PullRequestRef,
+        **_kwargs: Any,
+    ) -> Optional[PRHandle]:
+        default_repo = ctx.format(self.pr_default_repo)
+        description = ctx.format(self.description)
+        new_pr = cli.prompt_for_pr(
+            self.id,
+            f"\n⏸ Step [{self.id}]: Provide a replacement PR for {description} "
+            f"(previous: {previous_pr.display}).",
+            default_repo,
+            optional=self.optional,
+        )
+        if new_pr is None:
             return None
-        refreshed_pr = state.pr_ref(sid)
-        last_issue_pr = refreshed_pr
-        if (
-            refreshed_pr is not None
-            and refreshed_pr != handle.pr
-            and refreshed_pr != handle.last_issue_pr
-        ):
-            print(f"ℹ️ Step [{sid}]: Switching to PR {refreshed_pr.display} from issue body.")
-            pr = refreshed_pr
-        else:
-            new_pr = self._prompt_for_pr(
-                coordinator,
-                sid,
-                description,
-                default_repo,
-                f"\n⏸ Step [{sid}]: Provide a replacement PR for {description} (previous: {handle.pr.display}).",
-            )
-            if new_pr is None:
-                return None
-            pr = new_pr
-            last_issue_pr = coordinator.release_issue.pr_ref(sid)
-        return self._resolve_pr_to_pending(coordinator, sid, pr, last_issue_pr)
+        return self._resolve_pr_to_pending(ctx, api, cli, new_pr)
 
     def _resolve_pr_to_pending(
         self,
-        coordinator: ReleaseCoordinator,
-        step_id: str,
+        ctx: ReleaseContext,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
         pr: PullRequestRef,
-        last_issue_pr: Optional[PullRequestRef],
-    ) -> Optional[PrWaitHandle]:
-        """Inspect `pr` immediately: finish if merged, handle interactively if closed, else delegate as pending."""
-        pr_state, url = coordinator.gh.get_pr_state(pr)
-        if pr_state == "MERGED":
-            print(f"✅ Step [{step_id}]: PR {url} is merged.")
-            return None
-        if pr_state == "CLOSED":
-            action = coordinator.prompt_on_failure(
-                step_id,
-                f"PR {url} was closed without being merged.",
-                allow_skip=self.optional,
-            )
-            if action == "skip":
-                return None
-            return self.retry(
-                coordinator,
-                PrWaitHandle(step_id=step_id, step=self, pr=pr, last_issue_pr=last_issue_pr),
-            )
-        return PrWaitHandle(step_id=step_id, step=self, pr=pr, last_issue_pr=last_issue_pr)
-
-    def _reload_pr_from_issue(
-        self,
-        coordinator: ReleaseCoordinator,
-        step_id: str,
-        description: str,
-    ) -> tuple[bool, Optional[PullRequestRef]]:
-        """Reload the issue; returns `(resolved, pr_or_None)`."""
-        state = coordinator.sync_release_issue()
-        if state.is_checked(step_id):
-            print(f"✅ Step [{step_id}] is now checked off — skipping.")
-            return True, None
-        pr = state.pr_ref(step_id)
-        if pr is not None:
-            return True, pr
-        print(f"Still no PR reference found in issue #{coordinator.release_issue.number} for {description}.")
-        return False, None
-
-    def _prompt_for_pr(
-        self,
-        coordinator: ReleaseCoordinator,
-        step_id: str,
-        description: str,
-        default_repo: str,
-        prompt_header: str,
-    ) -> Optional[PullRequestRef]:
-        """Prompt the operator for a PR reference (or reload the release issue / quit)."""
-        prompt = (
-            f"Enter PR number/URL (default repo {default_repo}), [r]eload issue, [s]kip, or [q]uit: "
-            if self.optional
-            else f"Enter PR number/URL (default repo {default_repo}), [r]eload issue, or [q]uit: "
-        )
+    ) -> Optional[PRHandle]:
+        """Inspect `pr` immediately: finish if merged, handle interactively if closed/unreadable, else wait."""
         while True:
-            coordinator.notify(prompt_header)
-            raw = coordinator.input_fn(prompt).strip()
-            low = raw.lower()
-            if low in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            if self.optional and low in ("s", "skip"):
-                return None
-            if low in ("", "r", "reload"):
-                resolved, pr = self._reload_pr_from_issue(coordinator, step_id, description)
-                if resolved:
-                    return pr
+            try:
+                pr_state, url = api.get_pr_state(pr)
+            except RuntimeError as err:
+                cli.warn(f"⚠️ Step [{self.id}]: Failed to inspect PR {pr.display}: {err}")
+                replacement = cli.prompt_for_pr(
+                    self.id,
+                    f"\n⏸ Step [{self.id}]: Provide a valid PR for {ctx.format(self.description)} "
+                    f"(previous: {pr.display}).",
+                    ctx.format(self.pr_default_repo),
+                    optional=self.optional,
+                )
+                if replacement is None:
+                    return None
+                pr = replacement
                 continue
-            pr = parse_pr_ref_text(raw, default_repo)
-            if pr is not None:
-                return pr
-            print(f"Could not parse PR reference from {raw!r}.")
+            if pr_state == "MERGED":
+                cli.info(f"✅ Step [{self.id}]: PR {url} is merged.")
+                return None
+            if pr_state == "CLOSED":
+                action = cli.prompt_on_failure(
+                    self.id,
+                    f"PR {url} was closed without being merged.",
+                    allow_skip=self.optional,
+                )
+                if action == "skip":
+                    return None
+                return self.retry(ctx, api=api, cli=cli, previous_pr=pr)
+            return PRHandle(step_id=self.id, step=self, pr=pr)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ManualStep(Step):
     """Manual operator step that pauses until confirmed."""
 
     def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
-    ) -> None:
-        sid = step_id or self.id
-        instructions = coordinator.format(self.confirm_message or self.description)
-        coordinator.notify(f"\n⏸ Step [{sid}]: Manual action required:\n  {instructions}")
-        prompt = (
-            "[Enter] Done, continue | [s] Skip | [q] Quit: "
-            if self.optional
-            else "[Enter] Done, continue | [q] Quit: "
-        )
-        while True:
-            ans = coordinator.input_fn(prompt).strip().lower()
-            if ans == "" or (self.optional and ans in ("s", "skip")):
-                return
-            if ans in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{sid}].")
-            allowed = "Enter, 's', or 'q'" if self.optional else "Enter or 'q'"
-            print(f"Please press {allowed}.")
+        self, ctx: ReleaseContext, *, cli: CLIHandler, **_kwargs: Any
+    ) -> tuple[None, None]:
+        instructions = ctx.format(self.confirm_message or self.description)
+        cli.confirm_manual(self.id, instructions, optional=self.optional)
+        return None, None
 
 
-STEP_CLASSES: dict[str, type[Step]] = {
-    "prereq": PrereqStep,
-    "chatops": ChatOpsStep,
-    "local_script": LocalScriptStep,
-    "wait_pr": WaitPrStep,
-    "manual": ManualStep,
+class StepKind(str, Enum):
+    """Supported release checklist step kinds."""
+
+    PREREQ = "prereq"
+    CHATOPS = "chatops"
+    LOCAL_SCRIPT = "local_script"
+    WAIT_PR = "wait_pr"
+    MANUAL = "manual"
+
+
+_STEP_CLASSES: dict[StepKind, type[Step]] = {
+    StepKind.PREREQ: PrereqStep,
+    StepKind.CHATOPS: ChatOpsStep,
+    StepKind.LOCAL_SCRIPT: LocalScriptStep,
+    StepKind.WAIT_PR: PRStep,
+    StepKind.MANUAL: ManualStep,
 }
+for _kind, _step_cls in _STEP_CLASSES.items():
+    _step_cls.KIND = _kind.value
+
+
+def _parse_params(meta: Mapping[str, Any], **defaults: Any) -> dict[str, Any]:
+    """Merge `defaults` with non-None values from `meta`, converting JSON lists to tuples."""
+    params = dict(defaults)
+    for key, val in meta.items():
+        if val is not None:
+            params[key] = tuple(val) if isinstance(val, list) else val
+    return params
+
+
+def create_step(kind: StepKind, id: str, meta: Mapping[str, Any], **defaults: Any) -> Step:
+    """Factory that builds the concrete Step subclass for `kind` via its dataclass `__init__`."""
+    step_cls = _STEP_CLASSES[kind]
+    valid_fields = {f.name for f in fields(step_cls)}
+    unknown = sorted(set(meta) - valid_fields - {"kind"})
+    if unknown:
+        raise ValueError(
+            f"Step [{id}] (kind={kind.value!r}) has unsupported step-meta field(s): "
+            f"{', '.join(unknown)}."
+        )
+    params = _parse_params(meta, **defaults)
+    params["id"] = id
+    params = {k: v for k, v in params.items() if k in valid_fields}
+    try:
+        return step_cls(**params)
+    except TypeError as err:
+        raise ValueError(f"Step [{id}] (kind={kind.value!r}) invalid fields: {err}") from err

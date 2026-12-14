@@ -244,7 +244,8 @@ YQ=$(YQ) bash $(PROJECT_DIR)/hack/testing/kustomization-set-image_test.sh
 endef
 
 define _release_utils_test_recipe
-@venv_dir=$$(mktemp -d); \
+@set -e; \
+venv_dir=$$(mktemp -d); \
 trap 'rm -r "$$venv_dir"' EXIT; \
 python3 -m venv "$$venv_dir"; \
 "$$venv_dir/bin/python" -m pip install \

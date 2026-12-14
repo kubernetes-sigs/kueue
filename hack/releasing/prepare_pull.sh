@@ -322,7 +322,7 @@ except json.JSONDecodeError:
     sys.exit(0)
 for pr in prs:
     pr_owner = (pr.get("headRepositoryOwner") or {}).get("login")
-    if pr_owner == owner and pr.get("headRefName") == branch:
+    if isinstance(pr_owner, str) and pr_owner.lower() == owner.lower() and pr.get("headRefName") == branch:
         print(pr["number"], end="")
         break
 ' "${GITHUB_USER}" "$2" || true
