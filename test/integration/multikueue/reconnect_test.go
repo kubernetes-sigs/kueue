@@ -347,7 +347,7 @@ var _ = ginkgo.Describe("MultiKueue Reconnect", ginkgo.Label("area:multikueue", 
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
 				g.Expect(managerWl.Status.NominatedClusterNames).To(gomega.ContainElements(f.workerCluster1.Name, f.workerCluster2.Name))
 				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}, reconnectResyncTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
 			behavioral.ExpectAdmissionCheckStateWithMessage(
