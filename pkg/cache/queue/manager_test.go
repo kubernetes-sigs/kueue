@@ -3366,6 +3366,36 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 			passTime:         time.Second,
 			wantReady:        nil,
 		},
+		"deleting workload is not queued for second pass": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().
+					Finalizers("example.com/finalizer").
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().
+					Finalizers("example.com/finalizer").
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			passTime:     time.Second,
+			wantReady:    nil,
+			wantNoTimers: true,
+		},
+		"workload marked for deletion before the pass fires is skipped": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.DeepCopy(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().
+					Finalizers("example.com/finalizer").
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			passTime:  time.Second,
+			wantReady: nil,
+		},
 		"workload no longer needing the pass when the delay elapses is skipped": {
 			// The fire-time re-read must skip a workload healed since the request.
 			workloads: []*kueue.Workload{
