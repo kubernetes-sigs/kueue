@@ -26,7 +26,6 @@
     - [Security considerations](#security-considerations)
 - [Design Details](#design-details)
   - [Proposed API PreemptionConfig](#proposed-api-preemptionconfig)
-    - [Queue-Order Time Constraint (<code>timeConstraints.sinceQueueOrder</code>) (since v0.22)](#queue-order-time-constraint-timeconstraintssincequeueorder-since-v022)
     - [Default Candidate Ordering](#default-candidate-ordering)
     - [Isolated Preemption Passes (<code>spec.passes</code>) and Non-Borrowing Reclaim (since v0.22)](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022)
     - [Hierarchical Subtree Reclaim (<code>quota: BorrowingFromPreemptorSubtree</code>) (since v0.22)](#hierarchical-subtree-reclaim-quota-borrowingfrompreemptorsubtree-since-v022)
@@ -1055,11 +1054,13 @@ type PreemptionConfigTimeConstraints struct {
   SinceCreation *PreemptionConfigDurationConstraint `json:"sinceCreation,omitempty"`
 
   // sinceQueueOrder defines the requirements for candidates based on the time elapsed since
-  // their queue-order timestamp.
-  // The queue-order timestamp reflects PodsReady-timeout and AdmissionCheck requeues, and
-  // otherwise equals metadata.creationTimestamp.
-  // For example, comparison: LessThan selects candidates that entered the queue more recently
-  // than the preemptor.
+  // their queue-order timestamp, which Kueue uses to order workloads of equal priority in a queue.
+  // That timestamp is the creation time, with one exception: a workload that was evicted by a
+  // PodsReady timeout (unless requeuingStrategy.timestamp is Creation) or by an AdmissionCheck
+  // uses the time of that eviction until it has quota again.
+  // Preemption and deactivation do not change it.
+  // For example, comparison: LessThan selects candidates that are newer in the queue than the
+  // preemptor, as withinClusterQueue: LowerOrNewerEqualPriority does for equal priority.
   // Workloads not matching these requirements will not be considered as preemption candidates.
   // If not specified, no queue-order requirements are enforced.
   //
@@ -1322,35 +1323,9 @@ const (
 
 Grouping time-based filters under the nested `timeConstraints` struct keeps `candidateSelectors` concise, avoids Kubernetes API naming ambiguity (`*Time` fields represent RFC 3339 timestamps rather than durations), and allows future extensions with additional condition-based duration constraints (such as `sinceAdmission` or `sinceEviction`) without restructuring the API.
 
-#### Queue-Order Time Constraint (`timeConstraints.sinceQueueOrder`) (since v0.22)
-
-In v0.21 ([#17559](https://github.com/kubernetes-sigs/kueue/pull/17559)), `PreemptionConfigTimeConstraints` added `execution` and `sinceCreation`.
-To match `withinClusterQueue: LowerOrNewerEqualPriority`, a selector must compare each workload's queue-order timestamp (which reflects PodsReady-timeout and AdmissionCheck requeues) instead of `metadata.creationTimestamp`.
-`timeConstraints.sinceQueueOrder` adds this: it filters candidates by the time elapsed since their queue-order timestamp, so `comparison: LessThan` selects candidates that entered the queue more recently than the preemptor.
-
-Matching `LowerOrNewerEqualPriority` takes two selectors, because fields in one selector are ANDed:
-
-```yaml
-spec:
-  rules:
-    - name: within-cq-lower-or-newer-equal-priority
-      activationPolicy:
-        trigger: "Always"
-      candidateSelectors:
-        - scope: "WithinClusterQueue"
-          priority:
-            mode: "Boosted"
-            comparison: "LessThan"
-        - scope: "WithinClusterQueue"
-          priority:
-            mode: "Boosted"
-            comparison: "LessThanOrEqual"
-          timeConstraints:
-            sinceQueueOrder:
-              comparison: "LessThan"
-```
-
-`sinceQueueOrder` only filters candidates; ordering them by queue-order timestamp remains in [Future Work](FUTURE_WORK.md#configurable-candidate-ordering).
+`sinceQueueOrder` (since v0.22) exists to express `withinClusterQueue: LowerOrNewerEqualPriority`, which compares queue-order timestamps rather than creation timestamps.
+[SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md#selectors) shows the two selectors this takes.
+It only filters candidates; ordering them by queue-order timestamp remains in [Future Work](FUTURE_WORK.md#configurable-candidate-ordering).
 
 #### Default Candidate Ordering
 

@@ -20,7 +20,7 @@
 As of v0.22, candidates use the [default candidate ordering](README.md#default-candidate-ordering): the standard ordering, preceded by the Fair Sharing DRS path for tiers that have a `fairSharing` selector.
 
 In future iterations, we plan to reintroduce the `Ordering` field in `PreemptionConfigSpec` to allow cluster administrators to configure custom multi-key ordering comparator chains (including `QueueOrderTimestamp`, so equal-priority preemption with Fair Sharing and defragmentation can tie-break by newest queue-order timestamp).
-Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](README.md#queue-order-time-constraint-timeconstraintssincequeueorder-since-v022).
+Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](README.md#proposed-api-preemptionconfig).
 
 ### Proposed API for Custom Ordering
 
