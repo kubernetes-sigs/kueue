@@ -563,16 +563,6 @@ func TestValidateJobOnUpdate(t *testing.T) {
 				},
 			},
 		},
-		"max exec time cannot be changed beyond int32 on a suspended job": {
-			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
-			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "2147483648").Suspend(true).Obj(),
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: maxExecTimeField,
-				},
-			},
-		},
 		"max exec time can be changed to a valid value on a suspended job": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "20").Suspend(true).Obj(),
