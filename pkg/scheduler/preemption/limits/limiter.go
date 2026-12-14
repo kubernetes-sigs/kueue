@@ -114,8 +114,6 @@ func NewPreemptionLimiter(
 // selectorOrEverything is metav1.LabelSelectorAsSelector, except that nil selects everything.
 func selectorOrEverything(ls *metav1.LabelSelector) (labels.Selector, error) {
 	if ls == nil {
-		// The API server defaults this field to {}, also for objects stored before the default was added.
-		// nil is possible only for objects built in code (e.g. unit tests); treat it as "match all".
 		return labels.Everything(), nil
 	}
 	return metav1.LabelSelectorAsSelector(ls)

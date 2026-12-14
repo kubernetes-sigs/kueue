@@ -498,8 +498,6 @@ func workloadMatchesPriorityClassSelector(selector *kueuealpha.PreemptionConfigP
 // LabelSelectorAsSelector(nil), matching none.
 func workloadMatchesSelector(selector *metav1.LabelSelector, wlInfo *workload.Info) (bool, *filters.FilterBuildError) {
 	if selector == nil {
-		// The API server defaults this field to {}, also for objects stored before the default was added.
-		// nil is possible only for objects built in code (e.g. unit tests); treat it as "match all".
 		return true, nil
 	}
 	labelSelector, err := metav1.LabelSelectorAsSelector(selector)
