@@ -54,7 +54,7 @@ var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch",
 		}
 		return interceptor.NewClient(baseClient, interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				if _, ok := obj.(*batchv1.Job); ok && failStart.CompareAndSwap(true, false) {
+				if job, ok := obj.(*batchv1.Job); ok && !ptr.Deref(job.Spec.Suspend, true) && failStart.CompareAndSwap(true, false) {
 					return apierrors.NewServiceUnavailable("simulated transient start failure")
 				}
 				return c.Patch(ctx, obj, patch, opts...)
