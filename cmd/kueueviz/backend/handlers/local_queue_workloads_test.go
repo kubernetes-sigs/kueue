@@ -21,6 +21,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,13 +64,14 @@ func makeWorkload(name, namespace, queueName string) kueue.Workload {
 }
 
 func TestFetchLocalQueueWorkloads(t *testing.T) {
+	errList := errors.New("list failed")
 	tests := map[string]struct {
 		workloads []kueue.Workload
 		listErr   error
 		namespace string
 		queueName string
 		wantCount int
-		wantErr   bool
+		wantErr   error
 	}{
 		"returns only workloads matching the queue name": {
 			workloads: []kueue.Workload{
@@ -96,8 +99,8 @@ func TestFetchLocalQueueWorkloads(t *testing.T) {
 			wantCount: 0,
 		},
 		"propagates list error": {
-			listErr: errors.New("list failed"),
-			wantErr: true,
+			listErr: errList,
+			wantErr: errList,
 		},
 	}
 
@@ -106,14 +109,11 @@ func TestFetchLocalQueueWorkloads(t *testing.T) {
 			h := &Handlers{client: &fakeWorkloadClient{workloads: tc.workloads, err: tc.listErr}}
 
 			got, err := h.fetchLocalQueueWorkloads(t.Context(), tc.namespace, tc.queueName)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchLocalQueueWorkloads() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+				return
 			}
 
 			workloads, ok := got.([]any)
