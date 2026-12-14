@@ -69,7 +69,9 @@ describe("AuthProvider", () => {
 
     expect(result.current.authMode).toBeNull();
     await waitFor(() => expect(result.current.authMode).toBe("Required"));
-    expect(fetch).toHaveBeenCalledWith("http://backend/auth/status");
+    expect(fetch).toHaveBeenCalledWith("http://backend/auth/status", {
+      signal: expect.any(AbortSignal),
+    });
   });
 
   it("falls back to Disabled when the auth status cannot be fetched", async () => {

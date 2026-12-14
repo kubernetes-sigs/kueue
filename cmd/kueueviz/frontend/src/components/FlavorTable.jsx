@@ -44,10 +44,10 @@ const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) =
           </TableRow>
         </TableHead>
         <TableBody>
-          {flavorData?.map((flavor, index) => (
+          {flavorData?.map((flavor) => (
             <React.Fragment key={flavor.name}>
               {flavor.resources?.map((resource, resIndex) => (
-                <TableRow key={`${index}-${resIndex}`}>
+                <TableRow key={resource.name}>
                   {/* Display Flavor Name with rowSpan across all its resources */}
                   {resIndex === 0 && (
                     <TableCell rowSpan={flavor.resources.length}>
