@@ -194,23 +194,6 @@ class SelectReleaseCommandTest(unittest.TestCase):
         self.assertIsNone(updated_body)
         self.assertIn("Ignored comment 10 from an unauthorized author", stdout.getvalue())
 
-        earlier_authorized = make_comment(
-            9,
-            "/tag-release",
-            author="release-manager",
-            created_at="2026-12-01T09:00:00Z",
-        )
-        code2, outputs2, updated_body2 = select_release_command.select_and_prepare(
-            issue,
-            [earlier_authorized, unauthorized],
-            unauthorized,
-            {"release-manager"},
-        )
-        self.assertEqual(0, code2)
-        self.assertEqual("", outputs2["command"])
-        self.assertIn("<!-- processed:9 -->", updated_body2)
-        self.assertNotIn("<!-- processed:10 -->", updated_body2)
-
     def test_unauthorized_triggers_seed_history_and_never_rerun_old_commands(self) -> None:
         old_branch = make_comment(
             1,
