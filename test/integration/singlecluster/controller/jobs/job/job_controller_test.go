@@ -3041,6 +3041,19 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 
 			ginkgo.By("deleting the job", func() {
+				ginkgo.DeferCleanup(func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						gotJob := &batchv1.Job{}
+						err := k8sClient.Get(ctx, lookupKey, gotJob)
+						if apierrors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).Should(gomega.Succeed())
+						if controllerutil.RemoveFinalizer(gotJob, metav1.FinalizerOrphanDependents) {
+							g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, gotJob))).Should(gomega.Succeed())
+						}
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
 				gomega.Expect(k8sClient.Delete(ctx, job)).Should(gomega.Succeed())
 			})
 
@@ -5295,13 +5308,15 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and triggering reconciliation", func() {
+		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and waiting for reconciliation", func() {
+			stopManager()
+			// Ensure this is the only Job across all namespaces so the controller-wide reconcile counter reflects it.
+			var jobs batchv1.JobList
+			gomega.Expect(k8sClient.List(ctx, &jobs)).To(gomega.Succeed())
+			gomega.Expect(jobs.Items).To(gomega.HaveLen(1))
+			before := behavioral.SuccessfulReconciles("job")
 			restartManagerWithTAS(true)
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).To(gomega.Succeed())
-				metav1.SetMetaDataLabel(&testJob.ObjectMeta, "test-reconcile", "true")
-				g.Expect(k8sClient.Update(ctx, testJob)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectSuccessfulReconcile("job", before)
 		})
 
 		ginkgo.By("verifying the Workload is consistently preserved and the Job remains unsuspended", func() {
