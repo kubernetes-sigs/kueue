@@ -240,9 +240,9 @@ func GetRemoteClusters(ctx context.Context, helper *MultiKueueStoreHelper, acNam
 }
 
 // PodUsesResources reports whether the pod, or any of its containers or init
-// containers, requests or limits a resource in resourceSet. It also matches
-// the keys of resourceUsage, the PodSet's admitted usage, which includes
-// resources not in the spec such as DRA logical resources.
+// containers, requests or limits a resource in resourceSet.
+// It also matches resources with a non-zero quantity in resourceUsage, the
+// PodSet's admitted usage, such as DRA logical resources.
 func PodUsesResources(
 	pod *corev1.PodSpec,
 	resourceUsage corev1.ResourceList,

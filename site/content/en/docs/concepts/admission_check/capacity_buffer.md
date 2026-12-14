@@ -94,6 +94,7 @@ Where:
 
 - **managedResources** - the resources that need a CapacityBuffer.
   Kueue creates a CapacityBuffer only for the PodSets that request at least one of them.
+  For a device from a [DRA](/docs/tasks/manage/setup_dra/) ResourceClaimTemplate, list the logical resource name from `deviceClassMappings`.
   If no PodSet requests one, the check is `Ready` without a CapacityBuffer.
   If `managedResources` is empty or not set, every PodSet gets a CapacityBuffer.
 - **timeoutSeconds** - how long Kueue waits for the CapacityBuffers to reach `FitsExistingCapacity`.

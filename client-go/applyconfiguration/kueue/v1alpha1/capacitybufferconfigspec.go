@@ -33,6 +33,9 @@ type CapacityBufferConfigSpecApplyConfiguration struct {
 	//
 	// If not empty, CapacityBuffers are created only for the podsets that are
 	// requesting at least one of them, one CapacityBuffer per podset.
+	// A podset that gets a device from a DRA ResourceClaimTemplate requests the
+	// logical resource name that deviceClassMappings in the Kueue Configuration
+	// maps the device class to.
 	//
 	// If none of the workload's podsets is requesting at least a managed resource,
 	// the workload is considered ready.

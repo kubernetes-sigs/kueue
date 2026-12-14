@@ -699,11 +699,11 @@ func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfi
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
 
-		psa, skip, err := lookupResourceUsage(ps, psAssignments, managedResources)
+		psa, err := managedPodSetAssignment(ps, psAssignments, managedResources)
 		if err != nil {
 			return false, err
 		}
-		if skip {
+		if psa == nil {
 			continue
 		}
 
@@ -724,11 +724,11 @@ func requiredPodSets(
 	for i := range podSets {
 		ps := &podSets[i]
 
-		_, skip, err := lookupResourceUsage(ps, psAssignments, resourcesSet)
+		psa, err := managedPodSetAssignment(ps, psAssignments, resourcesSet)
 		if err != nil {
 			return nil, err
 		}
-		if skip {
+		if psa == nil {
 			continue
 		}
 
@@ -737,13 +737,13 @@ func requiredPodSets(
 	return users, nil
 }
 
-func lookupResourceUsage(
+func managedPodSetAssignment(
 	ps *kueue.PodSet,
 	psAssignments map[kueue.PodSetReference]*kueue.PodSetAssignment,
 	managedResources sets.Set[corev1.ResourceName],
-) (*kueue.PodSetAssignment, bool, error) {
+) (*kueue.PodSetAssignment, error) {
 	if ps.Count <= 0 {
-		return nil, true, nil
+		return nil, nil
 	}
 	psa, found := psAssignments[ps.Name]
 	var resourceUsage corev1.ResourceList
@@ -752,12 +752,12 @@ func lookupResourceUsage(
 	}
 	if managedResources.Len() > 0 &&
 		!admissioncheck.PodUsesResources(&ps.Template.Spec, resourceUsage, managedResources) {
-		return nil, true, nil
+		return nil, nil
 	}
 	if !found {
-		return nil, false, fmt.Errorf("%w: missing assignment for PodSet %q", errInconsistentPodSetAssignments, ps.Name)
+		return nil, fmt.Errorf("%w: missing assignment for PodSet %q", errInconsistentPodSetAssignments, ps.Name)
 	}
-	return psa, false, nil
+	return psa, nil
 }
 
 // updateCheckMessage sets the message of the check, reporting whether it changed. An empty message
