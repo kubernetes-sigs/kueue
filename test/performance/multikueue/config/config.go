@@ -165,15 +165,22 @@ func (r *Reconnect) validate(workloadCount int, timeout time.Duration) error {
 	if r.ProbesAfterReconnects.Duration <= 0 {
 		return errors.New("probesAfterReconnects must be positive")
 	}
-	if workloadCount+r.MaxProbes(timeout) > maxWorkloadCount {
+	if workloadCount+r.maxProbes(timeout) > maxWorkloadCount {
 		return fmt.Errorf("workloadCount plus the probes that fit in the timeout must not exceed %d", maxWorkloadCount)
 	}
 	return nil
 }
 
 // MaxProbes bounds the number of probe workloads a run can create before it times out. The
-// runner reserves quota for them.
-func (r *Reconnect) MaxProbes(timeout time.Duration) int {
+// runner reserves quota for them. It is zero when the scenario creates no probes.
+func (c Config) MaxProbes() int {
+	if c.Reconnect == nil {
+		return 0
+	}
+	return c.Reconnect.maxProbes(c.Timeout.Duration)
+}
+
+func (r *Reconnect) maxProbes(timeout time.Duration) int {
 	return int(timeout / r.ProbeInterval.Duration)
 }
 

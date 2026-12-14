@@ -560,7 +560,20 @@ workerDistribution:
 }
 
 func TestCommittedExpectations(t *testing.T) {
-	for _, scenario := range []string{"baseline", "reconnect"} {
+	entries, err := os.ReadDir(filepath.Join("..", "configs"))
+	if err != nil {
+		t.Fatalf("Read committed scenarios: %v", err)
+	}
+	var scenarios []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			scenarios = append(scenarios, entry.Name())
+		}
+	}
+	if len(scenarios) == 0 {
+		t.Fatal("No committed scenarios found")
+	}
+	for _, scenario := range scenarios {
 		data, err := os.ReadFile(filepath.Join("..", "configs", scenario, "expectations.yaml"))
 		if err != nil {
 			t.Fatalf("Read committed %s expectations: %v", scenario, err)

@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
-	"time"
 
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -124,10 +123,16 @@ func run() error {
 		}
 	}()
 
+	// Only the reconnect scenario shortens the worker API servers' watch timeout. The manager API
+	// server keeps its defaults so the runner's own Workload watch is not affected.
+	var workerAPIServer apiServerOptions
+	if cfg.Reconnect != nil {
+		workerAPIServer.minRequestTimeout = cfg.Reconnect.WorkerMinRequestTimeout.Duration
+	}
 	for i := range cfg.WorkerClusters {
 		name := workerName(i)
 		fmt.Printf("Starting %s control plane\n", name)
-		worker, err := startBenchmarkCluster(clusterCtx, name, *crdsPath, cfg, workerMinRequestTimeout(cfg), setupCoreControllers, failClusters)
+		worker, err := startBenchmarkCluster(clusterCtx, name, *crdsPath, cfg, workerAPIServer, setupCoreControllers, failClusters)
 		if err != nil {
 			return preferUnexpectedManagerError(err, workers...)
 		}
@@ -147,7 +152,7 @@ func run() error {
 		"manager",
 		*crdsPath,
 		cfg,
-		0,
+		apiServerOptions{},
 		setupManagerControllers(configNamespaceName, cfg),
 		failClusters,
 	)
@@ -213,16 +218,6 @@ func run() error {
 		return err
 	}
 	return nil
-}
-
-// workerMinRequestTimeout shortens the worker API servers' watch timeout only for the reconnect
-// scenario. The manager API server keeps its default so the runner's own Workload watch is not
-// affected.
-func workerMinRequestTimeout(cfg configuration.Config) time.Duration {
-	if cfg.Reconnect == nil {
-		return 0
-	}
-	return cfg.Reconnect.WorkerMinRequestTimeout.Duration
 }
 
 func writeReconnectResults(outputDirectory string, reconnects *report.ReconnectSummary, timeline *queueTimeline) error {

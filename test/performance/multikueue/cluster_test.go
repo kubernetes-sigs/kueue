@@ -31,7 +31,7 @@ import (
 )
 
 func TestBenchmarkEnvironmentDoesNotUseExistingCluster(t *testing.T) {
-	testEnv := benchmarkEnvironment("crds", runtime.NewScheme(), 0)
+	testEnv := benchmarkEnvironment("crds", runtime.NewScheme(), apiServerOptions{})
 	if testEnv.UseExistingCluster == nil || *testEnv.UseExistingCluster {
 		t.Fatal("UseExistingCluster must be explicitly disabled")
 	}
@@ -50,7 +50,7 @@ func TestBenchmarkEnvironmentMinRequestTimeout(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			testEnv := benchmarkEnvironment("crds", runtime.NewScheme(), tc.minRequestTimeout)
+			testEnv := benchmarkEnvironment("crds", runtime.NewScheme(), apiServerOptions{minRequestTimeout: tc.minRequestTimeout})
 			got := testEnv.ControlPlane.GetAPIServer().Configure().Get("min-request-timeout").Get(nil)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("min-request-timeout (-want,+got):\n%s", diff)

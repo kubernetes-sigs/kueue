@@ -349,16 +349,52 @@ func TestConfigScenario(t *testing.T) {
 }
 
 func TestCommittedConfiguration(t *testing.T) {
-	for _, scenario := range []string{"baseline", "reconnect"} {
+	for _, scenario := range committedScenarios(t) {
 		if _, err := Load(filepath.Join("..", "configs", scenario, "configuration.yaml")); err != nil {
 			t.Fatalf("Load committed %s configuration: %v", scenario, err)
 		}
 	}
 }
 
+// committedScenarios lists the scenario directories under configs, so a new scenario is
+// checked without editing this test.
+func committedScenarios(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join("..", "configs"))
+	if err != nil {
+		t.Fatalf("Read committed scenarios: %v", err)
+	}
+	var scenarios []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			scenarios = append(scenarios, entry.Name())
+		}
+	}
+	if len(scenarios) == 0 {
+		t.Fatal("No committed scenarios found")
+	}
+	return scenarios
+}
+
 func TestMaxProbes(t *testing.T) {
-	if got := makeReconnect().MaxProbes(15 * time.Minute); got != 900 {
-		t.Errorf("MaxProbes() = %d, want 900", got)
+	testCases := map[string]struct {
+		config Config
+		want   int
+	}{
+		"without reconnect": {
+			config: makeConfig().Timeout(15 * time.Minute).Obj(),
+		},
+		"with reconnect": {
+			config: makeConfig().Timeout(15 * time.Minute).Reconnect(makeReconnect()).Obj(),
+			want:   900,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.config.MaxProbes(); got != tc.want {
+				t.Errorf("MaxProbes() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -193,7 +193,7 @@ func (c *observationCollector) summarize(cfg configuration.Config, generationDur
 
 func setupBenchmarkTopology(ctx context.Context, managerCluster *benchmarkCluster, workers []*benchmarkCluster, cfg configuration.Config) error {
 	quota := resource.MustParse(cfg.CPURequest)
-	quota.Mul(int64(cfg.WorkloadCount + maxProbes(cfg)))
+	quota.Mul(int64(cfg.WorkloadCount + cfg.MaxProbes()))
 	quotaString := quota.String()
 
 	for _, worker := range workers {
@@ -344,7 +344,7 @@ func runBenchmark(ctx context.Context, managerCluster *benchmarkCluster, cfg con
 	collector := newObservationCollector()
 
 	tracker := &watchTracker{}
-	observed := make(chan timedWorkload, watchBufferPerWorkload*(cfg.WorkloadCount+maxProbes(cfg)))
+	observed := make(chan timedWorkload, watchBufferPerWorkload*(cfg.WorkloadCount+cfg.MaxProbes()))
 	watcher, resourceVersion, err := openWorkloadWatch(runCtx, managerCluster.client, runID)
 	if err != nil {
 		return report.Summary{}, nil, fmt.Errorf("watch benchmark workloads: %w", err)
@@ -423,7 +423,7 @@ func runBenchmark(ctx context.Context, managerCluster *benchmarkCluster, cfg con
 		return summary, nil, err
 	}
 
-	reconnects, timeline, err := runReconnectPhase(runCtx, managerCluster.client, cfg, runID, metrics.Registry, observed, watchDone, collector)
+	reconnects, timeline, err := runReconnectPhase(runCtx, managerCluster.client, cfg, runID, metrics.Registry, observed, watchDone)
 	if err != nil {
 		return report.Summary{}, nil, err
 	}

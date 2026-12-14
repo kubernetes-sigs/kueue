@@ -48,14 +48,6 @@ const (
 	reconcileTotalMetric         = "controller_runtime_reconcile_total"
 )
 
-// maxProbes is the number of probe workloads the runner reserves quota for.
-func maxProbes(cfg configuration.Config) int {
-	if cfg.Reconnect == nil {
-		return 0
-	}
-	return cfg.Reconnect.MaxProbes(cfg.Timeout.Duration)
-}
-
 func isProbe(name string) bool {
 	return strings.HasPrefix(name, probeNamePrefix)
 }
@@ -255,7 +247,6 @@ func runReconnectPhase(
 	gatherer prometheus.Gatherer,
 	observed <-chan timedWorkload,
 	watchDone <-chan error,
-	preload *observationCollector,
 ) (*report.ReconnectSummary, *queueTimeline, error) {
 	phaseCtx, cancelPhase := context.WithCancel(ctx)
 	var phaseWG sync.WaitGroup
@@ -332,11 +323,10 @@ func runReconnectPhase(
 				}
 				return nil, nil, fmt.Errorf("workload watch ended after %d probe admissions", probes.admittedCount())
 			}
-			collector := preload
-			if isProbe(event.workload.Name) {
-				collector = probes
+			if !isProbe(event.workload.Name) {
+				continue
 			}
-			if err := collector.observe(event.workload, event.observedAt); err != nil {
+			if err := probes.observe(event.workload, event.observedAt); err != nil {
 				return nil, nil, err
 			}
 		case <-phaseCtx.Done():
@@ -388,7 +378,7 @@ type probingResult struct {
 func generateProbes(ctx context.Context, c client.Client, cfg configuration.Config, runID string, stop <-chan struct{}) (int, error) {
 	ticker := time.NewTicker(cfg.Reconnect.ProbeInterval.Duration)
 	defer ticker.Stop()
-	limit := maxProbes(cfg)
+	limit := cfg.MaxProbes()
 	for created := 0; ; created++ {
 		if created == limit {
 			return created, fmt.Errorf("created %d probes without observing %d reconnects", created, cfg.Reconnect.Reconnects)

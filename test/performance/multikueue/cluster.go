@@ -78,14 +78,20 @@ type managerRun struct {
 	unexpected bool
 }
 
-// startBenchmarkCluster starts a control plane and its controllers. A positive minRequestTimeout
-// shortens the API server's --min-request-timeout, which bounds how long it serves a watch that
-// requests no timeout.
+// apiServerOptions overrides API server flags for one benchmark cluster. Zero values keep the
+// API server defaults.
+type apiServerOptions struct {
+	// minRequestTimeout, when positive, sets --min-request-timeout, which bounds how long the API
+	// server serves a watch that requests no timeout.
+	minRequestTimeout time.Duration
+}
+
+// startBenchmarkCluster starts a control plane and its controllers.
 func startBenchmarkCluster(
 	ctx context.Context,
 	name, crdPath string,
 	cfg configuration.Config,
-	minRequestTimeout time.Duration,
+	apiServer apiServerOptions,
 	setup managerSetup,
 	failClusters context.CancelCauseFunc,
 ) (*benchmarkCluster, error) {
@@ -98,7 +104,7 @@ func startBenchmarkCluster(
 		return nil, err
 	}
 
-	testEnv := benchmarkEnvironment(crdPath, scheme, minRequestTimeout)
+	testEnv := benchmarkEnvironment(crdPath, scheme, apiServer)
 
 	restConfig, err := testEnv.Start()
 	if err != nil {
@@ -159,7 +165,7 @@ func startBenchmarkCluster(
 	}, nil
 }
 
-func benchmarkEnvironment(crdPath string, scheme *runtime.Scheme, minRequestTimeout time.Duration) *envtest.Environment {
+func benchmarkEnvironment(crdPath string, scheme *runtime.Scheme, apiServer apiServerOptions) *envtest.Environment {
 	testEnv := &envtest.Environment{
 		CRDDirectoryPaths:       []string{crdPath},
 		ErrorIfCRDPathMissing:   true,
@@ -170,8 +176,8 @@ func benchmarkEnvironment(crdPath string, scheme *runtime.Scheme, minRequestTime
 	apiServerArgs := testEnv.ControlPlane.GetAPIServer().Configure().
 		Append("max-requests-inflight", "5000").
 		Append("max-mutating-requests-inflight", "2500")
-	if minRequestTimeout > 0 {
-		apiServerArgs.Set("min-request-timeout", strconv.Itoa(int(minRequestTimeout/time.Second)))
+	if apiServer.minRequestTimeout > 0 {
+		apiServerArgs.Set("min-request-timeout", strconv.Itoa(int(apiServer.minRequestTimeout/time.Second)))
 	}
 	return testEnv
 }
