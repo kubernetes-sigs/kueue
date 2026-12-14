@@ -9,7 +9,8 @@ reviewers:
   - "@olekzabl"
 approvers:
   - "@mimowo"
-see-also: []
+see-also:
+  - "/keps/2941-DRA"
 replaces: []
 stage: alpha
 latest-milestone: "v0.21"
