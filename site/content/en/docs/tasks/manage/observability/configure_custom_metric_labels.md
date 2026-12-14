@@ -151,7 +151,8 @@ apply to these metrics:
   admitted workloads adds no series. As with `kueue_admitted_active_workloads`,
   a series goes to 0 when those workloads finish or are deleted, and a series at
   0 is dropped when a custom label value of its ClusterQueue changes or another
-  replica becomes the leader.
+  replica becomes the leader, unless another ClusterQueue in the Cohort's
+  subtree still has a series with the same values.
 
 Using the `workload_type` entry from the configuration above:
 
