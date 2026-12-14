@@ -2813,6 +2813,9 @@ func TestHeads(t *testing.T) {
 				t.Errorf("Unexpected assigned workloads before heads retrieved (-want,+got):\n%s", diff)
 			}
 
+			if got, want := manager.HasReadyHeadsForTest(), len(tc.wantWorkloads) != 0; got != want {
+				t.Errorf("Unexpected readiness before retrieving heads: got %v, want %v", got, want)
+			}
 			wlNames := sets.New[string]()
 			heads := manager.Heads(ctx)
 			for _, h := range heads {
@@ -3385,9 +3388,15 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 				t.Error("Unexpected pending second-pass timer")
 			}
 
+			if got, want := manager.HasReadyHeadsForTest(), len(tc.wantReady) != 0; got != want {
+				t.Errorf("Unexpected second-pass readiness: got %v, want %v", got, want)
+			}
 			gotReady := sets.New[workload.Reference]()
 			for _, head := range manager.secondPassQueue.takeAllReady() {
 				gotReady.Insert(workload.Key(head.Obj))
+			}
+			if manager.HasReadyHeadsForTest() {
+				t.Error("Unexpected ready heads after consuming second-pass workloads")
 			}
 
 			if diff := gocmp.Diff(tc.wantReady, gotReady); diff != "" {
