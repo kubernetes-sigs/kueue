@@ -4701,7 +4701,7 @@ var _ = ginkgo.Describe("Pod controller with TopologyAwareScheduling enabled aft
 		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled", func() {
 			fwk.StopManager(ctx)
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TopologyAwareScheduling, true)
-			fwk.StartManager(ctx, cfg, managerSetup(true, true, nil,
+			fwk.StartManagerForSpec(ctx, cfg, managerSetup(true, true, nil,
 				jobframework.WithManagedJobsNamespaceSelector(mjnsSelector),
 				jobframework.WithEnabledFrameworks([]string{"pod"}),
 			))
