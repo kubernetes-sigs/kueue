@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -66,12 +67,13 @@ func listErrorFuncs(err error) *interceptor.Funcs {
 }
 
 func TestFetchClusterQueues(t *testing.T) {
+	errList := errors.New("boom")
 	tests := map[string]struct {
 		objs      []ctrlclient.Object
 		funcs     *interceptor.Funcs
 		wantNames []string
 		wantEmpty bool
-		wantErr   bool
+		wantErr   error
 	}{
 		"no cluster queues returns empty list": {
 			wantEmpty: true,
@@ -81,8 +83,8 @@ func TestFetchClusterQueues(t *testing.T) {
 			wantNames: []string{"cq-a", "cq-b"},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -91,8 +93,8 @@ func TestFetchClusterQueues(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 
 			got, err := h.fetchClusterQueues(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchClusterQueues() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchClusterQueues() error (-want,+got):\n%s", diff)
 			}
 			if tc.wantEmpty {
 				if diff := cmp.Diff([]map[string]any{}, got); diff != "" {

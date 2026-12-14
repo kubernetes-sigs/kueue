@@ -724,7 +724,6 @@ func TestScheduleForTAS(t *testing.T) {
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
 			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
 			workloads:       replacedWorkloads,
-			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
 			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/incoming"}},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "incoming", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
@@ -738,7 +737,6 @@ func TestScheduleForTAS(t *testing.T) {
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
 			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
 			workloads:       replacedWorkloads,
-			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/incoming": *utiltestingapi.MakeAdmission("tas-main").PodSets(
 					utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1000m").
@@ -3257,7 +3255,6 @@ func TestScheduleForTAS(t *testing.T) {
 		// PendingPreemption semantics instead of being fail-fast evicted,
 		// keeping its reservation until the eviction completes.
 		"workload with unhealthyNode annotation; second pass; preferred; no fit; in-flight preemption frees capacity; deferred": {
-			featureGates:    map[featuregate.Feature]bool{features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true},
 			nodes:           defaultNodes,
 			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
 			topologies:      []kueue.Topology{defaultThreeLevelTopology},
@@ -15118,7 +15115,7 @@ func TestSecondPassAdmissionWriteNotFoundDropsWorkload(t *testing.T) {
 			go cqCache.CleanUpOnContext(ctx)
 			go qManager.CleanUpOnContext(ctx)
 
-			scheduler.schedule(ctx)
+			scheduler.scheduleIfReady(ctx)
 			wg.Wait()
 
 			if statusWrites != 1 {
@@ -15136,7 +15133,7 @@ func TestSecondPassAdmissionWriteNotFoundDropsWorkload(t *testing.T) {
 
 			// A deleted workload must not be requeued, so no later pass writes it again.
 			fakeClock.Step(time.Minute)
-			scheduler.schedule(ctx)
+			scheduler.scheduleIfReady(ctx)
 			wg.Wait()
 
 			if statusWrites != 1 {
