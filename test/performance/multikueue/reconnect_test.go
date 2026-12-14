@@ -66,17 +66,15 @@ func TestReconnectTracker(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		samples      []queueSample
-		wantWindows  []reconnectWindow
-		wantOpen     bool
-		wantPeakByPr map[string]int
+		samples     []queueSample
+		wantWindows []reconnectWindow
+		wantOpen    bool
 	}{
 		"reconnects before the first sample are ignored": {
 			samples: []queueSample{
 				sample(0, 7, 100, map[string]int{"-100": 20}),
 				sample(100, 7, 110, map[string]int{"-100": 0}),
 			},
-			wantPeakByPr: map[string]int{"-100": 20},
 		},
 		"window waits for the batched resync and closes when the queue is empty": {
 			samples: []queueSample{
@@ -87,13 +85,7 @@ func TestReconnectTracker(t *testing.T) {
 				sample(1200, 4, 120, map[string]int{"0": 1, "-100": 300}),
 				sample(2500, 4, 400, map[string]int{"0": 0, "-100": 0}),
 			},
-			wantWindows: []reconnectWindow{{
-				start:              at(0),
-				end:                at(2500),
-				peakDepth:          301,
-				workloadReconciles: 300,
-			}},
-			wantPeakByPr: map[string]int{"0": 1, "-100": 300},
+			wantWindows: []reconnectWindow{{start: at(0), end: at(2500)}},
 		},
 		"empty queue after a reconnect without backlog": {
 			samples: []queueSample{
@@ -102,8 +94,7 @@ func TestReconnectTracker(t *testing.T) {
 				sample(2000, 4, 101, nil),
 				sample(2100, 4, 102, nil),
 			},
-			wantWindows:  []reconnectWindow{{start: at(0), end: at(2100), workloadReconciles: 2}},
-			wantPeakByPr: map[string]int{},
+			wantWindows: []reconnectWindow{{start: at(0), end: at(2100)}},
 		},
 		"overlapping reconnects merge and extend the window": {
 			samples: []queueSample{
@@ -113,8 +104,7 @@ func TestReconnectTracker(t *testing.T) {
 				sample(2600, 5, 250, map[string]int{"-100": 0}),
 				sample(3500, 5, 260, map[string]int{"-100": 0}),
 			},
-			wantWindows:  []reconnectWindow{{start: at(0), end: at(3500), peakDepth: 200, workloadReconciles: 260}},
-			wantPeakByPr: map[string]int{"-100": 200},
+			wantWindows: []reconnectWindow{{start: at(0), end: at(3500)}},
 		},
 		"window is still open while the queue drains": {
 			samples: []queueSample{
@@ -122,8 +112,7 @@ func TestReconnectTracker(t *testing.T) {
 				sample(100, 4, 0, nil),
 				sample(5000, 4, 10, map[string]int{"0": 900}),
 			},
-			wantOpen:     true,
-			wantPeakByPr: map[string]int{"0": 900},
+			wantOpen: true,
 		},
 	}
 	for name, tc := range testCases {
@@ -137,9 +126,6 @@ func TestReconnectTracker(t *testing.T) {
 			}
 			if got := tracker.inWindow(); got != tc.wantOpen {
 				t.Errorf("inWindow() = %t, want %t", got, tc.wantOpen)
-			}
-			if diff := cmp.Diff(tc.wantPeakByPr, tracker.peakDepth); diff != "" {
-				t.Errorf("peak depth (-want,+got):\n%s", diff)
 			}
 		})
 	}

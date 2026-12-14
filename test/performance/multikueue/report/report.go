@@ -100,20 +100,12 @@ type ReconnectSummary struct {
 	Windows []ReconnectWindow `json:"windows"`
 	// ProbeAdmissionMs is the creation to manager admission latency of the probe workloads.
 	ProbeAdmissionMs ProbeLatencies `json:"probeAdmissionMs"`
-	// PeakQueueDepth is the highest sampled depth of the MultiKueue workload queue, by the
-	// priority label of the workqueue_depth metric.
-	PeakQueueDepth map[string]int `json:"peakQueueDepth"`
 }
 
 type ReconnectWindow struct {
 	StartMs int64 `json:"startMs"`
 	// DrainMs is the time from the start of the window until the queue is empty again.
 	DrainMs int64 `json:"drainMs"`
-	// PeakQueueDepth is the highest sampled depth of the MultiKueue workload queue in the
-	// window, summed over priorities.
-	PeakQueueDepth int `json:"peakQueueDepth"`
-	// WorkloadReconciles counts the MultiKueue workload reconciles in the window.
-	WorkloadReconciles int `json:"workloadReconciles"`
 }
 
 // ProbeLatencies splits the probes by when they were pending. A probe pending at any time in a

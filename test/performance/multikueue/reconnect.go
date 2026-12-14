@@ -110,10 +110,8 @@ func labelValue(metric *dto.Metric, name string) string {
 }
 
 type reconnectWindow struct {
-	start              time.Time
-	end                time.Time
-	peakDepth          int
-	workloadReconciles int
+	start time.Time
+	end   time.Time
 }
 
 // reconnectTracker turns metric samples into reconnect windows. Once the MultiKueueClusters are
@@ -127,20 +125,15 @@ type reconnectTracker struct {
 	previous      *queueSample
 	open          *reconnectWindow
 	lastReconnect time.Time
-	reconcilesAt  int
 
-	closed    []reconnectWindow
-	peakDepth map[string]int
+	closed []reconnectWindow
 }
 
 func newReconnectTracker(minDuration time.Duration) *reconnectTracker {
-	return &reconnectTracker{minDuration: minDuration, peakDepth: make(map[string]int)}
+	return &reconnectTracker{minDuration: minDuration}
 }
 
 func (t *reconnectTracker) add(sample queueSample) {
-	for priority, depth := range sample.depth {
-		t.peakDepth[priority] = max(t.peakDepth[priority], depth)
-	}
 	previous := t.previous
 	t.previous = &sample
 	if previous == nil {
@@ -154,16 +147,13 @@ func (t *reconnectTracker) add(sample queueSample) {
 		t.lastReconnect = sample.at
 		if t.open == nil {
 			t.open = &reconnectWindow{start: previous.at}
-			t.reconcilesAt = previous.workloadReconciles
 		}
 	}
 	if t.open == nil {
 		return
 	}
-	t.open.peakDepth = max(t.open.peakDepth, sample.totalDepth())
 	if sample.totalDepth() == 0 && sample.at.Sub(t.lastReconnect) >= t.minDuration {
 		t.open.end = sample.at
-		t.open.workloadReconciles = sample.workloadReconciles - t.reconcilesAt
 		t.closed = append(t.closed, *t.open)
 		t.open = nil
 	}
@@ -214,16 +204,13 @@ func summarizeReconnects(started time.Time, tracker *reconnectTracker, probes *o
 	windows := make([]report.ReconnectWindow, 0, len(tracker.closed))
 	for _, window := range tracker.closed {
 		windows = append(windows, report.ReconnectWindow{
-			StartMs:            window.start.Sub(started).Milliseconds(),
-			DrainMs:            window.end.Sub(window.start).Milliseconds(),
-			PeakQueueDepth:     window.peakDepth,
-			WorkloadReconciles: window.workloadReconciles,
+			StartMs: window.start.Sub(started).Milliseconds(),
+			DrainMs: window.end.Sub(window.start).Milliseconds(),
 		})
 	}
 	return &report.ReconnectSummary{
 		Windows:          windows,
 		ProbeAdmissionMs: classifyProbes(timings, tracker.closed),
-		PeakQueueDepth:   tracker.peakDepth,
 	}, nil
 }
 
