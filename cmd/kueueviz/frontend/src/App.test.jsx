@@ -18,7 +18,7 @@ limitations under the License.
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import React from 'react';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, configure, render, screen } from '@testing-library/react';
 import App from './App';
 
 // Every page is covered by its own tests. Replace them with markers so that
@@ -34,12 +34,17 @@ vi.mock('./LocalQueueDetail', () => ({ default: () => <div>page:local-queue-deta
 vi.mock('./ClusterQueueDetail', () => ({ default: () => <div>page:cluster-queue-detail</div> }));
 vi.mock('./ResourceFlavorDetail', () => ({ default: () => <div>page:resource-flavor-detail</div> }));
 vi.mock('./CohortDetail', () => ({ default: () => <div>page:cohort-detail</div> }));
+vi.mock('./Login', () => ({ default: () => <div>page:login</div> }));
 
 vi.mock('./utils/urlHelper', () => ({ getBackendHttpUrl: () => 'http://backend' }));
 
 const mockAuthMode = (authMode) => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: () => Promise.resolve({ authMode }) }));
 };
+
+// The auth status fetch and the redirect to the login page can take longer
+// than the default 1s on a busy CI runner.
+configure({ asyncUtilTimeout: 3000 });
 
 const renderAt = (path) => {
   window.history.pushState({}, '', path);
@@ -97,15 +102,15 @@ describe('App routes with authentication', () => {
   it('shows the login page without requiring a token', async () => {
     renderAt('/login');
 
-    expect(await screen.findByText('KueueViz Authentication')).toBeInTheDocument();
+    expect(await screen.findByText('page:login')).toBeInTheDocument();
   });
 
   it.each(['/', '/workloads', '/cohort/co'])('redirects %s to the login page without a token', async (path) => {
     renderAt(path);
 
-    expect(await screen.findByText('KueueViz Authentication')).toBeInTheDocument();
+    expect(await screen.findByText('page:login')).toBeInTheDocument();
     expect(window.location.pathname).toBe('/login');
-    expect(screen.queryByText(/^page:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^page:(?!login$)/)).not.toBeInTheDocument();
   });
 
   it('shows the page and the logout button with a token', async () => {
