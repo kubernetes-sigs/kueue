@@ -1591,6 +1591,198 @@ func Test_GetResourceRequests(t *testing.T) {
 				"main": {"res-1": resource.MustParse("11")},
 			},
 		},
+		"Multi-request CEL selectors can share a device with allowMultipleAllocations": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-multi-shared", "ns1").
+					DeviceRequest("req-a", "test-deviceclass-1", 1).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					DeviceRequest("req-b", "test-deviceclass-1", 1).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-multi-shared", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-0").AllowMultipleAllocations(true).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-multi-shared", "claim-tmpl-multi-shared").
+					Obj()).
+				Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {
+					"res-1": resource.MustParse("2"),
+				},
+			},
+		},
+		"Multi-request CEL selectors do not share a device with allowMultipleAllocations false": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-multi-shared-false", "ns1").
+					DeviceRequest("req-a", "test-deviceclass-1", 1).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					DeviceRequest("req-b", "test-deviceclass-1", 1).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-multi-shared-false", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-0").AllowMultipleAllocations(false).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-multi-shared-false", "claim-tmpl-multi-shared-false").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"Single request with count > 1 requires distinct devices even with allowMultipleAllocations": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-single-shared-count2", "ns1").
+					DeviceRequest("req", "test-deviceclass-1", 2).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-single-shared", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-0").AllowMultipleAllocations(true).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-single-shared-count2", "claim-tmpl-single-shared-count2").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"Mixed shared and exclusive devices allow reusing shared device across requests": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-mixed-shared-reuse", "ns1").
+					DeviceRequest("req-a", "test-deviceclass-1", 2).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					DeviceRequest("req-b", "test-deviceclass-1", 1).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-mixed-shared-reuse", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-0").AllowMultipleAllocations(true).
+					Device("dev-1").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-mixed-shared-reuse", "claim-tmpl-mixed-shared-reuse").
+					Obj()).
+				Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {
+					"res-1": resource.MustParse("3"),
+				},
+			},
+		},
+		"Mixed shared and exclusive devices still exclude matched exclusive device for subsequent requests": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-mixed-exclusive-locked", "ns1").
+					DeviceRequest("req-a", "test-deviceclass-1", 2).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					DeviceRequest("req-b", "test-deviceclass-1", 2).
+					WithCELSelectors("device.driver == \"test-driver\"").
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-mixed-exclusive-locked", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-0").AllowMultipleAllocations(true).
+					Device("dev-1").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-mixed-exclusive-locked", "claim-tmpl-mixed-exclusive-locked").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"Multi-request CEL backtracking search can reuse a device with allowMultipleAllocations": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack-shared", "ns1").
+					DeviceRequest("any", "test-deviceclass-1", 1).
+					WithCELSelectors(`true`).
+					DeviceRequest("only-a", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "a"`).
+					DeviceRequest("only-b", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "b"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-backtrack-shared", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-a").
+					Attribute("test-driver/id", "a").
+					Device("dev-b").
+					Attribute("test-driver/id", "b").
+					AllowMultipleAllocations(true).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-backtrack-shared", "claim-tmpl-backtrack-shared").
+					Obj()).
+				Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {
+					"res-1": resource.MustParse("3"),
+				},
+			},
+		},
+		"AdminAccess request with AllocationMode All allows a later request to reuse a shared device during search": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all-shared", "ns1").
+					DeviceRequest("admin-all", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`device.attributes["test-driver"].id == "b"`).
+					DeviceRequest("any", "test-deviceclass-1", 1).
+					WithCELSelectors(`true`).
+					DeviceRequest("only-a", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "a"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-admin-all-shared", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-a").
+					Attribute("test-driver/id", "a").
+					Device("dev-b").
+					Attribute("test-driver/id", "b").
+					AllowMultipleAllocations(true).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-admin-all-shared", "claim-tmpl-admin-all-shared").
+					Obj()).
+				Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {
+					"res-1": resource.MustParse("2"),
+				},
+			},
+		},
 		"Invalid CEL selector returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-badcel", "ns1").
@@ -1862,10 +2054,11 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		"AdminAccess request with AllocationMode All keeps the shortage when an earlier request needs one of its devices": {
+		"AdminAccess request with AllocationMode All leaves a conflict with an earlier request to kube-scheduler": {
 			extraObjects: []runtime.Object{
-				// kube-scheduler cannot give admin-all dev-b once a-or-b holds it, and
-				// only-a needs dev-a.
+				// Kueue checks the devices of all nodes together, so it does not reject the
+				// claim when admin-all matches dev-b that a-or-b holds. kube-scheduler
+				// checks the devices of one node.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
 					DeviceRequest("a-or-b", "test-deviceclass-1", 1).
 					WithCELSelectors(`device.attributes["test-driver"].id in ["a", "b"]`).
@@ -1892,11 +2085,8 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
 					Obj()).
 				Obj(),
-			wantErr: field.ErrorList{
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
-				),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
 		"AdminAccess request with AllocationMode All keeps the shortage when it matches no device": {

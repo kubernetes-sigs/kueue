@@ -32,9 +32,10 @@ import (
 // maxCELSearchSteps caps the device visits of the search after the first pass.
 const maxCELSearchSteps = 1_000_000
 
-// celDeviceMatcher finds distinct devices for the CEL requests of one claim. Like
-// the kube-scheduler allocator, its search tries requests, alternatives and
-// devices in order and stops at the first CEL evaluation error.
+// celDeviceMatcher finds matching devices for the CEL requests of one claim,
+// keeping exclusive devices distinct across requests. Like the kube-scheduler
+// allocator, its search tries requests, alternatives and devices in order and
+// stops at the first CEL evaluation error.
 type celDeviceMatcher struct {
 	cl         client.Client
 	devices    []dracel.Device
@@ -43,7 +44,10 @@ type celDeviceMatcher struct {
 	classCache map[string]*resourcev1.DeviceClass
 	// alternatives[r][a] matches requests[r].alternatives[a]; nil until first use.
 	alternatives [][]*celAlternativeMatcher
-	// used[d] reports whether a request holds devices[d].
+	// used[d] reports whether a request holds exclusive devices[d].
+	// Devices with AllowMultipleAllocations set to true are not marked used so
+	// subsequent requests in the same claim can also match them; per-device
+	// consumable capacity checks are left to kube-scheduler.
 	used []bool
 	// steps counts device visits against maxCELSearchSteps.
 	steps int
@@ -85,7 +89,7 @@ const (
 
 // check returns the errors that the first pass or the search reaches, and the
 // first shortage that takeFirstMatches finds, which the workload controller
-// retries. It returns nil when the search finds distinct devices for every request,
+// retries. It returns nil when the search finds matching devices for every request,
 // or when it reaches maxCELSearchSteps: kube-scheduler still decides per node, and a
 // retry would stop at the same limit.
 func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
@@ -142,7 +146,9 @@ func (m *celDeviceMatcher) takeFirstMatch(ctx context.Context, r int) (*field.Er
 		// needs them falls short and the workload controller retries the check.
 		if errs != nil || int64(len(picked)) >= required {
 			for _, d := range picked {
-				m.used[d] = true
+				if m.isExclusive(d) {
+					m.used[d] = true
+				}
 			}
 			return nil, errs
 		}
@@ -221,9 +227,14 @@ func (m *celDeviceMatcher) pick(ctx context.Context, r int, am *celAlternativeMa
 		if !match {
 			continue
 		}
-		m.used[d] = true
+		exclusive := m.isExclusive(d)
+		if exclusive {
+			m.used[d] = true
+		}
 		found, errs := m.pick(ctx, r, am, remaining-1, d+1)
-		m.used[d] = false
+		if exclusive {
+			m.used[d] = false
+		}
 		if found || errs != nil || m.outOfSteps() {
 			return found, errs
 		}
@@ -264,11 +275,12 @@ func (m *celDeviceMatcher) fits(ctx context.Context, am *celAlternativeMatcher, 
 }
 
 // holdAll holds every device that matches request r, an allocationMode All request,
-// and then searches requests[r+1:]. Like the allocator, it needs at least one match
-// and fails when another request holds one of them.
+// and then searches requests[r+1:]. Like the allocator, it needs at least one match.
+// Kueue checks the devices of all nodes together, while the allocator gives the
+// request only the devices of one node, so conflicts with the other requests are
+// left to kube-scheduler.
 func (m *celDeviceMatcher) holdAll(ctx context.Context, r int, am *celAlternativeMatcher) (bool, field.ErrorList) {
 	var held []int
-	conflict := false
 	for d := range m.devices {
 		m.steps++
 		if m.outOfSteps() {
@@ -279,21 +291,29 @@ func (m *celDeviceMatcher) holdAll(ctx context.Context, r int, am *celAlternativ
 			return false, errs
 		}
 		if match {
-			conflict = conflict || m.used[d]
 			held = append(held, d)
 		}
 	}
-	if conflict || len(held) == 0 {
+	if len(held) == 0 {
 		return false, nil
 	}
+	// Devices that an earlier request already holds stay held after the search.
+	var taken []int
 	for _, d := range held {
-		m.used[d] = true
+		if m.isExclusive(d) && !m.used[d] {
+			m.used[d] = true
+			taken = append(taken, d)
+		}
 	}
 	found, errs := m.search(ctx, r+1)
-	for _, d := range held {
+	for _, d := range taken {
 		m.used[d] = false
 	}
 	return found, errs
+}
+
+func (m *celDeviceMatcher) isExclusive(d int) bool {
+	return m.devices[d].AllowMultipleAllocations == nil || !*m.devices[d].AllowMultipleAllocations
 }
 
 func (m *celDeviceMatcher) outOfSteps() bool {
