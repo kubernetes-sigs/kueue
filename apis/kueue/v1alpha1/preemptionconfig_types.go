@@ -273,8 +273,9 @@ type PreemptionConfigPreemptionCandidateSelector struct {
 	Scope PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
 
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-	// Accepts all if not set.
+	// Defaults to an empty selector, which accepts all ClusterQueues.
 	//
+	// +kubebuilder:default={}
 	// +optional
 	ClusterQueueSelector *metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
 
