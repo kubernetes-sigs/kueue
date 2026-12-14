@@ -22,6 +22,8 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
@@ -38,6 +40,7 @@ import (
 	testingds "sigs.k8s.io/kueue/pkg/util/testingjobs/disaggregatedset"
 	testinglws "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("DisaggregatedSet management", ginkgo.Label("job:disaggregatedset", "area:jobs"), func() {
@@ -303,6 +306,100 @@ var _ = ginkgo.Describe("DisaggregatedSet management", ginkgo.Label("job:disaggr
 				g.Expect(k8sClient.List(ctx, wls, client.InNamespace(unmanagedNamespace))).To(gomega.Succeed())
 				g.Expect(wls.Items).To(gomega.BeEmpty())
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.When("the namespace selector excludes a namespace", func() {
+		const unmanagedNamespace = "ds-unmanaged-queued"
+
+		ginkgo.BeforeEach(func() {
+			startManager(
+				jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNamespace)),
+			)
+		})
+
+		ginkgo.It("should not manage a DisaggregatedSet with a queue name in that namespace", func() {
+			unmanaged := utiltesting.MakeNamespace(unmanagedNamespace)
+			behavioral.MustCreate(ctx, k8sClient, unmanaged)
+			ginkgo.DeferCleanup(func() {
+				gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanaged)).To(gomega.Succeed())
+			})
+
+			ds := testingds.MakeDisaggregatedSet("ds", unmanagedNamespace).
+				Queue("lq").
+				Roles(testingds.MakeRole("prefill").Request(corev1.ResourceCPU, "100m")).
+				Obj()
+			behavioral.MustCreateWithRetry(ctx, k8sClient, ds)
+
+			gomega.Expect(ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+				NotTo(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+			gomega.Consistently(func(g gomega.Gomega) {
+				wls := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, wls, client.InNamespace(unmanagedNamespace))).To(gomega.Succeed())
+				g.Expect(wls.Items).To(gomega.BeEmpty())
+			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.When("the namespace selector matches a namespace label", func() {
+		ginkgo.BeforeEach(func() {
+			startManager(
+				jobframework.WithManagedJobsNamespaceSelector(labels.SelectorFromSet(labels.Set{"managed": "true"})),
+			)
+		})
+
+		ginkgo.It("should keep the Workload and reject a resize after the namespace stops matching", func() {
+			ginkgo.By("adding the label that the selector matches to the namespace", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(gomega.Succeed())
+					metav1.SetMetaDataLabel(&ns.ObjectMeta, "managed", "true")
+					g.Expect(k8sClient.Update(ctx, ns)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Eventually(func(g gomega.Gomega) {
+					dryRun := probe.Clone().Queue("lq").Obj()
+					g.Expect(k8sClient.Create(ctx, dryRun, client.DryRunAll)).To(gomega.Succeed())
+					g.Expect(dryRun.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+						To(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
+				Queue("lq").
+				Roles(testingds.MakeRole("prefill").Request(corev1.ResourceCPU, "100m")).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, ds)
+
+			ginkgo.By("waiting for the Workload", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, sliceKey(ds), &kueue.Workload{})).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("removing the label that the selector matches from the namespace", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(gomega.Succeed())
+					delete(ns.Labels, "managed")
+					g.Expect(k8sClient.Update(ctx, ns)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Eventually(func(g gomega.Gomega) {
+					dryRun := probe.Clone().Queue("lq").Obj()
+					g.Expect(k8sClient.Create(ctx, dryRun, client.DryRunAll)).To(gomega.Succeed())
+					g.Expect(dryRun.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+						NotTo(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("changing the role size is rejected", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
+					ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.Size = new(int32(2))
+					g.Expect(k8sClient.Update(ctx, ds)).To(integration.BeForbiddenErrorWithMessage("leaderWorkerTemplate.size"))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("checking that the Workload is kept", func() {
+				gomega.Expect(k8sClient.Get(ctx, sliceKey(ds), &kueue.Workload{})).To(gomega.Succeed())
+			})
 		})
 	})
 })

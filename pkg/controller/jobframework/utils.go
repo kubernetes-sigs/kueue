@@ -37,6 +37,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
@@ -124,7 +125,9 @@ func WithDeletingObjectTolerance(tolerate bool) WorkloadShouldBeSuspendedOption 
 	}
 }
 
-// WorkloadShouldBeSuspended determines whether jobObj should be default suspended on creation
+// WorkloadShouldBeSuspended determines whether jobObj should be default suspended on creation.
+// It returns false for an object in a namespace that managedJobsNamespaceSelector doesn't match,
+// even with a queue name: Kueue doesn't reconcile such a namespace, so nothing would unsuspend it.
 func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobObj client.Object, k8sClient client.Client,
 	manageJobsWithoutQueueName bool, managedJobsNamespaceSelector labels.Selector, opts ...WorkloadShouldBeSuspendedOption) (bool, error) {
 	var options workloadShouldBeSuspendedOptions
@@ -135,22 +138,34 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 		ctrl.LoggerFrom(ctx).V(3).Info("Skipping suspend check for an object that is being deleted", "object", klog.KObj(jobObj))
 		return false, nil
 	}
+	if !manageJobsWithoutQueueName && QueueNameForObject(jobObj) == "" {
+		return false, nil
+	}
+	if managed, err := namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector); err != nil || !managed {
+		return false, err
+	}
 	// Do not default suspend a job whose ancestor is already managed by Kueue
 	ancestorJob, err := m.FindAncestorJobManagedByKueue(ctx, k8sClient, jobObj, manageJobsWithoutQueueName)
 	if err != nil || ancestorJob != nil {
 		return false, err
 	}
 
-	// Jobs with queue names whose parents are not managed by Kueue are default suspended
-	if QueueNameForObject(jobObj) != "" {
-		return true, nil
-	}
+	// An object that reaches here either has a queue name or is managed without one;
+	// objects without a queue name returned early above. Default suspend it.
+	return true, nil
+}
 
-	// Logic for managing jobs without queue names.
-	if manageJobsWithoutQueueName {
-		return namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+// HasWorkloadForObject reports whether a Workload owned by obj exists in obj's namespace.
+// ValidateUpdate webhooks use it to keep enforcing immutability of an admitted object
+// even after its namespace stopped matching managedJobsNamespaceSelector.
+func HasWorkloadForObject(ctx context.Context, c client.Client, obj client.Object) (bool, error) {
+	wlList := &kueue.WorkloadList{}
+	if err := c.List(ctx, wlList, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{indexer.OwnerReferenceUID: string(obj.GetUID())},
+	); err != nil {
+		return false, err
 	}
-	return false, nil
+	return len(wlList.Items) > 0, nil
 }
 
 // namespaceMatchesSelector returns true if the namespace matches the given selector.
