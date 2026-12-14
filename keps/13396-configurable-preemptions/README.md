@@ -29,7 +29,7 @@
     - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
   - [Integration](#integration)
   - [Performance Optimizations](#performance-optimizations)
-    - [Skipping Topology Candidates That Cannot Help](#skipping-topology-candidates-that-cannot-help)
+    - [Skipping Candidates That Cannot Help](#skipping-candidates-that-cannot-help)
   - [Observability](#observability)
     - [Eviction Statistics](#eviction-statistics)
     - [Conditions](#conditions)
@@ -1116,9 +1116,9 @@ This approach changes the existing preemption and scheduling codebase as little 
 
 ### Performance Optimizations
 
-#### Skipping Topology Candidates That Cannot Help
+#### Skipping Candidates That Cannot Help
 
-Yielding the candidates of the `QuotaFeasibleAndInsufficientTopology` tier one by one costs one TAS placement search per candidate. As an opt-in optimization, before yielding them, Kueue can check whether the preemptor fits with all of them preempted at once. If it does not, Kueue skips the whole tier. If it does, the check adds one TAS placement search to the one-by-one evaluation that follows. Two feature gates (both Alpha, disabled by default) control this shortcut.
+For a preemptor using TAS, evaluating the candidates one by one can cost one TAS placement search per candidate. As an opt-in optimization, before evaluating them, Kueue can check whether the preemptor fits with the candidates of all the tiers preempted at once. If it does not, Kueue skips the candidates of all the tiers. If it does, the check adds one TAS placement search to the one-by-one evaluation that follows. Two feature gates (both Alpha, disabled by default) control this shortcut.
 
 With the `ConfigurablePreemptionsTopologyMonotonicFastFail` feature gate, Kueue takes the shortcut only when it evidently does not change the preemption targets. This is when the TAS fit of the preemptor is evidently monotonic in free capacity: a preemptor that fits with some of the candidates preempted also fits with all of them preempted. This is when all of the following hold:
 
@@ -1129,9 +1129,9 @@ With the `ConfigurablePreemptionsTopologyMonotonicFastFail` feature gate, Kueue 
 
 Under these conditions, the placement search succeeds if and only if enough slices fit in the topology domains, and preempting a workload never lowers that number.
 
-The `ConfigurablePreemptionsTopologyGeneralFastFail` feature gate, which requires `ConfigurablePreemptionsTopologyMonotonicFastFail`, extends the shortcut to every preemptor. The TAS placement search is greedy, so for other preemptors it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
+The `ConfigurablePreemptionsTopologyGeneralFastFail` feature gate, which requires `ConfigurablePreemptionsTopologyMonotonicFastFail`, extends the shortcut to every preemptor using TAS. The TAS placement search is greedy, so for other preemptors it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
 
-The check ignores `PreemptionLimits`: it considers the state with all the candidates preempted, even if the limits do not allow reaching that state. Thus, when the TAS fit is monotonic, a negative answer means that no subset of the candidates makes the preemptor fit, with or without the limits. In that case, Kueue neither reports a limit as blocking the preemptor nor retries the preemptor when the limit allows preemptions again.
+The check ignores the conditions of the tiers and `PreemptionLimits`: it considers the state with the candidates of all the tiers preempted, even if those conditions or the limits do not allow reaching that state. Thus, when the TAS fit is monotonic, a negative answer means that no subset of the candidates makes the preemptor fit, with or without the limits. In that case, Kueue neither reports a limit as blocking the preemptor nor retries the preemptor when the limit allows preemptions again. Kueue still computes the retry time from the `timeConstraints` of all the tiers.
 
 ### Observability
 
@@ -1193,10 +1193,10 @@ to implement this enhancement.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms, are ordered using the default preemption ordering rules (reusing classical preemption and fair sharing ordering logic), and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
-5. [Skipping topology candidates that cannot help](#skipping-topology-candidates-that-cannot-help):
-   - The shortcut is applied correctly (skips the one-by-one evaluation when preempting all candidates leads to no fit; proceeds to it otherwise).
+5. [Skipping candidates that cannot help](#skipping-candidates-that-cannot-help):
+   - The shortcut is applied correctly (skips the one-by-one evaluation only when preempting all candidates across all tiers would lead to no fit).
    - The shortcut is applied only when the two controlling feature gates and the evident monotonicity of the preemptor allow it.
-   - The shortcut is skipped for fewer than two candidates, and is taken regardless of `PreemptionLimits`.
+   - The shortcut is skipped for fewer than two candidates, and is taken regardless of the conditions of the tiers and of `PreemptionLimits`.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; a new subpackage with configurable preemptions will be created there.
 

@@ -25,7 +25,7 @@ import (
 
 // TopologyFitIsEvidentlyMonotonic reports whether the topology fit of the given
 // requests is evidently monotonic in free capacity, as defined in
-// https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-topology-candidates-that-cannot-help
+// https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-candidates-that-cannot-help
 func (c *ClusterQueueSnapshot) TopologyFitIsEvidentlyMonotonic(
 	wl *workload.Info,
 	tasRequestsByFlavor WorkloadTASRequests,

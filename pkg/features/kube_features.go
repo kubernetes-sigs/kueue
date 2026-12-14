@@ -1068,16 +1068,17 @@ const (
 	// owner: @olekzabl
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions
 	//
-	// Lets configurable preemptions skip the candidates of the
-	// QuotaFeasibleAndInsufficientTopology trigger which cannot help, for the
-	// preemptors whose topology fit is evidently monotonic in free capacity.
+	// Lets configurable preemptions skip the candidates which cannot help, for
+	// the preemptors using TAS whose topology fit is evidently monotonic in free
+	// capacity.
 	// Requires the ConfigurablePreemptions and TopologyAwareScheduling feature gates.
 	ConfigurablePreemptionsTopologyMonotonicFastFail featuregate.Feature = "ConfigurablePreemptionsTopologyMonotonicFastFail"
 
 	// owner: @olekzabl
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions
 	//
-	// Extends ConfigurablePreemptionsTopologyMonotonicFastFail to every preemptor.
+	// Extends ConfigurablePreemptionsTopologyMonotonicFastFail to every preemptor
+	// using TAS.
 	// A preemptor whose topology fit is not monotonic in free capacity may then
 	// miss a preemption.
 	// Requires the ConfigurablePreemptionsTopologyMonotonicFastFail feature gate.

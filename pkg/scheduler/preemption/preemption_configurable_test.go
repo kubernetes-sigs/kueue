@@ -255,13 +255,21 @@ func TestConfigurablePreemptions(t *testing.T) {
 		kueuealpha.QuotaFeasibleAndInsufficientTopology,
 		utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj(),
 	)
-	// unhelpfulCandidates returns workloads on the nodes x1, x2 and x3. Those of the
-	// ClusterQueue b are not candidates of topologyTriggerConfig, and hold 1 of the
-	// 2 CPUs of every node, so no node can take the 2 pods of tasIncomingWl even
-	// with a1, a2 and a3 preempted.
+	lowTierThenTopologyConfig := *utiltestingalpha.MakePreemptionConfig(defaultConfigName).
+		Rule("low-tier-rule", kueuealpha.Always,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+				LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"tier": "low"}}).Obj(),
+		).
+		Rule("topology-rule", kueuealpha.QuotaFeasibleAndInsufficientTopology,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj(),
+		).Obj()
+	// unhelpfulCandidates don't help fitting the 2 pods of tasIncomingWl when
+	// lowTierThenTopologyConfig is used.
 	unhelpfulCandidates := func() []kueue.Workload {
+		a1 := tasAdmittedWl("a1", "x1")
+		a1.Labels = map[string]string{"tier": "low"}
 		return []kueue.Workload{
-			tasAdmittedWl("a1", "x1"),
+			a1,
 			tasAdmittedWl("a2", "x2"),
 			tasAdmittedWl("a3", "x3"),
 			tasAdmittedWlIn("b1", "b", "tas-overlap", "x1"),
@@ -1197,12 +1205,12 @@ func TestConfigurablePreemptions(t *testing.T) {
 			targetCQ:      "a",
 			wantPreempted: sets.New[workload.Reference]("/b1"),
 		},
-		"without the fast fail feature gates: QuotaFeasibleAndInsufficientTopology trigger evaluates its candidates one by one": {
+		"without the fast fail feature gates: the candidates are evaluated one by one": {
 			clusterQueues:        append(tasCQs("5"), tasOverlapCQ),
 			resourceFlavors:      []*kueue.ResourceFlavor{tasFlavor, tasOverlapFlavor},
 			topologies:           []*kueue.Topology{tasTopology},
 			nodes:                slices.Concat(tasNodes, []corev1.Node{tasNode("x3")}),
-			config:               topologyTriggerConfig,
+			config:               lowTierThenTopologyConfig,
 			admitted:             unhelpfulCandidates(),
 			incoming:             tasIncomingWl,
 			assignment:           tasAssignment,
@@ -1210,12 +1218,12 @@ func TestConfigurablePreemptions(t *testing.T) {
 			wantPreempted:        sets.New[workload.Reference](),
 			wantTopologySearches: new(3),
 		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: QuotaFeasibleAndInsufficientTopology trigger checks its candidates at once when they cannot help": {
+		"with ConfigurablePreemptionsTopologyMonotonicFastFail: one by one evaluation is skipped if preempting all the candidates would not help": {
 			clusterQueues:        append(tasCQs("5"), tasOverlapCQ),
 			resourceFlavors:      []*kueue.ResourceFlavor{tasFlavor, tasOverlapFlavor},
 			topologies:           []*kueue.Topology{tasTopology},
 			nodes:                slices.Concat(tasNodes, []corev1.Node{tasNode("x3")}),
-			config:               topologyTriggerConfig,
+			config:               lowTierThenTopologyConfig,
 			admitted:             unhelpfulCandidates(),
 			monotonicFastFail:    true,
 			incoming:             tasIncomingWl,
@@ -1224,7 +1232,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			wantPreempted:        sets.New[workload.Reference](),
 			wantTopologySearches: new(1),
 		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: QuotaFeasibleAndInsufficientTopology trigger is used when its candidates help": {
+		"with ConfigurablePreemptionsTopologyMonotonicFastFail: the candidates are evaluated one by one when preempting them all would help": {
 			clusterQueues:   tasCQs("4"),
 			resourceFlavors: []*kueue.ResourceFlavor{tasFlavor},
 			topologies:      []*kueue.Topology{tasTopology},
@@ -1240,7 +1248,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			targetCQ:          "a",
 			wantPreempted:     sets.New[workload.Reference]("/a1"),
 		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: QuotaFeasibleAndInsufficientTopology trigger evaluates its candidates one by one for several PodSets": {
+		"with ConfigurablePreemptionsTopologyMonotonicFastFail: the candidates are evaluated one by one for several PodSets": {
 			clusterQueues:   rackCQs,
 			resourceFlavors: []*kueue.ResourceFlavor{rackFlavor},
 			topologies:      []*kueue.Topology{rackTopology},
@@ -1260,7 +1268,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			targetCQ:          "a",
 			wantPreempted:     sets.New[workload.Reference]("/a1"),
 		},
-		"with ConfigurablePreemptionsTopologyGeneralFastFail: QuotaFeasibleAndInsufficientTopology trigger checks its candidates at once for several PodSets": {
+		"with ConfigurablePreemptionsTopologyGeneralFastFail: the candidates are checked at once for several PodSets": {
 			clusterQueues:   rackCQs,
 			resourceFlavors: []*kueue.ResourceFlavor{rackFlavor},
 			topologies:      []*kueue.Topology{rackTopology},
