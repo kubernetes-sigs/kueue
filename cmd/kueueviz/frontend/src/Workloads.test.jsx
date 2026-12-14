@@ -18,10 +18,11 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import Workloads from './Workloads';
 import * as useWebSocketModule from './useWebSocket';
+import { mockWebSocket, renderWithRouter } from './testing/helpers';
 
 vi.mock('./useWebSocket', () => ({
   default: vi.fn(),
@@ -33,6 +34,24 @@ vi.mock('./ViewYamlButton', () => ({
 }));
 
 afterEach(cleanup);
+
+const namespaceList = { data: { namespaces: ['ns-1', 'ns-2'] }, error: null };
+
+const wl = (namespace, name, extra = {}) => ({
+  metadata: { namespace, name },
+  spec: { queueName: 'lq', priority: 10, podSets: [{ count: 2 }, { count: 3 }] },
+  status: {},
+  ...extra,
+});
+
+const renderPage = (workloads, extra = {}) => {
+  mockWebSocket({
+    '/ws/namespaces': namespaceList,
+    '/ws/workloads': workloads,
+    ...extra,
+  });
+  return renderWithRouter(<Workloads />);
+};
 
 describe('Workloads owner reference tooltip', () => {
   it('shows the owner reference from metadata', async () => {
@@ -71,5 +90,18 @@ describe('Workloads owner reference tooltip', () => {
     expect(screen.getByText('API Version: batch/v1')).toBeInTheDocument();
     expect(screen.getByText('Kind: Job')).toBeInTheDocument();
     expect(screen.getByText('Name: job-1')).toBeInTheDocument();
+  });
+});
+
+describe('Workloads', () => {
+  it.each([
+    ['preempted', { type: 'Preempted', status: 'True', reason: 'InClusterQueue' }, 'Yes', 'InClusterQueue'],
+    ['readmitted after preemption', { type: 'Preempted', status: 'False', reason: 'QuotaReserved' }, 'No', 'N/A']
+  ])('shows the preemption of a %s workload', (_, condition, preempted, reason) => {
+    renderPage({ data: { workloads: { items: [wl('ns-1', 'wl-1', { status: { conditions: [condition] } })] } }, error: null });
+
+    const row = screen.getByRole('link', { name: 'wl-1' }).closest('tr');
+    expect(within(row).getByText(preempted)).toBeInTheDocument();
+    expect(within(row).getByText(reason)).toBeInTheDocument();
   });
 });
