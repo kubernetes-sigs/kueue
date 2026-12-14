@@ -179,19 +179,10 @@ The checker requires at least `reconnect.reconnects` windows and
 `minDuringReconnectProbes` probes during reconnects, and fails when the P90
 latency of those probes exceeds `maxDuringReconnectProbeAdmissionP90Ms`.
 
-The committed bounds come from local runs on macOS (Apple Silicon) only. CI
-calibration is pending; recalibrate from at least five runs on the dedicated CI
-worker before relying on them there.
-
-| Run | Probes during reconnects | P90 | Max | Peak backlog |
-|---|---|---|---|---|
-| main, 3 runs | 41–75 | 37–42 ms | 43–52 ms | 1,735–2,550 at priority `-100`, at most 1 at `0` |
-| low priority reverted, 1 run | 41 | 3,387 ms | 4,347 ms | 1,730 at priority `0` |
-
-The regression run reverted the low priority of the reconnect resync, of the
-replayed `ADDED` events, and of the periodic requeue of admitted Workloads. The
-probes before and after reconnects stayed at about 40 ms P90 in all runs. The
-1,500 ms bound sits well between the two.
+The committed bounds come from local macOS runs, where probes during
+reconnects stayed near 40 ms P90 and reached about 3.4 s with the low priority
+reverted. Recalibrate from at least five runs on the dedicated CI worker before
+relying on them there.
 
 ## Worker-client configuration
 
