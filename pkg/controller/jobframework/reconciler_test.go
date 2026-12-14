@@ -227,11 +227,12 @@ func TestReconcileGenericJob(t *testing.T) {
 		wantErrIs         error
 	}{
 		"atomic invalid start error finishes the Workload": {
-			req:      baseReq,
-			job:      baseJob.DeepCopy(),
-			podSets:  basePodSets,
-			objs:     []client.Object{admittedWorkload.DeepCopy()},
-			startErr: invalidStartErr,
+			reconcilerOptions: []Option{WithClock(testingclock.NewFakeClock(reservedAt))},
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			objs:              []client.Object{admittedWorkload.DeepCopy()},
+			startErr:          invalidStartErr,
 			wantWorkloads: []kueue.Workload{
 				*wantAdmittedWorkload.Clone().ResourceVersion("2").
 					Condition(metav1.Condition{
@@ -1368,12 +1369,10 @@ func TestReconcileGenericJob(t *testing.T) {
 					*mocks.MockComposableJob
 				}{GenericJob: genericJob, MockComposableJob: mockComposableJob}
 			}
-			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme)
+			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+				WithStatusSubresource(&kueue.Workload{})
 			if !tc.namespaceMissing {
 				clBuilder = clBuilder.WithObjects(utiltesting.MakeNamespace(tc.req.Namespace))
-			}
-			if tc.startErr != nil {
-				clBuilder = clBuilder.WithStatusSubresource(&kueue.Workload{})
 			}
 			if tc.workloadCreateErr != nil {
 				clBuilder = clBuilder.WithInterceptorFuncs(interceptor.Funcs{
@@ -1392,11 +1391,7 @@ func TestReconcileGenericJob(t *testing.T) {
 				Build()
 
 			recorder := &utiltesting.EventRecorder{}
-			reconcilerOptions := append([]Option{}, tc.reconcilerOptions...)
-			if tc.startErr != nil {
-				reconcilerOptions = append(reconcilerOptions, WithClock(testingclock.NewFakeClock(reservedAt)))
-			}
-			rec := NewReconciler(cl, recorder, reconcilerOptions...)
+			rec := NewReconciler(cl, recorder, tc.reconcilerOptions...)
 			res, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: tc.req}, genericJob)
 			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
 				t.Fatalf("Unexpected error from ReconcileGenericJob: want error matching %v, got %v", tc.wantErrIs, err)
