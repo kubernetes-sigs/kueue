@@ -85,12 +85,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 			candidateIter := func(yieldCandidate func(*Target) bool) {
 				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, yieldCandidate)
 				if cont && features.Enabled(features.ConfigurablePreemptions) {
-					preemptionCtx.configurableEvaluator.FindCandidates(
-						preemptionCtx.snapshot,
-						preemptionCtx.frsNeedPreemption,
-						func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
-						yieldCandidate,
-					)
+					configurableCandidates(preemptionCtx, allowBorrowing)(yieldCandidate)
 				}
 			}
 			var strategyOpts []strategyOption
@@ -122,7 +117,7 @@ func iterateOverCandidates(
 }
 
 // classicalBands returns the bands of the classical candidates, wrapped as
-// targets.
+// targets, and the band of the PreemptionConfig candidates last.
 func classicalBands(preemptionCtx *preemptionCtx, iterator classical.CandidateIterator, allowBorrowing bool) iter.Seq[iter.Seq[*Target]] {
 	return func(yield func(iter.Seq[*Target]) bool) {
 		for band := range iterator.Bands(allowBorrowing) {
@@ -130,6 +125,26 @@ func classicalBands(preemptionCtx *preemptionCtx, iterator classical.CandidateIt
 				return
 			}
 		}
+		if features.Enabled(features.ConfigurablePreemptions) && preemptionCtx.configurableEvaluator.HasRules() {
+			// Victims selected by PreemptionConfig rules are evicted whole, so
+			// they form a trailing band.
+			yield(configurableCandidates(preemptionCtx, allowBorrowing))
+		}
+	}
+}
+
+// configurableCandidates yields the victims that the PreemptionConfig rules
+// select in the snapshot right now, removing each of them from it. It yields
+// them again at each walk, which is safe: the evaluator only returns candidates
+// still in the snapshot, and charges its limits afresh at each call.
+func configurableCandidates(preemptionCtx *preemptionCtx, allowBorrowing bool) iter.Seq[*Target] {
+	return func(yield func(*Target) bool) {
+		preemptionCtx.configurableEvaluator.FindCandidates(
+			preemptionCtx.snapshot,
+			preemptionCtx.frsNeedPreemption,
+			func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
+			yield,
+		)
 	}
 }
 
