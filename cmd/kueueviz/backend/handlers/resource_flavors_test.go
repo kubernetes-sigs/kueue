@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -110,6 +111,7 @@ func TestFetchResourceFlavors(t *testing.T) {
 }
 
 func TestFetchResourceFlavorDetails(t *testing.T) {
+	errList := apierrors.NewInternalError(errors.New("boom"))
 	cqA := makeClusterQueue("cq-a", "", "spot")
 	cqA.Spec.ResourceGroups[0].CoveredResources = []corev1.ResourceName{corev1.ResourceCPU}
 	cqA.Spec.ResourceGroups[0].Flavors[0].Resources = []kueue.ResourceQuota{
@@ -132,7 +134,7 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 		wantQueues  []map[string]any
 		wantNodes   []string
 		wantOmitted []string
-		wantErr     bool
+		wantErr     *apierrors.StatusError
 	}{
 		"returns queues and nodes using the flavor": {
 			objs:       objs,
@@ -167,7 +169,7 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 		},
 		"missing flavor returns error": {
 			flavorName: "missing",
-			wantErr:    true,
+			wantErr:    apierrors.NewNotFound(kueue.Resource("resourceflavors"), "missing"),
 		},
 		"node list error is returned": {
 			objs:       objs,
@@ -175,12 +177,12 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			funcs: &interceptor.Funcs{
 				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
 					if _, ok := list.(*corev1.NodeList); ok {
-						return errors.New("boom")
+						return errList
 					}
 					return c.List(ctx, list, opts...)
 				},
 			},
-			wantErr: true,
+			wantErr: errList,
 		},
 	}
 
@@ -189,10 +191,14 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchResourceFlavorDetails(t.Context(), tc.flavorName, middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchResourceFlavorDetails() error = %v, wantErr %v", err, tc.wantErr)
+			var statusErr *apierrors.StatusError
+			if err != nil && !errors.As(err, &statusErr) {
+				t.Fatalf("fetchResourceFlavorDetails() error = %v, want StatusError", err)
 			}
-			if tc.wantErr {
+			if diff := cmp.Diff(tc.wantErr, statusErr); diff != "" {
+				t.Fatalf("fetchResourceFlavorDetails() error (-want,+got):\n%s", diff)
+			}
+			if err != nil {
 				return
 			}
 

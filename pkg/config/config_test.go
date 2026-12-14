@@ -1378,6 +1378,7 @@ func TestWaitForPodsReadyIsEnabled(t *testing.T) {
 }
 
 func TestClusterProfileCRDPresentWithClient(t *testing.T) {
+	errGetCRD := apierrors.NewBadRequest("testing error getting CRD")
 	multiclusterCRD := &apiextensionsv1.CustomResourceDefinition{
 		Name: "clusterprofiles.multicluster.x-k8s.io",
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
@@ -1400,7 +1401,7 @@ func TestClusterProfileCRDPresentWithClient(t *testing.T) {
 		crd          *apiextensionsv1.CustomResourceDefinition
 		crdPresent   bool
 		failedGetCRD bool
-		wantError    bool
+		wantError    error
 	}{
 		"clusterProfile CRD not present": {},
 		"clusterProfile CRD present": {
@@ -1410,11 +1411,11 @@ func TestClusterProfileCRDPresentWithClient(t *testing.T) {
 		"error failed loading the ClusterProfile CRD": {
 			crd:          multiclusterCRD,
 			failedGetCRD: true,
-			wantError:    true,
+			wantError:    errGetCRD,
 		},
 		"error ClusterProfile CRD does not serve v1alpha2": {
 			crd:       multiclusterCRDWithoutV1alpha2,
-			wantError: true,
+			wantError: cmpopts.AnyError,
 		},
 	}
 
@@ -1431,23 +1432,17 @@ func TestClusterProfileCRDPresentWithClient(t *testing.T) {
 			fake.PrependReactor("get", "customresourcedefinitions", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
 				getAction := action.(clienttesting.GetAction)
 				if getAction.GetName() == multiclusterCRD.Name && tc.failedGetCRD {
-					return true, nil, apierrors.NewBadRequest("testing error getting CRD")
+					return true, nil, errGetCRD
 				}
 				return false, nil, nil
 			})
 
 			gotPresent, err := clusterProfileCRDPresentWithClient(ctx, fake)
-			if tc.wantError {
-				if err == nil {
-					t.Error("Expected error but got none")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error:%s", err)
-				}
-				if gotPresent != tc.crdPresent {
-					t.Errorf("Unexpected CRD presence: got %v, want %v", gotPresent, tc.crdPresent)
-				}
+			if diff := cmp.Diff(tc.wantError, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("clusterProfileCRDPresentWithClient() error (-want,+got):\n%s", diff)
+			}
+			if err == nil && gotPresent != tc.crdPresent {
+				t.Errorf("Unexpected CRD presence: got %v, want %v", gotPresent, tc.crdPresent)
 			}
 		})
 	}
