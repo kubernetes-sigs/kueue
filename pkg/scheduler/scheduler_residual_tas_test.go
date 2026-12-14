@@ -410,14 +410,18 @@ func TestMultiVictimPreemptionWithResidualTASPods(t *testing.T) {
 func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	const rack = "example.com/rack"
-	cases := map[string]struct {
-		priority     int32
-		workloadName string
-		policy       *corev1.PreemptionPolicy
-		count        int
-		quota        string
-		wantFit      bool
-	}{
+	features.SetFeatureGateDuringTest(t, features.PartialAdmission, true)
+	type testCase struct {
+		priority         int32
+		workloadName     string
+		policy           *corev1.PreemptionPolicy
+		count            int
+		quota            string
+		wantFit          bool
+		otherPodSet      *kueue.PodSet
+		resolvedPriority *int32
+	}
+	cases := map[string]testCase{
 		"lower priority unmanaged pod":  {priority: -50, count: 2, quota: "8", wantFit: true},
 		"same priority unmanaged pod":   {count: 2, quota: "8"},
 		"pod with a workload reference": {priority: -50, workloadName: "old", count: 2, quota: "8"},
@@ -425,11 +429,30 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 		"cannot place entire job":       {priority: -50, count: 3, quota: "12"},
 		"insufficient quota":            {priority: -50, count: 2, quota: "4"},
 	}
+	zeroCount := utiltestingapi.MakePodSet("empty", 0).Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
+	zeroCount.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+	cases["zero-count PodSet cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: zeroCount}
+	reducible := utiltestingapi.MakePodSet("reducible", 1).SetMinimumCount(0).Request(corev1.ResourceCPU, "2").Obj()
+	reducible.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+	cases["PodSet reduced to zero cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: reducible}
+	cases["non-TAS launcher needs no topology assignment"] = testCase{
+		priority: -50, count: 2, quota: "8", wantFit: true,
+		otherPodSet: utiltestingapi.MakePodSet("launcher", 1).Request(corev1.ResourceCPU, "1").Obj(),
+	}
+	cases["resolved Pod priority takes precedence over the current default"] = testCase{
+		priority: 0, count: 2, quota: "8", resolvedPriority: new(int32(0)),
+	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
+			pc := utiltesting.MakePriorityClass("default").PriorityValue(100).Obj()
+			pc.GlobalDefault = true
 			cl := utiltesting.NewFakeClient()
+			if tc.resolvedPriority != nil {
+				cl = utiltesting.NewFakeClient(pc)
+			}
 			cache := schdcache.New(cl)
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("cpu").Obj())
 			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(rack, corev1.LabelHostname).Obj())
 			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").TopologyName("topology").Obj())
 			for _, node := range []string{"a", "b"} {
@@ -439,7 +462,8 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 					Ready().Obj())
 			}
 			cq := utiltestingapi.MakeClusterQueue("cq").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(gpu, tc.quota).Obj()).Obj()
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(gpu, tc.quota).Obj()).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("cpu").Resource(corev1.ResourceCPU, "1").Obj()).Obj()
 			if err := cache.AddClusterQueue(ctx, cq); err != nil {
 				t.Fatalf("adding ClusterQueue: %v", err)
 			}
@@ -454,7 +478,12 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 			podSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
 				Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
 			podSet.Template.Spec.PreemptionPolicy = tc.policy
-			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("train", "ns").PodSets(*podSet).Obj())
+			podSet.Template.Spec.Priority = tc.resolvedPriority
+			podSets := []kueue.PodSet{*podSet}
+			if tc.otherPodSet != nil {
+				podSets = append(podSets, *tc.otherPodSet)
+			}
+			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("train", "ns").PodSets(podSets...).Obj())
 			wl.ClusterQueue = "cq"
 			snap, err := cache.Snapshot(ctx)
 			if err != nil {
