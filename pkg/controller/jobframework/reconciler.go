@@ -1265,6 +1265,18 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
 	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
 }
 
+// workloadControlledByJob reports whether wl can supply the pod template
+// written back onto a running job. When FinishOrphanedWorkloads is enabled,
+// EquivalentToWorkload ignores a Workload whose controller UID is an earlier
+// object of the same name, and restoration follows that rule.
+func workloadControlledByJob(job GenericJob, wl *kueue.Workload) bool {
+	if !features.Enabled(features.FinishOrphanedWorkloads) {
+		return true
+	}
+	owner := metav1.GetControllerOf(wl)
+	return owner != nil && owner.UID == job.Object().GetUID()
+}
+
 // workloadOwnedBy reports whether the workload is already associated with the
 // job object. Regular prebuilt workloads are adopted with a controller
 // reference, while composable jobs (pod groups) record plain owner references
@@ -1544,7 +1556,7 @@ func (r *JobReconciler) stopJobWithoutMatchingWorkload(ctx context.Context, job 
 	}
 
 	var w *kueue.Workload
-	if len(toDelete) == 1 {
+	if len(toDelete) == 1 && workloadControlledByJob(job, toDelete[0]) {
 		// The job may have been modified and hence the existing workload
 		// doesn't match the job anymore. All bets are off if there are more
 		// than one workload...
