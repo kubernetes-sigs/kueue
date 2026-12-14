@@ -674,7 +674,7 @@ type Resources struct {
 	ExcludeResourcePrefixes []string `json:"excludeResourcePrefixes,omitempty"`
 
 	// Transformations defines how to transform PodSpec resources into Workload resource requests.
-	// This is intended to be a map with Input as the key (enforced by validation code)
+	// Each combination of input and flavor must be unique.
 	Transformations []ResourceTransformation `json:"transformations,omitempty"`
 
 	// DeviceClassMappings defines mappings from device classes to logical resources
@@ -703,6 +703,12 @@ const Retain ResourceTransformationStrategy = "Retain"
 const Replace ResourceTransformationStrategy = "Replace"
 
 type ResourceTransformation struct {
+	// Flavor scopes this rule to the candidate ResourceFlavor for Input.
+	// Scoped transformations retain Input and generate positive whole-unit credits.
+	// Leave unset to apply the rule globally before assigning flavors.
+	// +optional
+	Flavor string `json:"flavor,omitempty"`
+
 	// Input is the name of the input resource.
 	// It must not be `pods`; that exact name is reserved for Kueue's internal
 	// Pod-count accounting. A qualified name such as `example.com/pods` is allowed.

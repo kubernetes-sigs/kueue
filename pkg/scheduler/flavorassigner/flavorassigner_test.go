@@ -5551,6 +5551,119 @@ func withSpareTolerationCapacity(ps kueue.PodSet) kueue.PodSet {
 // We have 3 flavors: uno, due, tre. Each has 10 compute and 10 gpu.
 // These FlavorResources are provided by test-clusterqueue, and made
 // available to its Cohort.
+func TestAssignFlavorsWithScopedCredits(t *testing.T) {
+	const gpu corev1.ResourceName = "nvidia.com/gpu"
+	const credit corev1.ResourceName = "quota.example.com/gpu-credit"
+
+	flavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"h100":    utiltestingapi.MakeResourceFlavor("h100").NodeLabel("gpu", "h100").Obj(),
+		"a100":    utiltestingapi.MakeResourceFlavor("a100").NodeLabel("gpu", "a100").Obj(),
+		"credits": utiltestingapi.MakeResourceFlavor("credits").Obj(),
+	}
+	transforms := workload.WithResourceTransformations([]configapi.ResourceTransformation{
+		{Input: gpu, Flavor: "h100", Outputs: corev1.ResourceList{credit: resource.MustParse("4")}},
+		{Input: gpu, Flavor: "a100", Outputs: corev1.ResourceList{credit: resource.MustParse("2")}},
+	})
+	podSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(gpu, "1")
+	cases := map[string]struct {
+		budget string
+		podSet *kueue.PodSet
+		want   []kueue.PodSetAssignment
+	}{
+		"H100 fits both quotas": {
+			budget: "8",
+			podSet: podSet.Clone().Obj(),
+			want: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Count(2).Assignment(gpu, "h100", "2").Assignment(credit, "credits", "8").Obj(),
+			},
+		},
+		"H100 exceeds credit quota but A100 fits": {
+			budget: "6",
+			podSet: podSet.Clone().Obj(),
+			want: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Count(2).Assignment(gpu, "a100", "2").Assignment(credit, "credits", "4").Obj(),
+			},
+		},
+		"compatible flavor exceeds credit quota": {
+			budget: "6",
+			podSet: podSet.Clone().NodeSelector(map[string]string{"gpu": "h100"}).Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cq := utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("h100").Resource(gpu, "2").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("a100").Resource(gpu, "2").Obj(),
+				).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("credits").Resource(credit, tc.budget).Obj()).
+				Obj()
+			cache := schdcache.New(utiltesting.NewFakeClient())
+			for _, flavor := range flavors {
+				cache.AddOrUpdateResourceFlavor(log, flavor)
+			}
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("add cluster queue: %v", err)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("build snapshot: %v", err)
+			}
+			jobWorkload := utiltestingapi.MakeWorkload("job", "default").PodSets(*tc.podSet)
+			wl := jobWorkload.Obj()
+			wi := workload.NewInfo(log, wl, transforms)
+			assigner := New(wi, snapshot.ClusterQueue(kueue.ClusterQueueReference(cq.Name)), flavors,
+				false, &testOracle{}, nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+			assignment := assigner.AssignFlavors(ctx, log, nil)
+			wantMode := NoFit
+			if tc.want != nil {
+				wantMode = Fit
+			}
+			if mode := assignment.RepresentativeMode(); mode != wantMode {
+				t.Fatalf("representative mode = %s, want %s", mode, wantMode)
+			}
+			if wantMode == Fit {
+				podSetAssignments := assignment.ToAPI(log, wl)
+				if diff := cmp.Diff(tc.want, podSetAssignments); diff != "" {
+					t.Errorf("pod set assignments mismatch (-want,+got):\n%s", diff)
+				}
+				creditResource := resources.FlavorResource{Flavor: "credits", Resource: credit}
+				wantCharge := resources.AmountFromQuantity(credit, tc.want[0].ResourceUsage[credit])
+				if got := assignment.TotalRequestsFor(log, wi)[creditResource]; !got.Equal(wantCharge) {
+					t.Errorf("preemption credit request = %v, want %v", got, wantCharge)
+				}
+
+				admission := &kueue.Admission{ClusterQueue: kueue.ClusterQueueReference(cq.Name), PodSetAssignments: podSetAssignments}
+				reserved := jobWorkload.Clone().ReserveQuotaAt(admission, time.Now()).Obj()
+				if !cache.AddOrUpdateWorkload(ctx, log, reserved) {
+					t.Fatal("cache did not record the reservation")
+				}
+				budget := resources.AmountFromQuantity(credit, resource.MustParse(tc.budget))
+				reservedSnapshot, err := cache.Snapshot(ctx)
+				if err != nil {
+					t.Fatalf("build snapshot with reservation: %v", err)
+				}
+				if got := reservedSnapshot.ClusterQueue(admission.ClusterQueue).Available(creditResource); !got.Equal(budget.Sub(wantCharge)) {
+					t.Errorf("available credits after reservation = %v, want %v", got, budget.Sub(wantCharge))
+				}
+				if err := cache.DeleteWorkload(log, workload.Key(reserved)); err != nil {
+					t.Fatalf("release reservation: %v", err)
+				}
+				releasedSnapshot, err := cache.Snapshot(ctx)
+				if err != nil {
+					t.Fatalf("build snapshot after release: %v", err)
+				}
+				if got := releasedSnapshot.ClusterQueue(admission.ClusterQueue).Available(creditResource); !got.Equal(budget) {
+					t.Errorf("available credits after release = %v, want %v", got, budget)
+				}
+			}
+		})
+	}
+}
+
 func TestAssignFlavors_ReclaimBeforePriorityPreemption(t *testing.T) {
 	type rfMap = map[corev1.ResourceName]kueue.ResourceFlavorReference
 	cases := map[string]struct {

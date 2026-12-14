@@ -391,6 +391,19 @@ func (a *Assignment) TotalRequestsFor(log logr.Logger, wl *workload.Info) resour
 			usage[resources.FlavorResource{Flavor: flv, Resource: res}] = usage[resources.FlavorResource{Flavor: flv, Resource: res}].Add(q)
 		})
 	}
+	for _, rules := range wl.FlavorTransformations {
+		for _, rule := range rules {
+			for name := range rule.Outputs {
+				for fr, amount := range a.Usage.Quota.Assigned {
+					if fr.Resource == name {
+						// These requests are computed with the assigned flavor,
+						// so they are absent from the Workload's original requests.
+						usage[fr] = amount
+					}
+				}
+			}
+		}
+	}
 	return usage
 }
 

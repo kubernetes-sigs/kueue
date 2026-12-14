@@ -1444,6 +1444,15 @@ re-queuing an evicted workload.</p>
 <tbody>
     
   
+<tr><td><code>flavor</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>Flavor scopes this rule to the candidate ResourceFlavor for Input.
+Scoped transformations retain Input and generate positive whole-unit credits.
+Leave unset to apply the rule globally before assigning flavors.</p>
+</td>
+</tr>
 <tr><td><code>input</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#resourcename-v1-core"><code>k8s.io/api/core/v1.ResourceName</code></a>
 </td>
@@ -1543,7 +1552,7 @@ An empty Outputs combined with a <code>Replace</code> Strategy causes the Input 
 </td>
 <td>
    <p>Transformations defines how to transform PodSpec resources into Workload resource requests.
-This is intended to be a map with Input as the key (enforced by validation code)</p>
+Each combination of input and flavor must be unique.</p>
 </td>
 </tr>
 <tr><td><code>deviceClassMappings</code><br/>

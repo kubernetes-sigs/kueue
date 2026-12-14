@@ -312,6 +312,7 @@ func (a *FlavorAssigner) AssignFlavors(
 		quotaUsage := withShrinkingUsage(assignment.Usage.Quota.Assigned, unvisitedShrinkingUsage)
 
 		groupFlavors, groupStatus, consideredFlavors := a.assignGroupFlavors(ctx, log, &assignment, podSets, quotaUsage, assignedRequests)
+		a.recordFlavorCredits(podSets, groupFlavors)
 
 		// The quota check kept this total exactly. resourceUsage is a Quantity,
 		// which cannot hold it, so writing the cap would make the cache account
@@ -752,6 +753,10 @@ func (a *FlavorAssigner) groupShrinkingQuotaDeltas(podSets []indexedPodSet) reso
 			if ips.podSet.Requests != nil {
 				newVal = ips.podSet.Requests.ResourceValue(rName)
 			}
+			if a.isFlavorCredit(rName) {
+				// Credit deltas are only known once a candidate's GPU flavor is evaluated.
+				return
+			}
 			if deltas == nil {
 				deltas = make(resources.FlavorResourceQuantities)
 			}
@@ -890,6 +895,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	}
 
 	status := NewStatus()
+	allRequests := requests
 	requests = filterRequestedResources(requests, resourceGroup.CoveredResources)
 	if probeRequests != nil {
 		probeRequests = filterRequestedResources(probeRequests, resourceGroup.CoveredResources)
@@ -932,6 +938,9 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		}
 
 		result := a.evaluateFlavorResources(ctx, log, fName, psIDs, requests, assignmentUsage)
+		if result.mode.preemptionMode != noFit {
+			a.evaluateFlavorCredits(ctx, fName, psIDs, requests, allRequests, assignmentUsage, &result)
+		}
 		status.reasons = append(status.reasons, result.quotaReasons...)
 		if result.mode.preemptionMode > noPreemptionCandidates {
 			triedFlavors.Delete(fName)

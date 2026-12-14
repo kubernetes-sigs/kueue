@@ -6110,6 +6110,59 @@ func TestScheduleForTAS(t *testing.T) {
 					Message("Admitted by ClusterQueue tas-main, wait time since reservation was 0s").Obj(),
 			},
 		},
+		"flavor scoped GPU credits keep physical TAS requests": {
+			resourceTransformations: []config.ResourceTransformation{{
+				Input:    "nvidia.com/gpu",
+				Flavor:   defaultTASFlavor.Name,
+				Strategy: new(config.Retain),
+				Outputs:  corev1.ResourceList{"quota.example.com/gpu-credit": resource.MustParse("4")},
+			}},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").Label("tas-node", "true").Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2"), corev1.ResourcePods: resource.MustParse("10")}).
+					Ready().Obj(),
+			},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor, creditsFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas(defaultTASFlavor.Name).
+							Resource("nvidia.com/gpu", "2").Obj(),
+					).
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas(creditsFlavor.Name).
+							Resource("quota.example.com/gpu-credit", "8").Obj(),
+					).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request("nvidia.com/gpu", "2").
+						Obj()).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment("nvidia.com/gpu", kueue.ResourceFlavorReference(defaultTASFlavor.Name), "2").
+						Assignment("quota.example.com/gpu-credit", kueue.ResourceFlavorReference(creditsFlavor.Name), "8").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).
+					Message("Quota reserved in ClusterQueue tas-main, wait time since queued was 9223372037s").Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).
+					Message("Admitted by ClusterQueue tas-main, wait time since reservation was 0s").Obj(),
+			},
+		},
 		"workload with Resource Transformation (Retain CPU → cpu_credits, not enough credits)": {
 			resourceTransformations: []config.ResourceTransformation{{
 				Input:    corev1.ResourceCPU,
