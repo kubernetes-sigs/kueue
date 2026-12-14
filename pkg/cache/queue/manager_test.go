@@ -4799,6 +4799,88 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			t.Errorf("queue assignment = %q, want %q", got, "earth/bar")
 		}
 	})
+
+	preemptionGateCases := map[string]struct {
+		openGate   bool
+		wantActive bool
+	}{
+		"preemption gate opened while inflight": {
+			openGate:   true,
+			wantActive: true,
+		},
+		"unchanged gated workload stays inadmissible": {
+			openGate:   false,
+			wantActive: false,
+		},
+	}
+	for name, tc := range preemptionGateCases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("a", "earth").
+				Queue("foo").
+				PreemptionGates(kueue.PreemptionGate{Name: "gate"}).
+				Obj()
+			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+			lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("cq").Obj()
+			cl := utiltesting.NewFakeClient(wl, lq, cq)
+			clk := testingclock.NewFakeClock(time.Now())
+			manager := NewManagerForUnitTests(cl, nil, WithClock(clk), WithPreemptionExpectations(preemptexpectations.New()))
+			ctx, log := utiltesting.ContextWithLog(t)
+			if err := manager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Failed adding queue: %v", err)
+			}
+			if err := manager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed adding clusterQueue: %v", err)
+			}
+
+			popped := popOneHead(t, manager, "cq")
+			if popped == nil || workload.Key(popped.Obj) != "earth/a" {
+				t.Fatalf("checked out %v, want earth/a", popped)
+			}
+
+			cqImpl := manager.getClusterQueue("cq")
+			wantWl := wl
+			if tc.openGate {
+				// Simulate the preemption gate being opened while the scheduler is
+				// evaluating the popped (still-gated) workload. PushOrUpdate skips
+				// updates while inflight and relies on RequeueWorkload to re-activate it.
+				var w kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(popped.Obj), &w); err != nil {
+					t.Fatalf("Failed getting workload: %v", err)
+				}
+				workload.OpenPreemptionGate(&w, "gate", metav1.NewTime(clk.Now()))
+				if err := cl.Status().Update(ctx, &w); err != nil {
+					t.Fatalf("Failed updating workload status: %v", err)
+				}
+				if err := manager.AddOrUpdateWorkload(ctx, log, &w); err != nil {
+					t.Fatalf("Failed updating workload in queue manager: %v", err)
+				}
+				wantWl = &w
+			}
+
+			if !manager.RequeueWorkload(ctx, &popped.Info, RequeueReasonPreemptionGated, QuotaReservedReason(kueue.PreemptionGated)) {
+				t.Fatal("RequeueWorkload did not requeue the workload")
+			}
+			if tc.wantActive {
+				if got := cqImpl.workloads.GetActive("earth/a"); got == nil {
+					t.Error("workload with opened preemption gate was not placed in active heap")
+				} else if diff := gocmp.Diff(wantWl, got.Obj); diff != "" {
+					t.Errorf("active workload mismatch (-want,+got):\n%s", diff)
+				}
+				if cqImpl.workloads.inadmissible.hasKey("earth/a") {
+					t.Error("workload with opened preemption gate was placed in inadmissible")
+				}
+			} else {
+				if cqImpl.workloads.GetActive("earth/a") != nil {
+					t.Error("unchanged gated workload was placed in active heap")
+				}
+				if got := cqImpl.workloads.GetInadmissible("earth/a"); got == nil {
+					t.Error("unchanged gated workload was not placed in inadmissible")
+				} else if diff := gocmp.Diff(wantWl, got.Obj, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("inadmissible workload mismatch (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
 }
 
 // TestDeleteLocalQueueReleasesInflight covers deleting a LocalQueue while one of
