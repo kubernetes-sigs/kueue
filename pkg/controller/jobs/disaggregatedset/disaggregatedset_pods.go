@@ -120,6 +120,45 @@ func (r *Reconciler) releasePods(ctx context.Context, namespace, dsName string) 
 	})
 }
 
+// releasePodsWithLostOwners ungates the Pods of a DisaggregatedSet that Kueue
+// no longer manages whose owners are gone. Its other Pods stay as they are.
+func (r *Reconciler) releasePodsWithLostOwners(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet) error {
+	pods, err := r.listPods(ctx, ds.Namespace, ds.Name)
+	if err != nil || len(pods) == 0 {
+		return err
+	}
+	children, err := r.listChildObjects(ctx, ds, pods)
+	if err != nil {
+		return err
+	}
+	return parallelize.Until(ctx, len(pods), func(i int) error {
+		pod := &pods[i]
+		if utilpod.IsTerminated(pod) || pod.DeletionTimestamp != nil {
+			return nil
+		}
+		_, _, err := r.releaseIfOwnersLost(ctx, ds, children, pod)
+		return err
+	})
+}
+
+// releaseIfOwnersLost ungates a Pod whose owners are gone, and reports whether
+// it did. Kueue no longer manages the Pods of a deleted child object, so it
+// releases them, as the LeaderWorkerSet integration does. A Pod that was never
+// adopted has no owner to lose, so it stays gated.
+func (r *Reconciler) releaseIfOwnersLost(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, children *childObjects, pod *corev1.Pod) (ownership, bool, error) {
+	owners, err := r.checkOwnership(ctx, ds, children, pod)
+	if err != nil {
+		return owners, false, err
+	}
+	_, adopted := pod.Labels[constants.ManagedByKueueLabelKey]
+	if owners.gone || owners.orphaned && adopted {
+		// Patch a copy: other Pods resolve their leader through children.pods,
+		// which points at this Pod, and the patch rewrites the object it gets.
+		return owners, true, r.ungatePod(ctx, pod.DeepCopy())
+	}
+	return owners, false, nil
+}
+
 // podSlot identifies one PodSet of one slice.
 type podSlot struct {
 	slice      int32
@@ -171,17 +210,11 @@ func (r *Reconciler) checkPod(ctx context.Context, ds *disaggregatedsetv1.Disagg
 	}
 	log := ctrl.LoggerFrom(ctx).WithValues("pod", klog.KObj(pod))
 
-	owners, err := r.checkOwnership(ctx, ds, children, pod)
-	if err != nil {
+	owners, released, err := r.releaseIfOwnersLost(ctx, ds, children, pod)
+	if err != nil || released {
 		return nil, err
 	}
-	// Kueue no longer manages the Pods of a deleted child object, so it
-	// releases them, as the LeaderWorkerSet integration does. A Pod that was
-	// never adopted has no owner to lose, so it stays gated.
 	_, adopted := pod.Labels[constants.ManagedByKueueLabelKey]
-	if owners.gone || owners.orphaned && adopted {
-		return nil, r.ungatePod(ctx, pod)
-	}
 	reason := owners.notAdopted
 	// A member that a scale-down is removing keeps its slot until the
 	// StatefulSet controller deletes it. The StatefulSet controller never

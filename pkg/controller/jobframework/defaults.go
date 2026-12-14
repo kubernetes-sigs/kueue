@@ -44,16 +44,7 @@ func (m *IntegrationManager) ApplyDefaultForSuspend(ctx context.Context, job Gen
 	if !suspend || job.IsSuspended() {
 		return nil
 	}
-	// The job reconciler skips every job in a namespace that
-	// managedJobsNamespaceSelector doesn't match, even with a queue name, so a
-	// job suspended there would stay suspended.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
-	if err != nil {
-		return err
-	}
-	if managed {
-		job.Suspend()
-	}
+	job.Suspend()
 	return nil
 }
 

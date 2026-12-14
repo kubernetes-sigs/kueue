@@ -30,6 +30,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -201,15 +202,20 @@ func TestReconciler(t *testing.T) {
 		SuspendedByParent(FrameworkName).
 		Gate(podconstants.SchedulingGateName)
 
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
+	unmanagedNamespace := utiltesting.MakeNamespace(testNS)
+
 	cases := map[string]struct {
-		featureGates  map[featuregate.Feature]bool
-		ds            *disaggregatedsetv1.DisaggregatedSet
-		owners        []client.Object
-		workloads     []kueue.Workload
-		pods          []corev1.Pod
-		wantWorkloads []kueue.Workload
-		wantPods      []corev1.Pod
-		wantEvents    []utiltesting.EventRecord
+		featureGates map[featuregate.Feature]bool
+		// managedJobsNamespaceSelector is passed to the reconciler, when set.
+		managedJobsNamespaceSelector labels.Selector
+		ds                           *disaggregatedsetv1.DisaggregatedSet
+		owners                       []client.Object
+		workloads                    []kueue.Workload
+		pods                         []corev1.Pod
+		wantWorkloads                []kueue.Workload
+		wantPods                     []corev1.Pod
+		wantEvents                   []utiltesting.EventRecord
 		// createErr is returned by every Workload create, and by Reconcile.
 		createErr error
 		// wantOwnerGets is the number of StatefulSets, LeaderWorkerSets and Pods
@@ -666,6 +672,24 @@ func TestReconciler(t *testing.T) {
 			wantWorkloads: []kueue.Workload{*baseWorkload.Clone().Obj()},
 			wantPods:      []corev1.Pod{*ungatedPrefillPod.Clone().Obj()},
 		},
+		"ungates a Pod whose StatefulSet is gone after the namespace stopped matching the selector": {
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			ds:                           baseDS.Clone().Obj(),
+			owners:                       []client.Object{unmanagedNamespace, prefillLWSObj.Obj()},
+			workloads:                    []kueue.Workload{*baseWorkload.Clone().Obj()},
+			pods:                         []corev1.Pod{*adoptedPrefillPod.Clone().Obj()},
+			wantWorkloads:                []kueue.Workload{*baseWorkload.Clone().Obj()},
+			wantPods:                     []corev1.Pod{*ungatedAdoptedPrefillPod.Clone().Obj()},
+		},
+		"keeps the Pods and Workloads as they are after the namespace stopped matching the selector": {
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			ds:                           baseDS.Clone().Slices(2).Obj(),
+			owners:                       []client.Object{unmanagedNamespace, prefillLWSObj.Obj(), prefillSTS.Obj()},
+			workloads:                    []kueue.Workload{*baseWorkload.Clone().Obj()},
+			pods:                         []corev1.Pod{*adoptedPrefillPod.Clone().Obj(), *prefillPod.Clone().Name(prefillLWS + "-1").UID(prefillLWS + "-1").Obj()},
+			wantWorkloads:                []kueue.Workload{*baseWorkload.Clone().Obj()},
+			wantPods:                     []corev1.Pod{*adoptedPrefillPod.Clone().Obj(), *prefillPod.Clone().Name(prefillLWS + "-1").UID(prefillLWS + "-1").Obj()},
+		},
 		"keeps a Pod gated whose StatefulSet was recreated with another UID": {
 			ds: baseDS.Clone().Obj(),
 			owners: []client.Object{
@@ -857,7 +881,8 @@ func TestReconciler(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 
 			reconciler, err := NewReconciler(ctx, kClient, indexer, recorder,
-				jobframework.WithIntegrationManager(newTestIntegrationManager(t)))
+				jobframework.WithIntegrationManager(newTestIntegrationManager(t)),
+				jobframework.WithManagedJobsNamespaceSelector(tc.managedJobsNamespaceSelector))
 			if err != nil {
 				t.Fatalf("Error creating the reconciler: %v", err)
 			}

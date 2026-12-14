@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -64,14 +65,61 @@ var (
 )
 
 func TestDefault(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label("managed", "true").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
 	testCases := map[string]struct {
-		oldDS                      *disaggregatedsetv1.DisaggregatedSet
-		ds                         *disaggregatedsetv1.DisaggregatedSet
-		manageJobsWithoutQueueName bool
-		defaultLqExist             bool
-		defaultWPCExist            bool
-		want                       *disaggregatedsetv1.DisaggregatedSet
+		initObjs                     []client.Object
+		oldDS                        *disaggregatedsetv1.DisaggregatedSet
+		ds                           *disaggregatedsetv1.DisaggregatedSet
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		defaultLqExist               bool
+		defaultWPCExist              bool
+		want                         *disaggregatedsetv1.DisaggregatedSet
 	}{
+		"DisaggregatedSet with queue in a namespace matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			ds: testingds.MakeDisaggregatedSet("ds", managedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill")).
+				Obj(),
+			want: testingds.MakeDisaggregatedSet("ds", managedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill").
+					PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					PodGroupServingAnnotation()).
+				Obj(),
+		},
+		// The Pod reconciler skips Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so marking the Pod templates as suspended by the parent there
+		// would leave its Pods gated forever.
+		"DisaggregatedSet with queue in a namespace not matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			ds: testingds.MakeDisaggregatedSet("ds", unmanagedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill"), testingds.MakeRole("decode").WithLeader()).
+				Obj(),
+			want: testingds.MakeDisaggregatedSet("ds", unmanagedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill"), testingds.MakeRole("decode").WithLeader()).
+				Obj(),
+		},
+		"DisaggregatedSet with queue in a namespace not matching managedJobsNamespaceSelector with manageJobsWithoutQueueName": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			ds: testingds.MakeDisaggregatedSet("ds", unmanagedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill")).
+				Obj(),
+			want: testingds.MakeDisaggregatedSet("ds", unmanagedNamespace.Name).
+				Queue("queue").
+				Roles(testingds.MakeRole("prefill")).
+				Obj(),
+		},
 		"unmanaged DisaggregatedSet is not changed": {
 			ds: testingds.MakeDisaggregatedSet("ds", "default").
 				Roles(testingds.MakeRole("prefill"), testingds.MakeRole("decode").WithLeader()).
@@ -246,7 +294,7 @@ func TestDefault(t *testing.T) {
 				ctx = utiltesting.ContextWithUpdateRequest(ctx, t, tc.oldDS)
 			}
 
-			builder := utiltesting.NewClientBuilder()
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.initObjs...)
 			if tc.defaultWPCExist {
 				builder = builder.WithObjects(utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj())
 			}
@@ -260,10 +308,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			w := &Webhook{
-				integrationManager:         integrationManager,
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
+				integrationManager:           integrationManager,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
 			}
 			if err := w.Default(ctx, tc.ds); err != nil {
 				t.Fatalf("Unexpected error: %v", err)
@@ -821,8 +870,9 @@ func TestValidateUpdate(t *testing.T) {
 		oldObj       *disaggregatedsetv1.DisaggregatedSet
 		newObj       *disaggregatedsetv1.DisaggregatedSet
 		// failLimitRangeList makes listing the LimitRanges fail, as before the cache of the manager starts.
-		failLimitRangeList bool
-		wantErr            error
+		failLimitRangeList           bool
+		managedJobsNamespaceSelector labels.Selector
+		wantErr                      error
 	}{
 		"unrelated update of a DisaggregatedSet that exceeds the limits after Topology Aware Scheduling is enabled": {
 			oldObj: baseDS.Clone().Roles(largeTASRole).RoleStatus("prefill", 1).Obj(),
@@ -924,6 +974,28 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(rolesPath, nil, ""),
 			}.ToAggregate(),
+		},
+		"changing the group size after the namespace stopped matching the selector but a Workload exists": {
+			objs: []runtime.Object{
+				utiltesting.MakeNamespace("ns"),
+				utiltestingapi.MakeWorkload("wl", "ns").
+					OwnerReference(gvk, "ds", "ds-uid").
+					Obj(),
+			},
+			oldObj:                       baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
+			newObj:                       baseDS.Clone().Roles(baseRole.Clone().Size(3)).RoleStatus("prefill", 1).Obj(),
+			managedJobsNamespaceSelector: labels.Nothing(),
+			wantErr: field.ErrorList{
+				field.Invalid(role0LWTPath.Child("size"), nil, ""),
+			}.ToAggregate(),
+		},
+		"changing the group size after the namespace stopped matching the selector and no Workload exists": {
+			objs: []runtime.Object{
+				utiltesting.MakeNamespace("ns"),
+			},
+			oldObj:                       baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
+			newObj:                       baseDS.Clone().Roles(baseRole.Clone().Size(3)).RoleStatus("prefill", 1).Obj(),
+			managedJobsNamespaceSelector: labels.Nothing(),
 		},
 		"changing the group size": {
 			oldObj: baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
@@ -1107,7 +1179,11 @@ func TestValidateUpdate(t *testing.T) {
 				})
 			}
 			client := clientBuilder.Build()
-			w := &Webhook{integrationManager: newTestIntegrationManager(t), client: client}
+			w := &Webhook{
+				integrationManager:           newTestIntegrationManager(t),
+				client:                       client,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+			}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warns, err := w.ValidateUpdate(ctx, tc.oldObj, tc.newObj)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {

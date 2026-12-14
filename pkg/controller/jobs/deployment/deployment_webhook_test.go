@@ -23,8 +23,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -50,14 +52,57 @@ func TestDefault(t *testing.T) {
 		staleWFPR = `{"timeoutSeconds":60,"recoveryTimeoutSeconds":40}`
 		validWFPR = `{"timeoutSeconds":20,"recoveryTimeoutSeconds":20}`
 	)
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label("managed", "true").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
 	testCases := map[string]struct {
-		oldDeployment   *appsv1.Deployment
-		deployment      *appsv1.Deployment
-		defaultLqExist  bool
-		defaultWPCExist bool
-		want            *appsv1.Deployment
-		featureGates    map[featuregate.Feature]bool
+		initObjs                     []client.Object
+		oldDeployment                *appsv1.Deployment
+		deployment                   *appsv1.Deployment
+		defaultLqExist               bool
+		defaultWPCExist              bool
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		want                         *appsv1.Deployment
+		featureGates                 map[featuregate.Feature]bool
 	}{
+		"deployment with queue in a namespace matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			deployment: testingdeployment.MakeDeployment("test-pod", managedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+			want: testingdeployment.MakeDeployment("test-pod", managedNamespace.Name).
+				PodTemplateSpecManagedByKueue().
+				Queue("test-queue").
+				PodTemplateSpecQueue("test-queue").
+				PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				Obj(),
+		},
+		// The Pod reconciler skips Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so marking the Pod template as managed there would leave its
+		// Pods gated forever.
+		"deployment with queue in a namespace not matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			deployment: testingdeployment.MakeDeployment("test-pod", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+			want: testingdeployment.MakeDeployment("test-pod", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+		},
+		"deployment with queue in a namespace not matching managedJobsNamespaceSelector with manageJobsWithoutQueueName": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			deployment: testingdeployment.MakeDeployment("test-pod", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+			want: testingdeployment.MakeDeployment("test-pod", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+		},
 		"deployment without queue": {
 			deployment: testingdeployment.MakeDeployment("test-pod", "").Obj(),
 			want:       testingdeployment.MakeDeployment("test-pod", "").Obj(),
@@ -290,13 +335,13 @@ func TestDefault(t *testing.T) {
 			}
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, "pod"))
-			builder := utiltesting.NewClientBuilder()
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.initObjs...)
 			if tc.defaultWPCExist {
 				builder = builder.WithObjects(utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj())
 			}
-			client := builder.Build()
-			cqCache := schdcache.New(client)
-			queueManager := qcache.NewManagerForUnitTests(client, cqCache)
+			cli := builder.Build()
+			cqCache := schdcache.New(cli)
+			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
 			if tc.defaultLqExist {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", "default").
 					ClusterQueue("cluster-queue").
@@ -305,9 +350,11 @@ func TestDefault(t *testing.T) {
 				}
 			}
 			w := &Webhook{
-				integrationManager: integrationManager,
-				client:             client,
-				queues:             queueManager,
+				integrationManager:           integrationManager,
+				client:                       cli,
+				queues:                       queueManager,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 
 			if err := w.Default(ctx, tc.deployment); err != nil {

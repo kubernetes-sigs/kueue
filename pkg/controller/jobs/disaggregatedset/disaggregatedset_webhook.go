@@ -219,20 +219,29 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldDS, newDS *disaggregat
 	if err != nil {
 		return nil, err
 	}
-	if !managed {
-		return nil, allErrs.ToAggregate()
-	}
-
-	allErrs = append(allErrs, validateManaged(newDS)...)
-	limitErrs, err := wh.validateLimitsOnUpdate(ctx, oldDS, newDS)
+	// The namespace may have stopped matching the selector after admission.
+	// Keep the role replica and pod-template immutability checks while a Workload
+	// exists so an admitted object cannot be resized beyond its quota.
+	hasWorkload, err := jobframework.HasWorkloadForObject(ctx, wh.client, newDS)
 	if err != nil {
 		return nil, err
 	}
-	allErrs = append(allErrs, limitErrs...)
-	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldDS, newDS, wh.maxTimeoutOnWorkload)...)
-	allErrs = append(allErrs, jobframework.ValidateUpdateForWorkloadPriorityClassName(isSuspended, oldDS, newDS)...)
-	if features.Enabled(features.AdmissionGatedBy) {
-		allErrs = append(allErrs, webhook.ValidateAdmissionGatedByAnnotationOnUpdate(oldDS, newDS)...)
+	if !managed && !hasWorkload {
+		return nil, allErrs.ToAggregate()
+	}
+
+	if managed {
+		allErrs = append(allErrs, validateManaged(newDS)...)
+		limitErrs, err := wh.validateLimitsOnUpdate(ctx, oldDS, newDS)
+		if err != nil {
+			return nil, err
+		}
+		allErrs = append(allErrs, limitErrs...)
+		allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldDS, newDS, wh.maxTimeoutOnWorkload)...)
+		allErrs = append(allErrs, jobframework.ValidateUpdateForWorkloadPriorityClassName(isSuspended, oldDS, newDS)...)
+		if features.Enabled(features.AdmissionGatedBy) {
+			allErrs = append(allErrs, webhook.ValidateAdmissionGatedByAnnotationOnUpdate(oldDS, newDS)...)
+		}
 	}
 	var in workload.AdjustmentInputs
 	if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {

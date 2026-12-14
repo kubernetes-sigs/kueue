@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
@@ -64,15 +65,63 @@ var (
 
 func TestDefault(t *testing.T) {
 	defaultWPC := utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj()
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label("managed", "true").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
 	testCases := map[string]struct {
-		initObjs                   []client.Object
-		oldStatefulSet             *appsv1.StatefulSet
-		statefulset                *appsv1.StatefulSet
-		manageJobsWithoutQueueName bool
-		defaultLqExist             bool
-		enableIntegrations         []string
-		want                       *appsv1.StatefulSet
+		initObjs                     []client.Object
+		oldStatefulSet               *appsv1.StatefulSet
+		statefulset                  *appsv1.StatefulSet
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		defaultLqExist               bool
+		enableIntegrations           []string
+		want                         *appsv1.StatefulSet
 	}{
+		"statefulset with queue in a namespace matching managedJobsNamespaceSelector": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", managedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", managedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				Obj(),
+		},
+		// The Pod reconciler skips Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so marking the Pod template as suspended by the parent there
+		// would leave its Pods gated forever.
+		"statefulset with queue in a namespace not matching managedJobsNamespaceSelector": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+		},
+		"statefulset with queue in a namespace not matching managedJobsNamespaceSelector with manageJobsWithoutQueueName": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+		},
 		"statefulset without queue with manageJobsWithoutQueueName": {
 			enableIntegrations:         []string{"pod"},
 			manageJobsWithoutQueueName: true,
@@ -248,10 +297,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			w := &Webhook{
-				integrationManager:         integrationManager,
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
+				integrationManager:           integrationManager,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
 			}
 
 			if err := w.Default(ctx, tc.statefulset); err != nil {
@@ -476,9 +526,10 @@ func TestValidateUpdate(t *testing.T) {
 		oldObj       *appsv1.StatefulSet
 		newObj       *appsv1.StatefulSet
 		// failLimitRangeList makes listing the LimitRanges fail, as before the cache of the manager starts.
-		failLimitRangeList bool
-		wantErr            error
-		featureGates       map[featuregate.Feature]bool
+		failLimitRangeList           bool
+		managedJobsNamespaceSelector labels.Selector
+		wantErr                      error
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"no changes": {
 			oldObj: &appsv1.StatefulSet{
@@ -869,6 +920,47 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 
+		"change in replicas (scale up) rejected when the namespace stopped matching the selector but a workload exists": {
+			objs: []runtime.Object{
+				utiltesting.MakeNamespace("test-ns"),
+				utiltestingapi.MakeWorkload(GetWorkloadName("test-uid", "test-sts"), "test-ns").
+					OwnerReference(appsv1.SchemeGroupVersion.WithKind("StatefulSet"), "test-sts", "test-uid").
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Replicas(3).
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Replicas(4).
+				Obj(),
+			managedJobsNamespaceSelector: labels.Nothing(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: replicasPath.String(),
+				},
+			}.ToAggregate(),
+		},
+		"change in replicas (scale up) allowed when the namespace stopped matching the selector and no workload exists": {
+			objs: []runtime.Object{
+				utiltesting.MakeNamespace("test-ns"),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Replicas(3).
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Replicas(4).
+				Obj(),
+			managedJobsNamespaceSelector: labels.Nothing(),
+		},
 		"change in replicas (scale up without queue-name while the previous scaling operation is still in progress)": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Replicas(0).
@@ -1556,8 +1648,9 @@ func TestValidateUpdate(t *testing.T) {
 			client := clientBuilder.Build()
 
 			wh := &Webhook{
-				integrationManager: integrationManager,
-				client:             client,
+				integrationManager:           integrationManager,
+				client:                       client,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)
