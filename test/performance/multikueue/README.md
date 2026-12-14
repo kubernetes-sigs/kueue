@@ -153,8 +153,8 @@ then creates probe Workloads:
 |---|---|
 | `workerMinRequestTimeout` | `--min-request-timeout` of the worker API servers only, so the manager reconnects within minutes. Whole seconds, at least 1s. |
 | `probeInterval` | Interval between probe Workloads. |
-| `reconnects` | Reconnects to observe before probing stops. |
-| `probesAfterReconnects` | How long probing continues after those reconnects. |
+| `reconnects` | Probing continues until this many reconnects have been observed and their requeue has drained. The checker requires at least this many. |
+| `probesAfterReconnects` | After those reconnects, probing continues this long to measure latency after reconnects. |
 
 The scenario sets `workloadConcurrency: 1`, controller-runtime's default when
 `groupKindConcurrency` is unset. At the shipped value of 10, the requeue drains
@@ -168,8 +168,7 @@ preload throughput and latency are not comparable with the baseline.
 | `maxDuringReconnectProbeAdmissionP90Ms` | Upper bound on the P90 admission latency of probes pending during a reconnect. |
 | `minDuringReconnectProbes` | Minimum number of such probes, so the P90 is meaningful. |
 
-The checker also requires at least `reconnect.reconnects` reconnects. The
-committed bounds come from local macOS runs, where probes during reconnects
+The committed bounds come from local macOS runs, where probes during reconnects
 stayed near 40 ms P90 and reached about 3.4 s with the low priority reverted.
 Recalibrate from at least five runs on the dedicated CI worker before relying
 on them there.
