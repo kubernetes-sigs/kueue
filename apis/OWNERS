@@ -1,0 +1,23 @@
+# See the OWNERS docs at https://go.k8s.io/owners
+
+# Disable inheritance so API changes require approval from full kueue-approvers.
+options:
+  no_parent_owners: true
+
+filters:
+  # Catch-all (required when using filters)
+  ".*":
+    approvers:
+      - kueue-approvers
+    reviewers:
+      - kueue-reviewers
+
+  # Preserve test-approvers/test-reviewers on *_test.go files under apis/
+  # (blocked from inheriting root filters due to no_parent_owners: true).
+  "_test\\.go$":
+    approvers:
+      - test-approvers
+    reviewers:
+      - test-reviewers
+    emeritus_approvers:
+      - test-emeritus-approvers
