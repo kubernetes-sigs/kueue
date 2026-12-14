@@ -134,6 +134,17 @@ describe('Workloads', () => {
     expect(within(row).getByText('Pending')).toBeInTheDocument();
   });
 
+  it.each([
+    ['preempted', { type: 'Preempted', status: 'True', reason: 'InClusterQueue' }, 'Yes', 'InClusterQueue'],
+    ['readmitted after preemption', { type: 'Preempted', status: 'False', reason: 'QuotaReserved' }, 'No', 'N/A']
+  ])('shows the preemption of a %s workload', (_, condition, preempted, reason) => {
+    renderPage({ data: { workloads: { items: [wl('ns-1', 'wl-1', { status: { conditions: [condition] } })] } }, error: null });
+
+    const row = screen.getByRole('link', { name: 'wl-1' }).closest('tr');
+    expect(within(row).getByText(preempted)).toBeInTheDocument();
+    expect(within(row).getByText(reason)).toBeInTheDocument();
+  });
+
   it('groups workloads by namespace under one spanning cell', () => {
     renderPage({
       data: { workloads: { items: [wl('ns-1', 'a'), wl('ns-2', 'b'), wl('ns-1', 'c')] } },
