@@ -60,6 +60,55 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 	}
 }
 
+// inCycleTopologySpreading lets topology spreading count the placements made
+// earlier in this cycle. It is kept apart from Workloads so preemption
+// candidates don't change.
+type inCycleTopologySpreading struct {
+	admitted       map[workload.Reference]*kueue.Workload
+	readmitted     map[workload.Reference]*kueue.Workload
+	replacedSlices sets.Set[workload.Reference]
+}
+
+func (s *inCycleTopologySpreading) record(wl *kueue.Workload, replacedSlice *workload.Info, readmitted bool) {
+	if replacedSlice != nil {
+		if s.replacedSlices == nil {
+			s.replacedSlices = sets.New[workload.Reference]()
+		}
+		s.replacedSlices.Insert(workload.Key(replacedSlice.Obj))
+	}
+	key := workload.Key(wl)
+	if readmitted {
+		if s.readmitted == nil {
+			s.readmitted = make(map[workload.Reference]*kueue.Workload)
+		}
+		s.readmitted[key] = wl
+		return
+	}
+	if s.admitted == nil {
+		s.admitted = make(map[workload.Reference]*kueue.Workload)
+	}
+	s.admitted[key] = wl
+}
+
+// forEach calls fn for each Workload that topology spreading counts: those in
+// workloads, with this cycle's readmissions in place of their entries and
+// replaced slices left out, then this cycle's new admissions.
+func (s *inCycleTopologySpreading) forEach(workloads map[workload.Reference]*workload.Info, fn func(workload.Reference, *kueue.Workload)) {
+	for key, existing := range workloads {
+		if s.replacedSlices.Has(key) {
+			continue
+		}
+		obj := existing.Obj
+		if readmitted, ok := s.readmitted[key]; ok {
+			obj = readmitted
+		}
+		fn(key, obj)
+	}
+	for key, admitted := range s.admitted {
+		fn(key, admitted)
+	}
+}
+
 // RecordAdmittedThisCycle makes topology spreading count a Workload admitted
 // earlier in the same cycle, assuming its admission write succeeds. Call it
 // outside removal simulations: it checks Workloads to spot readmissions.
@@ -70,24 +119,8 @@ func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload, repla
 	if !features.Enabled(features.TASTopologySpreading) {
 		return
 	}
-	if replacedSlice != nil {
-		if c.replacedSlicesThisCycle == nil {
-			c.replacedSlicesThisCycle = sets.New[workload.Reference]()
-		}
-		c.replacedSlicesThisCycle.Insert(workload.Key(replacedSlice.Obj))
-	}
-	key := workload.Key(wl)
-	if _, readmitted := c.Workloads[key]; readmitted {
-		if c.readmittedThisCycle == nil {
-			c.readmittedThisCycle = make(map[workload.Reference]*kueue.Workload)
-		}
-		c.readmittedThisCycle[key] = wl
-		return
-	}
-	if c.admittedThisCycle == nil {
-		c.admittedThisCycle = make(map[workload.Reference]*kueue.Workload)
-	}
-	c.admittedThisCycle[key] = wl
+	_, readmitted := c.Workloads[workload.Key(wl)]
+	c.inCycleTopologySpreading.record(wl, replacedSlice, readmitted)
 }
 
 // topologySpreadCountsForFlavor counts, for a single flavor, how many
@@ -159,19 +192,7 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 				counts.ByDomain[domainID]++
 			}
 		}
-		for key, existing := range c.Workloads {
-			if c.replacedSlicesThisCycle.Has(key) {
-				continue
-			}
-			obj := existing.Obj
-			if readmitted, ok := c.readmittedThisCycle[key]; ok {
-				obj = readmitted
-			}
-			count(key, obj)
-		}
-		for key, admitted := range c.admittedThisCycle {
-			count(key, admitted)
-		}
+		c.inCycleTopologySpreading.forEach(c.Workloads, count)
 	}
 	return groupCounts
 }
