@@ -419,6 +419,43 @@ func TestReconcileGenericJob(t *testing.T) {
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
 			},
 		},
+		"elastic job scale-up disambiguates colliding workload slice name": {
+			req: types.NamespacedName{Name: "elastic-job", Namespace: metav1.NamespaceDefault},
+			job: testingjob.MakeJob("elastic-job", metav1.NamespaceDefault).
+				UID("c4c33872-1713-4984-965d-744a913433ec").
+				Generation(3).
+				Queue(testLocalQueueName).
+				Suspend(false).
+				Parallelism(2).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{*utiltestingapi.MakePodSet("main", 2).Obj()},
+			objs: []client.Object{
+				utiltestingapi.MakeWorkload("job-elastic-job-9cef2", metav1.NamespaceDefault).
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Label(constants.JobUIDLabel, "c4c33872-1713-4984-965d-744a913433ec").
+					ControllerReference(testGVK, "elastic-job", "c4c33872-1713-4984-965d-744a913433ec").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-elastic-job-9cef2",
+					}).
+					Queue(testLocalQueueName).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+					Priority(0).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("default-cq").
+							PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Obj()).
+							Obj(),
+						reservedAt,
+					).
+					AdmittedAt(true, reservedAt).
+					Obj(),
+			},
+			wantWorkloadNames: []string{
+				"job-elastic-job-9cef2",
+				GenerateWorkloadNameWithExtra("elastic-job", types.UID("c4c33872-1713-4984-965d-744a913433ec"), testGVK, "3-collision-1"),
+			},
+		},
 		"propagate partial preemption annotations to workload": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
@@ -3973,6 +4010,125 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 						t.Errorf("expected workload name %q, got %q", wantName, wl.Name)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestConstructWorkloadSliceNameCollision(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	const (
+		jobName = "elastic-job"
+		jobUID  = types.UID("c4c33872-1713-4984-965d-744a913433ec")
+		nsName  = "ns"
+	)
+
+	// For this Job name + UID + GVK, generation 1 and generation 3 both hash to "9cef2".
+	collidingName := GenerateWorkloadNameWithExtra(jobName, jobUID, gvk, "1")
+	if gotGen3 := GenerateWorkloadNameWithExtra(jobName, jobUID, gvk, "3"); gotGen3 != collidingName {
+		t.Fatalf("test precondition failed: expected gen 1 (%q) and gen 3 (%q) to collide", collidingName, gotGen3)
+	}
+	collision1Name := GenerateWorkloadNameWithExtra(jobName, jobUID, gvk, "3-collision-1")
+	collision2Name := GenerateWorkloadNameWithExtra(jobName, jobUID, gvk, "3-collision-2")
+
+	makeExistingSlice := func(name string) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(name, nsName).
+			ControllerReference(gvk, jobName, string(jobUID)).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, collidingName).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+			Obj()
+	}
+
+	errGet := apierrors.NewInternalError(errors.New("get failed"))
+
+	cases := map[string]struct {
+		existingWorkloads []client.Object
+		getInterceptor    func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+		wantName          string
+		wantErr           bool
+		wantErrIs         error
+	}{
+		"no collision keeps generation-based name": {
+			wantName: collidingName,
+		},
+		"single hash collision disambiguates name": {
+			existingWorkloads: []client.Object{makeExistingSlice(collidingName)},
+			wantName:          collision1Name,
+		},
+		"chained hash collisions advance to next free attempt": {
+			existingWorkloads: []client.Object{
+				makeExistingSlice(collidingName),
+				makeExistingSlice(collision1Name),
+			},
+			wantName: collision2Name,
+		},
+		"exhausted collision attempts returns error": {
+			getInterceptor: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*kueue.Workload); ok {
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			wantErr: true,
+		},
+		"client get error is propagated": {
+			getInterceptor: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*kueue.Workload); ok {
+					return errGet
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			wantErr:   true,
+			wantErrIs: errGet,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			jobObj := testingjob.MakeJob(jobName, nsName).
+				UID(string(jobUID)).
+				Generation(3).
+				Queue("local-queue").
+				Parallelism(2).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj()
+			podSets := []kueue.PodSet{*utiltestingapi.MakePodSet("main", 2).Obj()}
+
+			mockctrl := gomock.NewController(t)
+			mgj := mocks.NewMockGenericJob(mockctrl)
+			mgj.EXPECT().Object().Return(jobObj).AnyTimes()
+			mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(podSets, nil).AnyTimes()
+
+			objects := append([]client.Object{utiltesting.MakeNamespace(nsName), jobObj}, tc.existingWorkloads...)
+			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+				WithObjects(objects...).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk))
+			if tc.getInterceptor != nil {
+				clBuilder = clBuilder.WithInterceptorFuncs(interceptor.Funcs{Get: tc.getInterceptor})
+			}
+			cl := clBuilder.Build()
+
+			wl, err := ConstructWorkload(ctx, cl, mgj, nil, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ConstructWorkload() expected error, got nil (workload %q)", wl.Name)
+				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("ConstructWorkload() error = %v, want %v", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ConstructWorkload() unexpected error: %v", err)
+			}
+			if wl.Name != tc.wantName {
+				t.Errorf("ConstructWorkload() name = %q, want %q", wl.Name, tc.wantName)
 			}
 		})
 	}
