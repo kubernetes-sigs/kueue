@@ -14,18 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from 'react';
-import { Link } from 'react-router-dom';
-import { Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography, Paper } from '@mui/material';
-import './App.css';
+import React from "react";
+import { Link } from "react-router-dom";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Typography,
+  Paper,
+} from "@mui/material";
+import "./App.css";
 
 const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) => (
   <>
-    <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>{title}</Typography>
+    <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+      {title}
+    </Typography>
     <TableContainer component={Paper} className="tableContainerWithBorder">
       <Table>
         <TableHead>
-          <TableRow style={{ textDecoration: 'none', color: 'inherit', fontWeight: 'bold' }}>
+          <TableRow style={{ textDecoration: "none", color: "inherit", fontWeight: "bold" }}>
             <TableCell>Flavor Name</TableCell>
             <TableCell>Resource</TableCell>
             <TableCell>Total</TableCell>
@@ -41,9 +52,7 @@ const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) =
                   {resIndex === 0 && (
                     <TableCell rowSpan={flavor.resources.length}>
                       {linkToFlavor ? (
-                        <Link to={`/resource-flavor/${flavor.name}`}>
-                          {flavor.name}
-                        </Link>
+                        <Link to={`/resource-flavor/${flavor.name}`}>{flavor.name}</Link>
                       ) : (
                         flavor.name
                       )}
