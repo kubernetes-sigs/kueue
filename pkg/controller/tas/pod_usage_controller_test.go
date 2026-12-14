@@ -474,6 +474,9 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 		"unscheduled pod does not notify freed node": {
 			objects: []client.Object{unscheduledPod},
 		},
+		"new non-TAS pod does not notify freed node": {
+			objects: []client.Object{runningNonTASPod},
+		},
 		"client Get error is returned": {
 			getErr: errClientGet,
 		},
