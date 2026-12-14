@@ -137,7 +137,7 @@ ask for it in two or more PRs, or when it states an explicit project policy.
 - [ ] `MR-H3` [simple] Add rows to the existing table test; keep existing cases unchanged. See [table-driven-tests](../reviewer/table-driven-tests/SKILL.md).
 - [ ] `MR-H4` [simple] Use map tables, `want*` literals last, `featureGates` and `cmp.Diff`.
 - [ ] `MR-H5` [simple] Compare errors by identity, Kubernetes API errors by value.
-- [ ] `MR-H6` [simple] Build minimal objects inline with the wrappers, using telling values.
+- [ ] `MR-H6` [simple] Build minimal objects inline with the testing wrappers, not test-only helpers; use telling values.
 - [ ] `MR-H7` [simple] Write one `ginkgo.It` per scenario; `DescribeTable` only for validation tests. See [Writing tests](../../../../site/content/en/community/contribution_guidelines/writing_tests.md#common-guidelines).
 - [ ] `MR-H8` [simple] Use `ginkgo.By` steps, `behavioral` timeouts and cleanup that runs on failure.
 - [ ] `MR-H9` [simple] Assert with `g.Expect` and matchers that print the value, not a `bool` helper with `BeTrue()`.

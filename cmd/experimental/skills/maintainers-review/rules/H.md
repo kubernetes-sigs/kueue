@@ -68,8 +68,8 @@ default-on gates alone. Use a fake clock and `t.Setenv`, and create per-case sta
 ### MR-H11 Show new tests are stable, and fix flakes at the root
 
 When the PR fixes a flake, or adds or changes an integration or e2e test that depends
-on timing or ordering, run that test about 100 times (20 to 50 for slow suites) and post
-the result. Other tests need no repeated runs. For a flake, follow
+on timing or ordering, run that test in a loop about 50 times, as [Writing tests][wt]
+says, and post the result. Other tests need no repeated runs. For a flake, follow
 [kueue-flake-debugger][flake-debugger], find the root cause in the logs, and fix it
 there: in the test when the test is wrong, in production code when the logs show a real race. Change a
 timeout only when the logs show latency outside

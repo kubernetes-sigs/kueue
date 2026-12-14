@@ -1,8 +1,8 @@
 # Maintainers review: precedents
 
-This file is for people. It lists, for each rule, the maintainers who ask for it and one
-to three of their review comments. The links point to the exact comment, and the quotes
-are copied from it. Agents do not need this file to apply a rule.
+This file is for people. It lists, for each rule, one to three review comments that ask
+for it, and the maintainers who wrote them. The links point to the exact comment, and the
+quotes are copied from it. Agents do not need this file to apply a rule.
 
 The rules themselves are in [rules/](rules/). Where a rule now links another skill,
 its precedents stay here as the record of why the rule exists.
@@ -11,25 +11,25 @@ its precedents stay here as the record of why the rule exists.
 
 ### MR-A1 [simple] Change only the lines the fix needs
 
-Raised by: mimowo, mbobrovskyi, tenzen-y, sohankunkerkar.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#4086](https://github.com/kubernetes-sigs/kueue/pull/4086#discussion_r1939288583): "nit, revert empty line changes since this is to be cherry-picked, so to minimize changes of unnecessary conflicts."
 - mbobrovskyi on [#11002](https://github.com/kubernetes-sigs/kueue/pull/11002#discussion_r3206550951): "Please revert the unnecessary removal of empty lines."
 ### MR-A2 One concern per PR
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#16098](https://github.com/kubernetes-sigs/kueue/pull/16098#discussion_r4093436872): "This looks like a good fix / performance optimization unrelated to the PR, could you send a bugfix for that?"
 - mbobrovskyi on [#18880](https://github.com/kubernetes-sigs/kueue/pull/18880#issuecomment-6920805612): "Could we split this into two PRs? PRs are squashed on merge, so the commit split is lost."
 ### MR-A3 [simple] Add code with its first user, and keep the exported surface small
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#12378](https://github.com/kubernetes-sigs/kueue/pull/12378#discussion_r3450676234): "This looks unused for now. Let's drop the unused ones out, so that we don't forget to add tests for them once they become used."
 - mbobrovskyi on [#18411](https://github.com/kubernetes-sigs/kueue/pull/18411#discussion_r4491181649): "Since this is now called only from cmd/kueue/main.go, I'd drop the exported wrapper"
 ### MR-A4 Agree on the design before the code
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#10587](https://github.com/kubernetes-sigs/kueue/pull/10587#discussion_r3102044825): "The API changes should first go via KEP design phase."
 - tenzen-y on [#6541](https://github.com/kubernetes-sigs/kueue/pull/6541#pullrequestreview-3119290372): "This seems to be a new scheduling mechanism. So, could you open KEP"
@@ -44,14 +44,14 @@ Raised by: sohankunkerkar.
 
 ### MR-B1 [simple] Reuse before you write
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar, mbobrovskyi.
 
 - mimowo on [#9726](https://github.com/kubernetes-sigs/kueue/pull/9726#discussion_r2906914378): "Instead of that use our helper in pkg/util/client/client.go"
 - sohankunkerkar on [#18632](https://github.com/kubernetes-sigs/kueue/pull/18632#discussion_r4571411927): "nit: Could we share these name checks with `validateDeviceClassMappings` in a small helper, so the two lists can't drift?"
 - mbobrovskyi on [#18445](https://github.com/kubernetes-sigs/kueue/pull/18445#discussion_r4512253926): "If they drift, MultiKueue skips the workload but core never finishes it, so the remote Job keeps running. Can we move the check to `pkg/workload` and use it in both places?"
 ### MR-B2 [simple] Every guard, variable and parameter earns its place
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo.
 
 - mimowo on [#14316](https://github.com/kubernetes-sigs/kueue/pull/14316#discussion_r4085483924): "no need o implement an optimal interface with empty implementation."
 - mimowo on [#3848](https://github.com/kubernetes-sigs/kueue/pull/3848#discussion_r1886337797): "It duplicates the information which is already present. It is hard to assess correctness with the duplicated information."
@@ -64,26 +64,26 @@ Raised by: mimowo, tenzen-y, sohankunkerkar.
 - tenzen-y on [#15885](https://github.com/kubernetes-sigs/kueue/pull/15885#discussion_r4174829380): "Instead of an anonymous function, we should define a dedicated function in this file."
 ### MR-B4 Fix the same bug in sibling places, or track it
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: tenzen-y, mbobrovskyi.
 
 - mbobrovskyi on [#16221](https://github.com/kubernetes-sigs/kueue/pull/16221#discussion_r4110109300): "Should we add the same for LeaderWorkerSet and StatefulSet as well?"
 - tenzen-y on [#5215](https://github.com/kubernetes-sigs/kueue/pull/5215#discussion_r2084731063): "I have the same comments in other places."
 ### MR-B5 [simple] Named constants and typed keys
 
-Raised by: mimowo, tenzen-y, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#17680](https://github.com/kubernetes-sigs/kueue/pull/17680#discussion_r4413978981): "the benefit of using workload.Reference is strong typing, plus it immediately informs the reader workload is the key."
 - tenzen-y on [#11943](https://github.com/kubernetes-sigs/kueue/pull/11943#discussion_r3364001251): "Can you make the delay time a constant at the top of this file?"
 ### MR-B6 Put code where it belongs
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#14820](https://github.com/kubernetes-sigs/kueue/pull/14820#discussion_r4008132846): "Please move the helpers t `tas_spreading.go` all the helper functions, by analogy to tas_elastic_worklaods.go and tas_balanced_placement.go"
 - mimowo on [#15677](https://github.com/kubernetes-sigs/kueue/pull/15677#discussion_r4079828497): "We should avoid Ray-specific "if" in the generic reconciler. I think we may introduce an optional interface like JobWithCustomEquivalenceOptions, …"
 - mbobrovskyi on [#20052](https://github.com/kubernetes-sigs/kueue/pull/20052#discussion_r4757631688): "Please show the interface, or explain why the existing `PodsReady` cannot carry this."
 ### MR-B7 Start simple, and back performance claims with numbers
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#11210](https://github.com/kubernetes-sigs/kueue/pull/11210#discussion_r3315468352): "I would start simple, and complicate code when we prove this is a bottlneck."
 - sohankunkerkar on [#12520](https://github.com/kubernetes-sigs/kueue/pull/12520#discussion_r3494856808): "is O(active + inadmissible) with a heap.List() allocation on every call."
@@ -92,13 +92,13 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-C1 [simple] Names say exactly what the thing is or does
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#14316](https://github.com/kubernetes-sigs/kueue/pull/14316#discussion_r4099429245): "I think the name of the function is misleading, because it will return true also for regular ElasticJobs"
 - sohankunkerkar on [#17526](https://github.com/kubernetes-sigs/kueue/pull/17526#discussion_r4408227953): "This now writes the spec and removes the annotation, so the name is misleading. Maybe `SyncWaitForPodsReady`?"
 ### MR-C2 [simple] Follow the local naming conventions
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#10917](https://github.com/kubernetes-sigs/kueue/pull/10917#discussion_r3181439093): "nit, let's use "find" prefixes, get suggests a simple get operation as if the value was preconputed."
 - tenzen-y on [#15000](https://github.com/kubernetes-sigs/kueue/pull/15000#discussion_r4077609453): "NITS: Go uses field names as getter functions."
@@ -119,32 +119,32 @@ Raised by: tenzen-y, mbobrovskyi.
 
 ### MR-D1 [simple] Comments explain why
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#9615](https://github.com/kubernetes-sigs/kueue/pull/9615#discussion_r2929823945): "nit, but this is self explanatory. I think comments are useful if they bring some readabilty, here the comment just eats one line"
 - tenzen-y on [#13571](https://github.com/kubernetes-sigs/kueue/pull/13571#discussion_r3792140261): "It would be better to avoid leaving comments for HOW."
 ### MR-D2 [simple] Update what the change made stale
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: sohankunkerkar, mbobrovskyi.
 
 - mbobrovskyi on [#17575](https://github.com/kubernetes-sigs/kueue/pull/17575#discussion_r4527225797): "With this change, two comments that explain the default LocalQueue guard are no longer accurate:"
 - sohankunkerkar on [#15503](https://github.com/kubernetes-sigs/kueue/pull/15503#discussion_r4031633019): "Comment says "only set when strictly positive" but we set it whenever the pointer is non-nil."
 ### MR-D3 [simple] Temporary code names its exit
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - sohankunkerkar on [#17526](https://github.com/kubernetes-sigs/kueue/pull/17526#discussion_r4408219986): "When do we stop reading the Workload annotation? I'd add that to the KEP so this fallback has a removal plan."
 <!-- skillsaw-disable-next-line content-placeholder-text -->
 - mimowo on [#8341](https://github.com/kubernetes-sigs/kueue/pull/8341#discussion_r2775622134): "Please also include the issue in the TODO comments #9022, like TODO(#9022): ..."
 ### MR-D4 Document new API and exported symbols for their reader
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#10610](https://github.com/kubernetes-sigs/kueue/pull/10610#discussion_r3153211083): "List the possible values, say "Possible values are: " and describe their semantics briefly."
 - tenzen-y on [#17559](https://github.com/kubernetes-sigs/kueue/pull/17559#discussion_r4492181368): "API documentation is user-facing. So, we should use non-implementation-specific terms."
 ### MR-D5 [simple] Ship user docs with the behaviour
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: tenzen-y, mbobrovskyi.
 
 - mbobrovskyi on [#17575](https://github.com/kubernetes-sigs/kueue/pull/17575#issuecomment-6772351377): "Could we also add a short note to `site/content/en/docs/tasks/run/deployment.md`?"
 - tenzen-y on [#13308](https://github.com/kubernetes-sigs/kueue/pull/13308#discussion_r4105052844): "Instead of a dedicated page, can you just add the description to"
@@ -165,19 +165,19 @@ Raised by: mbobrovskyi.
 
 ### MR-E1 [simple] Pick log verbosity from the Logging Policy table
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#17675](https://github.com/kubernetes-sigs/kueue/pull/17675#discussion_r4634625218): "nit, use v3 accorting to our logging policy"
 - tenzen-y on [#9795](https://github.com/kubernetes-sigs/kueue/pull/9795#discussion_r2919823066): "the default logs (V2) should be minimized as much as possible."
 ### MR-E2 [simple] Use the propagated logger and context
 
-Raised by: mimowo, tenzen-y, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#6325](https://github.com/kubernetes-sigs/kueue/pull/6325#discussion_r2245709937): "We should use the propagated logger from reconciler since it has reconcile request objects."
 - mimowo on [#8964](https://github.com/kubernetes-sigs/kueue/pull/8964#discussion_r2820930836): "Don't use background context, propagate from the top. This is important for logging"
 ### MR-E3 Handle every error exactly once
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#11141](https://github.com/kubernetes-sigs/kueue/pull/11141#discussion_r3267445590): "do not silence errors, at least log them"
 - sohankunkerkar on [#14131](https://github.com/kubernetes-sigs/kueue/pull/14131#discussion_r3753581465): "I think `usageErr` gets swallowed when `cqInCache` is true."
@@ -198,13 +198,13 @@ Raised by: mimowo, sohankunkerkar.
 
 ### MR-F1 Send fewer API requests
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#13015](https://github.com/kubernetes-sigs/kueue/pull/13015#discussion_r3577039133): "Seems like we may be producing unnecessary API requests. Shouldn't we guard sending the request by equivalence check?"
 - mbobrovskyi on [#9091](https://github.com/kubernetes-sigs/kueue/pull/9091#discussion_r2794184748): "There could be thousands of pods in this namespace. We need to add indexer for this."
 ### MR-F2 Clean up in-memory state, and copy shared objects only to change them
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#18219](https://github.com/kubernetes-sigs/kueue/pull/18219#discussion_r4602944076): "This is in-memory state. Do we have some unit or integration tests to confirm there is no leak?"
 - mimowo on [#15571](https://github.com/kubernetes-sigs/kueue/pull/15571#discussion_r4019601108): "Use DeepCopy before AdjustResources. This is currently required because otherwise the workload .spec may get extended with the new changes, which may be committed to ETCD on some code paths."
@@ -244,7 +244,7 @@ Raised by: sohankunkerkar.
 
 ### MR-G1 Gate new and risky behaviour, and check the gate first
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y, sohankunkerkar.
 
 - tenzen-y on [#17781](https://github.com/kubernetes-sigs/kueue/pull/17781#discussion_r4645895869): "To clarify, all new alpha logic should be guarded by a feature gate."
 - mimowo on [#5861](https://github.com/kubernetes-sigs/kueue/pull/5861#discussion_r2184621304): "nit, First check feature gate to ensure any "new" functions are not called when disabled"
@@ -253,11 +253,11 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 Raised by: mimowo, tenzen-y.
 
-- mimowo on [#15049](https://github.com/kubernetes-sigs/kueue/pull/15049#discussion_r3915662157): "I think this is a bugfix and for bugfixes we rather introduce FGs which are enabled by default. When CPking for risky changes we sometimes change to …"
 - tenzen-y on [#13797](https://github.com/kubernetes-sigs/kueue/pull/13797#issuecomment-5355108806): "Those cherry picks should have "0.18, Alpha, disabled by default" and "0.19, Alpha, disabled by default" changes."
+- mimowo on [#15049](https://github.com/kubernetes-sigs/kueue/pull/15049#discussion_r3915662157): "I think this is a bugfix and for bugfixes we rather introduce FGs which are enabled by default. When CPking for risky changes we sometimes change to Alpha on release branches"
 ### MR-G3 Add the smallest API that a user story needs
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#5981](https://github.com/kubernetes-sigs/kueue/pull/5981#discussion_r2293140047): "The API has highly maintainance costs since we can NOT break that w/o API version change"
 - mimowo on [#14554](https://github.com/kubernetes-sigs/kueue/pull/14554#discussion_r3966756816): "Do we have use cases for this? If the use cases are unclear for now let's drop."
@@ -271,7 +271,7 @@ Raised by: mimowo, tenzen-y.
 - tenzen-y on [#4301](https://github.com/kubernetes-sigs/kueue/pull/4301#discussion_r1967876496): "My PoV, we do not want to have multiple ways to represent Admitted or NotAdmitted."
 ### MR-G5 Validate new fields strictly, with markers, and test it
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y, mbobrovskyi.
 
 - mimowo on [#17559](https://github.com/kubernetes-sigs/kueue/pull/17559#discussion_r4387154358): "Probably `+kubebuilder:validation:Minimum=1`? Using =0 is no-op"
 - tenzen-y on [#19348](https://github.com/kubernetes-sigs/kueue/pull/19348#discussion_r4667362613): "Can you implement CRD marker test? We can implement those in integration test."
@@ -313,40 +313,42 @@ Raised by: mbobrovskyi.
 
 ### MR-H1 Prove that every new test and branch can fail
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#9670](https://github.com/kubernetes-sigs/kueue/pull/9670#discussion_r2953337768): "The test is pretty long - can you point which assert(s) fail without the change?"
 - sohankunkerkar on [#17388](https://github.com/kubernetes-sigs/kueue/pull/17388#discussion_r4309100117): "But no test covers it: if I delete this line, every test still passes."
 ### MR-H2 Test at the cheapest level, through the entry point, in a realistic setup
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo.
 
 - mimowo on [#18449](https://github.com/kubernetes-sigs/kueue/pull/18449#discussion_r4496749594): "Yes, the test is pretty useless, test rather the predicates Update / Create / Delete, or Reconciler - higher level abstractions, not the inner …"
 - mimowo on [#7341](https://github.com/kubernetes-sigs/kueue/pull/7341#discussion_r2473657760): "Instead of changing the assert I prefer to change the setup to more realistic."
 ### MR-H3 [simple] Extend the existing table test
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#13885](https://github.com/kubernetes-sigs/kueue/pull/13885#discussion_r3884162340): "We should not implement such tests. We should add new case to the existing TestScheduleForTAS instead."
 - mimowo on [#10623](https://github.com/kubernetes-sigs/kueue/pull/10623#discussion_r3112361724): "Let's add a new test case rather than modifying the existing one"
 ### MR-H4 [simple] Keep the table shape standard and lean
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#11208](https://github.com/kubernetes-sigs/kueue/pull/11208#discussion_r3430640556): "nit, use the featureGates map pattern, it is more flexitble than `featureGateDisabled` which may run into conflicts when we have more gates."
 - sohankunkerkar on [#17451](https://github.com/kubernetes-sigs/kueue/pull/17451#discussion_r4339899202): "could you drop these wantEvents: nil lines (4 of them)?"
 ### MR-H5 [simple] Compare errors by identity
 
-Raised by: mimowo, tenzen-y, mbobrovskyi.
+Raised by: tenzen-y, mbobrovskyi.
 
 - tenzen-y on [#12293](https://github.com/kubernetes-sigs/kueue/pull/12293#discussion_r3429256054): "This is untipattern. So, can you use error comparision pattern? We can introduce `wantError error` instead of `wantErrSubstring string`."
 - mbobrovskyi on [#17437](https://github.com/kubernetes-sigs/kueue/pull/17437#discussion_r4322541524): "I'd prefer replacing them with sentinel errors and asserting with `cmpopts.EquateErrors()`."
 - mbobrovskyi on [#19903](https://github.com/kubernetes-sigs/kueue/pull/19903#discussion_r4735471899): "`cmpopts.EquateErrors()` doesn't work here, because `errors.Is` compares `*StatusError` by pointer."
 ### MR-H6 [simple] Explicit, minimal test objects
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y, sohankunkerkar.
 
-- tenzen-y on [#15648](https://github.com/kubernetes-sigs/kueue/pull/15648#discussion_r4040383057): "We should intentioanally implement duplicated codes in test so that we can fail when the prod code sprcification is far from test codes."
+- tenzen-y on [#13316](https://github.com/kubernetes-sigs/kueue/pull/13316#discussion_r3799355846): "Eliminating helper function and use wrapper (or expand wrapper) directrly in each test case."
+<!-- skillsaw-disable-next-line content-weak-language -->
+- mimowo on [#10903](https://github.com/kubernetes-sigs/kueue/pull/10903#discussion_r3226190076): "Try to avoid such verbose declarations with the wrappers"
 - sohankunkerkar on [#14729](https://github.com/kubernetes-sigs/kueue/pull/14729#discussion_r3837221102): "This previous assignment sums to 4 and count above is 4, so we only exercise the equal-count branch."
 ### MR-H7 [simple] One `ginkgo.It` per scenario
 
@@ -356,25 +358,25 @@ Raised by: mimowo, tenzen-y.
 - tenzen-y on [#19514](https://github.com/kubernetes-sigs/kueue/pull/19514#issuecomment-7138167852): "We typicall use DescribeTable for webhook and CRD marker test since it is actually almost Unit Test."
 ### MR-H8 [simple] Ginkgo steps, timeouts and cleanup
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo.
 
 - mimowo on [#18223](https://github.com/kubernetes-sigs/kueue/pull/18223#discussion_r4484027211): "Can you add descripive ginkgo.By steps for each of the steps?"
 - mimowo on [#9742](https://github.com/kubernetes-sigs/kueue/pull/9742#discussion_r3219423734): "Instead of defer, can we delete the slices in AfterEach / AfterAll as we normally do for other resources?"
 ### MR-H9 [simple] Debuggable assertions
 
-Raised by: mimowo, tenzen-y, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#3026](https://github.com/kubernetes-sigs/kueue/pull/3026#discussion_r1805313707): "Could you use the propagated gomega instance so that we can easily identify the error place during debug?"
 - mimowo on [#12045](https://github.com/kubernetes-sigs/kueue/pull/12045#discussion_r3469528387): "avoid asserting on bools because they are hard to debug."
 ### MR-H10 Test both gate states, and scope test state
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: tenzen-y, mbobrovskyi.
 
 - tenzen-y on [#6973](https://github.com/kubernetes-sigs/kueue/pull/6973#discussion_r2375824093): "We should avoid enabling such Alpha feature at global level. We should set the FG only in the affected case."
 - mbobrovskyi on [#13382](https://github.com/kubernetes-sigs/kueue/pull/13382#discussion_r4068706381): "Please mention in the test case name that `PodIntegrationVerifyRoleRequests` is disabled. Also, add a test case with this feature enabled."
 ### MR-H11 Show new tests are stable, and fix flakes at the root
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar.
 
 - mimowo on [#9331](https://github.com/kubernetes-sigs/kueue/pull/9331#discussion_r2821734322): "Please run it locally or on CI 100 / 200 times"
 - sohankunkerkar on [#9570](https://github.com/kubernetes-sigs/kueue/pull/9570#discussion_r2870449063): "I don't think this is the right fix. It will alleviate the symptom but not the root cause."
@@ -389,32 +391,32 @@ Raised by: mbobrovskyi.
 
 ### MR-I1 [simple] Release note and kind for users
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#11877](https://github.com/kubernetes-sigs/kueue/pull/11877#issuecomment-4647960890): "please update the release note, the prefix should always be the feature / area, not "fix" ."
 - mimowo on [#17859](https://github.com/kubernetes-sigs/kueue/pull/17859#issuecomment-6463821637): "For action required I would expect recommendation what admins need to do."
 - tenzen-y on [#17227](https://github.com/kubernetes-sigs/kueue/pull/17227#issuecomment-6222235399): "let's just add the action required section since some users probably have a Grafana dashboard based on the scraped Loki logging. After this PR, their dashboard will be broken, and they will have to bump the logging levels to v3."
 ### MR-I2 [simple] Describe the problem, the choice and the evidence
 
-Raised by: mimowo, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#9211](https://github.com/kubernetes-sigs/kueue/pull/9211#issuecomment-3906940450): "Could you describe what the user-facing problem is with the old code?"
 - mbobrovskyi on [#18387](https://github.com/kubernetes-sigs/kueue/pull/18387#issuecomment-6667818380): "could you add the test evidence to "Useful notes for your reviewer"?"
 ### MR-I3 [simple] Accurate title and issue links
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#5678](https://github.com/kubernetes-sigs/kueue/pull/5678#issuecomment-3005539322): "Instead of Fixes please use prefix "Part of" or "KEP for", because "Fixes" is recognized by the robot which would auto-close the entire"
 - mbobrovskyi on [#18130](https://github.com/kubernetes-sigs/kueue/pull/18130#issuecomment-6626256408): "Please update the PR title and description: tone_instructions and AGENTS.md are no longer changed."
 ### MR-I4 [simple] Clean commit messages and history
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#16220](https://github.com/kubernetes-sigs/kueue/pull/16220#issuecomment-5835739024): "Using "#" in commit messages is banned by the Kubernetes Organization."
 - mimowo on [#16688](https://github.com/kubernetes-sigs/kueue/pull/16688#issuecomment-6080040020): "please squash the commits, the system sometimes displays the warning about conflicts if it conflicts with interim commits."
 ### MR-I5 Plan cherry-picks
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, sohankunkerkar, mbobrovskyi.
 
 - mimowo on [#8071](https://github.com/kubernetes-sigs/kueue/pull/8071#issuecomment-3612389291): "If this is user-observable we need release note and cherrypick, right?"
 - sohankunkerkar on [#17336](https://github.com/kubernetes-sigs/kueue/pull/17336#issuecomment-6273235448): "The bug comes from #13635, which made this gauge go up and down by one per Workload. release-0.19 doesn't contain #13635."
@@ -427,13 +429,13 @@ Raised by: mimowo, tenzen-y.
 - mimowo on [#11008](https://github.com/kubernetes-sigs/kueue/pull/11008#issuecomment-4443458496): "please check if rhis is releated, or a known flake"
 ### MR-I7 [simple] Close the review loop and stay rebased
 
-Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#12412](https://github.com/kubernetes-sigs/kueue/pull/12412#issuecomment-4791368688): "please make sure all comments are addressed - a small comment "done/fixed" will do for the simpler ones, and marking as resolved."
 - tenzen-y on [#14348](https://github.com/kubernetes-sigs/kueue/pull/14348#issuecomment-5305697365): "can you rebase this PR onto the main branch since I fixed the main branch CI issue"
 ### MR-I8 Own the PR and its replies
 
-Raised by: mimowo, sohankunkerkar.
+Raised by: mimowo.
 
 - mimowo on [#12045](https://github.com/kubernetes-sigs/kueue/pull/12045#discussion_r3414606060): "instead of drafting the response, use AI for brainstorming, knowledge collection etc. Then write the response by yourself"
 - mimowo on [#18604](https://github.com/kubernetes-sigs/kueue/pull/18604#issuecomment-6922944113): "Do you have a use case for this check on your platform, or this is just AI found issue?"
@@ -448,13 +450,13 @@ Raised by: mbobrovskyi.
 
 ### MR-J1 A KEP describes the design, not the code
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - mimowo on [#14616](https://github.com/kubernetes-sigs/kueue/pull/14616#discussion_r4047642753): "I think this is really too detailed for proposal. Proposal is a high level technical direction for the enhancement."
 - tenzen-y on [#13163](https://github.com/kubernetes-sigs/kueue/pull/13163#discussion_r3789138451): "We should also add the Go API proposal after this sentence, which has the final Go API surface."
 ### MR-J2 Minimal Alpha, yes-or-no graduation criteria
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: mimowo, tenzen-y.
 
 - tenzen-y on [#18131](https://github.com/kubernetes-sigs/kueue/pull/18131#discussion_r4473249977): "The graduation criteria should be one line bullet point per a single criteria so that we can answer those w/ YES or NO when we evaluate graduation."
 - mimowo on [#10796](https://github.com/kubernetes-sigs/kueue/pull/10796#discussion_r3170279013): "add apoint to graduation criteria to re evaluate the approach before going to beta based on user feedback"
@@ -467,7 +469,7 @@ Raised by: mimowo, tenzen-y, sohankunkerkar.
 - tenzen-y on [#18983](https://github.com/kubernetes-sigs/kueue/pull/18983#discussion_r4648550687): "Otherwise (or we don't know what users should behave), we should explicitly reject the use of MK and firstAvailable."
 ### MR-J4 [simple] Keep `kep.yaml` current
 
-Raised by: mimowo, tenzen-y, sohankunkerkar.
+Raised by: tenzen-y, sohankunkerkar.
 
 - sohankunkerkar on [#16535](https://github.com/kubernetes-sigs/kueue/pull/16535#discussion_r4208624261): "Can you add latest-milestone and milestone.alpha?"
 - tenzen-y on [#12776](https://github.com/kubernetes-sigs/kueue/pull/12776#discussion_r3867069396): "Let's make the future stage empty."

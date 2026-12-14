@@ -12,12 +12,17 @@ on, workloads that don't opt in keep today's behaviour through the same code pat
 parallel copy that drifts. A change needs its own gate when it changes the outcome for
 objects already in the cluster; a fix that only makes an invalid or disabled state fail
 safe, with admitted usage untouched, needs none (say so in the PR, with ACTION REQUIRED
-if pending Workloads can change); for new rejections see MR-G5. Don't add sub-gates inside an Alpha feature.
+if pending Workloads can change); for new rejections see MR-G5. Don't add sub-gates
+inside an Alpha feature, unless the KEP gives the sub-feature its own lifecycle, for
+example because it follows a Kubernetes feature that graduates separately. Then declare
+the dependency in `defaultFeatureGateDependencies`.
 
 ### MR-G2 [simple] Standard gate stages and entries
 
-Alpha is off by default, Beta is on. A bug-fix gate is Beta, on by default, on main and on
-release branches. Only for a risky change, a cherry-pick can switch the gate to Alpha, off. In `pkg/features/kube_features.go`, add one versioned line
+Alpha is off by default, Beta is on. On main, a bug-fix gate is Beta, on by default. A
+cherry-pick can switch the gate to Alpha, off, on the release branches; maintainers ask
+for this for risky fixes. Agree on the stage for each branch in the cherry-pick plan
+(MR-I5). In `pkg/features/kube_features.go`, add one versioned line
 with the next unreleased minor version, `// owner:` and `// kep:` (or `// issue:`)
 comments, and name the gate
 after its real scope with the area prefix (`TAS…`, `MultiKueue…`).
@@ -84,14 +89,15 @@ GA; move it back to Alpha so the gap is visible.
 ### MR-G8 Per-workload overrides only tighten what the admin set
 
 A per-workload field or annotation may make a cluster policy stricter, never looser:
-reject values (0, unset, a larger one) that turn off or exceed what the admin configured.
+reject values (0, a larger one) that turn off or exceed what the admin configured.
 Skip the check only on admin-only paths, and say so in the KEP's Risks.
 
 ### MR-G9 Work on every supported Kubernetes version
 
-Use a Kubernetes API or feature only when every Kubernetes version Kueue supports has it.
-Guard a version-specific workaround with a version check, or a gate, and a removal to-do
-tied to that version's end of life.
+Use a Kubernetes API or feature only when every Kubernetes version Kueue supports has it,
+or when Kueue discovers it at runtime and works without it on versions that do not serve
+it (for example `RegisterDeviceTaintRuleInformer`). Guard a version-specific workaround
+with a version check, or a gate, and a removal to-do tied to that version's end of life.
 
 ### MR-G10 [simple] kueuectl behaves like kubectl
 
