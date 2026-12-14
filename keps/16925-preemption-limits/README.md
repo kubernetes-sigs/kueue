@@ -494,8 +494,6 @@ Apart from the new subpackage, the following existing components will receive ad
    - Recomputes preemption candidates when concurrent workloads encounter conflicting limit constraints (analogous to overlapping preemption targets).
    - Requeues inadmissible workloads when one of the limits blocking them elapses.
    - When a workload cannot be admitted because candidate selection is blocked by an active `PreemptionLimit` (e.g. `Global` or `ByPreemptorClusterQueue` limit budget exhausted), verifies that the workload's `QuotaReserved` condition (`Status: False`) message includes the blocking limit name, `aggregation`, and the timestamp when the limit window will elapse.
-4. **PreemptionLimit Tracker**:
-   - Resets recorded in-memory timestamps and requeues affected inadmissible workloads when `spec.ruleNames` changes.
 
 #### Integration tests
 

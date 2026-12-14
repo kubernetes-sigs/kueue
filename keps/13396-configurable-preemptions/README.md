@@ -620,8 +620,6 @@ type PreemptionConfigSpec struct {
   // Within each trigger tier (Always, InsufficientQuota, QuotaFeasibleAndInsufficientTopology),
   // rules are checked in spec.rules order, and the first matching rule that allows the
   // preemption is used.
-  // Because rule order matters, this list uses listType=atomic so Server-Side Apply replaces
-  // the whole list; CEL validation enforces unique rule names.
   //
   // +optional
   // +listType=atomic
