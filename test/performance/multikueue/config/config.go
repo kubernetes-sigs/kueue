@@ -165,6 +165,9 @@ func (r *Reconnect) validate(workloadCount int, timeout time.Duration) error {
 	if r.ProbesAfterReconnects.Duration <= 0 {
 		return errors.New("probesAfterReconnects must be positive")
 	}
+	if r.maxProbes(timeout) < 1 {
+		return errors.New("probeInterval must not exceed the timeout")
+	}
 	if workloadCount+r.maxProbes(timeout) > maxWorkloadCount {
 		return fmt.Errorf("workloadCount plus the probes that fit in the timeout must not exceed %d", maxWorkloadCount)
 	}

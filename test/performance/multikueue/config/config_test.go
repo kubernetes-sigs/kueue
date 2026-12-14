@@ -180,6 +180,10 @@ func TestConfigValidate(t *testing.T) {
 			config:  makeConfig().Reconnect(withReconnect(func(r *Reconnect) { r.ProbesAfterReconnects.Duration = 0 })).Obj(),
 			wantErr: "reconnect: probesAfterReconnects must be positive",
 		},
+		"probe interval longer than the timeout": {
+			config:  makeConfig().Timeout(time.Minute).Reconnect(withReconnect(func(r *Reconnect) { r.ProbeInterval.Duration = 2 * time.Minute })).Obj(),
+			wantErr: "reconnect: probeInterval must not exceed the timeout",
+		},
 		// The runner reserves quota and observation state for every probe that fits in the timeout.
 		"too many probes": {
 			config:  makeConfig().Timeout(time.Hour).Reconnect(withReconnect(func(r *Reconnect) { r.ProbeInterval.Duration = 100 * time.Millisecond })).Obj(),

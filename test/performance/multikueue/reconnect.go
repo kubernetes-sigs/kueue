@@ -309,7 +309,12 @@ func runReconnectPhase(
 				stopProbing = nil
 			}
 		case err := <-samplerDone:
-			return nil, nil, err
+			if err != nil {
+				return nil, nil, err
+			}
+			// The sampler stops without an error only when phaseCtx ends; the phaseCtx case
+			// reports that with the reconnect progress.
+			samplerDone = nil
 		case result := <-probingDone:
 			probingDone = nil
 			if result.err != nil {

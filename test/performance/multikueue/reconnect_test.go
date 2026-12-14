@@ -151,36 +151,49 @@ func TestClassifyProbes(t *testing.T) {
 	probe := func(created, admitted float64) probeTiming {
 		return probeTiming{createdAt: at(created), admittedAt: at(admitted)}
 	}
-	windows := []reconnectWindow{
-		{start: at(10), end: at(15)},
-		{start: at(40), end: at(42)},
-	}
 
-	got := classifyProbes([]probeTiming{
-		probe(1, 2),
-		probe(5, 6),
-		// Created before the window, but still pending when it starts.
-		probe(9, 11),
-		probe(12, 20),
-		probe(20, 21),
-		probe(41, 47),
-		probe(50, 51.5),
-	}, windows)
-	want := report.ProbeLatencies{
-		BeforeReconnect: report.SummarizeDurations([]time.Duration{time.Second, time.Second}),
-		DuringReconnect: report.SummarizeDurations([]time.Duration{2 * time.Second, 8 * time.Second, 6 * time.Second}),
-		AfterReconnect:  report.SummarizeDurations([]time.Duration{time.Second, 1500 * time.Millisecond}),
+	testCases := map[string]struct {
+		probes  []probeTiming
+		windows []reconnectWindow
+		want    report.ProbeLatencies
+	}{
+		"before, during and after reconnects": {
+			probes: []probeTiming{
+				probe(1, 2),
+				probe(5, 6),
+				// Created before the window, but still pending when it starts.
+				probe(9, 11),
+				probe(12, 20),
+				probe(20, 21),
+				probe(41, 47),
+				probe(50, 51.5),
+			},
+			windows: []reconnectWindow{
+				{start: at(10), end: at(15)},
+				{start: at(40), end: at(42)},
+			},
+			want: report.ProbeLatencies{
+				BeforeReconnect: report.SummarizeDurations([]time.Duration{time.Second, time.Second}),
+				DuringReconnect: report.SummarizeDurations([]time.Duration{2 * time.Second, 8 * time.Second, 6 * time.Second}),
+				AfterReconnect:  report.SummarizeDurations([]time.Duration{time.Second, 1500 * time.Millisecond}),
+			},
+		},
+		"without reconnects": {
+			probes: []probeTiming{probe(1, 2)},
+			want: report.ProbeLatencies{
+				BeforeReconnect: report.SummarizeDurations([]time.Duration{time.Second}),
+				DuringReconnect: report.SummarizeDurations(nil),
+				AfterReconnect:  report.SummarizeDurations(nil),
+			},
+		},
 	}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("classifyProbes() (-want,+got):\n%s", diff)
-	}
-}
-
-func TestClassifyProbesWithoutReconnects(t *testing.T) {
-	createdAt := time.Now()
-	got := classifyProbes([]probeTiming{{createdAt: createdAt, admittedAt: createdAt.Add(time.Second)}}, nil)
-	if got.BeforeReconnect.Count != 1 || got.DuringReconnect.Count != 0 || got.AfterReconnect.Count != 0 {
-		t.Errorf("classifyProbes() = %+v, want the probe before any reconnect", got)
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			got := classifyProbes(tc.probes, tc.windows)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("classifyProbes() (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 
