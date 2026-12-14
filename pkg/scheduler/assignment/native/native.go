@@ -177,7 +177,7 @@ func (p *nativePlanner) fitAfterUnmanagedPodPreemption(ctx context.Context, asgn
 			return false
 		}
 	}
-	revert, found := p.snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, p.wl.Obj, cl)
+	revert, found := p.snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, p.wl.Obj, asgn.PodSetCounts(), cl)
 	defer revert()
 	if !found {
 		return false
@@ -186,10 +186,12 @@ func (p *nativePlanner) fitAfterUnmanagedPodPreemption(ctx context.Context, asgn
 	if result.Failure() != nil {
 		return false
 	}
-	// Only admit if the probe placed every PodSet with Pods to start.
-	for _, ps := range asgn.PodSets {
-		if ps.Count > 0 && result[ps.Name].TopologyAssignment == nil {
-			return false
+	// PodSets without a topology request only need their quota assignment.
+	for _, requests := range tasRequests {
+		for _, request := range requests {
+			if result[request.PodSet.Name].TopologyAssignment == nil {
+				return false
+			}
 		}
 	}
 	for i := range asgn.PodSets {

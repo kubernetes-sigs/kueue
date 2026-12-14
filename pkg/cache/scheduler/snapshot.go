@@ -766,27 +766,30 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	if len(pods) == 0 {
 		return revertDevices, freedDevices, freedDevices
 	}
-	revert, found = s.simulateTASPodRemoval(ctx, log, pods, revertDevices)
+	revert, found = s.simulateTASPodRemoval(ctx, log, pods, revertDevices, true)
 	return revert, found, false
 }
 
 // SimulateUnmanagedTASPodPreemption estimates placement if kube-scheduler can
 // preempt lower-priority Pods outside Kueue. The caller must restore the snapshot.
-func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log logr.Logger, wl *kueue.Workload, cl client.Client) (func(), bool) {
+func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log logr.Logger, wl *kueue.Workload, counts workload.PodSetsCounts, cl client.Client) (func(), bool) {
 	var pods []tasPodUsageValue
 	for _, pod := range s.residualTASPods {
-		if pod.unmanaged && pod.workload == "" && pod.sliceWorkload == "" && !pod.deleting && !pod.releasing {
+		if pod.unmanaged && !pod.deleting && !pod.releasing {
 			pods = append(pods, pod)
 		}
 	}
-	if len(pods) == 0 || cl == nil || len(wl.Spec.PodSets) == 0 {
+	if len(pods) == 0 || cl == nil {
 		return func() {}, false
 	}
 
 	// A common cutoff ensures every Pod in a mixed-priority Workload could
 	// preempt any of the Pods we omit from the shared snapshot.
-	var lowest int32
-	for i, ps := range wl.Spec.PodSets {
+	var lowest *int32
+	for _, ps := range wl.Spec.PodSets {
+		if counts[ps.Name] == 0 {
+			continue
+		}
 		spec := &ps.Template.Spec
 		if spec.SchedulerName != "" && spec.SchedulerName != corev1.DefaultSchedulerName {
 			return func() {}, false
@@ -796,9 +799,9 @@ func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log lo
 			log.V(3).Info("Could not resolve Pod priority for preemption simulation", "error", err)
 			return func() {}, false
 		}
-		priority, policy := constants.DefaultPriority, spec.PreemptionPolicy
+		defaultPriority, policy := constants.DefaultPriority, spec.PreemptionPolicy
 		if pc != nil {
-			priority = pc.Value
+			defaultPriority = pc.Value
 			if policy == nil {
 				policy = pc.PreemptionPolicy
 			}
@@ -806,18 +809,24 @@ func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log lo
 		if ptr.Deref(policy, corev1.PreemptLowerPriority) == corev1.PreemptNever {
 			return func() {}, false
 		}
-		if i == 0 || priority < lowest {
-			lowest = priority
+		priority := ptr.Deref(spec.Priority, defaultPriority)
+		if lowest == nil || priority < *lowest {
+			lowest = &priority
 		}
 	}
-	pods = slices.DeleteFunc(pods, func(pod tasPodUsageValue) bool { return pod.priority >= lowest })
+	if lowest == nil {
+		return func() {}, false
+	}
+	pods = slices.DeleteFunc(pods, func(pod tasPodUsageValue) bool { return pod.priority >= *lowest })
 	if len(pods) == 0 {
 		return func() {}, false
 	}
-	return s.simulateTASPodRemoval(ctx, log, pods, func() {})
+	// Admission must book devices with these claims still allocated, so the
+	// simulation may only use devices that are already available.
+	return s.simulateTASPodRemoval(ctx, log, pods, func() {}, false)
 }
 
-func (s *Snapshot) simulateTASPodRemoval(ctx context.Context, log logr.Logger, pods []tasPodUsageValue, revertDevices func()) (func(), bool) {
+func (s *Snapshot) simulateTASPodRemoval(ctx context.Context, log logr.Logger, pods []tasPodUsageValue, revertDevices func(), releasePodDevices bool) (func(), bool) {
 	selected := make(map[string]resources.Requests)
 	podRefs := make([]simulator.PodRef, 0, len(pods))
 	for _, pod := range pods {
@@ -839,9 +848,8 @@ func (s *Snapshot) simulateTASPodRemoval(ctx context.Context, log logr.Logger, p
 		}
 	}
 
-	// The device check also holds the devices of these Pods, so it releases them too.
 	var revertDRAPods func()
-	if s.DRAChecker != nil {
+	if releasePodDevices && s.DRAChecker != nil {
 		revertDRAPods = s.DRAChecker.PreemptPods(podRefs)
 	}
 

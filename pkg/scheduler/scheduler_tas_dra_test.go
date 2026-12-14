@@ -162,7 +162,40 @@ func TestScheduleForTASDRA(t *testing.T) {
 		ReservedFor("low-x2-0").
 		Obj()
 
+	unmanagedPod := testingpod.MakePod("low-x1-0", "default").UID("low-x1-0").
+		NodeName("x1").
+		Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+		Obj()
+	unmanagedPod.Spec.Priority = new(int32(-1))
+
 	cases := map[string]tasScheduleForTASCase{
+		"an unmanaged Pod's exclusive device stays occupied during preemption simulation": {
+			nodes:           nodes[:1],
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
+			clusterQueues:   []kueue.ClusterQueue{clusterQueue},
+			objects:         append([]client.Object{lowX1Claim.DeepCopy()}, devices...),
+			tasPods:         []corev1.Pod{*unmanagedPod},
+			draResources:    draResources,
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl", "default").Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "500m").
+						ResourceClaimTemplate("gpu", "gpu-template").
+						Obj()).
+					Obj(),
+			},
+			featureGates: gates,
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/wl"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Reason")},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl", "", corev1.EventTypeWarning).Obj(),
+			},
+		},
 		"two PodSet groups that lose their node take different GPUs": {
 			nodes:           nodes,
 			topologies:      []kueue.Topology{topology},

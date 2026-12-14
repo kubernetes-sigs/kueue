@@ -273,6 +273,15 @@ func (a *Assignment) PodSetAssignmentByName(psName kueue.PodSetReference) *PodSe
 	return nil
 }
 
+// PodSetCounts returns the replica counts of this assignment, after scaling and reclaim.
+func (a *Assignment) PodSetCounts() workload.PodSetsCounts {
+	counts := make(workload.PodSetsCounts, len(a.PodSets))
+	for _, ps := range a.PodSets {
+		counts[ps.Name] = ps.Count
+	}
+	return counts
+}
+
 func (a *Assignment) updateMode(psName kueue.PodSetReference, mode FlavorAssignmentMode) {
 	if psAssignment := a.PodSetAssignmentByName(psName); psAssignment != nil {
 		psAssignment.updateMode(mode)

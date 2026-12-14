@@ -987,7 +987,7 @@ func (s *Scheduler) checkFitsWithDevices(
 	preemptedWorkloads preemption.PreemptedWorkloads,
 ) schdcache.FitsCheck {
 	if e.assignment.NeedsUnmanagedPodPreemption {
-		revert, _ := snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, e.Obj, s.client)
+		revert, _ := snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, e.Obj, e.assignment.PodSetCounts(), s.client)
 		defer revert()
 	}
 	fitsCheck := e.checkFits(log, snapshot, cq, preemptedWorkloads)

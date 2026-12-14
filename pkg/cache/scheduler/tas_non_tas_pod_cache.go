@@ -30,7 +30,6 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
-	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -216,7 +215,7 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	}
 	n.markResidualTASPod(*value)
 	if oldNode != value.node || identityChanged ||
-		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet ||
+		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet || (!old.unmanaged && value.unmanaged) ||
 			old.nodeSelectorHostname != value.nodeSelectorHostname || requestsDecreased(old.usage, value.usage))) {
 		return oldNode
 	}
@@ -227,13 +226,10 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 	value := &tasPodUsageValue{
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
-		deleting: pod.DeletionTimestamp != nil,
-		priority: ptr.Deref(pod.Spec.Priority, constants.DefaultPriority),
-		unmanaged: pod.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] == "true" &&
-			pod.Labels[controllerconstants.QueueLabel] == "" &&
-			pod.Labels[constants.ManagedByKueueLabelKey] != constants.ManagedByKueueLabelValue &&
-			pod.Annotations[corev1.MirrorPodAnnotationKey] == "",
-		podSet: utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
+		deleting:  pod.DeletionTimestamp != nil,
+		priority:  ptr.Deref(pod.Spec.Priority, constants.DefaultPriority),
+		unmanaged: utiltas.IsUnmanagedTASPod(pod),
+		podSet:    utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
 		value.workload = workload.NewReference(pod.Namespace, name)

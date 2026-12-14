@@ -225,6 +225,15 @@ func TestPodUsageReconcilerUpdatePredicate(t *testing.T) {
 				Obj(),
 			want: false,
 		},
+		"reconciles when an unconstrained TAS pod loses its managed label": {
+			oldPod: testingpod.MakePod("pod", "ns").NodeName("node-a").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).Obj(),
+			newPod: testingpod.MakePod("pod", "ns").NodeName("node-a").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj(),
+			want:                true,
+			wantWithoutResidual: new(false),
+		},
 		"reconciles when a TAS pod gains a Workload annotation": {
 			wantWithoutResidual: new(false),
 			oldPod: testingpod.MakePod("pod", "ns").NodeName("node-a").
