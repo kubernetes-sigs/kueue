@@ -157,6 +157,7 @@ def build_release_graph(
     raw_steps: dict[str, Step] = {}
     template_step_ids: set[str] = set()
     group_prefixes: set[tuple[int, ...]] = set()
+    seen_markers: dict[str, str] = {}
 
     for line in checklist_section(template_text).splitlines():
         line_match = CHECKLIST_LINE_RE.match(line)
@@ -166,12 +167,26 @@ def build_release_graph(
         id_match = STEP_ID_RE.match(text)
         if not id_match:
             raise ValueError(f"Checklist item is missing numeric **[N]** prefix: {line!r}")
-        template_step_ids.add(id_match.group(1))
+        step_id = id_match.group(1)
+        template_step_ids.add(step_id)
+
+        line_markers = STEP_MARKER_RE.findall(text)
+        if len(line_markers) > 1:
+            raise ValueError(
+                f"Step [{step_id}] has multiple step markers: {', '.join(line_markers)}."
+            )
+        for line_marker in line_markers:
+            if line_marker in seen_markers:
+                raise ValueError(
+                    f"Duplicate step marker {line_marker!r} on step [{step_id}] "
+                    f"(already used by step [{seen_markers[line_marker]}])."
+                )
+            seen_markers[line_marker] = step_id
+
         meta_match = STEP_META_RE.search(text)
         if not meta_match:
             continue
 
-        step_id = id_match.group(1)
         path = step_key(step_id)
 
         if step_id in raw_steps:
@@ -205,7 +220,15 @@ def build_release_graph(
         else:
             raise ValueError(f"Step [{step_id}] field 'command' must be a string or list of strings.")
 
-        marker_match = STEP_MARKER_RE.search(text)
+        meta_marker = _require_optional_str(meta, "marker", step_id)
+        if meta_marker:
+            if meta_marker in seen_markers and seen_markers[meta_marker] != step_id:
+                raise ValueError(
+                    f"Duplicate step marker {meta_marker!r} on step [{step_id}] "
+                    f"(already used by step [{seen_markers[meta_marker]}])."
+                )
+            seen_markers[meta_marker] = step_id
+        marker = meta_marker or (line_markers[0] if line_markers else None)
         example_match = EXAMPLE_HINT_RE.search(text)
         cleaned_text = re.sub(r"<!--.*?-->", "", STEP_ID_RE.sub("", text)).strip().rstrip(":")
 
@@ -214,8 +237,7 @@ def build_release_graph(
             id=step_id,
             kind=kind,
             description=_require_optional_str(meta, "description", step_id) or cleaned_text,
-            marker=_require_optional_str(meta, "marker", step_id)
-            or (marker_match.group(1) if marker_match else None),
+            marker=marker,
             command=command,
             pr_example_hint=_require_optional_str(meta, "pr_example_hint", step_id)
             or (example_match.group(1) if example_match else None),
@@ -265,12 +287,33 @@ def verify_issue_matches_template(
     try:
         issue_graph = build_release_graph(issue_body, version=version)
     except ValueError as err:
-        raise ValueError("Issue body inconsistent with Release template") from err
+        raise ValueError(f"Issue body inconsistent with Release template: {err}") from err
 
     norm_issue = {sid: replace(step, pr_example_hint=None) for sid, step in issue_graph.items()}
     norm_template = {sid: replace(step, pr_example_hint=None) for sid, step in template_graph.items()}
-    if list(norm_issue.keys()) != list(norm_template.keys()) or norm_issue != norm_template:
-        raise ValueError("Issue body inconsistent with Release template")
+
+    issue_ids = list(norm_issue.keys())
+    template_ids = list(norm_template.keys())
+    if issue_ids != template_ids:
+        missing = [sid for sid in template_ids if sid not in norm_issue]
+        extra = [sid for sid in issue_ids if sid not in norm_template]
+        if missing:
+            detail = f"missing step [{missing[0]}]"
+        elif extra:
+            detail = f"unexpected step [{extra[0]}]"
+        else:
+            first_diff = next(
+                (t_sid for i_sid, t_sid in zip(issue_ids, template_ids) if i_sid != t_sid),
+                template_ids[0],
+            )
+            detail = f"step order differs starting at [{first_diff}]"
+        raise ValueError(f"Issue body inconsistent with Release template: {detail}")
+
+    for sid in template_ids:
+        if norm_issue[sid] != norm_template[sid]:
+            raise ValueError(
+                f"Issue body inconsistent with Release template: step [{sid}] differs from template"
+            )
 
 
 class ReleaseGraph(dict[str, Step]):

@@ -21,9 +21,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 import re
 import shlex
-from typing import TYPE_CHECKING, Optional, Union
+import sys
+from typing import TYPE_CHECKING, Callable, Optional, Union
+
+_RELEASING_DIR = str(Path(__file__).resolve().parent.parent)
+if _RELEASING_DIR not in sys.path:
+    sys.path.insert(0, _RELEASING_DIR)
+
+from chatops_commands import parse_chatops_command
 
 if TYPE_CHECKING:
     from coordinator import GitHubClient, ReleaseCoordinator
@@ -32,8 +40,14 @@ if TYPE_CHECKING:
 VALID_STEP_KINDS = frozenset({"prereq", "chatops", "local_script", "wait_pr", "manual"})
 VALID_APPLIES_TO = frozenset({"all", "patch", "major_minor"})
 
+# Historic release-utils.yml startup latency (comment -> first "🔄" Release Log entry)
+# is ~19-39s (median ~28s). Warn at 90s (~3x median) and time out at 300s (5 min).
+CHATOPS_START_WARN_SECONDS = 90
+CHATOPS_START_TIMEOUT_SECONDS = 300
+
 PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
 PR_REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+FAILURE_COMMENT_RUN_RE = re.compile(r"/actions/runs/\d+")
 
 
 class AbortRelease(Exception):
@@ -78,8 +92,42 @@ def parse_utc_timestamp(raw: Optional[str]) -> Optional[datetime]:
 
 
 def comment_triggers_command(body: str, command: str) -> bool:
-    """Return True if an issue comment body contains `/<command>` as a standalone token."""
-    return bool(re.search(rf"(?:^|\s)/{re.escape(command)}(?:\s|$)", body))
+    """Return True if an issue comment body selects `/<command>` under release-utils.yml rules."""
+    return parse_chatops_command(body) == command
+
+
+def is_workflow_failure_comment(comment: IssueComment) -> bool:
+    """Return True if an issue comment looks like a workflow failure report (e.g. validation failure)."""
+    return "❌" in comment.body and bool(FAILURE_COMMENT_RUN_RE.search(comment.body))
+
+
+def find_failure_comment_after(
+    comments: list[IssueComment],
+    after_comment: Optional[IssueComment] = None,
+    after_time: Optional[datetime] = None,
+) -> Optional[IssueComment]:
+    """Return the latest workflow failure comment posted after `after_comment` or `after_time`."""
+    for comment in reversed(comments):
+        if after_comment is not None and comment.id and after_comment.id:
+            if comment.id <= after_comment.id:
+                break
+        elif after_time is not None:
+            if comment.created_at is None or comment.created_at < after_time:
+                continue
+        if is_workflow_failure_comment(comment):
+            return comment
+    return None
+
+
+def _has_other_in_progress_chatops(state: ReleaseIssue, command: str) -> bool:
+    """Return True if a different ChatOps command currently has an active 🔄 Release Log entry."""
+    own_title = command_log_title(command)
+    for title, entry in state.log_entries.items():
+        if title == own_title:
+            continue
+        if "🔄" in entry.body:
+            return True
+    return False
 
 
 def find_unlogged_command_comment(
@@ -230,6 +278,14 @@ class ChatOpsHandle(PendingStepHandle):
     before_entry: Optional[ReleaseLogEntry]
     before_auth_entry: Optional[ReleaseLogEntry]
     attached: bool = False
+    trigger_comment: Optional[IssueComment] = None
+    trigger_time: Optional[datetime] = None
+    start_warn_seconds: float = CHATOPS_START_WARN_SECONDS
+    start_timeout_seconds: float = CHATOPS_START_TIMEOUT_SECONDS
+    now_fn: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
+    unlogged_elapsed_seconds: float = 0.0
+    _last_check_time: Optional[datetime] = None
+    _warned_start_delay: bool = False
 
     def wait_message(self) -> str:
         return f"⏳ Step [{self.step_id}]: Waiting for `/{self.command}` to complete..."
@@ -237,7 +293,13 @@ class ChatOpsHandle(PendingStepHandle):
     def completed_message(self, detail: Optional[str] = None) -> str:
         return detail or f"✅ Step [{self.step_id}] (`/{self.command}`) completed."
 
-    def check(self, gh: GitHubClient, state: ReleaseIssue) -> tuple[str, Optional[str]]:
+    def check(
+        self,
+        gh: GitHubClient,
+        state: ReleaseIssue,
+        *,
+        other_chatops_active: bool = False,
+    ) -> tuple[str, Optional[str]]:
         """Evaluate this ChatOpsHandle against the latest ReleaseIssue state."""
         if state.is_checked(self.step_id):
             return "done", None
@@ -250,7 +312,7 @@ class ChatOpsHandle(PendingStepHandle):
         title = command_log_title(self.command)
         entry = state.log_entry(title)
         if not entry or (not self.attached and not entry_is_newer(entry, self.before_entry)):
-            return "pending", None
+            return self._check_unlogged(gh, state, other_chatops_active=other_chatops_active)
 
         if any(m in entry.body for m in self.step.in_progress_markers):
             if entry.run_id:
@@ -271,6 +333,57 @@ class ChatOpsHandle(PendingStepHandle):
 
         if any(m in entry.body for m in self.step.success_markers):
             return "done", None
+
+        return "pending", None
+
+    def _check_unlogged(
+        self,
+        gh: GitHubClient,
+        state: ReleaseIssue,
+        *,
+        other_chatops_active: bool = False,
+    ) -> tuple[str, Optional[str]]:
+        """Check for failure comments or startup delay/timeout when no Release Log entry exists yet."""
+        if self.trigger_comment is not None or self.trigger_time is not None:
+            comments = gh.list_issue_comments(state.number)
+            failure_comment = find_failure_comment_after(
+                comments,
+                after_comment=self.trigger_comment,
+                after_time=self.trigger_time,
+            )
+            if failure_comment is not None:
+                return (
+                    "failed",
+                    f"/{self.command} failed before logging to Release Log:\n{failure_comment.body}",
+                )
+
+            queued_behind_other = other_chatops_active or _has_other_in_progress_chatops(state, self.command)
+            now = self.now_fn()
+            if self._last_check_time is None:
+                if not queued_behind_other and self.trigger_time is not None:
+                    self.unlogged_elapsed_seconds += max(0.0, (now - self.trigger_time).total_seconds())
+                self._last_check_time = now
+            else:
+                delta = max(0.0, (now - self._last_check_time).total_seconds())
+                self._last_check_time = now
+                if not queued_behind_other:
+                    self.unlogged_elapsed_seconds += delta
+
+            if self.unlogged_elapsed_seconds >= self.start_timeout_seconds:
+                return (
+                    "failed",
+                    f"Timed out after {int(self.unlogged_elapsed_seconds)}s waiting for "
+                    f"'/{self.command}' to appear in the Release Log (no in-progress, success, "
+                    "or failure entry found). Check the GitHub Actions tab before retrying.",
+                )
+
+            if not self._warned_start_delay and self.unlogged_elapsed_seconds >= self.start_warn_seconds:
+                self._warned_start_delay = True
+                print(
+                    f"⚠️ Step [{self.step_id}]: '/{self.command}' has not appeared in the "
+                    f"Release Log after {int(self.unlogged_elapsed_seconds)}s "
+                    f"(normal startup is ~30s; will time out at {int(self.start_timeout_seconds)}s)."
+                )
 
         return "pending", None
 
@@ -414,6 +527,7 @@ class ChatOpsStep(Step):
                 before_entry=before_entry,
                 before_auth_entry=before_auth,
                 attached=True,
+                now_fn=coordinator.now_fn,
             )
         if allow_attach_unlogged:
             pending_comment = find_unlogged_command_comment(
@@ -439,15 +553,26 @@ class ChatOpsStep(Step):
                     before_entry=before_entry,
                     before_auth_entry=before_auth,
                     attached=False,
+                    trigger_comment=pending_comment,
+                    trigger_time=pending_comment.created_at or coordinator.now_fn(),
+                    now_fn=coordinator.now_fn,
                 )
         print(f"\n▶ Step [{sid}]: Posting `/{command}` on #{coordinator.release_issue.number}...")
-        coordinator.gh.post_comment(coordinator.release_issue.number, f"/{command}")
+        posted_comment = coordinator.gh.post_comment(coordinator.release_issue.number, f"/{command}")
+        trigger_time = (
+            posted_comment.created_at
+            if posted_comment is not None and posted_comment.created_at is not None
+            else coordinator.now_fn()
+        )
         return ChatOpsHandle(
             step_id=sid,
             step=self,
             command=command,
             before_entry=before_entry,
             before_auth_entry=before_auth,
+            trigger_comment=posted_comment,
+            trigger_time=trigger_time,
+            now_fn=coordinator.now_fn,
         )
 
     def retry(self, coordinator: ReleaseCoordinator, step_id: str) -> Optional[ChatOpsHandle]:

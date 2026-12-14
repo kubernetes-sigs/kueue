@@ -57,6 +57,7 @@ function make_pr() { gh pr create; }
         }
         prepared = ["prepare", "submit"]
         submitted = prepared + ["git push", "pr create", "pr list", "issue edit"]
+        prepare_submitted = prepared + ["git push", "pr list", "pr create", "pr list", "issue edit"]
         cases = {
             "confirmed": ({}, "y\ny\n", 0, submitted, True),
             "uppercase confirmation": ({}, "Y\nY\n", 0, submitted, True),
@@ -69,6 +70,10 @@ function make_pr() { gh pr create; }
             "PR creation failed": ({"CREATE_STATUS": "1"}, "y\n", 1, prepared + ["git push", "pr create"], False),
             "dry run": ({"DRY_RUN": "1"}, "", 0, ["prepare"], False),
             "PR not found": ({"NO_PR": "1"}, "y\ny\n", 0, submitted[:-1], False),
+            "existing PR reused": ({"EXISTING_PR": "1"}, "y\ny\n", 0,
+                                   prepared + ["git push", "pr list", "pr list", "issue edit"], True),
+            "other contributor PR not reused": ({"OTHER_PR_OWNER": "someone-else"}, "y\ny\n", 0,
+                                                prepare_submitted, True),
         }
         for script_case, (script_name, start, target, want_steps) in scripts.items():
             phases = 2 if target == "all" else 1
@@ -90,12 +95,19 @@ function make_pr() { gh pr create; }
                 script = re.sub(r"^function prepare_local_branch\(\) \{.*?^\}", lambda _: prepare_function,
                                 script, count=1, flags=re.MULTILINE | re.DOTALL)
             for name, (env, answers, want_status, want_calls, want_edit) in cases.items():
+                if script_name != "prepare_pull.sh" and name in {"existing PR reused", "other contributor PR not reused"}:
+                    continue
+                case_calls = want_calls
+                if script_name == "prepare_pull.sh" and "pr create" in want_calls and name != "other contributor PR not reused":
+                    idx = want_calls.index("pr create")
+                    case_calls = want_calls[:idx] + ["pr list"] + want_calls[idx:]
                 with self.subTest(script=script_case, case=name), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     helper = root / "hack/releasing/mark_step_done.py"
                     helper.parent.mkdir(parents=True)
                     helper.write_text((REPO_ROOT / "hack/releasing/mark_step_done.py").read_text())
                     calls = root / "calls.jsonl"
+                    created_heads = root / "created_heads.txt"
                     gh = root / "gh.py"
                     gh.write_text('''
 import json
@@ -110,12 +122,38 @@ if args[:2] == ["issue", "edit"] and "--body-file" in args:
         args[index] = sys.stdin.read()
 with Path(os.environ["GH_CALLS"]).open("a") as calls:
     calls.write(json.dumps(args) + "\\n")
+created_path = Path(os.environ["GH_CREATED_HEADS"])
 if args[:2] == ["pr", "create"]:
-    sys.exit(int(os.environ["CREATE_STATUS"]))
-if args[:2] == ["pr", "list"] and not os.environ.get("NO_PR"):
-    for title in ("Prepare release v0.20.0", "Update main with the latest v0.20.0",
-                  "Kueue: Promote v0.20.0", "Kueue: CI for 0.20"):
-        print("42\\t" + title)
+    status = int(os.environ["CREATE_STATUS"])
+    if status == 0 and "--head" in args:
+        head_arg = args[args.index("--head") + 1]
+        branch = head_arg.split(":", 1)[1] if ":" in head_arg else head_arg
+        with created_path.open("a") as fh:
+            fh.write(branch + "\\n")
+    sys.exit(status)
+if args[:2] == ["pr", "list"]:
+    if "--json" in args:
+        head = args[args.index("--head") + 1] if "--head" in args else ""
+        assert ":" not in head, f"gh pr list --head does not accept owner:branch syntax: {head!r}"
+        created = set(created_path.read_text().splitlines()) if created_path.exists() else set()
+        prs = []
+        if os.environ.get("OTHER_PR_OWNER"):
+            prs.append({
+                "number": 99,
+                "headRepositoryOwner": {"login": os.environ["OTHER_PR_OWNER"]},
+                "headRefName": head,
+            })
+        if not os.environ.get("NO_PR") and (os.environ.get("EXISTING_PR") or head in created):
+            prs.append({
+                "number": 42,
+                "headRepositoryOwner": {"login": os.environ["GITHUB_USER"]},
+                "headRefName": head,
+            })
+        print(json.dumps(prs))
+    elif not os.environ.get("NO_PR"):
+        for title in ("Prepare release v0.20.0", "Update main with the latest v0.20.0",
+                      "Kueue: Promote v0.20.0", "Kueue: CI for 0.20"):
+            print("42\\t" + title)
 ''')
                     test_env = {
                         **os.environ,
@@ -144,7 +182,10 @@ if args[:2] == ["pr", "list"] and not os.environ.get("NO_PR"):
                         "PUSH_STATUS": "0",
                         "CREATE_STATUS": "0",
                         "NO_PR": "",
+                        "EXISTING_PR": "",
+                        "OTHER_PR_OWNER": "",
                         "GH_CALLS": str(calls),
+                        "GH_CREATED_HEADS": str(created_heads),
                         "GH_STUB": str(gh),
                         "TEST_PYTHON": sys.executable,
                         "STARTING_BRANCH": "main",
@@ -157,7 +198,7 @@ if args[:2] == ["pr", "list"] and not os.environ.get("NO_PR"):
                     self.assertEqual(result.stdout.count("Skipping git push"),
                                      phases if test_env["DRY_RUN"] else 0)
                     recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-                    expected_calls = want_calls * phases if want_status == 0 else want_calls
+                    expected_calls = case_calls * phases if want_status == 0 else case_calls
                     self.assertEqual([" ".join(args[:2]) for args in recorded], expected_calls)
                     edits = [args for args in recorded if args[:2] == ["issue", "edit"]]
                     self.assertEqual(bool(edits), want_edit, recorded)
@@ -168,6 +209,9 @@ if args[:2] == ["pr", "list"] and not os.environ.get("NO_PR"):
                             steps = {"prepare-pull-release"} if phases == 2 and index == 0 else want_steps
                             self.assertEqual(checked, steps)
                             self.assertNotIn("- [x] Wait for", body)
+                            if name == "other contributor PR not reused":
+                                self.assertIn("#42", body)
+                                self.assertNotIn("#99", body)
 
     def test_milestone_and_release_notes_update_only_the_completed_step(self):
         milestone = (REPO_ROOT / "hack/releasing/milestone_pull.sh").read_text()

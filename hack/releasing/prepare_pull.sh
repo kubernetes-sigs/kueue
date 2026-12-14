@@ -303,25 +303,29 @@ function prepare_local_branch() {
 function find_open_pr() {
   local rel
   rel="$(basename "$1")"
-  local pr_num
-  pr_num=$(gh pr list \
+  local pr_json
+  pr_json=$(gh pr list \
     --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
     --state open \
     --base "${rel}" \
-    --head "${GITHUB_USER}:$2" \
-    --json number \
-    --jq '.[0].number // empty' 2>/dev/null || true)
-  if [[ -n "${pr_num}" ]]; then
-    printf '%s' "${pr_num}"
+    --head "$2" \
+    --json number,headRepositoryOwner,headRefName 2>/dev/null || true)
+  if [[ -z "${pr_json}" ]]; then
     return 0
   fi
-  gh pr list \
-    --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
-    --state open \
-    --base "${rel}" \
-    --limit 100 \
-    --json number,title 2>/dev/null \
-    | python3 -c 'import json, sys; title = sys.argv[1]; prs = json.load(sys.stdin); print(next((p["number"] for p in prs if p.get("title") == title), ""))' "$3" || true
+  printf '%s' "${pr_json}" | python3 -c '
+import json, sys
+owner, branch = sys.argv[1], sys.argv[2]
+try:
+    prs = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit(0)
+for pr in prs:
+    pr_owner = (pr.get("headRepositoryOwner") or {}).get("login")
+    if pr_owner == owner and pr.get("headRefName") == branch:
+        print(pr["number"], end="")
+        break
+' "${GITHUB_USER}" "$2" || true
 }
 
 # $1 - base branch

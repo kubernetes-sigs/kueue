@@ -23,14 +23,17 @@ import sys
 LOG_MARKER_START = "<!-- release-log-start -->"
 LOG_MARKER_END = "<!-- release-log-end -->"
 STEP_MARKER = "<!-- step:{} -->"
+CHECKBOX_RE = re.compile(r"^([ \t]*)([-*][ \t]+)\[([ xX])\](.*)$", re.DOTALL)
 
 
 def mark_step_done(issue_body: str, command: str) -> str:
     """Check the release checklist item tagged with <!-- step:<command> -->.
     Only unchecked items ("- [ ]") on the same line as the marker are changed,
     and only in the part of the body before the release log, so log messages
-    can never affect the checklist. Bodies without the marker (e.g. issues
-    created from an older template) are returned unchanged.
+    can never affect the checklist. When all direct sub-items of a parent
+    checklist item are checked, the parent item is automatically checked too.
+    Bodies without the marker (e.g. issues created from an older template)
+    are returned unchanged.
     """
     log_start = issue_body.find(LOG_MARKER_START)
     if log_start == -1:
@@ -38,9 +41,51 @@ def mark_step_done(issue_body: str, command: str) -> str:
     else:
         checklist, rest = issue_body[:log_start], issue_body[log_start:]
 
-    marker = re.escape(STEP_MARKER.format(command))
-    pattern = re.compile(r'^([ \t]*[-*][ \t]+)\[ \]([^\n]*' + marker + r')', re.MULTILINE)
-    return pattern.sub(r'\1[x]\2', checklist) + rest
+    marker = STEP_MARKER.format(command)
+    lines = checklist.splitlines(keepends=True)
+
+    stack: list[tuple[int, int]] = []
+    parent_of: dict[int, int] = {}
+    children_of: dict[int, list[int]] = {}
+    checked_state: dict[int, bool] = {}
+    matched_indices: list[int] = []
+
+    for idx, line in enumerate(lines):
+        match = CHECKBOX_RE.match(line)
+        if match:
+            indent = len(match.group(1).expandtabs(2))
+            while stack and stack[-1][1] >= indent:
+                stack.pop()
+            if stack:
+                parent = stack[-1][0]
+                parent_of[idx] = parent
+                children_of.setdefault(parent, []).append(idx)
+            stack.append((idx, indent))
+
+            is_checked = match.group(3).lower() == "x"
+            if marker in match.group(4):
+                if not is_checked:
+                    lines[idx] = f"{match.group(1)}{match.group(2)}[x]{match.group(4)}"
+                    is_checked = True
+                matched_indices.append(idx)
+            checked_state[idx] = is_checked
+        elif line.lstrip().startswith("#"):
+            stack.clear()
+
+    for idx in matched_indices:
+        parent = parent_of.get(idx)
+        while parent is not None:
+            if all(checked_state.get(child, False) for child in children_of.get(parent, [])):
+                if not checked_state.get(parent, False):
+                    match = CHECKBOX_RE.match(lines[parent])
+                    if match:
+                        lines[parent] = f"{match.group(1)}{match.group(2)}[x]{match.group(4)}"
+                    checked_state[parent] = True
+                parent = parent_of.get(parent)
+            else:
+                break
+
+    return "".join(lines) + rest
 
 
 if __name__ == "__main__":

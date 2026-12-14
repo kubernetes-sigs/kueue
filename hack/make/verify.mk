@@ -255,6 +255,9 @@ python3 -m venv "$$venv_dir"; \
 	--requirement $(PROJECT_DIR)/hack/releasing/requirements.txt; \
 PYTHONPATH=$(PROJECT_DIR)/hack/releasing "$$venv_dir/bin/python" -m unittest discover \
 	-s $(PROJECT_DIR)/hack/releasing \
+	-p '*_test.py'; \
+PYTHONPATH=$(PROJECT_DIR)/hack/releasing:$(PROJECT_DIR)/hack/releasing/coordinator "$$venv_dir/bin/python" -m unittest discover \
+	-s $(PROJECT_DIR)/hack/releasing/coordinator \
 	-p '*_test.py'
 endef
 

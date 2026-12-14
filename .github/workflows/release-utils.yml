@@ -67,6 +67,7 @@ jobs:
             ".github/actions/report-result/action.yml"
             "hack/releasing/authorize_release_actor.py"
             "hack/releasing/authorize_release_actor_test.py"
+            "hack/releasing/chatops_commands.py"
             "hack/releasing/log_to_issue.py"
             "hack/releasing/mark_step_done.py"
             "hack/releasing/requirements.txt"
@@ -123,36 +124,8 @@ jobs:
             echo "branch=release-${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
           fi
 
-          COMMAND=""
-          if printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/sync-release-notes[[:space:]]*$'; then
-            COMMAND="sync-release-notes"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-release-candidate[[:space:]]*$'; then
-            COMMAND="create-release-candidate"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-release-branch[[:space:]]*$'; then
-            COMMAND="create-release-branch"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-devel-tag[[:space:]]*$'; then
-            COMMAND="create-devel-tag"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/tag-release[[:space:]]*$'; then
-            COMMAND="tag-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-draft-release[[:space:]]*$'; then
-            COMMAND="create-draft-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/wait-for-images[[:space:]]*$'; then
-            COMMAND="wait-for-images"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/wait-for-prod-images[[:space:]]*$'; then
-            COMMAND="wait-for-prod-images"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/publish-release[[:space:]]*$'; then
-            COMMAND="publish-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/update-krew-index[[:space:]]*$'; then
-            COMMAND="update-krew-index"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/merge-main-into-website[[:space:]]*$'; then
-            COMMAND="merge-main-into-website"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-milestone[[:space:]]*$'; then
-            COMMAND="create-milestone"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/pin-release-issue[[:space:]]*$'; then
-            COMMAND="pin-release-issue"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/unpin-release-issue[[:space:]]*$'; then
-            COMMAND="unpin-release-issue"
-          else
+          COMMAND="$(printf '%s' "$BODY" | python3 hack/releasing/chatops_commands.py || true)"
+          if [ -z "$COMMAND" ]; then
             echo "error_message=❌ Invalid command format in comment: $COMMENT." >> "$GITHUB_OUTPUT"
             exit 1
           fi

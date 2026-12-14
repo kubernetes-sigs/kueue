@@ -18,6 +18,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ from unittest import mock
 
 import yaml
 
+from chatops_commands import ALLOWED_COMMANDS
 import log_to_issue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +53,7 @@ class WorkflowTest(unittest.TestCase):
             "/pin-release-issue\nThanks": "pin-release-issue",
             "/unpin-release-issue\r\nThanks": "unpin-release-issue",
             "/publish-release\nThanks": "publish-release",
+            "/sync-release-notes\n/tag-release": "sync-release-notes",
             "please /pin-release-issue": None,
             "/pin-release-issue 123": None,
             "/unpin-release-issue; echo extra": None,
@@ -64,6 +67,7 @@ class WorkflowTest(unittest.TestCase):
                     output.write_text("")
                     result = subprocess.run(
                         ["bash", "-e", "-c", parse["run"]],
+                        cwd=REPO_ROOT,
                         env={**os.environ, "BODY": body, "TITLE": "Release v0.21.0",
                              "COMMENT": "https://example.com/comment",
                              "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
@@ -91,6 +95,7 @@ class WorkflowTest(unittest.TestCase):
             event.write_text(json.dumps({"issue": {"body": issue_body}}))
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
+                cwd=REPO_ROOT,
                 env={**os.environ, "BODY": "/publish-release", "TITLE": "Release v0.21.0",
                      "COMMENT": "https://example.com/comment",
                      "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
@@ -164,6 +169,14 @@ class WorkflowTest(unittest.TestCase):
                             ["issue", action, "42", "--repo", "kubernetes-sigs/kueue"],
                             output.read_text().splitlines(),
                         )
+
+    def test_workflow_if_matches_allowed_commands(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        if_expr = workflow["jobs"]["authorize"]["if"]
+        workflow_commands = tuple(
+            re.findall(r"contains\(github\.event\.comment\.body,\s*'/([a-z-]+)'\)", if_expr)
+        )
+        self.assertEqual(workflow_commands, ALLOWED_COMMANDS)
 
     def test_only_success_reports_mark_done(self) -> None:
         jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]

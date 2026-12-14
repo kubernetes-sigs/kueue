@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from chatops_commands import ALLOWED_COMMANDS
 from mark_step_done import LOG_MARKER_END, LOG_MARKER_START, mark_step_done
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,9 +30,7 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-utils.yml"
 
 
 def template_markers() -> list[str]:
-    # The same marker can be on several lines (e.g. a parent step shares the marker
-    # of its last ChatOps sub-step), so return each command only once.
-    return list(dict.fromkeys(re.findall(r"<!-- step:([a-z-]+) -->", TEMPLATE_PATH.read_text())))
+    return re.findall(r"<!-- step:([a-z-]+) -->", TEMPLATE_PATH.read_text())
 
 
 def checked_lines(body: str) -> list[str]:
@@ -39,8 +38,12 @@ def checked_lines(body: str) -> list[str]:
 
 
 class MarkStepDoneTest(unittest.TestCase):
+    def test_template_markers_are_unique(self) -> None:
+        markers = template_markers()
+        self.assertEqual(len(markers), len(set(markers)))
+
     def test_template_markers_match_workflow_or_manual_commands(self) -> None:
-        commands = set(re.findall(r'COMMAND="([a-z-]+)"', WORKFLOW_PATH.read_text()))
+        commands = set(ALLOWED_COMMANDS)
         for script in (REPO_ROOT / "hack/releasing").glob("*.sh"):
             commands.update(re.findall(r'(?:mark_step_done\.py|\$\{MARK_STEP_DONE_PY\})" ([a-z-]+)',
                                        script.read_text()))
@@ -60,13 +63,29 @@ class MarkStepDoneTest(unittest.TestCase):
                 # Exactly the lines tagged with this command's marker are checked, nothing else.
                 self.assertEqual(got, want)
 
-    def test_wait_for_prod_images_also_checks_promote_step(self) -> None:
-        # "/wait-for-prod-images" is the last sub-step of "Promote images and Helm
-        # Charts to production", so its success also completes the parent step.
-        lines = checked_lines(mark_step_done(TEMPLATE_PATH.read_text(), "wait-for-prod-images"))
-        self.assertEqual(len(lines), 2)
-        self.assertIn("Promote images and Helm Charts to production:", lines[0])
-        self.assertIn("`/wait-for-prod-images`", lines[1])
+    def test_wait_for_prod_images_checks_promote_parent_when_siblings_done(self) -> None:
+        template = TEMPLATE_PATH.read_text()
+        # With sibling sub-steps still unchecked, only the step itself is checked.
+        only_leaf = checked_lines(mark_step_done(template, "wait-for-prod-images"))
+        self.assertEqual(len(only_leaf), 1)
+        self.assertIn("`/wait-for-prod-images`", only_leaf[0])
+
+        # Once all sibling sub-steps under [8.2] are checked, [8.2] is auto-checked.
+        body = mark_step_done(template, "promote-pull")
+        body = body.replace(
+            "- [ ] **[8.2.2]**",
+            "- [x] **[8.2.2]**",
+            1,
+        )
+        lines = checked_lines(mark_step_done(body, "wait-for-prod-images"))
+        self.assertTrue(any("Promote images and Helm Charts to production:" in line for line in lines))
+        self.assertTrue(any("`/wait-for-prod-images`" in line for line in lines))
+        # Parent [8] stays unchecked while [8.1] is still unchecked.
+        self.assertFalse(any("**[8]**" in line for line in lines))
+
+        # Completing [8.1] afterwards auto-checks [8] as well.
+        all_eight = checked_lines(mark_step_done(mark_step_done(body, "wait-for-prod-images"), "create-draft-release"))
+        self.assertTrue(any("**[8]**" in line for line in all_eight))
 
     def test_release_log_is_not_changed(self) -> None:
         template = TEMPLATE_PATH.read_text()

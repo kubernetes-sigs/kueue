@@ -33,7 +33,7 @@ Please do not remove items from the checklist
     - Upload the files in the `release-artifacts` folder to the draft release.
     - Generate openvex data.
     - Generate the SBOM and add it to the release.
-  - [ ] **[8.2]** Promote images and Helm Charts to production: <!-- step:wait-for-prod-images -->
+  - [ ] **[8.2]** Promote images and Helm Charts to production:
     - [ ] **[8.2.1]** Run `GITHUB_USER=<your-user> ./hack/releasing/promote_pull.sh $VERSION` to submit the promotion PR <!-- step:promote-pull --> <!-- step-meta:{"kind":"local_script","description":"Promote staging images and Helm charts for {version}","command":["./hack/releasing/promote_pull.sh","{version}"],"required_steps":["7"]} -->
     - [ ] **[8.2.2]** Wait for the PR to be merged <!-- K8S_IO_PULL --> <!-- example kubernetes/k8s.io#7899 --> <!-- step-meta:{"kind":"wait_pr","description":"kubernetes/k8s.io promotion PR","pr_default_repo":"kubernetes/k8s.io"} -->
     - [ ] **[8.2.3]** Use `/wait-for-prod-images` to verify that the promoted images are available. <!-- step:wait-for-prod-images --> <!-- step-meta:{"kind":"chatops","description":"Wait for production images","command":"wait-for-prod-images","success_markers":["✅","### Images Ready"]} -->

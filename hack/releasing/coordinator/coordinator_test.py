@@ -1588,10 +1588,13 @@ class CoordinatorFlowTests(unittest.TestCase):
             gh=gh,
             repo_root=REPO_ROOT,
         )
-        with self.assertRaisesRegex(ValueError, "Issue body inconsistent with Release template"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Issue body inconsistent with Release template: .+",
+        ):
             coord.run()
 
-        # 2. Tampered local_script command in issue body -> inconsistent with template.
+        # 2. Tampered local_script command in issue body -> names differing step ID [5.1].
         tampered = make_ready_body(patch=True).replace(
             '"./hack/releasing/prepare_pull.sh"',
             '"./evil.sh"',
@@ -1603,8 +1606,52 @@ class CoordinatorFlowTests(unittest.TestCase):
             gh=gh_tampered,
             repo_root=REPO_ROOT,
         )
-        with self.assertRaisesRegex(ValueError, "Issue body inconsistent with Release template"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Issue body inconsistent with Release template: step \[5\.1\] differs from template",
+        ):
             coord_tampered.run()
+
+        # 3. Missing trailing step in issue body -> names first missing step ID [15].
+        missing_step = "\n".join(
+            line for line in make_ready_body(patch=True).splitlines() if "**[15]**" not in line
+        )
+        gh_missing = FakeGitHubClient(body=missing_step)
+        coord_missing = rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            gh=gh_missing,
+            repo_root=REPO_ROOT,
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Issue body inconsistent with Release template: missing step \[15\]",
+        ):
+            coord_missing.run()
+
+        # 4. Duplicate step marker (e.g. on group [8.2] and leaf [8.2.3]) -> rejected.
+        dup_marker_body = make_ready_body(patch=True).replace(
+            "  - [ ] **[8.2]** Promote images and Helm Charts to production:",
+            "  - [ ] **[8.2]** Promote images and Helm Charts to production: <!-- step:wait-for-prod-images -->",
+            1,
+        )
+        gh_dup = FakeGitHubClient(body=dup_marker_body)
+        coord_dup = rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            gh=gh_dup,
+            repo_root=REPO_ROOT,
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Issue body inconsistent with Release template: Duplicate step marker 'wait-for-prod-images'",
+        ):
+            coord_dup.run()
+
+        # 5. Multiple step markers on the same checklist line -> rejected.
+        multi_marker = (
+            '- [x] **[1]** A <!-- step:one --> <!-- step:two --> <!-- step-meta:{"kind":"prereq"} -->\n'
+        )
+        with self.assertRaisesRegex(ValueError, r"Step \[1\] has multiple step markers: one, two"):
+            rc.build_release_graph(multi_marker, rc.parse_version("v0.20.8"))
 
     def test_mock_api_url_does_not_inherit_env_token(self) -> None:
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_live_secret", "GH_TOKEN": "ghp_other"}, clear=True):
@@ -1695,7 +1742,13 @@ class CoordinatorFlowTests(unittest.TestCase):
         graph = rc.build_release_graph(body, v)
         step_6 = graph["6"]
         assert isinstance(step_6, rc.ChatOpsStep)
-        coord = rc.ReleaseCoordinator(version=v, gh=gh, repo_root=REPO_ROOT, graph=graph)
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            now_fn=lambda: rc.parse_utc_timestamp("2026-11-23T10:00:15Z"),
+        )
         coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
         handle = step_6.execute(coord, "6")
         self.assertEqual(gh.comments, [])
@@ -1785,6 +1838,176 @@ class CoordinatorFlowTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_chatops_multi_command_comment_respects_workflow_priority(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        gh.issue_comments = [
+            rc.IssueComment(
+                id=1,
+                body="/sync-release-notes\n/tag-release",
+                created_at=rc.parse_utc_timestamp("2026-11-23T10:00:05Z"),
+                author="tester",
+            )
+        ]
+        self.assertTrue(rc.comment_triggers_command("/sync-release-notes\n/tag-release", "sync-release-notes"))
+        self.assertFalse(rc.comment_triggers_command("/sync-release-notes\n/tag-release", "tag-release"))
+        self.assertTrue(rc.comment_triggers_command("/tag-release  \r\n", "tag-release"))
+
+        graph = rc.build_release_graph(body, v)
+        step_6 = graph["6"]
+        assert isinstance(step_6, rc.ChatOpsStep)
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            now_fn=lambda: rc.parse_utc_timestamp("2026-11-23T10:00:15Z"),
+        )
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        step_6.execute(coord, "6")
+        # Multi-command comment selects sync-release-notes, so /tag-release must still be posted.
+        self.assertEqual(gh.comments, ["/tag-release"])
+
+    def test_chatops_detects_workflow_failure_comment(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        cmd_comment = rc.IssueComment(
+            id=10,
+            body="/tag-release",
+            created_at=rc.parse_utc_timestamp("2026-11-23T10:00:05Z"),
+            author="tester",
+        )
+        old_failure = rc.IssueComment(
+            id=5,
+            body="❌ Old validation failure.\n\nSee the [failed workflow run](https://github.com/kubernetes-sigs/kueue/actions/runs/111) for details.",
+            created_at=rc.parse_utc_timestamp("2026-11-23T09:50:00Z"),
+            author="github-actions[bot]",
+        )
+        gh.issue_comments = [old_failure, cmd_comment]
+        graph = rc.build_release_graph(body, v)
+        step_6 = graph["6"]
+        assert isinstance(step_6, rc.ChatOpsStep)
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            now_fn=lambda: rc.parse_utc_timestamp("2026-11-23T10:00:20Z"),
+        )
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        handle = step_6.execute(coord, "6")
+        self.assertEqual(gh.comments, [])
+
+        # Older failure comment before the command comment must NOT fail this attempt.
+        status, _ = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "pending")
+
+        # Newer failure comment after the command comment immediately fails this attempt.
+        gh.issue_comments.append(
+            rc.IssueComment(
+                id=11,
+                body="❌ Missing required automation actions/scripts after checkout.\n\nSee the [failed workflow run](https://github.com/kubernetes-sigs/kueue/actions/runs/999) for details.",
+                created_at=rc.parse_utc_timestamp("2026-11-23T10:00:25Z"),
+                author="github-actions[bot]",
+            )
+        )
+        status, detail = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "failed")
+        self.assertIn("Missing required automation actions/scripts", detail or "")
+
+    def test_chatops_unlogged_warn_timeout_and_queue_pause(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        clock = [rc.parse_utc_timestamp("2026-11-23T10:00:00Z")]
+        gh.issue_comments = [
+            rc.IssueComment(
+                id=20,
+                body="/wait-for-prod-images",
+                created_at=clock[0],
+                author="tester",
+            )
+        ]
+        graph = rc.build_release_graph(body, v)
+        step = graph["8.2.3"]
+        assert isinstance(step, rc.ChatOpsStep)
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            now_fn=lambda: clock[0],
+        )
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        handle = step.execute(coord, "8.2.3")
+        self.assertEqual(handle.start_warn_seconds, rc.CHATOPS_START_WARN_SECONDS)
+        self.assertEqual(handle.start_timeout_seconds, rc.CHATOPS_START_TIMEOUT_SECONDS)
+
+        # +60s: still pending, no warning.
+        clock[0] = rc.parse_utc_timestamp("2026-11-23T10:01:00Z")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status, _ = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "pending")
+        self.assertEqual(buf.getvalue(), "")
+
+        # +90s (X): still pending, prints one-time warning.
+        clock[0] = rc.parse_utc_timestamp("2026-11-23T10:01:30Z")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status, _ = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "pending")
+        self.assertIn("⚠️ Step [8.2.3]", buf.getvalue())
+
+        # +120s: warning is not repeated.
+        clock[0] = rc.parse_utc_timestamp("2026-11-23T10:02:00Z")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status, _ = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "pending")
+        self.assertEqual(buf.getvalue(), "")
+
+        # +10 minutes while another ChatOps command has 🔄 in Release Log -> timer paused, no timeout.
+        draft_running_body = append_log_entry(
+            body,
+            "Create draft release",
+            "🔄 Authorization successful. Running command...",
+            run_id="777",
+            ts="2026-11-23 10:01:00 UTC",
+        )
+        draft_running_state = rc.parse_release_issue(draft_running_body, graph, number=gh.issue_number)
+        clock[0] = rc.parse_utc_timestamp("2026-11-23T10:12:00Z")
+        status, _ = handle.check(gh, draft_running_state)
+        self.assertEqual(status, "pending")
+
+        # Other command finishes; +180s unqueued (total 120 + 180 = 300s == Y) -> times out.
+        clock[0] = rc.parse_utc_timestamp("2026-11-23T10:15:00Z")
+        status, detail = handle.check(gh, coord.release_issue)
+        self.assertEqual(status, "failed")
+        self.assertIn("Timed out", detail or "")
+
+    def test_chatops_draft_release_succeeded_but_report_success_failed(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        graph = rc.build_release_graph(body, v)
+        step = graph["8.1"]
+        assert isinstance(step, rc.ChatOpsStep)
+        handle = rc.ChatOpsHandle("8.1", step, "create-draft-release", None, None)
+        report_failure_body = append_log_entry(
+            body,
+            "Create draft release",
+            "✅ Created draft release `v0.20.8`, but failed to report success. "
+            "See the [failed workflow run](https://github.com/kubernetes-sigs/kueue/actions/runs/888) for details.",
+            run_id="888",
+            ts="2026-11-23 10:15:00 UTC",
+        )
+        state = rc.parse_release_issue(report_failure_body, graph, number=gh.issue_number)
+        status, _ = handle.check(gh, state)
+        self.assertEqual(status, "done")
 
 
 if __name__ == "__main__":

@@ -51,6 +51,9 @@ Testing with a mock GitHub REST API server:
         Returns list of issue objects (`number`, `title`, `html_url`).
     - GET /repos/{repo}/issues/{issue_number}
         Returns issue object (`body`).
+    - GET /repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}
+        Returns paginated list of comment objects (`id`, `body`, `created_at`,
+        `user.login`).
     - POST /repos/{repo}/issues/{issue_number}/comments
         Accepts `{"body": "..."}` to post a ChatOps command comment.
     - PATCH /repos/{repo}/issues/{issue_number}
@@ -69,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -103,6 +107,8 @@ from release_graph import (
     verify_issue_matches_template,
 )
 from step import (
+    CHATOPS_START_TIMEOUT_SECONDS,
+    CHATOPS_START_WARN_SECONDS,
     PR_REF_RE,
     PR_URL_RE,
     AbortRelease,
@@ -122,7 +128,9 @@ from step import (
     WaitPrStep,
     chatops_log_succeeded,
     command_log_title,
+    comment_triggers_command,
     entry_is_newer,
+    find_failure_comment_after,
     parse_pr_ref_text,
     parse_utc_timestamp,
 )
@@ -174,10 +182,9 @@ def find_checklist_item(items: list[ChecklistItem], step: Step) -> Optional[Chec
             return item
 
     if step.marker:
-        # Note: wait-for-prod-images appears on both 8.2 and 8.2.3; prefer the last match.
-        matches = [item for item in items if item.step_marker == step.marker]
-        if matches:
-            return matches[-1]
+        for item in items:
+            if item.step_marker == step.marker:
+                return item
 
     if step.pr_example_hint:
         for item in items:
@@ -524,12 +531,20 @@ class GitHubClient:
             page += 1
         return comments
 
-    def post_comment(self, issue_number: int, body: str) -> None:
-        self._request(
+    def post_comment(self, issue_number: int, body: str) -> Optional[IssueComment]:
+        data = self._request(
             "POST",
             self._url(f"/repos/{self.repo}/issues/{issue_number}/comments"),
             payload={"body": body},
         )
+        if isinstance(data, dict) and data:
+            return IssueComment(
+                id=int(data.get("id", 0)),
+                body=str(data.get("body") or body),
+                created_at=parse_utc_timestamp(data.get("created_at")),
+                author=str((data.get("user") or {}).get("login") or ""),
+            )
+        return None
 
     def close_issue(self, issue_number: int) -> None:
         self._request(
@@ -590,6 +605,7 @@ class ReleaseCoordinator:
         input_fn: Callable[[str], str] = input,
         sleep_fn: Callable[[float], None] = time.sleep,
         run_local_fn: Optional[Callable[[list[str], dict[str, str]], int]] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.version = version
         self.gh = gh
@@ -600,6 +616,7 @@ class ReleaseCoordinator:
         self.input_fn = input_fn
         self.sleep_fn = sleep_fn
         self.run_local_fn = run_local_fn or self._default_run_local
+        self.now_fn: Callable[[], datetime] = now_fn or (lambda: datetime.now(timezone.utc))
         self.github_user: str = ""
         self.release_issue: ReleaseIssue = ReleaseIssue()
         self._pending_steps: dict[str, PendingStepHandle] = {}
@@ -705,8 +722,13 @@ class ReleaseCoordinator:
 
             remaining: list[PendingStepHandle] = []
             changed = False
+            all_active_handles = list(still_waiting) + list(self._pending_steps.values())
             for handle in still_waiting:
-                next_handle, handle_changed = self._poll_pending_step(handle, self.release_issue)
+                next_handle, handle_changed = self._poll_pending_step(
+                    handle,
+                    self.release_issue,
+                    active_handles=all_active_handles,
+                )
                 changed = changed or handle_changed
                 if next_handle is not None:
                     remaining.append(next_handle)
@@ -715,11 +737,36 @@ class ReleaseCoordinator:
             if changed and still_waiting:
                 self._print_pending_wait(still_waiting, before_step_id)
 
+    @staticmethod
+    def _has_earlier_chatops_handle(
+        handle: ChatOpsHandle, active_handles: list[PendingStepHandle]
+    ) -> bool:
+        """Return True if an earlier-triggered ChatOpsHandle is still active on this issue."""
+        for other in active_handles:
+            if not isinstance(other, ChatOpsHandle) or other.step_id == handle.step_id:
+                continue
+            if other.attached:
+                return True
+            if other.trigger_time is not None and handle.trigger_time is not None:
+                if (other.trigger_time, other.step_id) < (handle.trigger_time, handle.step_id):
+                    return True
+            elif other.step_id < handle.step_id:
+                return True
+        return False
+
     def _poll_pending_step(
-        self, handle: PendingStepHandle, state: ReleaseIssue
+        self,
+        handle: PendingStepHandle,
+        state: ReleaseIssue,
+        *,
+        active_handles: Optional[list[PendingStepHandle]] = None,
     ) -> tuple[Optional[PendingStepHandle], bool]:
         """Poll a single pending handle, returning `(next_handle_or_None, wait_banner_changed)`."""
-        status, detail = handle.check(self.gh, state)
+        if isinstance(handle, ChatOpsHandle):
+            other_active = self._has_earlier_chatops_handle(handle, active_handles or [])
+            status, detail = handle.check(self.gh, state, other_chatops_active=other_active)
+        else:
+            status, detail = handle.check(self.gh, state)
         if status == "done":
             print(handle.completed_message(detail))
             return None, True
