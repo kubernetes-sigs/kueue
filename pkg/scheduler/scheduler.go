@@ -1081,6 +1081,10 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		if errors.Is(err, workload.ErrInternal) {
 			log.Error(err, "Failed to validate workload admissibility")
 			e.skipStatusUpdate = true
+		} else if errors.Is(err, workload.ErrOutdatedEffectivePodSpecs) {
+			// The requeue rebuilds the Info and retries it right away.
+			log.V(3).Info("Workload skipped from admission", "reason", err.Error())
+			e.skipStatusUpdate = true
 		} else {
 			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonMisconfigured
 			if errors.Is(err, workload.ErrNamespaceMismatch) {

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
@@ -796,8 +797,12 @@ func TestValidateResources(t *testing.T) {
 func TestValidateRuntimeClassScheduling(t *testing.T) {
 	cases := map[string]struct {
 		runtimeClass *nodev1.RuntimeClass
+		// infoClass is the class the Info was built against, when it differs
+		// from runtimeClass. Nil builds it against runtimeClass.
+		infoClass    *nodev1.RuntimeClass
 		workload     *kueue.Workload
 		wantError    field.ErrorList
+		wantOutdated bool
 	}{
 		"no RuntimeClass named": {
 			workload: utiltestingapi.MakeWorkload("test", metav1.NamespaceDefault).
@@ -848,6 +853,37 @@ func TestValidateRuntimeClassScheduling(t *testing.T) {
 				),
 			},
 		},
+		"the Info was built while the podSet conflicted with the class": {
+			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				Scheduling(map[string]string{"arch": "amd64", "pool": "gpu"}).
+				Obj(),
+			infoClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				Scheduling(map[string]string{"arch": "arm64"}).
+				Obj(),
+			workload: utiltestingapi.MakeWorkload("test", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet("alpha", 1).
+						RuntimeClass("runtime-a").
+						NodeSelector(map[string]string{"arch": "amd64"}).
+						Obj(),
+				).
+				Obj(),
+			wantOutdated: true,
+		},
+		"the Info was built before the class dropped its scheduling": {
+			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").Obj(),
+			infoClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				Scheduling(map[string]string{"pool": "gpu"}).
+				Obj(),
+			workload: utiltestingapi.MakeWorkload("test", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet("alpha", 1).
+						RuntimeClass("runtime-a").
+						Obj(),
+				).
+				Obj(),
+			wantOutdated: true,
+		},
 		"a Pod-owned Workload already carries what the class added": {
 			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
 				Scheduling(map[string]string{"pool": "gpu"}).
@@ -888,13 +924,24 @@ func TestValidateRuntimeClassScheduling(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			cliBuilder := utiltesting.NewClientBuilder()
-			if tc.runtimeClass != nil {
-				cliBuilder.WithObjects(tc.runtimeClass)
+			clientWith := func(rc *nodev1.RuntimeClass) client.Client {
+				cliBuilder := utiltesting.NewClientBuilder()
+				if rc != nil {
+					cliBuilder.WithObjects(rc)
+				}
+				return cliBuilder.Build()
 			}
-			got := ValidateRuntimeClassScheduling(ctx, cliBuilder.Build(), &Info{Obj: tc.workload})
+			infoClass := tc.infoClass
+			if infoClass == nil {
+				infoClass = tc.runtimeClass
+			}
+			wi := NewInfoFromClient(ctx, clientWith(infoClass), tc.workload)
+			got, gotOutdated := ValidateRuntimeClassScheduling(ctx, clientWith(tc.runtimeClass), wi)
 			if diff := cmp.Diff(tc.wantError, got); len(diff) != 0 {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+			}
+			if gotOutdated != tc.wantOutdated {
+				t.Errorf("Unexpected outdated: want %t, got %t", tc.wantOutdated, gotOutdated)
 			}
 		})
 	}

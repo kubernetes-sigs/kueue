@@ -40,6 +40,9 @@ var (
 	PodSetsPath          = field.NewPath("spec").Child("podSets")
 	ErrNamespaceMismatch = errors.New("workload namespace doesn't match ClusterQueue selector")
 	ErrInternal          = errors.New("internal lookup failure")
+	// ErrOutdatedEffectivePodSpecs reports that the Info was built before a
+	// RuntimeClass change, so it has to be rebuilt before it is evaluated.
+	ErrOutdatedEffectivePodSpecs = errors.New("effective PodSpecs predate the RuntimeClass scheduling constraints")
 )
 
 const (
@@ -166,8 +169,10 @@ func ValidateAdmissibility(
 		return fmt.Errorf("%s: %w", ErrInvalidWLResources, errs.ToAggregate())
 	}
 
-	if errs := ValidateRuntimeClassScheduling(ctx, c, wi); len(errs) > 0 {
+	if errs, outdated := ValidateRuntimeClassScheduling(ctx, c, wi); len(errs) > 0 {
 		return fmt.Errorf("%s: %w", ErrRuntimeClassSchedulingConflict, errs.ToAggregate())
+	} else if outdated {
+		return ErrOutdatedEffectivePodSpecs
 	}
 
 	if errs := ValidateLimitRange(ctx, c, wi); len(errs) > 0 {

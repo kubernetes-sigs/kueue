@@ -128,11 +128,16 @@ func mergeRuntimeClassScheduling(podSpec *corev1.PodSpec, scheduling *nodev1.Sch
 // with the one of their RuntimeClass. The admission controller rejects such a
 // Pod, so no flavor can hold the Workload. A class that cannot be read is
 // reported when the effective view is resolved, not here.
-func ValidateRuntimeClassScheduling(ctx context.Context, c client.Client, wi *Info) field.ErrorList {
+//
+// It also reports whether wi's effective PodSpecs predate the class's current
+// scheduling constraints. Flavor assignment reads those specs, so assigning
+// against them would ignore the constraints this validation just accepted.
+func ValidateRuntimeClassScheduling(ctx context.Context, c client.Client, wi *Info) (field.ErrorList, bool) {
 	if c == nil || OwnedByPods(wi.Obj) {
-		return nil
+		return nil, false
 	}
 	var allErrors field.ErrorList
+	outdated := false
 	for i := range wi.Obj.Spec.PodSets {
 		podSpec := &wi.Obj.Spec.PodSets[i].Template.Spec
 		if podSpec.RuntimeClassName == nil {
@@ -142,16 +147,22 @@ func ValidateRuntimeClassScheduling(ctx context.Context, c client.Client, wi *In
 		if err := c.Get(ctx, types.NamespacedName{Name: *podSpec.RuntimeClassName}, &runtimeClass); err != nil {
 			continue
 		}
-		if runtimeClass.Scheduling == nil {
-			continue
+		merged := podSpec.DeepCopy()
+		if runtimeClass.Scheduling != nil {
+			if err := mergeRuntimeClassScheduling(merged, runtimeClass.Scheduling); err != nil {
+				allErrors = append(allErrors, field.Invalid(
+					PodSetsPath.Index(i).Child("template").Child("spec").Child("nodeSelector"),
+					podSpec.NodeSelector, err.Error()))
+				continue
+			}
 		}
-		if err := mergeRuntimeClassScheduling(podSpec.DeepCopy(), runtimeClass.Scheduling); err != nil {
-			allErrors = append(allErrors, field.Invalid(
-				PodSetsPath.Index(i).Child("template").Child("spec").Child("nodeSelector"),
-				podSpec.NodeSelector, err.Error()))
+		effective := wi.PodSpec(i)
+		if !equality.Semantic.DeepEqual(merged.NodeSelector, effective.NodeSelector) ||
+			!equality.Semantic.DeepEqual(merged.Tolerations, effective.Tolerations) {
+			outdated = true
 		}
 	}
-	return allErrors
+	return allErrors, outdated
 }
 
 // ResolveLimitRangeSummary reads the LimitRanges of the namespace that have
