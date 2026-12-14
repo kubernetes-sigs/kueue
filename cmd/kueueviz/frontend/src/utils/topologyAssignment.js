@@ -67,10 +67,3 @@ export const expandTopologyAssignmentWindow = (
 
   return { levels, rows, totalRows };
 };
-
-// expandTopologyAssignment decodes Kueue's compressed TopologyAssignment slices
-// into per-domain label values and pod counts for display.
-export const expandTopologyAssignment = (topologyAssignment) => {
-  const { levels, rows } = expandTopologyAssignmentWindow(topologyAssignment);
-  return { levels, rows };
-};

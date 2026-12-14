@@ -15,16 +15,16 @@ limitations under the License.
 */
 
 import { describe, it, expect } from 'vitest';
-import { expandTopologyAssignment, expandTopologyAssignmentWindow } from './topologyAssignment';
+import { expandTopologyAssignmentWindow } from './topologyAssignment';
 
-describe('expandTopologyAssignment', () => {
+describe('expandTopologyAssignmentWindow', () => {
   it('handles missing or empty assignments', () => {
-    expect(expandTopologyAssignment(undefined)).toEqual({ levels: [], rows: [] });
-    expect(expandTopologyAssignment({ levels: [], slices: [] })).toEqual({ levels: [], rows: [] });
+    expect(expandTopologyAssignmentWindow(undefined)).toEqual({ levels: [], rows: [], totalRows: 0 });
+    expect(expandTopologyAssignmentWindow({ levels: [], slices: [] })).toEqual({ levels: [], rows: [], totalRows: 0 });
   });
 
   it('expands universal and individual values with prefix/suffix and pod counts', () => {
-    const result = expandTopologyAssignment({
+    const result = expandTopologyAssignmentWindow({
       levels: ['cloud.com/block', 'kubernetes.io/hostname'],
       slices: [
         {
@@ -48,6 +48,7 @@ describe('expandTopologyAssignment', () => {
 
     expect(result).toEqual({
       levels: ['cloud.com/block', 'kubernetes.io/hostname'],
+      totalRows: 3,
       rows: [
         { values: ['block-1', 'node-a.zone'], count: 2 },
         { values: ['block-1', 'node-b.zone'], count: 3 },
@@ -55,9 +56,7 @@ describe('expandTopologyAssignment', () => {
       ],
     });
   });
-});
 
-describe('expandTopologyAssignmentWindow', () => {
   it('decodes only the requested window across slices without touching skipped slices', () => {
     const skippedSlice = {
       domainCount: 100000,
