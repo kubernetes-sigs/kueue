@@ -5313,6 +5313,63 @@ func TestPriorityInfo(t *testing.T) {
 	}
 }
 
+func TestClassicalReclaimAfterQuotaShrink(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	// Both queues now have 4 CPUs, but B still holds its previous quota of 8.
+	quota := utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()
+	cases := map[string]struct {
+		incomingCPU string
+		b1CPU       string
+		b2CPU       string
+		wantTargets []string
+	}{
+		"preempt in A and reclaim from B": {
+			incomingCPU: "4", b1CPU: "4", b2CPU: "4",
+			wantTargets: []string{"a-old", "b-1"},
+		},
+		"reclaim would leave A borrowing": {
+			// Removing a-old and b-1 would leave 5 CPUs available in the cohort, but A owns only 4.
+			incomingCPU: "5", b1CPU: "5", b2CPU: "3",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			fixture := newStrategyFixture(ctx, t, log, strategyFixtureCfg{
+				now:     now,
+				flavors: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+				clusterQueues: []*kueue.ClusterQueue{
+					utiltestingapi.MakeClusterQueue("a").Cohort("cohort").ResourceGroup(*quota).
+						Preemption(kueue.ClusterQueuePreemption{
+							WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+							ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+						}).Obj(),
+					utiltestingapi.MakeClusterQueue("b").Cohort("cohort").ResourceGroup(*quota).Obj(),
+				},
+				admitted: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("a-old", "").Priority(0).Request(corev1.ResourceCPU, "4").
+						SimpleReserveQuota("a", "default", now).Obj(),
+					*utiltestingapi.MakeWorkload("b-1", "").Priority(100).Request(corev1.ResourceCPU, tc.b1CPU).
+						SimpleReserveQuota("b", "default", now).Obj(),
+					*utiltestingapi.MakeWorkload("b-2", "").Priority(100).Request(corev1.ResourceCPU, tc.b2CPU).
+						SimpleReserveQuota("b", "default", now).Obj(),
+				},
+				incoming: utiltestingapi.MakeWorkload("a-new", "").Priority(10).Request(corev1.ResourceCPU, tc.incomingCPU).Obj(),
+				targetCQ: "a",
+			})
+			strategies := classicalPreemptionStrategy(ctx, fixture.preemptor, fixture.pCtx)
+			var got []string
+			for _, target := range fixture.preemptor.GetTargetsWithStrategy(ctx, strategies) {
+				got = append(got, target.WorkloadInfo.Obj.Name)
+			}
+			slices.Sort(got)
+			if diff := cmp.Diff(tc.wantTargets, got); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestPreemptionWithPodsQuota pins that target selection counts Pods when the
 // ClusterQueue has quota for them: a 7-Pod workload needs both lower-priority
 // workloads, and one victim alone is not enough.
