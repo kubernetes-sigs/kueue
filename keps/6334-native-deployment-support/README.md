@@ -48,7 +48,6 @@
     - [Alpha](#alpha)
     - [Beta](#beta)
     - [GA](#ga)
-- [Open Questions](#open-questions)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
@@ -280,6 +279,12 @@ than the floors allow, Kueue would evict a Deployment whole, as KEP-975 does for
 - **Admission checks run when a slice asks for quota.** A rollout that keeps the shape, with
   `Recreate` or `maxSurge: 0`, creates no slice, so admission checks don't run again, as with the
   StatefulSet integration today. With the Pod-based integration, every replacement Pod is checked.
+- **The queue can't change once quota is reserved.** With the Pod-based integration, changing the
+  queue label rolls the Pods out into the new queue one at a time. In native mode, the Deployment
+  is one Workload, so the webhook rejects a queue change once a slice has quota reserved, as
+  StatefulSet does for a running StatefulSet. To move a running Deployment, delete and recreate it
+  in the new queue, or create a new Deployment there and scale the old one down. See
+  [Deployment and Pod changes](#deployment-and-pod-changes).
 
 ### Risks and Mitigations
 
@@ -565,7 +570,7 @@ fit, until it does. With the same shape there is no new slice: the new Pods take
   minutes by default). The replacement slice of a rollout step carries over `ReachedPodsReady`, 
   so it is held to `recoveryTimeout` counted from when the Deployment lost readiness, not
   to a fresh `timeout`. A rollout that takes longer, for example while the new shape waits for
-  quota, evicts the Deployment. See [open question 5](#open-questions).
+  quota, evicts the Deployment.
 
 
 ### Changes required in Kueue core
@@ -628,7 +633,7 @@ Native mode needs these changes in Kueue core:
   reserved. After that, the Deployment webhook rejects a queue change: the scheduler looks for
   the slice a replacement replaces only in the ClusterQueue it is scheduling, so a replacement in
   the new queue would ask for the Deployment's full quota while the old slice keeps its quota in
-  the old one. See [open question 1](#open-questions).
+  the old one. Moving a running Deployment is left to [Future Work](#future-work).
 - **Priority changes.** A WorkloadPriorityClass name stays mutable after quota is reserved, and
   elastic jobs already apply a label change to their live slices, so a change takes effect
   immediately, with no Pod rollout. Adding a class to a Workload that has none waits for the next
@@ -679,21 +684,53 @@ Partial preemption is optional, as for other jobs. It needs the `PartialPreempti
 
 #### API
 
-Native mode adds no new fields. It uses these annotations on the Deployment's metadata:
+Native mode adds no new fields. Users set these existing annotations on the Deployment's metadata:
 
-| Annotation | Values | Meaning |
-|---|---|---|
-| `kueue.x-k8s.io/elastic-job` | `"true"` | Opts the Deployment into native mode |
-| `kueue.x-k8s.io/partial-preemption` | `"true"` | Opts into partial preemption (KEP-975) |
-| `kueue.x-k8s.io/podset-partial-preemption-min-retained-count` | non-negative integer | The Deployment's floor (see [Partial Preemption](#partial-preemption)) |
+| Annotation | Values | Meaning | Defined in |
+|---|---|---|---|
+| `kueue.x-k8s.io/elastic-job` | `"true"` | Opts the Deployment into native mode | [KEP-77](/keps/77-dynamically-sized-jobs) |
+| `kueue.x-k8s.io/partial-preemption` | `"true"` | Opts into partial preemption | [KEP-975](/keps/975-partial-preemption) |
+| `kueue.x-k8s.io/podset-partial-preemption-min-retained-count` | non-negative integer | The Deployment's floor (see [Partial Preemption](#partial-preemption)) | [KEP-975](/keps/975-partial-preemption) |
 
-Kueue also sets these annotations itself; users don't set them:
+This KEP adds these annotations, which Kueue sets itself; users don't set them:
 
 | Annotation | Set on | Meaning |
 |---|---|---|
 | `kueue.x-k8s.io/elastic-deployment-pod` | The Deployment's Pod template, only when the Deployment is created in native mode | Lets the Pod webhook recognise the Pods of a native-mode Deployment, and records that the Deployment was created in native mode (see [Handling](#handling)) |
-| `kueue.x-k8s.io/multikueue-worker-status` | The Deployment, on the management cluster | Replica counts of the worker cluster's copy, as JSON (see [MultiKueue](#multikueue)) |
+| `kueue.x-k8s.io/multikueue-worker-status` | The Deployment, on the management cluster | The status of the worker cluster's copy, as JSON (see below and [MultiKueue](#multikueue)) |
 | `kueue.x-k8s.io/podset-last-ordinal` | Each Workload slice | The highest PodSet number assigned in the slice chain (see [Workload and PodSet model](#workload-and-podset-model)) |
+
+The value of `kueue.x-k8s.io/multikueue-worker-status` is this JSON object:
+
+```go
+// WorkerStatus is the status of a MultiKueue worker's Deployment, copied onto
+// the paused management copy. Kueue writes it through the status subresource,
+// so writing it doesn't change metadata.generation.
+type WorkerStatus struct {
+	// uid is the UID of the worker's Deployment. A record with another UID is ignored.
+	UID types.UID `json:"uid"`
+	// slice is the name of the Workload slice whose template and replica count
+	// the MultiKueue adapter last applied on the worker.
+	Slice string `json:"slice"`
+	// specReplicas is the worker Deployment's spec.replicas.
+	SpecReplicas int32 `json:"specReplicas"`
+	// generation and observedGeneration are the worker Deployment's
+	// metadata.generation and status.observedGeneration.
+	Generation         int64 `json:"generation"`
+	ObservedGeneration int64 `json:"observedGeneration"`
+	// The worker Deployment's status replica counts.
+	Replicas          int32 `json:"replicas"`
+	UpdatedReplicas   int32 `json:"updatedReplicas"`
+	ReadyReplicas     int32 `json:"readyReplicas"`
+	AvailableReplicas int32 `json:"availableReplicas"`
+	// terminatingReplicas is the number of the worker Deployment's Pods that are
+	// terminating and still hold quota. It is the worker's
+	// status.terminatingReplicas when the worker reports it; otherwise the
+	// MultiKueue adapter counts the worker Deployment's Pods that have a
+	// deletionTimestamp.
+	TerminatingReplicas int32 `json:"terminatingReplicas"`
+}
+```
 
 Kueue also adds the `ReachedPodsReady` Workload condition, which partial preemption reads (see
 [Readiness](#readiness)).
@@ -791,10 +828,24 @@ cluster, whose Deployment controller runs its rollouts.
 - **The chain stays on one worker.** Scale-ups and rollouts are new slices of the same chain and
   are dispatched to the worker that runs it. A scale-up that doesn't fit there waits, even if
   another worker has room.
+- **The manager asks for surge quota.** The management copy is paused, so it never creates surge
+  Pods, and the worker can't add a slice of its own: MultiKueue keeps the worker's Workload in sync
+  with the manager's. So when a `RollingUpdate` with `maxSurge` above 0 is in progress, the manager
+  creates a replacement slice that raises the count to `spec.replicas` plus `maxSurge`, the same
+  limit as in a single cluster (see [Workload and PodSet model](#workload-and-podset-model)). A
+  rollout is in progress when the management copy's template differs from the one the adapter last
+  applied on the worker, or when the worker-status annotation reports one. The worker's surge Pods
+  stay gated until that slice is admitted on the manager and synced to the worker, as surge Pods
+  wait for admission in a single cluster. When the rollout ends, the manager lowers the count to
+  `spec.replicas` in place.
+- **Terminating Pods on the worker keep their quota.** As in a single cluster, the manager doesn't
+  lower a slice's count below the Pods that still hold quota on the worker: the worker's replicas
+  plus its terminating replicas, both read from the worker-status annotation. So quota held by old
+  Pods that are still terminating after a rollout or a scale-down isn't given to another workload.
 - **Readiness and rollout progress come from the worker.** The management cluster's Deployment
   controller owns the Deployment's status and overwrites it even while paused, so the adapter
-  copies the worker's replica counts, `metadata.generation` and `status.observedGeneration` into
-  the `kueue.x-k8s.io/multikueue-worker-status` annotation. It writes it through the status
+  copies the worker's status into a new annotation, `kueue.x-k8s.io/multikueue-worker-status`
+  (see [API](#api)). It writes it through the status
   subresource, which doesn't change `metadata.generation`. The management cluster reads readiness
   and whether a rollout is in progress from it, and the adapter removes it once no worker runs the
   Deployment.
@@ -811,8 +862,6 @@ cluster, whose Deployment controller runs its rollouts.
   floor doesn't apply. On the manager, an eviction deletes the worker's copy. On the worker,
   KEP-975 Alpha evicts a dispatched Workload whole. So Story 2 doesn't hold under MultiKueue in
   Alpha; Stories 1 and 3 do.
-
-See open questions [2 to 4 and 6](#open-questions).
 
 ### Workload-Aware Scheduling
 
@@ -853,6 +902,12 @@ Deferred to GA, once KEP-6276 supports them; both need native mode to read `spec
 
 ### Future Work
 
+- **Moving a running Deployment to another queue.** A Workload can't span two ClusterQueues, so a
+  move one Pod at a time, as the Pod-based integration does, needs two slice chains for one
+  Deployment during the move: the old one shrinking in the old queue and a new one growing in the
+  new queue. Kueue would have to start the rollout itself, since the queue label isn't in the Pod
+  template, keep the two chains from preempting each other, and handle a new queue that has no
+  room, which leaves the Deployment split across two queues.
 - **Overriding the not-ready budget.** Native mode could honour KEP-15423's
   `kueue.x-k8s.io/pod-group-max-not-ready-count` annotation, with the `WaitForPodsReadyMaxNotReady`
   gate, to override the `maxUnavailable`-based budget (see [Readiness](#readiness)). This needs a
@@ -895,57 +950,26 @@ Unit tests cover each rule in Design Details, with its examples as test cases:
 
 #### Integration tests
 
-The implementation has to pass these scenarios. Some are Beta, but each needs a clear path in
-Alpha:
+The integration suite runs the upstream Deployment and ReplicaSet controllers in-process, so these
+tests run real rollouts. The table covers the scenarios from review (some are Beta, but each needs
+a clear path in Alpha):
 
-1. Quota on several flavors, including a rollout whose new shape falls back to another flavor.
-2. No preemption between the parts of one Deployment.
-3. Changes to the Deployment after admission (replicas, template, priority), though not all of
-   them in Alpha.
-4. Stable quota through image-only rollouts, and through other rollouts that don't change how
-   Pods are scheduled.
-5. MultiKueue, with the Deployment as the unit dispatched to a worker.
-6. Elasticity: scaling up and down, and partial preemption to the replica floor.
-7. Rollover: a rollout started before the previous one finished, for example while the previous
-   revision is stuck.
+| Area | What the tests check |
+|---|---|
+| Flavors | A rollout whose new shape falls back to another flavor |
+| One Deployment, one unit | No preemption between the parts of one Deployment |
+| `RollingUpdate` | Scenarios 1 and 2; the `maxSurge: 0` and `maxSurge: 1` tables in [Rollouts that change the shape](#rollouts-that-change-the-shape) |
+| `Recreate` | Quota kept while no Pods run; a new shape asks only for the net increase; waiting longer than `recoveryTimeout` evicts the Deployment |
+| Rollover and rollback | A rollout started before the previous one finished; a rollback before and after the old PodSet was dropped |
+| Scaling | Up and down, including down during a rollout |
+| Changes after admission | Priority changes; queue moves before quota is reserved, rejected after |
+| Readiness | Pods crash-looping within `maxUnavailable` don't evict the Deployment; a preemption right after a rollout step shrinks instead of evicting |
+| Preemption | Scenario 3; whole eviction without partial preemption, or when the floors aren't enough; floors kept after scaling down mid-rollout |
+| Opt-in and gates | Existing annotated Deployments stay Pod-based; `ElasticDeployments` off rejects new ones; `PartialPreemption` off evicts whole |
+| MultiKueue | Paused management copy; worker copy capped at the admitted count; shape synced after admission; scale-up stays on the chain's worker; status from the worker-status annotation; surge slice from the manager; quota kept for Pods terminating on the worker |
+| PodSet limit | The event |
 
-The integration suite runs the upstream Deployment and ReplicaSet controllers in-process, so
-these scenarios run real rollouts. In addition:
-
-- **Scaling.** Scaling up and down, including scaling down during a rollout.
-- **`RollingUpdate`.** Scenario 1 (an image-only rollout keeps quota while another workload is
-  pending) and Scenario 2 (a rollout that changes requests asks only for the net increase). The
-  two tables in [Rollouts that change the shape](#rollouts-that-change-the-shape): with
-  `maxSurge: 0` and with `maxSurge: 1`.
-- **`Recreate`.** A rollout keeps the Deployment's quota while no Pods run. With the same shape it
-  needs no admission, and with a new shape it asks only for the net increase. A rollout whose new
-  shape waits for quota longer than `recoveryTimeout` evicts the Deployment.
-- **Rollback.** Rolling back while the old shape's PodSet is still in the slice, and after it was
-  dropped.
-- **Priority and queue changes.** A WorkloadPriorityClass change applies to the live slices
-  without a rollout, and a PriorityClass change applies from the next slice. A queue change moves
-  the Workload before quota is reserved, and is rejected after.
-- **Readiness.** New Pods that crash-loop within `maxUnavailable` don't evict the Deployment. A
-  preemption right after a rollout step shrinks the Deployment to its floor instead of evicting it
-  whole.
-- **Preemption.** Scenario 3: with partial preemption, both Deployments are shrunk to their floor
-  and neither is evicted whole. A preemptor that needs more than the floors allow evicts a
-  Deployment whole, and so does any preemption of a Deployment that didn't opt into partial
-  preemption.
-- **Floors during a rollout.** Scaling down mid-rollout, then preempting, keeps at least N Pods.
-- **Opt-in.** A Deployment that already had the annotation when the gate was turned on stays on
-  the Pod-based integration. With `ElasticDeployments` turned off, new native-mode Deployments are
-  rejected, and existing ones keep working. With `PartialPreemption` off, opted-in Deployments are
-  evicted whole.
-- **MultiKueue.** The management copy is created paused. The worker copy is capped at the admitted
-  count, and a shape change is synced only once its slice is admitted. A scale-up stays on the
-  chain's worker. Readiness and rollout progress come from the worker-status annotation, and a
-  worker still running an older slice's template doesn't count as a completed rollout.
-- **The PodSet limit event.**
-
-Native mode has no gang-specific behavior in Alpha (see
-[Workload-Aware Scheduling](#workload-aware-scheduling)), so there are no gang tests. The test
-environment's Kubernetes API doesn't have `spec.scheduling` yet either.
+There are no gang tests (see [Workload-Aware Scheduling](#workload-aware-scheduling)).
 
 #### e2e tests
 
@@ -986,17 +1010,6 @@ environment's Kubernetes API doesn't have `spec.scheduling` yet either.
   KEP-6276 supports them (see [Workload-Aware Scheduling](#workload-aware-scheduling)).
 - Garbage collection of finished slices for native-mode Deployments, aligned with KEP-77's GA
   item, revisited with Alpha and Beta feedback on etcd and cache growth.
-
-## Open Questions
-
-| # | Question | Raised in | Status |
-|---|---|---|---|
-| 1 | How does a running Deployment move to another queue, for example by releasing the old slice's quota before the new chain is admitted? | [Deployment and Pod changes](#deployment-and-pod-changes) | Open |
-| 2 | Under MultiKueue, the worker-status annotation doesn't count the Pods still terminating on the worker. How does the management copy keep the quota those Pods hold during a rollout on the worker? | [MultiKueue](#multikueue) | Open |
-| 3 | The worker-status annotation relies on the Deployment status subresource keeping annotation changes without changing the generation, which isn't part of the API contract. Is that acceptable? | [MultiKueue](#multikueue) | Open |
-| 4 | How do users pause a rollout of a Deployment that MultiKueue dispatches? | [MultiKueue](#multikueue) | Open |
-| 5 | Should a `Recreate` rollout pause the recovery timeout while the new Pods wait for quota, so that a rollout waiting for quota doesn't evict the Deployment? | [Readiness](#readiness) | Open |
-| 6 | Under MultiKueue, how does the management cluster request quota for a same-shape `RollingUpdate`'s surge Pods, which only the worker's Deployment controller creates? The management copy is paused, so it never surges. | [MultiKueue](#multikueue) | Open |
 
 ## Implementation History
 
