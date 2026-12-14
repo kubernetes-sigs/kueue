@@ -50,6 +50,7 @@ import (
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -930,6 +931,44 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		OwnerReference(testJobGVK, testJobObject.Name, "")
 
 	errTest := errors.New("test error")
+	admittedCPU500m := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "500m").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "500m").Count(1).Obj()).Obj(), now).
+		Obj()
+	admittedThreeCPU500m := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "500m").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "500m").Count(3).Obj()).Obj(), now).
+		Obj()
+	jobPodSetsOneCPU := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()}
+	jobPodSetsThreeCPU := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+	sliceOldCPU1 := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(fiveMinutesAgo).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj()
+	sliceNewCPU1 := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(now).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj()
+	sliceOldCPU500m := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(fiveMinutesAgo).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "500m").Obj()).
+		Obj()
+	sliceNewCPU500m := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(now).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "500m").Obj()).
+		Obj()
 
 	tests := map[string]struct {
 		clnt                  client.Client
@@ -940,6 +979,8 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		wantCompatible        bool
 		wantErr               error
 		wantFinishedWorkloads map[string]string
+		// wantUnchanged lists the slices a rejection must leave as stored.
+		wantUnchanged []*kueue.Workload
 	}{
 		"FailedListWorkloads": {
 			clnt: func() client.Client {
@@ -979,6 +1020,27 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-name", 1).Request(corev1.ResourceCPU, "1").Obj()},
 			jobObject:    testJobObject,
 			jobObjectGVK: testJobGVK,
+		},
+		"OneWorkloadSlice_ReservedQuota_TemplateChange": {
+			clnt:          testWorkloadClientBuilder().WithObjects(admittedCPU500m.DeepCopy()).Build(),
+			jobPodSets:    jobPodSetsOneCPU,
+			jobObject:     testJobObject,
+			jobObjectGVK:  testJobGVK,
+			wantUnchanged: []*kueue.Workload{admittedCPU500m},
+		},
+		"OneWorkloadSlice_ReservedQuota_ScaleDown_TemplateChange": {
+			clnt:          testWorkloadClientBuilder().WithObjects(admittedThreeCPU500m.DeepCopy()).Build(),
+			jobPodSets:    jobPodSetsOneCPU,
+			jobObject:     testJobObject,
+			jobObjectGVK:  testJobGVK,
+			wantUnchanged: []*kueue.Workload{admittedThreeCPU500m},
+		},
+		"OneWorkloadSlice_ReservedQuota_ScaleUp_TemplateChange": {
+			clnt:          testWorkloadClientBuilder().WithObjects(admittedCPU500m.DeepCopy()).Build(),
+			jobPodSets:    jobPodSetsThreeCPU,
+			jobObject:     testJobObject,
+			jobObjectGVK:  testJobGVK,
+			wantUnchanged: []*kueue.Workload{admittedCPU500m},
 		},
 		"OneWorkloadSlice_CurrentWorkload": {
 			clnt: testWorkloadClientBuilder().WithObjects(
@@ -1142,7 +1204,54 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			wantErr:        errTest,
 			wantCompatible: true,
 		},
-		//
+		"TwoWorkloads_TemplateMatch": {
+			clnt:           testWorkloadClientBuilder().WithObjects(sliceOldCPU1.DeepCopy(), sliceNewCPU1.DeepCopy()).Build(),
+			jobPodSets:     jobPodSetsThreeCPU,
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload:   sliceNewCPU1.DeepCopy(),
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
+			},
+		},
+		"TwoWorkloads_TemplateMismatch": {
+			clnt:         testWorkloadClientBuilder().WithObjects(sliceOldCPU500m.DeepCopy(), sliceNewCPU500m.DeepCopy()).Build(),
+			jobPodSets:   jobPodSetsThreeCPU,
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			// Normalization keeps the newest slice, then the template check
+			// rejects it. The older slice is already finished.
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
+			},
+			wantUnchanged: []*kueue.Workload{sliceNewCPU500m},
+		},
+		"TwoWorkloads_PendingScaleUp_TemplateChange": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				admittedCPU500m.DeepCopy(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(admittedCPU500m))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "500m").Obj()).
+					Obj(),
+			).Build(),
+			jobPodSets:   jobPodSetsThreeCPU,
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			wantUnchanged: []*kueue.Workload{
+				admittedCPU500m,
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(admittedCPU500m))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "500m").Obj()).
+					Obj(),
+			},
+		},
 		"TwoWorkloads_BothUnreserved_NewIsCurrent": {
 			clnt: testWorkloadClientBuilder().WithObjects(
 				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
@@ -1566,7 +1675,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			manager := Manager{Client: tt.clnt, Clock: fakeClock}
-			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.jobPodSets, tt.jobObject, tt.jobObjectGVK)
+			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.jobPodSets, tt.jobObject, tt.jobObjectGVK, func(wl *kueue.Workload) bool {
+				return equality.ComparePodSetSlices(tt.jobPodSets, wl.Spec.PodSets, equality.WithIgnoreCounts())
+			})
 			if diff := cmp.Diff(tt.wantErr, gotError, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() error (-want,+got):\n%s", diff)
 				return
@@ -1576,6 +1687,15 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			}
 			if gotCompatible != tt.wantCompatible {
 				t.Errorf("EnsureWorkloadSlices() compatible = %v, want %v", gotCompatible, tt.wantCompatible)
+			}
+			for _, wantWL := range tt.wantUnchanged {
+				gotStored := &kueue.Workload{}
+				if err := tt.clnt.Get(ctx, client.ObjectKeyFromObject(wantWL), gotStored); err != nil {
+					t.Fatalf("reading stored workload: %v", err)
+				}
+				if diff := cmp.Diff(wantWL, gotStored, cmpopts.EquateApproxTime(time.Second)); diff != "" {
+					t.Errorf("EnsureWorkloadSlices() stored workload (-want,+got):\n%s", diff)
+				}
 			}
 			var workloads kueue.WorkloadList
 			if err := tt.clnt.List(ctx, &workloads); err != nil {

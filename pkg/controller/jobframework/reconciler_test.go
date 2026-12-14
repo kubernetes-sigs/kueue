@@ -123,6 +123,22 @@ func TestReconcileGenericJob(t *testing.T) {
 		).
 		AdmittedAt(true, reservedAt).
 		Obj()
+	swappedNameElasticWorkload := baseWl.Clone().Name("job-test-job-1").
+		Annotations(map[string]string{
+			workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+			kueue.WorkloadSliceNameAnnotation:    "job-test-job-root",
+		}).
+		PodSets(
+			*utiltestingapi.MakePodSet("a", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("b", 3).Request(corev1.ResourceCPU, "500m").Obj(),
+		).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("default-cq").PodSets(
+				utiltestingapi.MakePodSetAssignment("a").Assignment(corev1.ResourceCPU, "spot", "1").Obj(),
+				utiltestingapi.MakePodSetAssignment("b").Assignment(corev1.ResourceCPU, "spot", "1500m").Count(3).Obj(),
+			).Obj(), reservedAt).
+		AdmittedAt(true, reservedAt).
+		Obj()
 	wantRunningAdmittedElasticWorkload := runningAdmittedElasticWorkload.DeepCopy()
 	wantRunningAdmittedElasticWorkload.Status.Admission.PodSetAssignments[0].Flavors = nil
 	wantRunningAdmittedElasticWorkload.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
@@ -212,6 +228,10 @@ func TestReconcileGenericJob(t *testing.T) {
 		workloadCreateErr error
 		wantErr           error
 		wantErrIs         error
+		expectStop        bool
+		// restoreFrom is the Workload whose original pod sets stopJob must
+		// write back. Nil matches any info.
+		restoreFrom *kueue.Workload
 	}{
 		"job whose workload the cache has not seen yet is not an error": {
 			req:               baseReq,
@@ -614,6 +634,183 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+		},
+		"running admitted elastic job is stopped when the pod set template changes": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			objs: []client.Object{
+				runningAdmittedElasticWorkload.DeepCopy(),
+			},
+			expectStop:    true,
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		"running admitted elastic job keeps its slice when only tolerations differ": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Toleration(corev1.Toleration{
+					Key:      "dedicated",
+					Operator: corev1.TolerationOpEqual,
+					Value:    "spark",
+					Effect:   corev1.TaintEffectNoSchedule,
+				}).Obj(),
+			},
+			objs: []client.Object{
+				runningAdmittedElasticWorkload.DeepCopy(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantRunningAdmittedElasticWorkload,
+			},
+		},
+		"running admitted elastic job is stopped when a scale-up also changes the pod set template": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			objs: []client.Object{
+				runningAdmittedElasticWorkload.DeepCopy(),
+			},
+			expectStop:    true,
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		// A pending scale-up slice sits next to the admitted one. Both fail the
+		// match, and the job is restored from the admitted slice.
+		"running elastic job restores pod templates from the admitted slice when a scale-up slice is pending": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			objs: []client.Object{
+				runningAdmittedElasticWorkload.DeepCopy(),
+				baseWl.Clone().Name("job-test-job-2").
+					Creation(reservedAt.Add(time.Minute)).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/job-test-job-1").
+					PodSets(*utiltestingapi.MakePodSet("main", 3).
+						NodeSelector(map[string]string{"kubernetes.io/hostname": "old-flavor"}).
+						Obj()).
+					Obj(),
+			},
+			expectStop:    true,
+			restoreFrom:   runningAdmittedElasticWorkload,
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		// Each index still shows 1 CPU then 500m, but those requests now belong to
+		// the other name. Ordering the job pod sets like the slice makes that
+		// a template mismatch, so the job asks for 3.5 CPU under a 2.5 CPU reservation.
+		"running elastic job is stopped when pod set names swap templates": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("b", 3).Request(corev1.ResourceCPU, "1").Obj(),
+				*utiltestingapi.MakePodSet("a", 1).Request(corev1.ResourceCPU, "500m").Obj(),
+			},
+			objs: []client.Object{
+				swappedNameElasticWorkload.DeepCopy(),
+			},
+			expectStop:    true,
+			restoreFrom:   swappedNameElasticWorkload,
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		// A Ray worker-group reorder keeps each group's template. MinCounts are
+		// copied by name, so the slice stays compatible.
+		"running elastic job keeps its slice when pod sets are reordered": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("b", 3).Request(corev1.ResourceCPU, "500m").Obj(),
+				*utiltestingapi.MakePodSet("a", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			objs: []client.Object{
+				swappedNameElasticWorkload.DeepCopy(),
+			},
+			wantWorkloadNames: []string{swappedNameElasticWorkload.Name},
+		},
+		// Count is a scale, not a new template. The admitted slice stays and its
+		// count is updated. This fails if the slice comparison stops ignoring counts.
+		"running elastic job keeps its admitted slice when only the count changes": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Obj(),
+			},
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					PodSets(*utiltestingapi.MakePodSet("main", 3).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default-cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("main").Count(3).Obj(),
+					).Obj(), reservedAt).
+					AdmittedAt(true, reservedAt).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").
+					ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+					ReserveQuotaAt(&kueue.Admission{
+						ClusterQueue: "default-cq",
+						PodSetAssignments: []kueue.PodSetAssignment{{
+							Name:  "main",
+							Count: new(int32(3)),
+						}},
+					}, reservedAt).
+					AdmittedAt(true, reservedAt).
+					Obj(),
+			},
+		},
+		"running admitted elastic job keeps its slice when the job gained a runtime class": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				Active(1).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).RuntimeClass("kata").Obj(),
+			},
+			objs: []client.Object{
+				runningAdmittedElasticWorkload.DeepCopy(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantRunningAdmittedElasticWorkload,
 			},
 		},
 		"running admitted elastic job does not refresh PodSets or emit another admission event": {
@@ -1287,6 +1484,14 @@ func TestReconcileGenericJob(t *testing.T) {
 			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
 			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(tc.podSets, nil).AnyTimes()
+			if tc.expectStop {
+				mgj.EXPECT().Suspend()
+				var restoreInfo any = gomock.Any()
+				if tc.restoreFrom != nil {
+					restoreInfo = GetPodSetsInfoFromWorkload(tc.restoreFrom)
+				}
+				mgj.EXPECT().RestorePodSetsInfo(gomock.Any(), restoreInfo).Return(false)
+			}
 
 			var genericJob GenericJob = mgj
 			if tc.nameExtraPart != nil {

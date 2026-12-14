@@ -1413,7 +1413,9 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 	// Workload slices allow modifications only to PodSet.Count.
 	// Any other changes will result in the slice being marked as incompatible,
 	// and the caller will fall back to ensureMatchingWorkload.
-	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK())
+	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK(), func(wl *kueue.Workload) bool {
+		return podSetsEquivalent(ctx, r.client, job, wl, podSetsInWorkloadOrder(podSets, wl), equality.WithIgnoreCounts())
+	})
 	if err != nil {
 		return nil, true, err
 	}
@@ -1517,8 +1519,8 @@ func (r *JobReconciler) findMatchingWorkloads(ctx context.Context, job GenericJo
 	return match, toDelete, nil
 }
 
-// stopJobWithoutMatchingWorkload stops an unfinished job that has no matching Workload,
-// restoring its pod templates from toDelete when it holds exactly one Workload.
+// stopJobWithoutMatchingWorkload stops an unfinished job that has no matching Workload.
+// It restores pod templates from the only Workload, or from the admitted slice of an elastic job.
 func (r *JobReconciler) stopJobWithoutMatchingWorkload(ctx context.Context, job GenericJob, toDelete []*kueue.Workload) error {
 	if _, _, finished := job.Finished(ctx); finished {
 		return nil
@@ -1527,9 +1529,12 @@ func (r *JobReconciler) stopJobWithoutMatchingWorkload(ctx context.Context, job 
 	var w *kueue.Workload
 	if len(toDelete) == 1 {
 		// The job may have been modified and hence the existing workload
-		// doesn't match the job anymore. All bets are off if there are more
-		// than one workload...
+		// doesn't match the job anymore.
 		w = toDelete[0]
+	} else if WorkloadSliceEnabled(job) {
+		// An elastic job keeps its finished slices and can have a pending
+		// scale-up slice; its admitted slice is the one the job runs with.
+		w = activeAdmittedWorkload(toDelete)
 	}
 
 	var msg string
@@ -2069,9 +2074,13 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	if err != nil {
 		return false, err
 	}
-	jobPodSets := clearUnusableMinCounts(getPodSets, wl)
+	return podSetsEquivalent(ctx, c, job, wl, clearUnusableMinCounts(getPodSets, wl)), nil
+}
 
-	opts := make([]equality.ComparePodSetsOption, 0, 4)
+// podSetsEquivalent reports whether jobPodSets match the PodSets of wl,
+// with extraOpts added to the comparison options.
+func podSetsEquivalent(ctx context.Context, c client.Client, job GenericJob, wl *kueue.Workload, jobPodSets []kueue.PodSet, extraOpts ...equality.ComparePodSetsOption) bool {
+	opts := make([]equality.ComparePodSetsOption, 0, 4+len(extraOpts))
 	if workload.IsAdmitted(wl) {
 		opts = append(opts, equality.WithIgnoreTolerations())
 	}
@@ -2087,19 +2096,44 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	if optJob, ok := job.(JobWithCustomEquivalenceOptions); ok {
 		opts = append(opts, optJob.CustomEquivalenceOptions(ctx, c, wl)...)
 	}
+	opts = append(opts, extraOpts...)
 
 	if runningPodSets := expectedRunningPodSets(ctx, c, wl); runningPodSets != nil {
 		if equality.ComparePodSetSlices(jobPodSets, runningPodSets, opts...) {
-			return true, nil
+			return true
 		}
 		// If the workload is admitted but the job is suspended, do the check
 		// against the non-running info.
 		// This might allow some violating jobs to pass equivalency checks, but their
 		// workloads would be invalidated in the next sync after unsuspending.
-		return job.IsSuspended() && equality.ComparePodSetSlices(jobPodSets, wl.Spec.PodSets, opts...), nil
+		return job.IsSuspended() && equality.ComparePodSetSlices(jobPodSets, wl.Spec.PodSets, opts...)
 	}
 
-	return equality.ComparePodSetSlices(jobPodSets, wl.Spec.PodSets, opts...), nil
+	return equality.ComparePodSetSlices(jobPodSets, wl.Spec.PodSets, opts...)
+}
+
+// podSetsInWorkloadOrder returns podSets in the order of the PodSets of wl.
+// A job may reorder its PodSets between slices, which match PodSets by name.
+func podSetsInWorkloadOrder(podSets []kueue.PodSet, wl *kueue.Workload) []kueue.PodSet {
+	byName := slices.ToRefMap(podSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
+	ordered := make([]kueue.PodSet, 0, len(wl.Spec.PodSets))
+	for i := range wl.Spec.PodSets {
+		if ps, found := byName[wl.Spec.PodSets[i].Name]; found {
+			ordered = append(ordered, *ps)
+		}
+	}
+	return ordered
+}
+
+// activeAdmittedWorkload returns the admitted Workload of wls that is not
+// finished, or nil if there is none.
+func activeAdmittedWorkload(wls []*kueue.Workload) *kueue.Workload {
+	for _, wl := range wls {
+		if workload.IsAdmitted(wl) && !workload.IsFinished(wl) {
+			return wl
+		}
+	}
+	return nil
 }
 
 // admittedWithoutTAS reports whether wl was admitted without TAS, for example
