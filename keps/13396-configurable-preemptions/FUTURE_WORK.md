@@ -6,8 +6,6 @@
   - [Examples with Custom Ordering](#examples-with-custom-ordering)
     - [Story 1 - Defragmentation with Explicit Priority Ordering](#story-1---defragmentation-with-explicit-priority-ordering)
     - [Story 2 - Hero Workload with Explicit Priority Ordering](#story-2---hero-workload-with-explicit-priority-ordering)
-- [Hierarchical Subtree Reclaim (<code>BorrowingFromPreemptorSubtree</code>)](#hierarchical-subtree-reclaim-borrowingfrompreemptorsubtree)
-- [Queue-Order Time Constraint (<code>timeConstraints.sinceQueueOrder</code>)](#queue-order-time-constraint-timeconstraintssincequeueorder)
 - [Post-Backfill Fair Sharing Re-Verification](#post-backfill-fair-sharing-re-verification)
 - [Minimum Trigger Duration (MinTriggerRequiredDuration)](#minimum-trigger-duration-mintriggerrequiredduration)
   - [Proposed API for Minimum Trigger Duration](#proposed-api-for-minimum-trigger-duration)
@@ -22,7 +20,7 @@
 As of v0.22, candidates use the [default candidate ordering](README.md#default-candidate-ordering): the standard ordering, preceded by the Fair Sharing DRS path for tiers that have a `fairSharing` selector.
 
 In future iterations, we plan to reintroduce the `Ordering` field in `PreemptionConfigSpec` to allow cluster administrators to configure custom multi-key ordering comparator chains (including `QueueOrderTimestamp`, so equal-priority preemption with Fair Sharing and defragmentation can tie-break by newest queue-order timestamp).
-Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](#queue-order-time-constraint-timeconstraintssincequeueorder).
+Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](README.md#queue-order-time-constraint-timeconstraintssincequeueorder-since-v022).
 
 ### Proposed API for Custom Ordering
 
@@ -213,47 +211,6 @@ spec:
   ordering:
     - orderingField: "Priority"
       direction: "Ascending"
-```
-
-## Hierarchical Subtree Reclaim (`BorrowingFromPreemptorSubtree`)
-
-In v0.22, `quota: Borrowing` checks whether the candidate ClusterQueue (and every Cohort below the LCA) is borrowing a needed resource.
-In classical hierarchical `reclaimWithinCohort`, a preemptor ClusterQueue can also reclaim lent quota when one of its ancestor Cohorts below the LCA is within nominal quota, even if the ClusterQueue itself is borrowing.
-To match this, `PreemptionConfigQuotaConstraint` can later add `BorrowingFromPreemptorSubtree`:
-
-```go
-const (
-  // PreemptionConfigQuotaBorrowingFromPreemptorSubtree requires the candidate ClusterQueue
-  // (and its ancestor Cohorts below the LCA) to borrow a needed resource, and at least one
-  // ancestor Cohort of the preemptor below the LCA to stay within nominal quota on that resource.
-  PreemptionConfigQuotaBorrowingFromPreemptorSubtree PreemptionConfigQuotaConstraint = "BorrowingFromPreemptorSubtree"
-)
-```
-
-Like `Borrowing`, DACG refreshes this check per pick and parks candidates that can pass again if an eviction in the preemptor's subtree brings that subtree below nominal quota.
-
-## Queue-Order Time Constraint (`timeConstraints.sinceQueueOrder`)
-
-In v0.21 ([#17559](https://github.com/kubernetes-sigs/kueue/pull/17559)), `PreemptionConfigTimeConstraints` added `execution` and `sinceCreation`.
-To match `withinClusterQueue: LowerOrNewerEqualPriority`, we need to compare each workload's queue-order timestamp (which reflects PodsReady-timeout and AdmissionCheck requeues) instead of `metadata.creationTimestamp`.
-`PreemptionConfigTimeConstraints` can add `sinceQueueOrder` for this:
-
-```go
-type PreemptionConfigTimeConstraints struct {
-  Execution       *PreemptionConfigDurationConstraint `json:"execution,omitempty"`
-  SinceCreation   *PreemptionConfigDurationConstraint `json:"sinceCreation,omitempty"`
-
-  // sinceQueueOrder filters candidates by the time elapsed since their queue-order timestamp.
-  // For example, comparison: LessThan selects candidates that entered the queue more recently
-  // than the preemptor.
-  // Matching LowerOrNewerEqualPriority takes two selectors, because fields in one selector are ANDed:
-  // - priority: {mode: Boosted, comparison: LessThan}
-  // - priority: {mode: Boosted, comparison: LessThanOrEqual} with
-  //   sinceQueueOrder: {comparison: LessThan}
-  //
-  // +optional
-  SinceQueueOrder *PreemptionConfigDurationConstraint `json:"sinceQueueOrder,omitempty"`
-}
 ```
 
 ## Post-Backfill Fair Sharing Re-Verification
