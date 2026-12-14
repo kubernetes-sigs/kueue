@@ -1,0 +1,21 @@
+title: Custom Scheduler Configuration for WAS Simulator
+kep-number: 20984
+authors:
+  - "@alien1403"
+status: provisional
+creation-date: 2026-12-11
+reviewers:
+  - "@mimowo"
+  - "@olekzabl"
+approvers:
+  - "@mimowo"
+see-also: []
+replaces: []
+stage: alpha
+latest-milestone: "v0.21"
+milestone:
+  alpha: "v0.21"
+feature-gates:
+  - name: SchedulerLibraryIntegration
+disable-supported: true
+metrics: []
