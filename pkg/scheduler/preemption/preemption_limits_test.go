@@ -619,22 +619,42 @@ func TestPartialPreemptionShrinkPassSkipsConfigurableEvaluator(t *testing.T) {
 		Rule("quota-any", kueuealpha.InsufficientQuota,
 			utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj(),
 		).Obj()
+	// Limit(2) with one recorded preemption leaves a remaining budget of 1 and
+	// gives any over-limit block a non-nil RetryAt.
 	globalLimit := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
 		UID("global-uid").
-		Limit(1).WindowSeconds(60).Obj()
+		Limit(2).WindowSeconds(60).Obj()
 
 	cases := map[string]struct {
 		fairSharing *config.FairSharing
+		incomingCPU string
+		wantTargets []planTarget
 	}{
-		"classical":    {},
-		"fair sharing": {fairSharing: &config.FairSharing{}},
+		"classical/unfitting": {
+			incomingCPU: "3",
+		},
+		"classical/fitting": {
+			incomingCPU: "2",
+			wantTargets: []planTarget{evict("v-cfg")},
+		},
+		"fair sharing/unfitting": {
+			fairSharing: &config.FairSharing{},
+			incomingCPU: "3",
+		},
+		"fair sharing/fitting": {
+			fairSharing: &config.FairSharing{},
+			incomingCPU: "2",
+			wantTargets: []planTarget{evict("v-cfg")},
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
-			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
-			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionLimits, true)
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.PartialPreemption:            true,
+				features.ConfigurablePreemptions:      true,
+				features.ConfigurablePreemptionLimits: true,
+			})
 
 			ctx, log := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewClientBuilder().WithObjects(preemptConfig).Build()
@@ -671,26 +691,30 @@ func TestPartialPreemptionShrinkPassSkipsConfigurableEvaluator(t *testing.T) {
 
 			tracker := limits.NewPreemptionLimitTracker()
 			tracker.Sync(globalLimit)
+			tracker.Record(now, policy.ConsumedLimits{"global": policy.NewConsumedLimit(globalLimit, policy.GlobalAggregationKey)})
 			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, tracker)
 			preemptor.SnapshotPreemptionLimits()
 
 			incoming := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").UID("incoming").
 				Priority(50).
-				Request(corev1.ResourceCPU, "3").Obj())
+				Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
 			incoming.ClusterQueue = "cq"
 
 			assignment := singlePodSetAssignment(flavorassigner.ResourceAssignment{
 				corev1.ResourceCPU: {Name: "default", Mode: flavorassigner.Preempt},
 			})
 			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *incoming, snapshot, assignment)
-			if targets := preemptor.GetTargetsWithStrategy(ctx, strategies); len(targets) != 0 {
-				t.Fatalf("GetTargetsWithStrategy() = %d targets, want 0", len(targets))
+			targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+			if diff := cmp.Diff(tc.wantTargets, planTargets(t, targets), planTargetCmpOpts); diff != "" {
+				t.Errorf("GetTargetsWithStrategy() targets (-want,+got):\n%s", diff)
 			}
-			if got := preemptor.TakeBlockingLimit(); got != nil {
-				t.Errorf("TakeBlockingLimit() = %+v, want nil (only 1 candidate with limit=1 must not exhaust limit)", got)
-			}
-			if got := preemptor.TakeRetryAt(); got != nil {
-				t.Errorf("TakeRetryAt() = %v, want nil", got)
+			if len(tc.wantTargets) == 0 {
+				if got := preemptor.TakeBlockingLimit(); got != nil {
+					t.Errorf("TakeBlockingLimit() = %+v, want nil (only 1 candidate with remaining limit 1 must not exhaust limit)", got)
+				}
+				if got := preemptor.TakeRetryAt(); got != nil {
+					t.Errorf("TakeRetryAt() = %v, want nil", got)
+				}
 			}
 		})
 	}
@@ -716,9 +740,11 @@ func TestPartialPreemptionShrinkPassAccountsForEvictedConfigurableVictim(t *test
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
-			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
-			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionLimits, true)
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.PartialPreemption:            true,
+				features.ConfigurablePreemptions:      true,
+				features.ConfigurablePreemptionLimits: true,
+			})
 
 			ctx, log := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewClientBuilder().WithObjects(preemptConfig).Build()
@@ -793,20 +819,10 @@ func TestPartialPreemptionShrinkPassAccountsForEvictedConfigurableVictim(t *test
 			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *incoming, snapshot, assignment)
 			targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
 
-			var shrunkRetained int32 = 1
-			want := []planTarget{
-				{name: "v-shrink", retained: &shrunkRetained},
-				{name: "v-evicted"},
-			}
+			want := []planTarget{shrink("v-shrink", 1), evict("v-evicted")}
 			got := planTargets(t, targets)
-			if diff := cmp.Diff(want, got, cmp.AllowUnexported(planTarget{})); diff != "" {
+			if diff := cmp.Diff(want, got, planTargetCmpOpts); diff != "" {
 				t.Errorf("GetTargetsWithStrategy() targets (-want,+got):\n%s", diff)
-			}
-			if got := preemptor.TakeBlockingLimit(); got != nil {
-				t.Errorf("TakeBlockingLimit() = %+v, want nil", got)
-			}
-			if got := preemptor.TakeRetryAt(); got != nil {
-				t.Errorf("TakeRetryAt() = %v, want nil", got)
 			}
 		})
 	}

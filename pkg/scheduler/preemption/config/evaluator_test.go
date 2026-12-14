@@ -725,7 +725,7 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 				trigger = kueuealpha.Always
 			}
 			frsNeedPreemption := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
-			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
+			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger, false)
 			if len(tc.wantErrs) > 0 {
 				if err == nil {
 					t.Fatalf("candidatesFor() expected error, got nil")
@@ -881,7 +881,7 @@ func TestPreemptionEvaluatorOverlappingTASCandidates(t *testing.T) {
 					).Obj()
 				evaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), config, nil, preemptor, candidatesByName)
 
-				candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
+				candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger, false)
 				if err != nil {
 					t.Fatalf("candidatesFor() unexpected error: %v", err)
 				}
@@ -1072,7 +1072,7 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			}
 
 			frsNeedPreemption := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
-			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
+			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger, false)
 			if err != nil {
 				t.Errorf("candidatesFor() error: %v", err)
 				return
@@ -1619,6 +1619,84 @@ func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 				t.Errorf("RetryAt() (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestPreemptionEvaluatorFindEvictedCandidates(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	frCPU := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
+
+	cqCache := schdcache.New(utiltesting.NewFakeClient())
+	cq := utiltestingapi.MakeClusterQueue("a").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(corev1.ResourceCPU, "3").Obj(),
+		).Obj()
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+	}
+	cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+
+	unitWl := utiltestingapi.MakeWorkload("", "ns").Request(corev1.ResourceCPU, "1")
+	evictedEligible := unitWl.Clone().Name("evicted-eligible").UID("evicted-eligible").
+		SimpleReserveQuota("a", "default", now.Add(-20*time.Second)).
+		AdmittedAt(true, now.Add(-20*time.Second)).Obj()
+	workload.SetEvictedCondition(evictedEligible, now, kueue.WorkloadEvictedByPreemption, "already evicted")
+	nonEvictedEligible := unitWl.Clone().Name("non-evicted-eligible").UID("non-evicted-eligible").
+		SimpleReserveQuota("a", "default", now.Add(-20*time.Second)).
+		AdmittedAt(true, now.Add(-20*time.Second)).Obj()
+	nonEvictedTooYoung := unitWl.Clone().Name("non-evicted-too-young").UID("non-evicted-too-young").
+		SimpleReserveQuota("a", "default", now).
+		AdmittedAt(true, now).Obj()
+	for _, wl := range []*kueue.Workload{evictedEligible, nonEvictedEligible, nonEvictedTooYoung} {
+		cqCache.AddOrUpdateWorkload(ctx, log, wl)
+	}
+
+	cfg := utiltestingalpha.MakePreemptionConfig("test").
+		Rule("always", kueuealpha.Always,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+				Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+				Obj(),
+		).Obj()
+	preemptor := workload.NewInfo(log, unitWl.Clone().Name("a-incoming").Queue("lq").Obj())
+	preemptor.ClusterQueue = "a"
+
+	snapshot, err := cqCache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error while building snapshot: %v", err)
+	}
+	evaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *cfg, nil, preemptor, candidatesByName)
+	var gotEvicted []string
+	evaluator.FindEvictedCandidates(snapshot, sets.New(frCPU), func() bool { return false }, func(target *policy.Target) bool {
+		gotEvicted = append(gotEvicted, target.WorkloadInfo.Obj.Name)
+		return true
+	})
+	if diff := cmp.Diff([]string{"evicted-eligible"}, gotEvicted, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("FindEvictedCandidates() candidates (-want,+got):\n%s", diff)
+	}
+	if got := evaluator.RetryAt(); got != nil {
+		t.Errorf("FindEvictedCandidates() RetryAt() = %v, want nil", got)
+	}
+
+	// Verify the same snapshot sets RetryAt() for non-evicted-too-young under FindCandidates.
+	fullSnapshot, err := cqCache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error while building snapshot: %v", err)
+	}
+	fullEvaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *cfg, nil, preemptor, candidatesByName)
+	var gotAll []string
+	fullEvaluator.FindCandidates(fullSnapshot, sets.New(frCPU), func() bool { return false }, func(target *policy.Target) bool {
+		gotAll = append(gotAll, target.WorkloadInfo.Obj.Name)
+		return true
+	})
+	if diff := cmp.Diff([]string{"evicted-eligible", "non-evicted-eligible"}, gotAll, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("FindCandidates() candidates (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(new(now.Add(15*time.Second)), fullEvaluator.RetryAt()); diff != "" {
+		t.Errorf("FindCandidates() RetryAt() (-want,+got):\n%s", diff)
 	}
 }
 

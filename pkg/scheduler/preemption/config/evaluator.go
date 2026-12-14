@@ -217,11 +217,11 @@ func (p *PreemptionEvaluator) findCandidates(
 	}
 
 	budget := p.preemptionLimiter.NewBudget()
-	candidates, err := p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.Always)
+	candidates, err := p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.Always, evictedOnly)
 	if err != nil {
 		return
 	}
-	if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
+	if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 		return true
 	}
 
@@ -232,11 +232,11 @@ func (p *PreemptionEvaluator) findCandidates(
 	}
 
 	if !workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.InsufficientQuota)
+		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.InsufficientQuota, evictedOnly)
 		if err != nil {
 			return
 		}
-		if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 			return true
 		}
 	}
@@ -245,11 +245,11 @@ func (p *PreemptionEvaluator) findCandidates(
 	// the quota fits while the workload still doesn't fit (meaning topology is
 	// what keeps the workload out).
 	if workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.QuotaFeasibleAndInsufficientTopology)
+		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.QuotaFeasibleAndInsufficientTopology, evictedOnly)
 		if err != nil {
 			return
 		}
-		if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 			return true
 		}
 	}
@@ -261,14 +261,10 @@ func (p *PreemptionEvaluator) iterateOverCandidates(
 	snapshot *schdcache.Snapshot,
 	candidates []*configurableCandidate,
 	budget *limits.PreemptionLimitBudget,
-	evictedOnly bool,
 	yield func(*policy.Target) bool,
 ) (interrupted bool) {
 	preemptorCQ := snapshot.ClusterQueue(p.preemptor.ClusterQueue)
 	for _, candidate := range candidates {
-		if evictedOnly && !workload.IsEvicted(candidate.WlInfo.Obj) {
-			continue
-		}
 		targetCQ := snapshot.ClusterQueue(candidate.WlInfo.ClusterQueue)
 		consumedLimits, blockingLimit, withinLimits := budget.TryConsume(p.preemptor, candidate.WlInfo, preemptorCQ, targetCQ)
 		if !withinLimits {
@@ -330,8 +326,9 @@ func (p *PreemptionEvaluator) orderedCandidates(
 	snapshot *schdcache.Snapshot,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
+	evictedOnly bool,
 ) ([]*configurableCandidate, error) {
-	candidates, err := p.candidatesFor(snapshot, frsNeedPreemption, trigger)
+	candidates, err := p.candidatesFor(snapshot, frsNeedPreemption, trigger, evictedOnly)
 	if err != nil {
 		p.log.Error(err, "Failed to get candidates for preemption", "trigger", trigger)
 		return nil, err
@@ -349,6 +346,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 	snapshot *schdcache.Snapshot,
 	flavorsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
+	evictedOnly bool,
 ) ([]*configurableCandidate, error) {
 	now := p.clock.Now()
 	var (
@@ -389,7 +387,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 				continue
 			}
 
-			p.addMatchingCandidates(&filter, snapshot, flavorsNeedPreemption, neededFlavors, ruleReference, seen, retryAtByUID, &candidates, selectorIndex)
+			p.addMatchingCandidates(&filter, snapshot, flavorsNeedPreemption, neededFlavors, ruleReference, seen, retryAtByUID, &candidates, selectorIndex, evictedOnly)
 		}
 		// A workload selected by another rule may still be selected by this one later.
 		for uid, workloadRetryAt := range retryAtByUID {
@@ -403,7 +401,9 @@ func (p *PreemptionEvaluator) candidatesFor(
 		return nil, errors.Join(errs...)
 	}
 
-	p.retryAt = cmputil.EarliestTime(p.retryAt, retryAt)
+	if !evictedOnly {
+		p.retryAt = cmputil.EarliestTime(p.retryAt, retryAt)
+	}
 	return candidates, nil
 }
 
@@ -417,6 +417,7 @@ func (p *PreemptionEvaluator) addMatchingCandidates(
 	retryAtByUID map[types.UID]*time.Time,
 	candidates *[]*configurableCandidate,
 	selectorIndex int,
+	evictedOnly bool,
 ) {
 	for _, targetCq := range snapshot.ClusterQueues() {
 		if !matchesClusterQueue(filter, targetCq) {
@@ -424,6 +425,9 @@ func (p *PreemptionEvaluator) addMatchingCandidates(
 		}
 
 		for _, wlInfo := range targetCq.Workloads {
+			if evictedOnly && !workload.IsEvicted(wlInfo.Obj) {
+				continue
+			}
 			if !classical.WorkloadUsesResources(wlInfo, flavorsNeedPreemption) &&
 				!snapshot.UsesTASNodesOf(wlInfo, neededFlavors) {
 				continue
