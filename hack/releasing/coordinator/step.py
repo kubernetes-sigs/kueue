@@ -86,7 +86,7 @@ def _parse_owners_aliases_stdlib(owners_aliases: str, authorized_aliases: tuple[
         elif text.startswith("-") and current_alias in authorized_aliases:
             member = text[1:].strip().strip("'\"")
             if member:
-                members.add(member)
+                members.add(member.lower())
     return frozenset(members)
 
 
@@ -112,7 +112,7 @@ def _load_authorized_humans(
         entries = alias_map[alias]
         if not isinstance(entries, list) or not all(isinstance(member, str) for member in entries):
             raise ValueError(f"OWNERS_ALIASES alias {alias!r} must contain a list of names.")
-        members.update(entries)
+        members.update(member.lower() for member in entries)
     return frozenset(members)
 
 
@@ -121,7 +121,7 @@ def _is_authorized_human(
     owners_file: Path = OWNERS_ALIASES_PATH,
     aliases: tuple[str, ...] = AUTHORIZED_RELEASE_ALIASES,
 ) -> bool:
-    return actor in _load_authorized_humans(owners_file, aliases)
+    return actor.lower() in _load_authorized_humans(owners_file, aliases)
 
 
 def validate_author(
@@ -137,9 +137,10 @@ def validate_author(
     if allow_bot and author in WORKFLOW_BOT_AUTHORS:
         return True
     if allow_human:
+        author_lower = author.lower()
         if authorized_humans is not None:
-            return author in authorized_humans
-        return _is_authorized_human(author)
+            return any(member.lower() == author_lower for member in authorized_humans)
+        return _is_authorized_human(author_lower)
     return False
 
 

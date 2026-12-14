@@ -189,7 +189,7 @@ jobs:
         with:
           command: ${{ steps.parse.outputs.command || steps.extract_command.outputs.command }}
           alias: "Authorization"
-          result: ${{ steps.auth.outcome == 'failure' && 'unauthorized' || 'fail' }}
+          result: ${{ steps.auth.outputs.result == 'unauthorized' && 'unauthorized' || 'fail' }}
           message: ${{ steps.parse.outputs.error_message || steps.auth.outputs.error_message || steps.check_published.outputs.error_message }}
 
       - name: Clear Authorization Log

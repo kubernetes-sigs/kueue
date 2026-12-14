@@ -176,7 +176,7 @@ class ReleaseGraphTests(unittest.TestCase):
                 '- [ ] **[1]** A <!-- step-meta:{"kind":"bogus"} -->\n'
             )
 
-        # M10: malformed step-meta field types are caught by Step.validate().
+        # Malformed step-meta field types are caught by Step.validate().
         with self.assertRaisesRegex(ValueError, r"field 'optional' must be a boolean"):
             rg.build_release_graph(
                 '- [ ] **[1]** A <!-- step-meta:{"kind":"prereq","optional":"false"} -->\n'
@@ -250,6 +250,92 @@ class ReleaseGraphTests(unittest.TestCase):
             r"Issue body inconsistent with Release template: missing step \[15\]",
         ):
             rg.verify_issue_matches_template(missing_15, template_graph, v)
+
+        # Legitimate in-flight issue edits (PR placeholders replaced, example hints edited/removed,
+        # RELEASE_LINK populated, checkboxes inside Changelog or Release log) must still pass.
+        in_flight = (
+            make_ready_body(patch=True)
+            .replace("<!-- PREPARE_PULL_RELEASE --> <!-- example #211 -->", "#19143", 1)
+            .replace("<!-- K8S_IO_PULL --> <!-- example kubernetes/k8s.io#7899 -->", "kubernetes/k8s.io#8001", 1)
+            .replace(
+                "<!-- RELEASE_LINK --> <!-- example https://github.com/kubernetes-sigs/kueue/releases/tag/v0.1.0 -->",
+                "https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.8",
+                1,
+            )
+            + "\n- [ ] Unrelated changelog task\n\n## Release log\n- [ ] Log note\n"
+        )
+        rg.verify_issue_matches_template(in_flight, template_graph, v)
+
+        # Unexpected extra step [16] fails with exact step ID.
+        extra_16 = make_ready_body(patch=True).replace(
+            "\n## Changelog",
+            '\n- [ ] **[16]** Extra step <!-- step-meta:{"kind":"manual","description":"Extra"} -->\n\n## Changelog',
+            1,
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Issue body inconsistent with Release template: unexpected step \[16\]",
+        ):
+            rg.verify_issue_matches_template(extra_16, template_graph, v)
+
+    def test_build_release_graph_parser_and_dag_invariant_errors(self) -> None:
+        cases = [
+            (
+                "missing numeric prefix",
+                "- [ ] No step prefix here\n",
+                r"missing numeric \*\*\[N\]\*\* prefix",
+            ),
+            (
+                "malformed step-meta JSON",
+                '- [ ] **[1]** Bad JSON <!-- step-meta:{not valid json} -->\n',
+                r"invalid step-meta JSON",
+            ),
+            (
+                "leaf then group collision",
+                '- [ ] **[1]** Leaf <!-- step-meta:{"kind":"prereq"} -->\n'
+                '  - [ ] **[1.1]** Child <!-- step-meta:{"kind":"prereq"} -->\n',
+                r"collides with leaf step \[1\]",
+            ),
+            (
+                "group then leaf collision",
+                '  - [ ] **[1.1]** Child <!-- step-meta:{"kind":"prereq"} -->\n'
+                '- [ ] **[1]** Leaf <!-- step-meta:{"kind":"prereq"} -->\n',
+                r"collides with existing group \[1\]",
+            ),
+            (
+                "orphan checklist item",
+                '- [ ] **[1]** Real <!-- step-meta:{"kind":"prereq"} -->\n'
+                "- [ ] **[2]** Orphan without meta or children\n",
+                r"Checklist item \[2\] has no <!-- step-meta:\{\.\.\.\} --> and no child steps",
+            ),
+            (
+                "forward dependency",
+                '- [ ] **[1]** First <!-- step-meta:{"kind":"prereq","required_steps":["2"]} -->\n'
+                '- [ ] **[2]** Second <!-- step-meta:{"kind":"prereq"} -->\n',
+                r"does not precede it in execution order",
+            ),
+            (
+                "self cyclic dependency",
+                '- [ ] **[1]** Self <!-- step-meta:{"kind":"prereq","required_steps":["1"]} -->\n',
+                r"does not precede it in execution order",
+            ),
+            (
+                "optional dependency",
+                '- [ ] **[1]** Opt <!-- step-meta:{"kind":"prereq","optional":true} -->\n'
+                '- [ ] **[2]** ReqOpt <!-- step-meta:{"kind":"prereq","required_steps":["1"]} -->\n',
+                r"cannot require optional step \[1\]",
+            ),
+            (
+                "cross applies_to dependency",
+                '- [ ] **[1]** PatchOnly <!-- step-meta:{"kind":"prereq","applies_to":"patch"} -->\n'
+                '- [ ] **[2]** All <!-- step-meta:{"kind":"prereq","required_steps":["1"]} -->\n',
+                r"applies_to='all'.*cannot require \[1\]",
+            ),
+        ]
+        for label, tmpl, expected_re in cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, expected_re):
+                    rg.build_release_graph(tmpl)
 
 
 if __name__ == "__main__":

@@ -216,6 +216,7 @@ class GitHubClient(ReleaseAPIHandler):
         self,
         repo: str = DEFAULT_REPO,
         api_url: str = DEFAULT_API_URL,
+        user: str = "",
         token: Optional[str] = None,
         timeout: int = 30,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
@@ -231,7 +232,8 @@ class GitHubClient(ReleaseAPIHandler):
             )
         self.repo = repo
         self.api_url = cleaned_api_url
-        self.token = token if token is not None else self._resolve_token(self.api_url)
+        self.user = user.strip()
+        self.token = token if token is not None else self._resolve_token(self.api_url, self.user)
         self.timeout = timeout
         self.retry_attempts = retry_attempts
         self.sleep_fn = sleep_fn
@@ -241,7 +243,7 @@ class GitHubClient(ReleaseAPIHandler):
         return self.api_url != DEFAULT_API_URL
 
     @staticmethod
-    def _resolve_token(api_url: str) -> Optional[str]:
+    def _resolve_token(api_url: str, user: str = "") -> Optional[str]:
         # Never forward live GitHub credentials to a non-default (mock) API endpoint.
         if api_url.rstrip("/") != DEFAULT_API_URL:
             return None
@@ -249,9 +251,12 @@ class GitHubClient(ReleaseAPIHandler):
             val = os.environ.get(env_var)
             if val:
                 return val.strip()
+        cmd = ["gh", "auth", "token"]
+        if user:
+            cmd.extend(["--user", user])
         try:
             proc = subprocess.run(
-                ["gh", "auth", "token"],
+                cmd,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -261,6 +266,11 @@ class GitHubClient(ReleaseAPIHandler):
                 return proc.stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if user:
+            raise RuntimeError(
+                f"Unable to obtain GitHub token for user {user!r}. "
+                f"Run `gh auth login` as {user!r} or set GH_TOKEN / GITHUB_TOKEN."
+            )
         raise RuntimeError(
             "Unable to obtain GitHub token. Run `gh auth login` or set GH_TOKEN / GITHUB_TOKEN."
         )
@@ -449,20 +459,16 @@ class GitHubClient(ReleaseAPIHandler):
         )
 
     def current_user(self) -> str:
-        env_user = os.environ.get("GITHUB_USER", "").strip()
-        if env_user:
-            return env_user
         try:
             data = self._request("GET", self._url("/user"))
         except RuntimeError as err:
             raise RuntimeError(
-                f"Unable to identify GitHub user via GET /user ({err}). "
-                "Set the GITHUB_USER environment variable and re-run."
+                f"Unable to identify authenticated GitHub user via GET /user ({err}). "
+                "Check your GitHub authentication."
             ) from err
         login = str((data or {}).get("login", "")).strip()
         if not login:
             raise RuntimeError(
-                "Unable to identify GitHub user: GET /user returned no 'login'. "
-                "Set the GITHUB_USER environment variable and re-run."
+                "Unable to identify authenticated GitHub user: GET /user returned no 'login'."
             )
         return login

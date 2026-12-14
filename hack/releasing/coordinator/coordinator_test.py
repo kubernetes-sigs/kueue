@@ -18,12 +18,15 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
-from datetime import timedelta
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Optional
 import unittest
 from unittest import mock
@@ -76,7 +79,7 @@ class CoordinatorHelperTests(unittest.TestCase):
         )
         self.assertEqual(errors_ok, [])
 
-        # H1: On a non-latest release, resuming with [11.1] checked and [10] unchecked passes.
+        # On a non-latest release, resuming with [11.1] checked and [10] unchecked passes.
         body_11_done = make_ready_body(patch=True)
         for marker in (
             "prepare-pull-release",
@@ -128,6 +131,13 @@ class CoordinatorHelperTests(unittest.TestCase):
     def test_is_latest_semver(self) -> None:
         self.assertTrue(rc.is_latest_semver(rc.parse_version("v0.20.8"), ["v0.20.7", "v0.19.9"]))
         self.assertFalse(rc.is_latest_semver(rc.parse_version("v0.19.9"), ["v0.20.8", "v0.19.8"]))
+        # Non-semver / prerelease / devel tags are ignored when determining latest release.
+        self.assertTrue(
+            rc.is_latest_semver(
+                rc.parse_version("v0.20.8"),
+                ["v0.21.0-devel", "v0.21.0-rc.0", "not-a-tag", "v0.20.7"],
+            )
+        )
 
 
 class CoordinatorFlowTests(unittest.TestCase):
@@ -200,6 +210,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         cli = FakeCLIHandler(run_script_fn=fake_run_script, wait_fn=advance_async_draft)
         coord = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=api,
             cli=cli,
             poll_interval=1,
@@ -209,8 +220,19 @@ class CoordinatorFlowTests(unittest.TestCase):
 
         self.assertEqual(api.get_body_calls, 1)
         self.assertTrue(api.closed)
-        self.assertNotIn("/update-krew-index", api.comments_posted)
-        self.assertNotIn("/merge-main-into-website", api.comments_posted)
+        self.assertEqual(
+            api.comments_posted,
+            [
+                "/tag-release",
+                "/wait-for-images",
+                "/create-draft-release",
+                "/wait-for-prod-images",
+                "/publish-release",
+                "/unpin-release-issue",
+            ],
+        )
+        self.assertEqual([sid for sid, _msg in cli.manual_confirmations], ["11.3", "13"])
+        self.assertIn("[ANNOUNCE] kueue v0.20.8 is released", cli.manual_confirmations[1][1])
 
         draft_idx = api.events.index("comment:/create-draft-release")
         promote_idx = api.events.index("script:promote_pull.sh")
@@ -244,6 +266,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         cli = FakeCLIHandler(run_script_fn=fake_run_script)
         coord = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.21.0"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=api,
             cli=cli,
             poll_interval=0,
@@ -267,6 +290,19 @@ class CoordinatorFlowTests(unittest.TestCase):
                 "/unpin-release-issue",
             ],
         )
+        self.assertEqual(
+            api.pr_state_queries,
+            [
+                rc.PullRequestRef("kubernetes-sigs/kueue", 20101),
+                rc.PullRequestRef("kubernetes/k8s.io", 8101),
+                rc.PullRequestRef("kubernetes-sigs/kueue", 20102),
+                rc.PullRequestRef("kubernetes/test-infra", 30222),
+                rc.PullRequestRef("kubernetes/test-infra", 37948),
+            ],
+        )
+        self.assertEqual([sid for sid, _msg in cli.manual_confirmations], ["13"])
+        self.assertIn("[ANNOUNCE] kueue v0.21.0 is released", cli.manual_confirmations[0][1])
+        self.assertTrue(any("🎉 Release v0.21.0 complete!" in m for m in cli.messages), cli.messages)
         self.assertTrue(api.closed)
 
     def test_live_wait_command_set_pr_status_help_and_quit(self) -> None:
@@ -283,7 +319,9 @@ class CoordinatorFlowTests(unittest.TestCase):
             parse_wait_command("step 5.2 --set-pr #19501"),
         ]
         cli = FakeCLIHandler(wait_fn=lambda _t: queued_cmds.pop(0) if queued_cmds else None)
-        coord = rc.ReleaseCoordinator(version=v, api=api, cli=cli, graph=graph, poll_interval=1)
+        coord = rc.ReleaseCoordinator(
+            version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api, cli=cli, graph=graph, poll_interval=1
+        )
         coord.context = rc.ReleaseContext(
             version=v,
             repo=api.repo,
@@ -300,11 +338,14 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         coord._wait_for_pending_steps()
         self.assertEqual(coord._step_prs["5.2"], rc.PullRequestRef("kubernetes-sigs/kueue", 19501))
+        self.assertTrue(any("Commands while waiting:" in m for m in cli.messages), cli.messages)
         self.assertTrue(any("Updated tracked PR to kubernetes-sigs/kueue#19501" in m for m in cli.messages))
         self.assertTrue(any("19501 is merged" in m for m in cli.messages))
 
         cli_quit = FakeCLIHandler(wait_fn=lambda _t: parse_wait_command("q"))
-        coord_quit = rc.ReleaseCoordinator(version=v, api=api, cli=cli_quit, graph=graph, poll_interval=1)
+        coord_quit = rc.ReleaseCoordinator(
+            version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api, cli=cli_quit, graph=graph, poll_interval=1
+        )
         coord_quit.context = coord.context
         coord_quit._pending_steps["5.2"] = rc.PRHandle(
             step_id="5.2",
@@ -332,6 +373,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         coord = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=api,
             cli=cli,
             poll_interval=0,
@@ -349,17 +391,91 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         coord = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=FakeReleaseAPIHandler(body=broken_body),
             cli=cli,
         )
         with self.assertRaisesRegex(ValueError, r"Issue body inconsistent with Release template: .+"):
             coord.run()
 
+    def test_run_rejects_unauthorized_operator_before_any_actions(self) -> None:
+        with self.assertRaisesRegex(ValueError, "GitHub user must be non-empty"):
+            rc.ReleaseCoordinator(
+                version=rc.parse_version("v0.20.8"),
+                github_user="   ",
+                api=FakeReleaseAPIHandler(body=make_ready_body(patch=True)),
+                cli=FakeCLIHandler(),
+            )
+
+        # Unauthorized configured user fails before any API calls.
+        api = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api.current_user = mock.Mock(return_value="unauthorized-user")  # type: ignore[method-assign]
+        cli = FakeCLIHandler()
+        coord = rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user="unauthorized-user",
+            api=api,
+            cli=cli,
+            poll_interval=0,
+        )
+        with self.assertRaisesRegex(RuntimeError, "not authorized in OWNERS_ALIASES"):
+            coord.run()
+        api.current_user.assert_not_called()
+        self.assertEqual(api.get_body_calls, 0)
+        self.assertEqual(api.comments_posted, [])
+        self.assertEqual(cli.scripts_run, [])
+        self.assertFalse(api.closed)
+
+        # Configured authorized user must match the authenticated API user (case-insensitively).
+        api_mismatch = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api_mismatch.current_user = lambda: "different-user"  # type: ignore[method-assign]
+        coord_mismatch = rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_mismatch,
+            cli=FakeCLIHandler(),
+            poll_interval=0,
+        )
+        with self.assertRaisesRegex(RuntimeError, "does not match the authenticated GitHub API user"):
+            coord_mismatch.run()
+        self.assertEqual(api_mismatch.get_body_calls, 0)
+
+        # Case-insensitive match between configured user, OWNERS_ALIASES, and API user succeeds.
+        api_case = FakeReleaseAPIHandler(body=make_ready_body(patch=True), published_tags=["v0.21.0"])
+        api_case.current_user = lambda: AUTHORIZED_TEST_ACTOR.upper()  # type: ignore[method-assign]
+        cli_case = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7900\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19201\n",
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR.lower(),
+            api=api_case,
+            cli=cli_case,
+            poll_interval=0,
+            now_fn=lambda: api_case.clock,
+        ).run()
+        self.assertTrue(api_case.closed)
+
     def test_cli_flags_and_arg_parser(self) -> None:
         parser = rc.build_arg_parser()
         args = parser.parse_args(
-            ["v0.20.8", "--api-url", "http://127.0.0.1:8787", "--mock-local-scripts", "--poll-interval", "5"]
+            [
+                "v0.20.8",
+                "--user",
+                AUTHORIZED_TEST_ACTOR,
+                "--api-url",
+                "http://127.0.0.1:8787",
+                "--mock-local-scripts",
+                "--poll-interval",
+                "5",
+            ]
         )
+        self.assertEqual(args.user, AUTHORIZED_TEST_ACTOR)
         self.assertEqual(args.api_url, "http://127.0.0.1:8787")
         self.assertTrue(args.mock_local_scripts)
         self.assertFalse(args.allow_live_scripts)
@@ -373,6 +489,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         cli_no = FakeCLIHandler(confirm_unchecked_answer=False)
         coord_no = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=api_no,
             cli=cli_no,
             poll_interval=0,
@@ -405,6 +522,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         cli_yes = FakeCLIHandler(confirm_unchecked_answer=True, abort_on_manual=True)
         coord_yes = rc.ReleaseCoordinator(
             version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
             api=api_yes,
             cli=cli_yes,
             poll_interval=0,
@@ -448,7 +566,9 @@ class CoordinatorFlowTests(unittest.TestCase):
             failure_actions=["retry"],
             pr_inputs=[rc.PullRequestRef("kubernetes-sigs/kueue", 19501)],
         )
-        coord = rc.ReleaseCoordinator(version=v, api=api, cli=cli, graph=graph, poll_interval=0)
+        coord = rc.ReleaseCoordinator(
+            version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api, cli=cli, graph=graph, poll_interval=0
+        )
         coord.context = rc.ReleaseContext(
             version=v,
             repo=api.repo,
@@ -472,30 +592,911 @@ class CoordinatorFlowTests(unittest.TestCase):
         self.assertTrue(changed)
 
     def test_main_handles_cli_validation_and_missing_token_cleanly(self) -> None:
-        # L2: --poll-interval 0 is rejected on default GitHub API.
+        # Missing or blank --user is rejected with exit code 2.
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            rc.main(["v0.20.8", "--poll-interval", "0"])
-        self.assertEqual(cm.exception.code, 2)
-
-        # New-L1: Invalid --repo / --api-url exit cleanly with code 2 via parser.error.
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            rc.main(["v0.20.8", "--repo", "../bad", "--api-url", "http://127.0.0.1:8787"])
+            rc.main(["v0.20.8"])
         self.assertEqual(cm.exception.code, 2)
 
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            rc.main(["v0.20.8", "--api-url", "file:///etc/passwd"])
+            rc.main(["v0.20.8", "--user", "   "])
         self.assertEqual(cm.exception.code, 2)
 
-        # New-L1: Missing GitHub token on default API returns 1 cleanly (no raw traceback).
+        # --poll-interval 0 is rejected on default GitHub API.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR, "--poll-interval", "0"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # Invalid --repo / --api-url exit cleanly with code 2 via parser.error.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR, "--repo", "../bad", "--api-url", "http://127.0.0.1:8787"])
+        self.assertEqual(cm.exception.code, 2)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            rc.main(["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR, "--api-url", "file:///etc/passwd"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # Missing GitHub token on default API returns 1 cleanly (no raw traceback).
         err_buf = io.StringIO()
         with (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("api.subprocess.run", side_effect=FileNotFoundError("gh")),
             redirect_stderr(err_buf),
         ):
-            code = rc.main(["v0.20.8"])
+            code = rc.main(["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR])
         self.assertEqual(code, 1)
         self.assertIn("Unable to obtain GitHub token", err_buf.getvalue())
+
+    def test_mid_release_resume_and_comment_latest_state(self) -> None:
+        # Steps 1-7 checked (mix of [x] and [X]) -> runs 8.1 and 8.2.1 onward with zero calls for 5-7.
+        body = make_ready_body(patch=True)
+        for marker in ("prepare-pull-release", "tag-release", "wait-for-images"):
+            body = mark_step_done(body, marker)
+        body = body.replace("- [ ] **[5.2]**", "- [X] **[5.2]**", 1).replace(
+            "<!-- PREPARE_PULL_RELEASE -->", "#19201", 1
+        )
+        api = FakeReleaseAPIHandler(body=body, published_tags=["v0.21.0"])
+        cli = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7900\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19202\n",
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api,
+            cli=cli,
+            poll_interval=0,
+            now_fn=lambda: api.clock,
+        ).run()
+        self.assertNotIn("/tag-release", api.comments_posted)
+        self.assertNotIn("/wait-for-images", api.comments_posted)
+        self.assertEqual([Path(c[0]).name for c, _e in cli.scripts_run], ["promote_pull.sh", "prepare_pull.sh"])
+        self.assertEqual(
+            api.comments_posted,
+            ["/create-draft-release", "/wait-for-prod-images", "/publish-release", "/unpin-release-issue"],
+        )
+
+        # command_succeeded_in_comments wired into run(): fail -> success skips; success -> fail reposts.
+        for label, prior_comments, expect_repost in (
+            (
+                "fail_then_success_skips",
+                [
+                    make_result_comment(1, "tag-release", "❌ Failed", result="fail"),
+                    make_result_comment(2, "tag-release", "✅ Tagged", result="success"),
+                ],
+                False,
+            ),
+            (
+                "success_then_fail_reposts",
+                [
+                    make_result_comment(1, "tag-release", "✅ Tagged", result="success"),
+                    make_result_comment(2, "tag-release", "❌ Failed", result="fail"),
+                ],
+                True,
+            ),
+        ):
+            with self.subTest(case=label):
+                body_uc16 = mark_step_done(make_ready_body(patch=True), "prepare-pull-release").replace(
+                    "- [ ] **[5.2]**", "- [x] **[5.2]**", 1
+                )
+                api_16 = FakeReleaseAPIHandler(body=body_uc16, published_tags=["v0.21.0"])
+                api_16.issue_comments.extend(prior_comments)
+                cli_16 = FakeCLIHandler(
+                    run_script_fn=lambda cmd, _env: LocalScriptResult(
+                        0,
+                        "https://github.com/kubernetes/k8s.io/pull/7900\n"
+                        if "promote" in cmd[0]
+                        else "https://github.com/kubernetes-sigs/kueue/pull/19202\n",
+                    )
+                )
+                rc.ReleaseCoordinator(
+                    version=rc.parse_version("v0.20.8"),
+                    github_user=AUTHORIZED_TEST_ACTOR,
+                    api=api_16,
+                    cli=cli_16,
+                    poll_interval=0,
+                    now_fn=lambda: api_16.clock,
+                ).run()
+                self.assertEqual("/tag-release" in api_16.comments_posted, expect_repost)
+
+    def test_embedded_body_prs_skip_local_scripts_across_repos_and_states(self) -> None:
+        # Unchecked local_script steps [5.1], [8.2.1], [14.2.2] are skipped when downstream
+        # PRSteps already carry PR references in MERGED, OPEN, or CLOSED states.
+        body = (
+            make_ready_body(patch=False)
+            .replace("<!-- PREPARE_PULL_RELEASE -->", "#20101", 1)
+            .replace("<!-- K8S_IO_PULL -->", "kubernetes/k8s.io#8101", 1)
+            .replace("<!-- MILESTONE_PULL -->", "https://github.com/kubernetes/test-infra/pull/30222", 1)
+        )
+        api = FakeReleaseAPIHandler(body=body, published_tags=["v0.20.8"])
+        api.pr_states[("kubernetes-sigs/kueue", 20101)] = ["MERGED"]
+        api.pr_states[("kubernetes/k8s.io", 8101)] = ["OPEN", "MERGED"]
+        api.pr_states[("kubernetes/test-infra", 30222)] = ["CLOSED"]
+        api.pr_states[("kubernetes/test-infra", 30223)] = ["MERGED"]
+
+        cli = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/test-infra/pull/37948\n"
+                if "ci_pull.sh" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/20102\n",
+            ),
+            failure_actions=["retry"],
+            pr_inputs=[rc.PullRequestRef("kubernetes/test-infra", 30223)],
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.21.0"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api,
+            cli=cli,
+            poll_interval=0,
+            now_fn=lambda: api.clock,
+        ).run()
+        ran_scripts = [Path(cmd[0]).name for cmd, _env in cli.scripts_run]
+        self.assertEqual(ran_scripts, ["prepare_pull.sh", "ci_pull.sh"])
+        # prepare_pull.sh ran ONLY for --target main (5.1 was skipped via embedded #20101).
+        self.assertIn("main", cli.scripts_run[0][0])
+
+    def test_partial_parallel_fork_resume_and_leaf_only_checkmarks(self) -> None:
+        # (a) 8.1 done / 8.2.* pending; (b) 8.2.* done / 8.1 pending; (c) both pending in comments.
+        base_7 = make_ready_body(patch=True)
+        for marker in ("prepare-pull-release", "tag-release", "wait-for-images"):
+            base_7 = mark_step_done(base_7, marker)
+        base_7 = base_7.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+
+        # (a) 8.1 checked, 8.2.* pending.
+        api_a = FakeReleaseAPIHandler(body=mark_step_done(base_7, "create-draft-release"), published_tags=["v0.21.0"])
+        cli_a = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7900\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19202\n",
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_a,
+            cli=cli_a,
+            poll_interval=0,
+            now_fn=lambda: api_a.clock,
+        ).run()
+        self.assertNotIn("/create-draft-release", api_a.comments_posted)
+        self.assertIn("/wait-for-prod-images", api_a.comments_posted)
+
+        # (b) 8.2.* done, 8.1 pending.
+        body_b = mark_step_done(mark_step_done(base_7, "promote-pull"), "wait-for-prod-images").replace(
+            "- [ ] **[8.2.2]**", "- [x] **[8.2.2]**", 1
+        )
+        api_b = FakeReleaseAPIHandler(body=body_b, published_tags=["v0.21.0"])
+        cli_b = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: LocalScriptResult(
+                0, "https://github.com/kubernetes-sigs/kueue/pull/19202\n"
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_b,
+            cli=cli_b,
+            poll_interval=0,
+            now_fn=lambda: api_b.clock,
+        ).run()
+        self.assertIn("/create-draft-release", api_b.comments_posted)
+        self.assertNotIn("/wait-for-prod-images", api_b.comments_posted)
+        self.assertEqual([Path(c[0]).name for c, _e in cli_b.scripts_run], ["prepare_pull.sh"])
+
+        # (c) Both 8.1 and 8.2.3 already triggered in comments (with 8.2.1/8.2.2 done) -> attaches without reposting.
+        body_c = mark_step_done(base_7, "promote-pull").replace("- [ ] **[8.2.2]**", "- [x] **[8.2.2]**", 1)
+        api_c = FakeReleaseAPIHandler(body=body_c, published_tags=["v0.21.0"])
+        t0 = api_c.clock
+        api_c.issue_comments.extend(
+            [
+                rc.IssueComment(id=10, body="/create-draft-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR),
+                rc.IssueComment(
+                    id=11,
+                    body="/wait-for-prod-images",
+                    created_at=t0 + timedelta(seconds=1),
+                    author=AUTHORIZED_TEST_ACTOR,
+                ),
+            ]
+        )
+
+        def finish_both_pending(_timeout: float) -> Optional[rc.WaitCommand]:
+            if len(api_c.issue_comments) == 2:
+                api_c.issue_comments.append(
+                    make_result_comment(12, "create-draft-release", "✅ Draft done", created_at=t0 + timedelta(seconds=5))
+                )
+                api_c.issue_comments.append(
+                    make_result_comment(13, "wait-for-prod-images", "### Images Ready", created_at=t0 + timedelta(seconds=6))
+                )
+            return None
+
+        cli_c = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: LocalScriptResult(
+                0, "https://github.com/kubernetes-sigs/kueue/pull/19202\n"
+            ),
+            wait_fn=finish_both_pending,
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_c,
+            cli=cli_c,
+            poll_interval=1,
+            now_fn=lambda: api_c.clock,
+        ).run()
+        self.assertNotIn("/create-draft-release", api_c.comments_posted)
+        self.assertNotIn("/wait-for-prod-images", api_c.comments_posted)
+        self.assertIn("/publish-release", api_c.comments_posted)
+
+        # Parent [5] checked while leaves [5.1]/[5.2] unchecked -> leaves still run;
+        # parent [5] unchecked while leaves [5.1]/[5.2] checked -> leaves skipped.
+        parent_checked = make_ready_body(patch=True).replace("- [ ] **[5]**", "- [x] **[5]**", 1)
+        graph = rc.build_release_graph(TEMPLATE_PATH.read_text(), rc.parse_version("v0.20.8"))
+        st_parent = rc.parse_initial_issue_state(parent_checked, graph)
+        self.assertFalse(st_parent.is_checked("5.1"))
+        self.assertFalse(st_parent.is_checked("5.2"))
+
+        leaves_checked = (
+            make_ready_body(patch=True)
+            .replace("- [ ] **[5.1]**", "- [x] **[5.1]**", 1)
+            .replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+        )
+        st_leaves = rc.parse_initial_issue_state(leaves_checked, graph)
+        self.assertTrue(st_leaves.is_checked("5.1"))
+        self.assertTrue(st_leaves.is_checked("5.2"))
+
+    def test_parallel_fork_concurrency_join_failure_and_pr_close_preserve_other_branch(self) -> None:
+        # 1. [8.2.2] closing unmerged while [8.1] is pending preserves [8.1]; at join [9], [8.1] suppresses
+        #    [8.2.3]'s startup timer via real trigger_time, fails and retries without dropping [8.2.3], and
+        #    [8.2.3] completes before [8.1] (shrinking the join banner to [8.1]).
+        # 2. Reverse ordering: [8.1] completes before [8.2.2] merges, shrinking the join banner to [8.2.3]
+        #    while [9] still waits for [8.2.3].
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        for marker in ("prepare-pull-release", "tag-release", "wait-for-images"):
+            body = mark_step_done(body, marker)
+        body = body.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+
+        api = FakeReleaseAPIHandler(body=body, published_tags=["v0.21.0"], auto_complete_commands=False)
+        t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
+        api.clock = t0
+        api.pr_states[("kubernetes/k8s.io", 7901)] = ["OPEN", "CLOSED"]
+        api.pr_states[("kubernetes/k8s.io", 7902)] = ["OPEN", "MERGED"]
+        api.pr_states[("kubernetes-sigs/kueue", 19202)] = ["MERGED"]
+
+        draft_attempts = {"count": 0}
+        wait_ticks = {"n": 0}
+
+        def advance_join(_timeout: float) -> Optional[rc.WaitCommand]:
+            wait_ticks["n"] += 1
+            if "/wait-for-prod-images" not in api.comments_posted:
+                # While waiting on 8.2.2, 8.1 remains in _pending_steps untouched.
+                return None
+            # At join [9]: both 8.1 and 8.2.3 are pending. Advance clock by 400s:
+            # 8.1 has an active workflow run -> neither 8.1 nor 8.2.3 warns or times out.
+            if wait_ticks["n"] == 3:
+                api.active_workflow_runs = ["9001"]
+                api.clock += timedelta(seconds=400)
+                return None
+            # Now fail 8.1 once (triggering retry while 8.2.3 stays pending).
+            if draft_attempts["count"] == 0:
+                draft_attempts["count"] += 1
+                api.active_workflow_runs = []
+                api.clock += timedelta(seconds=5)
+                api.issue_comments.append(
+                    make_result_comment(api.next_comment_id(), "create-draft-release", "❌ Draft boom", result="fail", created_at=api.clock)
+                )
+                return None
+            # Complete 8.2.3 first -> wait banner shrinks to 1 item ([8.1]), then complete 8.1.
+            if not any("Images Ready" in c.body for c in api.issue_comments):
+                api.clock += timedelta(seconds=5)
+                api.issue_comments.append(
+                    make_result_comment(api.next_comment_id(), "wait-for-prod-images", "### Images Ready", result="success", created_at=api.clock)
+                )
+                return None
+            if not any("Draft ok" in c.body for c in api.issue_comments):
+                api.clock += timedelta(seconds=5)
+                api.issue_comments.append(
+                    make_result_comment(api.next_comment_id(), "create-draft-release", "✅ Draft ok", result="success", created_at=api.clock)
+                )
+                return None
+            # Auto-complete post-join commands (/publish-release, /unpin-release-issue).
+            for cmd in ("publish-release", "unpin-release-issue"):
+                if f"/{cmd}" in api.comments_posted and not any(f'command="{cmd}"' in c.body for c in api.issue_comments):
+                    api.clock += timedelta(seconds=5)
+                    api.issue_comments.append(
+                        make_result_comment(api.next_comment_id(), cmd, f"✅ {cmd}", result="success", created_at=api.clock)
+                    )
+            return None
+
+        cli = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7901\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19202\n",
+            ),
+            wait_fn=advance_join,
+            failure_actions=["retry", "retry"],
+            pr_inputs=[rc.PullRequestRef("kubernetes/k8s.io", 7902)],
+        )
+        rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api,
+            cli=cli,
+            poll_interval=1,
+            now_fn=lambda: api.clock,
+        ).run()
+
+        # 8.2.2 recovered from mid-wait CLOSED via replacement 7902, 8.1 retried once, 8.2.3 was never dropped or warned.
+        self.assertEqual(api.comments_posted.count("/create-draft-release"), 2)
+        self.assertEqual(api.comments_posted.count("/wait-for-prod-images"), 1)
+        self.assertEqual(cli.warnings, [])
+        # Wait banners saw multi-op (2 handles) shrink to single handle (1 handle) at join.
+        self.assertTrue(any(len(b) == 2 for b in cli.wait_banners), cli.wait_banners)
+        self.assertTrue(any(len(b) == 1 and "8.1" in b[0] for b in cli.wait_banners), cli.wait_banners)
+
+        # Reverse ordering: 8.1 posts ✅ before 8.2.2 merges -> at join [9], 8.1 clears on poll 1 and banner shrinks to 8.2.3.
+        api_rev = FakeReleaseAPIHandler(body=body, published_tags=["v0.21.0"], auto_complete_commands=False)
+        api_rev.clock = t0
+        api_rev.pr_states[("kubernetes/k8s.io", 7903)] = ["OPEN", "MERGED"]
+        api_rev.pr_states[("kubernetes-sigs/kueue", 19202)] = ["MERGED"]
+        rev_join_ticks = {"n": 0}
+
+        def advance_rev(_timeout: float) -> Optional[rc.WaitCommand]:
+            if "/create-draft-release" in api_rev.comments_posted and not any(
+                'command="create-draft-release"' in c.body for c in api_rev.issue_comments
+            ):
+                api_rev.clock += timedelta(seconds=5)
+                api_rev.issue_comments.append(
+                    make_result_comment(
+                        api_rev.next_comment_id(),
+                        "create-draft-release",
+                        "✅ Draft ready early",
+                        result="success",
+                        created_at=api_rev.clock,
+                    )
+                )
+                return None
+            if "/wait-for-prod-images" in api_rev.comments_posted and not any(
+                'command="wait-for-prod-images"' in c.body for c in api_rev.issue_comments
+            ):
+                rev_join_ticks["n"] += 1
+                if rev_join_ticks["n"] == 1:
+                    # Leave 8.2.3 pending on the first join poll so 8.1 clears first and the banner narrows to 8.2.3.
+                    return None
+                api_rev.clock += timedelta(seconds=5)
+                api_rev.issue_comments.append(
+                    make_result_comment(
+                        api_rev.next_comment_id(),
+                        "wait-for-prod-images",
+                        "### Images Ready",
+                        result="success",
+                        created_at=api_rev.clock,
+                    )
+                )
+                return None
+            for cmd in ("publish-release", "unpin-release-issue"):
+                if f"/{cmd}" in api_rev.comments_posted and not any(
+                    f'command="{cmd}"' in c.body for c in api_rev.issue_comments
+                ):
+                    api_rev.clock += timedelta(seconds=5)
+                    api_rev.issue_comments.append(
+                        make_result_comment(
+                            api_rev.next_comment_id(),
+                            cmd,
+                            f"✅ {cmd}",
+                            result="success",
+                            created_at=api_rev.clock,
+                        )
+                    )
+            return None
+
+        cli_rev = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7903\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19202\n",
+            ),
+            wait_fn=advance_rev,
+        )
+        rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_rev,
+            cli=cli_rev,
+            poll_interval=1,
+            now_fn=lambda: api_rev.clock,
+        ).run()
+        self.assertTrue(any(len(b) == 2 for b in cli_rev.wait_banners), cli_rev.wait_banners)
+        self.assertTrue(any(len(b) == 1 and "8.2.3" in b[0] for b in cli_rev.wait_banners), cli_rev.wait_banners)
+        self.assertIn("/publish-release", api_rev.comments_posted)
+        self.assertTrue(api_rev.closed)
+
+    def test_minor_not_latest_and_patch_as_latest_wait_on_step_10(self) -> None:
+        # (a) Minor release v0.20.0 when v0.21.0 is published -> skips [10], still runs [12] and [14.*].
+        api_minor = FakeReleaseAPIHandler(body=make_ready_body(patch=False), published_tags=["v0.21.0"])
+        cli_minor = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/8101\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes/test-infra/pull/30222\n"
+                if ("milestone" in cmd[0] or "ci_pull" in cmd[0])
+                else "https://github.com/kubernetes-sigs/kueue/pull/20101\n",
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.0"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_minor,
+            cli=cli_minor,
+            poll_interval=0,
+            now_fn=lambda: api_minor.clock,
+        ).run()
+        self.assertNotIn("/update-krew-index", api_minor.comments_posted)
+        self.assertIn("/merge-main-into-website", api_minor.comments_posted)
+        self.assertIn("/create-devel-tag", api_minor.comments_posted)
+        self.assertIn("/create-milestone", api_minor.comments_posted)
+        self.assertTrue(api_minor.closed)
+
+        # (b) Patch release v0.20.8 as latest -> runs [10] AND [11.3], and [11.1] waits for delayed [10].
+        api_patch = FakeReleaseAPIHandler(body=make_ready_body(patch=True), published_tags=["v0.20.7"])
+        orig_post = api_patch.post_comment
+        krew_state = {"done": False}
+
+        def delayed_krew_post(issue_number: int, body: str) -> Optional[rc.IssueComment]:
+            if body == "/update-krew-index":
+                api_patch.comments_posted.append(body)
+                api_patch.events.append("comment:/update-krew-index")
+                api_patch.clock += timedelta(seconds=1)
+                posted = rc.IssueComment(
+                    id=api_patch.next_comment_id(),
+                    body=body,
+                    created_at=api_patch.clock,
+                    author=AUTHORIZED_TEST_ACTOR,
+                )
+                api_patch.issue_comments.append(posted)
+                return posted
+            return orig_post(issue_number, body)
+
+        api_patch.post_comment = delayed_krew_post  # type: ignore[method-assign]
+
+        def finish_krew(_timeout: float) -> Optional[rc.WaitCommand]:
+            if "/update-krew-index" in api_patch.comments_posted and not krew_state["done"]:
+                krew_state["done"] = True
+                api_patch.clock += timedelta(seconds=2)
+                api_patch.issue_comments.append(
+                    make_result_comment(
+                        api_patch.next_comment_id(),
+                        "update-krew-index",
+                        "✅ Krew updated",
+                        created_at=api_patch.clock,
+                    )
+                )
+                api_patch.events.append("done:/update-krew-index")
+            return None
+
+        def script_with_events(cmd: list[str], _env: dict[str, str]) -> LocalScriptResult:
+            if "prepare_pull.sh" in cmd[0] and "main" in cmd:
+                api_patch.events.append("script:prepare_pull_main")
+                return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19202\n")
+            if "promote" in cmd[0]:
+                return LocalScriptResult(0, "https://github.com/kubernetes/k8s.io/pull/7900\n")
+            return LocalScriptResult(0, "https://github.com/kubernetes-sigs/kueue/pull/19201\n")
+
+        cli_patch = FakeCLIHandler(run_script_fn=script_with_events, wait_fn=finish_krew)
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_patch,
+            cli=cli_patch,
+            poll_interval=1,
+            now_fn=lambda: api_patch.clock,
+        ).run()
+        self.assertIn("/update-krew-index", api_patch.comments_posted)
+        self.assertIn("11.3", [sid for sid, _m in cli_patch.manual_confirmations])
+        self.assertLess(
+            api_patch.events.index("done:/update-krew-index"),
+            api_patch.events.index("script:prepare_pull_main"),
+        )
+        self.assertTrue(api_patch.closed)
+
+    def test_startup_verification_edge_cases_and_skip_readiness_check(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        graph = rc.build_release_graph(TEMPLATE_PATH.read_text(), v)
+
+        # [3] unchecked prompts and 'q' aborts release.
+        body_no_3 = mark_step_done(TEMPLATE_PATH.read_text(), "sync-release-notes")
+        api_no_3 = FakeReleaseAPIHandler(body=body_no_3, published_tags=["v0.21.0"])
+        cli_abort = FakeCLIHandler(abort_on_unchecked=True)
+        with self.assertRaises(rc.AbortRelease):
+            rc.ReleaseCoordinator(
+                version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api_no_3, cli=cli_abort, poll_interval=0
+            ).run()
+        self.assertTrue(any("[3]" in d for d in cli_abort.unchecked_prompts[0]))
+
+        # Startup OPEN, CLOSED, and HTTP 404 PR on [5.2] when [6] is checked all flag [5.2].
+        body_6_done = mark_step_done(
+            mark_step_done(make_ready_body(patch=True), "prepare-pull-release"), "tag-release"
+        ).replace("<!-- PREPARE_PULL_RELEASE -->", "#19201", 1)
+        for pr_outcome in ("OPEN", "CLOSED", "404"):
+            with self.subTest(pr_outcome=pr_outcome):
+                api_pr = FakeReleaseAPIHandler(body=body_6_done, published_tags=["v0.21.0"])
+                if pr_outcome == "404":
+                    api_pr.get_pr_state = mock.Mock(side_effect=RuntimeError("HTTP 404"))  # type: ignore[method-assign]
+                else:
+                    api_pr.pr_states[("kubernetes-sigs/kueue", 19201)] = [pr_outcome]
+                cli_pr = FakeCLIHandler(confirm_unchecked_answer=False)
+                with self.assertRaisesRegex(rc.IssueVerificationError, r"\[5\.2\]"):
+                    rc.ReleaseCoordinator(
+                        version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api_pr, cli=cli_pr, poll_interval=0
+                    ).run()
+
+        # Partial join ([9] checked with [8.1] done, [8.2.3] missing) flags [8.2.3].
+        body_join = make_ready_body(patch=True)
+        for marker in (
+            "prepare-pull-release",
+            "tag-release",
+            "wait-for-images",
+            "create-draft-release",
+            "promote-pull",
+            "publish-release",
+        ):
+            body_join = mark_step_done(body_join, marker)
+        body_join = body_join.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1).replace(
+            "- [ ] **[8.2.2]**", "- [x] **[8.2.2]**", 1
+        )
+        errs_join = rc.verify_issue(rc.parse_initial_issue_state(body_join, graph), graph)
+        self.assertTrue(any("[8.2.3]" in e for e in errs_join), errs_join)
+
+        # Transitive caching queries get_pr_state at most once per unique PR ref.
+        body_cache = mark_step_done(
+            mark_step_done(make_ready_body(patch=True), "tag-release"), "wait-for-images"
+        ).replace("<!-- PREPARE_PULL_RELEASE -->", "#19201", 1)
+        api_cache = FakeReleaseAPIHandler(body=body_cache, published_tags=["v0.21.0"])
+        api_cache.pr_states[("kubernetes-sigs/kueue", 19201)] = ["MERGED"]
+        coord_cache = rc.ReleaseCoordinator(
+            version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api_cache, cli=FakeCLIHandler(), graph=graph
+        )
+        coord_cache._initial_state = rc.parse_initial_issue_state(body_cache, graph)
+        self.assertEqual(coord_cache._find_unchecked_startup_steps(), [])
+        self.assertEqual(api_cache.pr_state_queries, [rc.PullRequestRef("kubernetes-sigs/kueue", 19201)])
+
+        # --skip-readiness-check bypasses unchecked prereqs, but template drift still fails.
+        api_skip = FakeReleaseAPIHandler(body=TEMPLATE_PATH.read_text(), published_tags=["v0.21.0"])
+        cli_skip = FakeCLIHandler(
+            run_script_fn=lambda cmd, _env: LocalScriptResult(
+                0,
+                "https://github.com/kubernetes/k8s.io/pull/7900\n"
+                if "promote" in cmd[0]
+                else "https://github.com/kubernetes-sigs/kueue/pull/19201\n",
+            )
+        )
+        rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_skip,
+            cli=cli_skip,
+            poll_interval=0,
+            skip_readiness_check=True,
+            now_fn=lambda: api_skip.clock,
+        ).run()
+        self.assertEqual(cli_skip.unchecked_prompts, [])
+        self.assertTrue(api_skip.closed)
+
+        tampered = TEMPLATE_PATH.read_text().replace('"./hack/releasing/prepare_pull.sh"', '"./evil.sh"', 1)
+        with self.assertRaisesRegex(ValueError, "Issue body inconsistent with Release template"):
+            rc.ReleaseCoordinator(
+                version=v,
+                github_user=AUTHORIZED_TEST_ACTOR,
+                api=FakeReleaseAPIHandler(body=tampered),
+                cli=FakeCLIHandler(),
+                skip_readiness_check=True,
+            ).run()
+
+    def test_wait_commands_set_pr_validation_silent_scripts_custom_repo_and_optional_steps(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        graph = rc.build_release_graph(body, v)
+        api = FakeReleaseAPIHandler(body=body)
+        cli = FakeCLIHandler()
+        coord = rc.ReleaseCoordinator(
+            version=v, github_user=AUTHORIZED_TEST_ACTOR, api=api, cli=cli, graph=graph, poll_interval=1
+        )
+        coord.context = rc.ReleaseContext(
+            version=v,
+            repo=api.repo,
+            issue_number=api.issue_number,
+            issue_title="📦 Release v0.20.8",
+            issue_url=f"https://github.com/{api.repo}/issues/{api.issue_number}",
+        )
+        step_5_2 = graph["5.2"]
+        assert isinstance(step_5_2, rc.PRStep)
+        h_5_2 = rc.PRHandle(step_id="5.2", step=step_5_2, pr=rc.PullRequestRef("kubernetes-sigs/kueue", 19500))
+
+        # Wait commands: help, unknown, status, and --set-pr validation/recording/live updates.
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("help"), [h_5_2], None))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("nonsense"), [h_5_2], None))
+        self.assertTrue(coord._handle_wait_command(parse_wait_command("status"), [h_5_2], None))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 5.1 --set-pr #1"), [h_5_2], None))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 6 --set-pr #1"), [h_5_2], None))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 99 --set-pr #1"), [h_5_2], None))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 5.2 --set-pr nope"), [h_5_2], None))
+        # Upcoming PR steps record PR with their default repo and return False (no immediate poll).
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 11.2 --set-pr #222"), [h_5_2], None))
+        self.assertEqual(coord._step_prs["11.2"], rc.PullRequestRef("kubernetes-sigs/kueue", 222))
+        self.assertFalse(coord._handle_wait_command(parse_wait_command("step 8.2.2 --set-pr 7899"), [h_5_2], None))
+        self.assertEqual(coord._step_prs["8.2.2"], rc.PullRequestRef("kubernetes/k8s.io", 7899))
+        # Active PR step updates live handle and returns True.
+        self.assertTrue(coord._handle_wait_command(parse_wait_command("step 5.2 --set-pr #19501"), [h_5_2], None))
+        self.assertEqual(h_5_2.pr, rc.PullRequestRef("kubernetes-sigs/kueue", 19501))
+
+        # Silent scripts across all 5 PR steps + custom --repo isolation.
+        api_fork = FakeReleaseAPIHandler(
+            body=make_ready_body(patch=False),
+            repo="myfork/kueue",
+            published_tags=["v0.20.8"],
+        )
+        prompted_repos: list[tuple[str, str]] = []
+        pr_queue = [
+            rc.PullRequestRef("myfork/kueue", 1),
+            rc.PullRequestRef("kubernetes/k8s.io", 2),
+            rc.PullRequestRef("myfork/kueue", 3),
+            rc.PullRequestRef("kubernetes/test-infra", 4),
+            rc.PullRequestRef("kubernetes/test-infra", 5),
+        ]
+
+        class RecordingPRCLI(FakeCLIHandler):
+            def prompt_for_pr(
+                self, step_id: str, prompt_header: str, default_repo: str, *, optional: bool = False
+            ) -> Optional[rc.PullRequestRef]:
+                prompted_repos.append((step_id, default_repo))
+                return super().prompt_for_pr(step_id, prompt_header, default_repo, optional=optional)
+
+        cli_fork = RecordingPRCLI(run_script_fn=lambda _c, _e: LocalScriptResult(0, ""), pr_inputs=pr_queue)
+        rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.21.0"),
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_fork,
+            cli=cli_fork,
+            poll_interval=0,
+            now_fn=lambda: api_fork.clock,
+        ).run()
+        self.assertEqual(
+            prompted_repos,
+            [
+                ("5.2", "myfork/kueue"),
+                ("8.2.2", "kubernetes/k8s.io"),
+                ("11.2", "myfork/kueue"),
+                ("14.2.3", "kubernetes/test-infra"),
+                ("14.3.2", "kubernetes/test-infra"),
+            ],
+        )
+
+        # Synthetic optional=True runtime steps + ChatOpsHandle transient polling error recovery.
+        opt_tmpl = (
+            '- [x] **[1]** Prereq <!-- step-meta:{"kind":"prereq","description":"Prereq"} -->\n'
+            '- [ ] **[2]** Opt chatops <!-- step:tag-release --> <!-- step-meta:{"kind":"chatops","description":"Opt tag","command":"tag-release","optional":true} -->\n'
+            '- [ ] **[3]** Opt script <!-- step-meta:{"kind":"local_script","description":"Opt script","command":["./opt.sh"],"optional":true} -->\n'
+            '- [ ] **[4]** Opt PR <!-- step-meta:{"kind":"wait_pr","description":"Opt PR","pr_default_repo":"{kueue_repo}","optional":true} -->\n'
+            '- [ ] **[5]** Opt manual <!-- step-meta:{"kind":"manual","description":"Opt manual","optional":true} -->\n'
+        )
+        opt_graph = rc.build_release_graph(opt_tmpl, v)
+        # Default optional_answers=[] -> all optional steps skipped.
+        api_opt_skip = FakeReleaseAPIHandler(body=opt_tmpl)
+        cli_opt_skip = FakeCLIHandler()
+        rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_opt_skip,
+            cli=cli_opt_skip,
+            graph=opt_graph,
+            poll_interval=0,
+        ).run()
+        self.assertEqual(api_opt_skip.comments_posted, [])
+        self.assertEqual(cli_opt_skip.scripts_run, [])
+        self.assertEqual(cli_opt_skip.manual_confirmations, [])
+
+        # Accept all optional steps, allow_skip=True on ChatOps failure & transient error recovery.
+        api_opt_run = FakeReleaseAPIHandler(body=opt_tmpl, fail_once_commands={"tag-release"})
+        cli_opt_run = FakeCLIHandler(
+            optional_answers=[True, True, True, True],
+            failure_actions=["skip"],
+            pr_inputs=[None],
+        )
+        rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_opt_run,
+            cli=cli_opt_run,
+            graph=opt_graph,
+            poll_interval=0,
+            now_fn=lambda: api_opt_run.clock,
+        ).run()
+        self.assertEqual(api_opt_run.comments_posted, ["/tag-release"])
+        self.assertEqual(len(cli_opt_run.scripts_run), 1)
+        self.assertEqual(len(cli_opt_run.manual_confirmations), 1)
+
+        # Transient RuntimeError during ChatOpsHandle polling keeps handle pending without crashing.
+        api_flaky_chatops = FakeReleaseAPIHandler(body=body)
+        api_flaky_chatops.list_issue_comments = mock.Mock(side_effect=RuntimeError("HTTP 503"))  # type: ignore[method-assign]
+        cli_flaky_chatops = FakeCLIHandler()
+        coord_flaky = rc.ReleaseCoordinator(
+            version=v,
+            github_user=AUTHORIZED_TEST_ACTOR,
+            api=api_flaky_chatops,
+            cli=cli_flaky_chatops,
+            graph=graph,
+            poll_interval=0,
+        )
+        coord_flaky.context = coord.context
+        step_6 = graph["6"]
+        assert isinstance(step_6, rc.ChatOpsStep)
+        h_6 = rc.ChatOpsHandle(step_id="6", step=step_6, command="tag-release")
+        next_h, changed = coord_flaky._poll_pending_step(h_6)
+        self.assertIs(next_h, h_6)
+        self.assertFalse(changed)
+        self.assertTrue(any("Transient error" in w for w in cli_flaky_chatops.warnings))
+
+    def test_main_exit_codes_and_in_process_http_wire_integration(self) -> None:
+        # Bad versions and negative flags exit with code 2.
+        for bad_argv in (
+            ["v0.20", "--user", AUTHORIZED_TEST_ACTOR],
+            ["v0.20.0-rc.0", "--user", AUTHORIZED_TEST_ACTOR],
+            ["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR, "--api-url", "http://127.0.0.1:8787", "--poll-interval", "-1"],
+            ["v0.20.8", "--user", AUTHORIZED_TEST_ACTOR, "--api-url", "http://127.0.0.1:8787", "--retry-attempts", "-1"],
+        ):
+            with self.subTest(bad_argv=bad_argv):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    rc.main(bad_argv)
+                self.assertEqual(cm.exception.code, 2)
+
+        # AbortRelease, KeyboardInterrupt, EOFError -> exit code 130; ValueError/RuntimeError -> exit code 1.
+        for exc, expected_code in (
+            (rc.AbortRelease("bye"), 130),
+            (KeyboardInterrupt(), 130),
+            (EOFError(), 130),
+            (rc.IssueVerificationError("bad issue"), 1),
+            (ValueError("drift"), 1),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with (
+                    mock.patch.object(rc.ReleaseCoordinator, "run", side_effect=exc),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(
+                        rc.main(
+                            [
+                                "v0.20.8",
+                                "--user",
+                                AUTHORIZED_TEST_ACTOR,
+                                "--api-url",
+                                "http://127.0.0.1:8787",
+                                "--poll-interval",
+                                "0",
+                            ]
+                        ),
+                        expected_code,
+                    )
+
+        # End-to-end in-process HTTP wire integration: real main() + GitHubClient + ThreadingHTTPServer -> exit 0.
+        body = make_ready_body(patch=True)
+        for marker in (
+            "prepare-pull-release",
+            "tag-release",
+            "wait-for-images",
+            "create-draft-release",
+            "promote-pull",
+            "wait-for-prod-images",
+            "publish-release",
+            "prepare-pull-main",
+        ):
+            body = mark_step_done(body, marker)
+        body = (
+            body.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+            .replace("- [ ] **[8.2.2]**", "- [x] **[8.2.2]**", 1)
+            .replace("- [ ] **[11.2]**", "- [x] **[11.2]**", 1)
+            .replace("- [ ] **[11.3]**", "- [x] **[11.3]**", 1)
+            .replace("- [ ] **[13]**", "- [x] **[13]**", 1)
+        )
+        wire_state: dict[str, object] = {"comments": [], "closed": False, "next_id": 1}
+
+        class MockGitHubHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/repos/o/r/issues?"):
+                    self._send_json([{"number": 42, "title": "📦 Release v0.20.8", "html_url": "https://example.test/42"}])
+                elif self.path == "/repos/o/r/issues/42":
+                    self._send_json({"body": body})
+                elif self.path.startswith("/repos/o/r/issues/42/comments"):
+                    self._send_json(wire_state["comments"])
+                elif self.path.startswith("/repos/o/r/actions/workflows/release-utils.yml/runs"):
+                    self._send_json({"workflow_runs": []})
+                elif self.path.startswith("/repos/o/r/releases"):
+                    self._send_json([{"tag_name": "v0.21.0", "draft": False, "prerelease": False}])
+                elif self.path == "/user":
+                    self._send_json({"login": AUTHORIZED_TEST_ACTOR})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                cid = int(wire_state["next_id"])  # type: ignore[arg-type]
+                wire_state["next_id"] = cid + 2
+                posted = {
+                    "id": cid,
+                    "body": payload["body"],
+                    "created_at": "2026-11-23T10:00:01Z",
+                    "user": {"login": AUTHORIZED_TEST_ACTOR},
+                }
+                cmd = payload["body"].lstrip("/")
+                bot_reply = {
+                    "id": cid + 1,
+                    "body": f'✅ Done\n<!-- release-result command="{cmd}" result="success" -->',
+                    "created_at": "2026-11-23T10:00:02Z",
+                    "user": {"login": "github-actions[bot]"},
+                }
+                wire_state["comments"].extend([posted, bot_reply])  # type: ignore[union-attr]
+                self._send_json(posted)
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                wire_state["closed"] = True
+                self._send_json({"state": "closed"})
+
+            def _send_json(self, obj: object) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockGitHubHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("sys.stdin", io.StringIO("\n")),
+                redirect_stdout(io.StringIO()),
+            ):
+                code = rc.main(
+                    [
+                        "v0.20.8",
+                        "--user",
+                        AUTHORIZED_TEST_ACTOR,
+                        "--repo",
+                        "o/r",
+                        "--api-url",
+                        f"http://127.0.0.1:{server.server_port}",
+                        "--poll-interval",
+                        "0",
+                        "--mock-local-scripts",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(wire_state["closed"])
+            posted_bodies = [c["body"] for c in wire_state["comments"]]  # type: ignore[index]
+            self.assertIn("/unpin-release-issue", posted_bodies)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

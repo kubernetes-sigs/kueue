@@ -403,7 +403,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
-    PREPARE_RELEASE_PR_NUMBER="$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_PR_NAME}")"
+    PREPARE_RELEASE_PR_NUMBER="$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")"
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
       UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release) || {
@@ -436,7 +436,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   fi
 
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
-  PREPARE_MAIN_PR_NUMBER="$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}")"
+  PREPARE_MAIN_PR_NUMBER="$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")"
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
     UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main) || {

@@ -57,7 +57,7 @@ def main() -> int:
     try:
         owners_aliases = args.owners_file.read_text(encoding="utf-8")
         authorized = is_authorized(args.actor, owners_aliases, args.alias)
-    except (OSError, ValueError, yaml.YAMLError) as error:
+    except Exception as error:
         parser.exit(2, f"{error}\n")
     return 0 if authorized else 1
 

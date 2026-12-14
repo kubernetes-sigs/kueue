@@ -111,6 +111,42 @@ class MarkStepDoneTest(unittest.TestCase):
         self.assertIn("- [x] **[6]** Tag <!-- step:tag-release -->", updated)
         self.assertIn("- [ ] Example bullet <!-- step:tag-release -->", updated)
 
+    def test_parent_rollup_heading_reset_already_checked_leaf_and_three_levels(self) -> None:
+        # Heading resets indent stack so an indented checklist item under a new heading does not
+        # roll up into a checkbox above the heading.
+        heading_body = (
+            "- [ ] **[1]** Outer parent\n"
+            "### Section break\n"
+            "  - [ ] **[2]** Item under heading <!-- step:tag-release -->\n"
+        )
+        heading_marked = mark_step_done(heading_body, "tag-release")
+        self.assertIn("- [ ] **[1]** Outer parent", heading_marked)
+        self.assertIn("  - [x] **[2]** Item under heading <!-- step:tag-release -->", heading_marked)
+
+        # Already-checked leaf still triggers parent rollup when its siblings are also checked.
+        already_checked = (
+            "- [ ] **[5]** Parent:\n"
+            "  - [x] **[5.1]** Leaf A <!-- step:prepare-pull-release -->\n"
+            "  - [x] **[5.2]** Leaf B\n"
+        )
+        rolled = mark_step_done(already_checked, "prepare-pull-release")
+        self.assertIn("- [x] **[5]** Parent:", rolled)
+
+        # 3-level [14] parent rollup on the real release template.
+        body = TEMPLATE_PATH.read_text()
+        for marker in ("create-devel-tag", "create-milestone", "milestone-pull"):
+            body = mark_step_done(body, marker)
+        body = body.replace("- [ ] **[14.2.3]**", "- [x] **[14.2.3]**", 1).replace(
+            "- [ ] **[14.3.2]**", "- [x] **[14.3.2]**", 1
+        )
+        # Marking [14.3.1] (ci-pull) completes [14.3], [14.2] (already all done), and [14].
+        body = mark_step_done(body, "milestone-pull")
+        self.assertIn("- [x] **[14.2]**", body)
+        self.assertIn("- [ ] **[14]**", body)
+        final_14 = mark_step_done(body, "ci-pull")
+        self.assertIn("- [x] **[14.3]**", final_14)
+        self.assertIn("- [x] **[14]**", final_14)
+
 
 class CommandLineTest(unittest.TestCase):
     def test_standalone_helper_marks_step_without_adding_a_log(self) -> None:

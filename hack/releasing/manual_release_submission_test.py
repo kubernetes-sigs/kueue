@@ -72,6 +72,13 @@ function make_pr() { gh pr create; }
             "PR not found": ({"NO_PR": "1"}, "y\ny\n", 0, submitted[:-1], False),
             "existing PR reused": ({"EXISTING_PR": "1"}, "y\ny\n", 0,
                                    prepared + ["git push", "pr list", "pr list", "issue edit"], True),
+            "existing PR reused (case-insensitive owner)": (
+                {"EXISTING_PR": "1", "EXISTING_PR_OWNER": "Release-Test"},
+                "y\ny\n",
+                0,
+                prepared + ["git push", "pr list", "pr list", "issue edit"],
+                True,
+            ),
             "other contributor PR not reused": ({"OTHER_PR_OWNER": "someone-else"}, "y\ny\n", 0,
                                                 prepare_submitted, True),
         }
@@ -95,7 +102,11 @@ function make_pr() { gh pr create; }
                 script = re.sub(r"^function prepare_local_branch\(\) \{.*?^\}", lambda _: prepare_function,
                                 script, count=1, flags=re.MULTILINE | re.DOTALL)
             for name, (env, answers, want_status, want_calls, want_edit) in cases.items():
-                if script_name != "prepare_pull.sh" and name in {"existing PR reused", "other contributor PR not reused"}:
+                if script_name != "prepare_pull.sh" and name in {
+                    "existing PR reused",
+                    "existing PR reused (case-insensitive owner)",
+                    "other contributor PR not reused",
+                }:
                     continue
                 case_calls = want_calls
                 if script_name == "prepare_pull.sh" and "pr create" in want_calls and name != "other contributor PR not reused":
@@ -146,7 +157,7 @@ if args[:2] == ["pr", "list"]:
         if not os.environ.get("NO_PR") and (os.environ.get("EXISTING_PR") or head in created):
             prs.append({
                 "number": 42,
-                "headRepositoryOwner": {"login": os.environ["GITHUB_USER"]},
+                "headRepositoryOwner": {"login": os.environ.get("EXISTING_PR_OWNER") or os.environ["GITHUB_USER"]},
                 "headRefName": head,
             })
         print(json.dumps(prs))
@@ -197,6 +208,8 @@ if args[:2] == ["pr", "list"]:
                     self.assertEqual(result.returncode, want_status, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.count("Skipping git push"),
                                      phases if test_env["DRY_RUN"] else 0)
+                    if name in {"existing PR reused", "existing PR reused (case-insensitive owner)"}:
+                        self.assertIn("https://github.com/kubernetes-sigs/kueue/pull/42", result.stdout)
                     recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                     expected_calls = case_calls * phases if want_status == 0 else case_calls
                     self.assertEqual([" ".join(args[:2]) for args in recorded], expected_calls)

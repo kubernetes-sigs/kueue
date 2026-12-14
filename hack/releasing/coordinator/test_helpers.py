@@ -98,6 +98,7 @@ class FakeReleaseAPIHandler(ReleaseAPIHandler):
         self.clock = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
         self.events: list[str] = []
         self.get_body_calls = 0
+        self.pr_state_queries: list[PullRequestRef] = []
 
     def next_comment_id(self) -> int:
         self.comment_id_counter += 1
@@ -165,6 +166,7 @@ class FakeReleaseAPIHandler(ReleaseAPIHandler):
         return list(self.active_workflow_runs)
 
     def get_pr_state(self, pr: PullRequestRef) -> tuple[str, str]:
+        self.pr_state_queries.append(pr)
         key = (pr.repo, pr.number)
         states = self.pr_states.get(key, ["MERGED"])
         state = states.pop(0) if len(states) > 1 else states[0]
@@ -197,6 +199,7 @@ class FakeCLIHandler(CLIHandler):
         confirm_unchecked_answer: bool = False,
         abort_on_manual: bool = False,
         abort_on_finalize: bool = False,
+        abort_on_unchecked: bool = False,
     ) -> None:
         self.run_script_fn = run_script_fn or (lambda _cmd, _env: LocalScriptResult(0, ""))
         self.wait_fn = wait_fn or (lambda _timeout: None)
@@ -208,11 +211,13 @@ class FakeCLIHandler(CLIHandler):
         self.confirm_unchecked_answer = confirm_unchecked_answer
         self.abort_on_manual = abort_on_manual
         self.abort_on_finalize = abort_on_finalize
+        self.abort_on_unchecked = abort_on_unchecked
         self.messages: list[str] = []
         self.warnings: list[str] = []
         self.wait_banners: list[list[str]] = []
         self.scripts_run: list[tuple[list[str], dict[str, str]]] = []
         self.unchecked_prompts: list[list[str]] = []
+        self.manual_confirmations: list[tuple[str, str]] = []
 
     def info(self, message: str) -> None:
         self.messages.append(message)
@@ -240,6 +245,8 @@ class FakeCLIHandler(CLIHandler):
 
     def confirm_unchecked_steps(self, unchecked_descriptions: list[str]) -> bool:
         self.unchecked_prompts.append(list(unchecked_descriptions))
+        if self.abort_on_unchecked:
+            raise AbortRelease("Aborted during startup verification.")
         return self.confirm_unchecked_answer
 
     def confirm_local_script(
@@ -261,6 +268,7 @@ class FakeCLIHandler(CLIHandler):
     def confirm_manual(
         self, step_id: str, instructions: str, *, optional: bool = False
     ) -> None:
+        self.manual_confirmations.append((step_id, instructions))
         if self.abort_on_manual:
             raise AbortRelease(f"Aborted at step [{step_id}].")
 

@@ -29,10 +29,14 @@ Reduces handoff delays during a release by:
   and `kubernetes/k8s.io` PR merge) before joining on `/publish-release`.
 
 Usage:
-  ./hack/releasing/coordinator/coordinator.py <version> [options]
+  ./hack/releasing/coordinator/coordinator.py <version> --user <github-user> [options]
 
 Positional arguments:
   version                    Release version to process (format: vX.Y.Z, e.g. v0.20.8).
+
+Required options:
+  --user <GITHUB_USER>       GitHub username running the coordinator (must be
+                             authorized in OWNERS_ALIASES).
 
 Options:
   --poll-interval <SECONDS>  Seconds between GitHub polling checks (default: 30).
@@ -71,7 +75,7 @@ Testing with a mock GitHub REST API server:
     - GET /repos/{repo}/releases?per_page=50
         Returns list of release objects (`tag_name`, `draft`, `prerelease`).
     - GET /user
-        Returns user object (`login`), used when `GITHUB_USER` is unset.
+        Returns authenticated user object (`login`), verified against `--user`.
 """
 
 from __future__ import annotations
@@ -122,6 +126,7 @@ from release_graph import (
     verify_issue_matches_template,
 )
 from step import (
+    AUTHORIZED_RELEASE_ALIASES,
     ChatOpsHandle,
     ChatOpsStep,
     LocalScriptStep,
@@ -131,6 +136,7 @@ from step import (
     PRStep,
     Step,
     command_succeeded_in_comments,
+    validate_author,
 )
 
 DEFAULT_POLL_INTERVAL = 30
@@ -378,6 +384,7 @@ class ReleaseCoordinator:
     def __init__(
         self,
         version: Version,
+        github_user: str,
         api: ReleaseAPIHandler,
         cli: CLIHandler,
         poll_interval: int = DEFAULT_POLL_INTERVAL,
@@ -385,14 +392,17 @@ class ReleaseCoordinator:
         graph: Optional[ReleaseGraph] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
+        cleaned_user = github_user.strip()
+        if not cleaned_user:
+            raise ValueError("GitHub user must be non-empty.")
         self.version = version
+        self.github_user: str = cleaned_user
         self.api = api
         self.cli = cli
         self.poll_interval = poll_interval
         self.skip_readiness_check = skip_readiness_check
         self.graph: ReleaseGraph = graph if graph is not None else ReleaseGraph(version=version)
         self.now_fn: Callable[[], datetime] = now_fn or (lambda: datetime.now(timezone.utc))
-        self.github_user: str = ""
         self.context: Optional[ReleaseContext] = None
         self._initial_state: InitialIssueState = InitialIssueState()
         self._step_prs: dict[str, PullRequestRef] = {}
@@ -400,6 +410,17 @@ class ReleaseCoordinator:
 
     def run(self) -> None:
         # --- Phase 1: Startup (the ONLY time the issue body is read) ---
+        if not validate_author(self.github_user, allow_human=True):
+            raise RuntimeError(
+                f"GitHub user {self.github_user!r} is not authorized in OWNERS_ALIASES "
+                f"({', '.join(AUTHORIZED_RELEASE_ALIASES)}) to run the release coordinator."
+            )
+        api_user = self.api.current_user()
+        if api_user.lower() != self.github_user.lower():
+            raise RuntimeError(
+                f"Configured GitHub user {self.github_user!r} does not match the authenticated "
+                f"GitHub API user {api_user!r}."
+            )
         number, title, url = self.api.find_release_issue(self.version)
         self.context = ReleaseContext(
             version=self.version,
@@ -408,7 +429,6 @@ class ReleaseCoordinator:
             issue_title=title,
             issue_url=url,
         )
-        self.github_user = self.api.current_user()
         self.cli.info(f"📦 Found release issue #{number}: {title}")
         self.cli.info(f"   URL: {url}")
         self.cli.info(f"   Release type: {'patch' if self.version.is_patch else 'major/minor'}")
@@ -696,6 +716,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Release version to process (format: vX.Y.Z, e.g. v0.20.8).",
     )
     parser.add_argument(
+        "--user",
+        required=True,
+        help="GitHub username running the release coordinator (must be authorized in OWNERS_ALIASES).",
+    )
+    parser.add_argument(
         "--poll-interval",
         type=int,
         default=DEFAULT_POLL_INTERVAL,
@@ -745,6 +770,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--poll-interval must be >= 0.")
     if args.retry_attempts < 0:
         parser.error("--retry-attempts must be >= 0.")
+    github_user = args.user.strip()
+    if not github_user:
+        parser.error("--user must be a non-empty GitHub username.")
     try:
         version = parse_version(args.version)
     except ValueError as err:
@@ -754,6 +782,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         api = GitHubClient(
             repo=args.repo,
             api_url=args.api_url,
+            user=github_user,
             retry_attempts=args.retry_attempts,
         )
     except ValueError as err:
@@ -769,6 +798,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     coordinator = ReleaseCoordinator(
         version=version,
+        github_user=github_user,
         api=api,
         cli=cli,
         poll_interval=args.poll_interval,

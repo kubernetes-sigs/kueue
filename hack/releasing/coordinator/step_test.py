@@ -18,16 +18,19 @@
 
 from __future__ import annotations
 
+import builtins
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 _COORDINATOR_DIR = str(Path(__file__).resolve().parent)
 if _COORDINATOR_DIR not in sys.path:
     sys.path.insert(0, _COORDINATOR_DIR)
 
 from api import IssueComment, PullRequestRef, ReleaseContext, parse_version
+from cli import AbortRelease, LocalScriptResult
 import release_graph as rg
 import step
 from test_helpers import (
@@ -94,7 +97,7 @@ class StepTests(unittest.TestCase):
             ),
             PullRequestRef("kubernetes-sigs/kueue", 19255),
         )
-        # Later reuse line wins over an earlier unrelated PR URL (L6).
+        # Later reuse line wins over an earlier unrelated PR URL.
         self.assertEqual(
             step.extract_pr_from_script_output(
                 "See https://github.com/kubernetes-sigs/kueue/pull/100\n"
@@ -103,7 +106,16 @@ class StepTests(unittest.TestCase):
             ),
             PullRequestRef("kubernetes-sigs/kueue", 19255),
         )
-        # Invalid dot-segment repo URLs are ignored (New-L2).
+        # Multiple PR URLs in stdout select the last valid PR URL.
+        self.assertEqual(
+            step.extract_pr_from_script_output(
+                "Base: https://github.com/kubernetes-sigs/kueue/pull/101\n"
+                "Created: https://github.com/kubernetes/k8s.io/pull/7999\n",
+                "kubernetes-sigs/kueue",
+            ),
+            PullRequestRef("kubernetes/k8s.io", 7999),
+        )
+        # Invalid dot-segment repo URLs are ignored.
         self.assertIsNone(
             step.extract_pr_from_script_output(
                 "https://github.com/../evil/pull/1\n",
@@ -346,16 +358,22 @@ class StepTests(unittest.TestCase):
         self.assertTrue(step.validate_author("github-actions[bot]", allow_bot=True))
         self.assertFalse(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_bot=True))
         self.assertTrue(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_human=True))
+        self.assertTrue(step.validate_author(AUTHORIZED_TEST_ACTOR.upper(), allow_human=True))
+        self.assertTrue(step.validate_author("Alice", allow_human=True, authorized_humans=("alice",)))
         self.assertFalse(step.validate_author("untrusted-user", allow_human=True))
         self.assertTrue(step.validate_author("github-actions[bot]", allow_bot=True, allow_human=True))
         self.assertTrue(step.validate_author(AUTHORIZED_TEST_ACTOR, allow_bot=True, allow_human=True))
         self.assertFalse(step.validate_author("untrusted-user", allow_bot=True, allow_human=True))
 
-        # Sync check: AUTHORIZED_RELEASE_ALIASES matches release-utils.yml (New-L3).
-        workflow_text = (REPO_ROOT / ".github" / "workflows" / "release-utils.yml").read_text(encoding="utf-8")
-        self.assertIn("aliases: |", workflow_text)
-        for alias in step.AUTHORIZED_RELEASE_ALIASES:
-            self.assertIn(f"\n            {alias}\n", workflow_text)
+        # Sync check: AUTHORIZED_RELEASE_ALIASES matches release-utils.yml bidirectionally.
+        import yaml
+
+        workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release-utils.yml").read_text(encoding="utf-8"))
+        auth_step = next(s for s in workflow["jobs"]["authorize"]["steps"] if s.get("id") == "auth")
+        workflow_aliases = tuple(
+            line.strip() for line in auth_step["with"]["aliases"].splitlines() if line.strip()
+        )
+        self.assertEqual(set(step.AUTHORIZED_RELEASE_ALIASES), set(workflow_aliases))
 
         ctx = self._make_context()
         graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
@@ -381,7 +399,7 @@ class StepTests(unittest.TestCase):
         self.assertFalse(step.is_workflow_failure_comment(human_fail))
         self.assertFalse(step.command_succeeded_in_comments([spoofed_ok], step_6))
 
-        # Empty status markers are rejected by ChatOpsStep.validate() (New-L2).
+        # Empty status markers are rejected by ChatOpsStep.validate().
         bad_markers = step.ChatOpsStep(
             id="6",
             description="Tag",
@@ -458,7 +476,7 @@ class StepTests(unittest.TestCase):
             )
         )
 
-        # Step [10] accepts "⚠️ Skipped" with result="success" (M1).
+        # Step [10] accepts "⚠️ Skipped" with result="success".
         krew_skip = [make_result_comment(3, "update-krew-index", "⚠️ Skipped: not latest", result="success", created_at=t0)]
         self.assertTrue(step.command_succeeded_in_comments(krew_skip, step_10))
 
@@ -489,6 +507,392 @@ class StepTests(unittest.TestCase):
         assert isinstance(handle, step.PRHandle)
         self.assertEqual(handle.pr, PullRequestRef("kubernetes-sigs/kueue", 19201))
         self.assertTrue(any("HTTP 404" in w for w in cli.warnings))
+
+    def test_chatops_status_markers_fallback_and_comment_filtering(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        step_7 = graph["7"]
+        step_10 = graph["10"]
+        assert isinstance(step_7, step.ChatOpsStep)
+        assert isinstance(step_10, step.ChatOpsStep)
+        t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
+        cli = FakeCLIHandler()
+
+        # ### Images Ready (without ✅) completes step [7] even with empty result="" fallback.
+        api = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api.clock = t0
+        handle_7, _ = step_7.execute(ctx, api=api, cli=cli, now=t0)
+        assert handle_7 is not None and handle_7.trigger_comment is not None
+
+        # Stale bot comment (id <= trigger_comment.id) and untagged ✅ / ❌ without run URL are ignored.
+        api.issue_comments.insert(
+            0,
+            make_result_comment(
+                handle_7.trigger_comment.id - 1,
+                "wait-for-images",
+                "✅ Stale prior success",
+                created_at=t0 - timedelta(seconds=5),
+            ),
+        )
+        api.issue_comments.append(
+            IssueComment(
+                id=api.next_comment_id(),
+                body="✅ Looks good (no marker tag)",
+                created_at=t0 + timedelta(seconds=5),
+                author="github-actions[bot]",
+            )
+        )
+        api.issue_comments.append(
+            IssueComment(
+                id=api.next_comment_id(),
+                body="❌ Something failed (no run URL)",
+                created_at=t0 + timedelta(seconds=6),
+                author="github-actions[bot]",
+            )
+        )
+        # Neutral tagged comment with empty result="" and no success/failure markers stays pending.
+        api.issue_comments.append(
+            make_result_comment(
+                api.next_comment_id(),
+                "wait-for-images",
+                "Still working...",
+                result="",
+                created_at=t0 + timedelta(seconds=7),
+            )
+        )
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=8))[0], "pending")
+
+        # Combined ✅ and ❌ with empty result="" gives failure precedence.
+        api.issue_comments.append(
+            make_result_comment(
+                api.next_comment_id(),
+                "wait-for-images",
+                "✅ Step started\n❌ Image digest missing",
+                result="",
+                created_at=t0 + timedelta(seconds=9),
+            )
+        )
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=10))[0], "failed")
+
+        # ### Images Ready (no ✅) succeeds with result="" fallback.
+        api.issue_comments.append(
+            make_result_comment(
+                api.next_comment_id(),
+                "wait-for-images",
+                "### Images Ready\nAll digests verified.",
+                result="",
+                created_at=t0 + timedelta(seconds=11),
+            )
+        )
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=12))[0], "done")
+
+        # ⚠️ Skipped completes step [10] via fallback when result="".
+        api_10 = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_10.clock = t0
+        handle_10, _ = step_10.execute(ctx, api=api_10, cli=cli, now=t0)
+        assert handle_10 is not None
+        api_10.issue_comments.append(
+            make_result_comment(
+                api_10.next_comment_id(),
+                "update-krew-index",
+                "⚠️ Skipped: not latest version",
+                result="",
+                created_at=t0 + timedelta(seconds=10),
+            )
+        )
+        self.assertEqual(handle_10.check(ctx=ctx, api=api_10, cli=cli, now=t0 + timedelta(seconds=12))[0], "done")
+
+        # id=0 timestamp fallback ignores earlier/missing created_at and matches >= trigger_time.
+        trigger_zero = IssueComment(id=0, body="/wait-for-images", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
+        earlier = make_result_comment(0, "wait-for-images", "✅ Early", created_at=t0 - timedelta(seconds=1))
+        no_time = IssueComment(
+            id=0,
+            body='✅ No time\n<!-- release-result command="wait-for-images" result="success" -->',
+            created_at=None,
+            author="github-actions[bot]",
+        )
+        at_time = make_result_comment(0, "wait-for-images", "✅ On time", created_at=t0)
+        self.assertIsNone(
+            step.find_command_result_comment(
+                [earlier, no_time], "wait-for-images", after_comment=trigger_zero, after_time=t0
+            )
+        )
+        found = step.find_command_result_comment(
+            [earlier, no_time, at_time], "wait-for-images", after_comment=trigger_zero, after_time=t0
+        )
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.comment, at_time)
+
+    def test_chatops_other_active_first_poll_and_retry_short_circuit(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        step_8_2_3 = graph["8.2.3"]
+        assert isinstance(step_8_2_3, step.ChatOpsStep)
+        api = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        cli = FakeCLIHandler()
+        t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
+        api.clock = t0
+        handle, _ = step_8_2_3.execute(ctx, api=api, cli=cli, now=t0)
+        assert handle is not None and handle.trigger_time is not None
+        t_start = handle.trigger_time
+
+        # Active workflow run on first poll keeps unlogged_elapsed_seconds at 0.
+        api.active_workflow_runs = ["888"]
+        status, _ = handle.check(ctx=ctx, api=api, cli=cli, now=t_start + timedelta(seconds=120))
+        self.assertEqual(status, "pending")
+        self.assertEqual(handle.unlogged_elapsed_seconds, 0.0)
+        self.assertEqual(cli.warnings, [])
+
+        # other_chatops_active=True suppresses both 90s warning and 300s timeout even with no active runs.
+        api.active_workflow_runs = []
+        status, _ = handle.check(
+            ctx=ctx, api=api, cli=cli, now=t_start + timedelta(seconds=500), other_chatops_active=True
+        )
+        self.assertEqual(status, "pending")
+        self.assertEqual(handle.unlogged_elapsed_seconds, 0.0)
+        self.assertEqual(cli.warnings, [])
+
+        # Once other_chatops_active clears, unlogged timer starts accumulating and times out.
+        status, detail = handle.check(
+            ctx=ctx, api=api, cli=cli, now=t_start + timedelta(seconds=810), other_chatops_active=False
+        )
+        self.assertEqual(status, "failed")
+        self.assertIn("Timed out", detail or "")
+
+        # Retry posts a fresh command with reset timer when still failed.
+        retried = handle.retry(ctx, api=api, cli=cli, now=t_start + timedelta(seconds=820))
+        assert retried is not None
+        self.assertEqual(retried.unlogged_elapsed_seconds, 0.0)
+        self.assertEqual(len(api.comments_posted), 2)
+
+        # Retry short-circuits without reposting if command_succeeded_in_comments became True.
+        api.issue_comments.append(
+            make_result_comment(
+                api.next_comment_id(),
+                "wait-for-prod-images",
+                "### Images Ready",
+                result="success",
+                created_at=t_start + timedelta(seconds=830),
+            )
+        )
+        self.assertIsNone(retried.retry(ctx, api=api, cli=cli, now=t_start + timedelta(seconds=840)))
+        self.assertEqual(len(api.comments_posted), 2)
+
+    def test_chatops_attach_success_inline_ignored_prior_fail_and_stale_timeout(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        step_6 = graph["6"]
+        assert isinstance(step_6, step.ChatOpsStep)
+        t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
+        cli = FakeCLIHandler()
+
+        # 1. Existing pending trigger attaches without reposting and completes when bot posts result.
+        api_attach = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_attach.issue_comments = [
+            IssueComment(id=10, body="/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
+        ]
+        handle, _ = step_6.execute(ctx, api=api_attach, cli=cli, now=t0 + timedelta(seconds=5))
+        assert handle is not None
+        self.assertEqual(api_attach.comments_posted, [])
+        api_attach.issue_comments.append(
+            make_result_comment(11, "tag-release", "✅ Tagged", result="success", created_at=t0 + timedelta(seconds=10))
+        )
+        self.assertEqual(handle.check(ctx=ctx, api=api_attach, cli=cli, now=t0 + timedelta(seconds=12))[0], "done")
+
+        # 2. Inline mention of /tag-release is NOT a trigger -> posts fresh comment.
+        api_inline = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_inline.issue_comments = [
+            IssueComment(id=20, body="Let's run /tag-release after CI", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
+        ]
+        step_6.execute(ctx, api=api_inline, cli=cli, now=t0 + timedelta(seconds=5))
+        self.assertEqual(api_inline.comments_posted, ["/tag-release"])
+
+        # 3. Prior tagged failure clears pending trigger -> execute posts fresh comment immediately.
+        api_failed = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_failed.issue_comments = [
+            IssueComment(id=30, body="/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR),
+            make_result_comment(31, "tag-release", "❌ Failed", result="fail", created_at=t0 + timedelta(seconds=5)),
+        ]
+        step_6.execute(ctx, api=api_failed, cli=cli, now=t0 + timedelta(seconds=10))
+        self.assertEqual(api_failed.comments_posted, ["/tag-release"])
+
+        # 4. Stale (>300s) abandoned trigger attaches, times out on first check, and retry posts fresh trigger.
+        api_stale = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_stale.clock = t0 + timedelta(seconds=400)
+        api_stale.issue_comments = [
+            IssueComment(id=40, body="/tag-release", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
+        ]
+        stale_handle, _ = step_6.execute(ctx, api=api_stale, cli=cli, now=t0 + timedelta(seconds=400))
+        assert stale_handle is not None
+        self.assertEqual(api_stale.comments_posted, [])
+        status, detail = stale_handle.check(ctx=ctx, api=api_stale, cli=cli, now=t0 + timedelta(seconds=401))
+        self.assertEqual(status, "failed")
+        self.assertIn("Timed out", detail or "")
+        fresh_handle = stale_handle.retry(ctx, api=api_stale, cli=cli, now=t0 + timedelta(seconds=405))
+        assert fresh_handle is not None
+        self.assertEqual(api_stale.comments_posted, ["/tag-release"])
+        self.assertEqual(fresh_handle.unlogged_elapsed_seconds, 0.0)
+
+    def test_local_script_execute_skip_retry_optional_skip_and_quit(self) -> None:
+        ctx = self._make_context()
+        required_step = step.LocalScriptStep(
+            id="5.1",
+            description="Prepare release {version}",
+            command=("./hack/releasing/prepare_pull.sh", "{version}"),
+        )
+        optional_step = step.LocalScriptStep(
+            id="99",
+            description="Optional script",
+            command=("./optional.sh",),
+            optional=True,
+        )
+
+        # Skip decision skips running script completely.
+        cli_skip = FakeCLIHandler(local_decisions=["skip"])
+        self.assertEqual(required_step.execute(ctx, cli=cli_skip, github_user="alice"), (None, None))
+        self.assertEqual(cli_skip.scripts_run, [])
+
+        # Non-zero exit -> retry -> succeeds on second attempt and extracts PR.
+        outcomes = [
+            LocalScriptResult(1, "boom"),
+            LocalScriptResult(0, "Created https://github.com/kubernetes-sigs/kueue/pull/19300\n"),
+        ]
+        cli_retry = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: outcomes.pop(0),
+            failure_actions=["retry"],
+        )
+        handle, pr = required_step.execute(ctx, cli=cli_retry, github_user="alice")
+        self.assertIsNone(handle)
+        self.assertEqual(pr, PullRequestRef("kubernetes-sigs/kueue", 19300))
+        self.assertEqual(len(cli_retry.scripts_run), 2)
+
+        # Optional step allows skipping after non-zero exit.
+        cli_opt_skip = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: LocalScriptResult(2, "err"),
+            failure_actions=["skip"],
+        )
+        self.assertEqual(optional_step.execute(ctx, cli=cli_opt_skip, github_user="alice"), (None, None))
+
+        # Quit at failure prompt aborts release.
+        cli_quit = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: LocalScriptResult(1, "err"),
+            failure_actions=["quit"],
+        )
+        with self.assertRaises(AbortRelease):
+            required_step.execute(ctx, cli=cli_quit, github_user="alice")
+
+    def test_pr_step_mid_wait_close_chained_closes_already_merged_and_optional_skip(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        pr_step = graph["8.2.2"]
+        assert isinstance(pr_step, step.PRStep)
+
+        # Multi-poll OPEN -> OPEN -> MERGED.
+        api_multi = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api_multi.pr_states[("kubernetes/k8s.io", 8100)] = ["OPEN", "OPEN", "OPEN", "MERGED"]
+        cli = FakeCLIHandler()
+        handle, _ = pr_step.execute(
+            ctx, api=api_multi, cli=cli, step_prs={"8.2.1": PullRequestRef("kubernetes/k8s.io", 8100)}
+        )
+        assert isinstance(handle, step.PRHandle)
+        self.assertEqual(handle.check(api=api_multi)[0], "pending")
+        self.assertEqual(handle.check(api=api_multi)[0], "pending")
+        self.assertEqual(handle.check(api=api_multi)[0], "done")
+
+        # OPEN -> CLOSED during wait loop, then retry with replacement already MERGED -> returns None.
+        api_mid = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api_mid.pr_states[("kubernetes/k8s.io", 8201)] = ["OPEN", "CLOSED"]
+        api_mid.pr_states[("kubernetes/k8s.io", 8202)] = ["MERGED"]
+        cli_mid = FakeCLIHandler(pr_inputs=[PullRequestRef("kubernetes/k8s.io", 8202)])
+        handle_mid, _ = pr_step.execute(
+            ctx, api=api_mid, cli=cli_mid, step_prs={"8.2.1": PullRequestRef("kubernetes/k8s.io", 8201)}
+        )
+        assert isinstance(handle_mid, step.PRHandle)
+        status, detail = handle_mid.check(api=api_mid)
+        self.assertEqual(status, "failed")
+        self.assertIn("closed without being merged", detail or "")
+        self.assertIsNone(handle_mid.retry(ctx, api=api_mid, cli=cli_mid))
+
+        # Chained closed replacements: CLOSED -> CLOSED -> MERGED.
+        api_chain = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api_chain.pr_states[("kubernetes/k8s.io", 8301)] = ["CLOSED"]
+        api_chain.pr_states[("kubernetes/k8s.io", 8302)] = ["CLOSED"]
+        api_chain.pr_states[("kubernetes/k8s.io", 8303)] = ["MERGED"]
+        cli_chain = FakeCLIHandler(
+            failure_actions=["retry", "retry"],
+            pr_inputs=[
+                PullRequestRef("kubernetes/k8s.io", 8302),
+                PullRequestRef("kubernetes/k8s.io", 8303),
+            ],
+        )
+        self.assertEqual(
+            pr_step.execute(
+                ctx, api=api_chain, cli=cli_chain, step_prs={"8.2.1": PullRequestRef("kubernetes/k8s.io", 8301)}
+            ),
+            (None, None),
+        )
+
+        # Optional PRStep returns None when skipped after 404 or CLOSED.
+        opt_pr_step = step.PRStep(
+            id="99.1", description="Optional PR", pr_default_repo="{kueue_repo}", optional=True
+        )
+        api_opt = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api_opt.pr_states[("kubernetes-sigs/kueue", 700)] = ["CLOSED"]
+        cli_opt_closed = FakeCLIHandler(failure_actions=["skip"])
+        self.assertEqual(
+            opt_pr_step.execute(
+                ctx, api=api_opt, cli=cli_opt_closed, step_prs={"99.1": PullRequestRef("kubernetes-sigs/kueue", 700)}
+            ),
+            (None, None),
+        )
+
+        def fail_404(_pr: PullRequestRef) -> tuple[str, str]:
+            raise RuntimeError("HTTP 404: Not Found")
+
+        api_opt.get_pr_state = fail_404  # type: ignore[method-assign]
+        cli_opt_404 = FakeCLIHandler(pr_inputs=[None])
+        self.assertEqual(
+            opt_pr_step.execute(
+                ctx, api=api_opt, cli=cli_opt_404, step_prs={"99.1": PullRequestRef("kubernetes-sigs/kueue", 701)}
+            ),
+            (None, None),
+        )
+
+    def test_parse_owners_aliases_stdlib_fallback(self) -> None:
+        sample = """
+# Top comment
+other_section:
+  release-team:
+    - should-ignore
+aliases:
+  other-group:
+    - not-release
+  release-team:
+    - alice  # inline comment
+    - 'bob'
+  kueue-approvers:
+    - "carol"
+"""
+        parsed = step._parse_owners_aliases_stdlib(sample, ("release-team", "kueue-approvers"))
+        self.assertEqual(parsed, frozenset({"alice", "bob", "carol"}))
+
+        # Verify stdlib fallback path inside _load_authorized_humans matches PyYAML on real OWNERS_ALIASES.
+        expected = step._load_authorized_humans()
+        step._load_authorized_humans.cache_clear()
+        real_import = builtins.__import__
+
+        def block_yaml(name: str, *args: object, **kwargs: object) -> object:
+            if name == "yaml":
+                raise ImportError("yaml disabled for test")
+            return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+        try:
+            with mock.patch("builtins.__import__", side_effect=block_yaml):
+                fallback = step._load_authorized_humans()
+        finally:
+            step._load_authorized_humans.cache_clear()
+        self.assertEqual(fallback, expected)
 
 
 if __name__ == "__main__":

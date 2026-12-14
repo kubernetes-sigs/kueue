@@ -55,13 +55,13 @@ To streamline the release checklist while keeping a human in the loop, you can r
 release coordinator script ([`hack/releasing/coordinator/coordinator.py`](hack/releasing/coordinator/coordinator.py)):
 
 ```bash
-./hack/releasing/coordinator/coordinator.py vX.Y.Z
+./hack/releasing/coordinator/coordinator.py vX.Y.Z --user <your-github-user>
 ```
 
 Prerequisites:
 - Python 3.10+.
-- Authenticated GitHub CLI (`gh auth login`) or `GH_TOKEN` / `GITHUB_TOKEN` exported in your environment.
-- `GITHUB_USER` set in your environment (optional; if unset, the coordinator resolves your GitHub login via `GET /user`).
+- Authenticated GitHub CLI (`gh auth login`) for `--user` or `GH_TOKEN` / `GITHUB_TOKEN` exported in your environment.
+- `--user <your-github-user>` (required): your GitHub username (must be listed in `OWNERS_ALIASES` under `release-team` or `kueue-approvers`; used for API authentication and local release scripts).
 - An open release tracking issue created from the current **New Release** template (`.github/ISSUE_TEMPLATE/NEW_RELEASE.md`) with pre-flight steps 1–4 completed (or pass `--skip-readiness-check`).
 
 Useful options include `--poll-interval <SECONDS>` (default `30`) and `--repo <OWNER/REPO>` (default `kubernetes-sigs/kueue`).
