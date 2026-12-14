@@ -214,17 +214,6 @@ replayed `ADDED` events, and of the periodic requeue of admitted Workloads. The
 probes before and after reconnects stayed at about 40 ms P90 in all runs. The
 1,500 ms bound sits well between the two.
 
-Follow-up work:
-
-- A manager restart with the same Workloads in place, which replays the
-  initial list of every worker
-  ([issue 18938](https://github.com/kubernetes-sigs/kueue/issues/18938)).
-- Once the manager can request a watch timeout
-  ([PR 18236](https://github.com/kubernetes-sigs/kueue/pull/18236)), the
-  scenario can trigger the reconnects from the manager configuration instead
-  of the worker API server flag. Managed control planes do not allow changing
-  that flag.
-
 ## Worker-client configuration
 
 The runner uses the existing `clientConnection` support for worker clusters and
