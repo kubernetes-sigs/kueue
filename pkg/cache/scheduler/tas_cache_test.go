@@ -9743,6 +9743,62 @@ func TestFindTopologyAssignments(t *testing.T) {
 					TopologyAssignment,
 			}},
 		},
+		"leader preferred node affinity does not pull remaining workers away from worker-preferred nodes": {
+			featureGates: map[featuregate.Feature]bool{features.TASRespectNodeAffinityPreferred: true},
+			levels:       []string{"cloud.com/topology-rack", corev1.LabelHostname},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("n1").Label("cloud.com/topology-rack", "r1").Label(corev1.LabelHostname, "n1").Label("kind", "ondemand").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
+				*testingnode.MakeNode("n2").Label("cloud.com/topology-rack", "r1").Label(corev1.LabelHostname, "n2").Label("kind", "ondemand").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
+				*testingnode.MakeNode("n3").Label("cloud.com/topology-rack", "r1").Label(corev1.LabelHostname, "n3").Label("kind", "spot").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
+				*testingnode.MakeNode("n4").Label("cloud.com/topology-rack", "r1").Label(corev1.LabelHostname, "n4").Label("kind", "spot").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
+			},
+			podSets: []PodSetTestCase{
+				{
+					podSetName: "leader",
+					topologyRequest: &kueue.PodSetTopologyRequest{
+						Required:        new("cloud.com/topology-rack"),
+						PodSetGroupName: new("sameGroup"),
+					},
+					nodeAffinity: &corev1.NodeAffinity{
+						PreferredDuringSchedulingIgnoredDuringExecution: utiltesting.MakePreferredSchedulingTerms().
+							Term(100, "kind", corev1.NodeSelectorOpIn, "ondemand").Obj(),
+					},
+					requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+					podSetGroupName: new("sameGroup"),
+					count:           1,
+					wantAssignment: &tas.TopologyAssignment{
+						Levels:  []string{corev1.LabelHostname},
+						Domains: []tas.TopologyDomainAssignment{{Count: 1, Values: []string{"n1"}}},
+					},
+				},
+				{
+					podSetName: "workers",
+					topologyRequest: &kueue.PodSetTopologyRequest{
+						Required:        new("cloud.com/topology-rack"),
+						PodSetGroupName: new("sameGroup"),
+					},
+					nodeAffinity: &corev1.NodeAffinity{
+						PreferredDuringSchedulingIgnoredDuringExecution: utiltesting.MakePreferredSchedulingTerms().
+							Term(50, "kind", corev1.NodeSelectorOpIn, "spot").Obj(),
+					},
+					requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+					podSetGroupName: new("sameGroup"),
+					count:           8,
+					wantAssignment: &tas.TopologyAssignment{
+						Levels: []string{corev1.LabelHostname},
+						Domains: []tas.TopologyDomainAssignment{
+							{Count: 3, Values: []string{"n1"}},
+							{Count: 4, Values: []string{"n3"}},
+							{Count: 1, Values: []string{"n4"}},
+						},
+					},
+				},
+			},
+		},
 		"affinity takes precedence over best fit": {
 			featureGates: map[featuregate.Feature]bool{features.TASRespectNodeAffinityPreferred: true},
 			levels:       []string{"kubernetes.io/hostname"},

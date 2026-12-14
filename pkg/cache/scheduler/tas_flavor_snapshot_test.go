@@ -2757,7 +2757,7 @@ func TestUpdateCountsToMinimumGenericLogsLeafSummary(t *testing.T) {
 	callWithViolatedAssumptions := func(snapshot *TASFlavorSnapshot) []*domain {
 		dom := &domain{id: "rack-1", idx: 0}
 		snapshot.domainStateOf(dom).podCount[obligationNone] = 1
-		return snapshot.updateCountsToMinimumGeneric([]*domain{dom}, 10, 0, sliceShape{size: 1}, false, false)
+		return snapshot.updateCountsToMinimumGeneric([]*domain{dom}, 10, 0, sliceShape{size: 1}, false, false, nil)
 	}
 	wantErrorFields := map[string]any{
 		"error":                "code assumptions violated",
@@ -2960,21 +2960,29 @@ func TestLeaderPodSetFeasibilityKeepsLeaderAffinityScoreSeparate(t *testing.T) {
 // The leader's preferred affinity score counts only in a domain that can host the leader.
 func TestDomainStateTotalAffinityScore(t *testing.T) {
 	cases := map[string]struct {
-		state domainState
-		want  int64
+		state      domainState
+		obligation obligationMask
+		want       int64
 	}{
 		"the leader fits, so its score counts": {
-			state: domainState{affinityScore: 10, leaderAffinityScore: 50, leaderCount: 1},
-			want:  60,
+			state:      domainState{affinityScore: 10, leaderAffinityScore: 50, leaderCount: 1},
+			obligation: obligationLeader,
+			want:       60,
 		},
 		"the leader does not fit, so its score is ignored": {
-			state: domainState{affinityScore: 10, leaderAffinityScore: 50},
-			want:  10,
+			state:      domainState{affinityScore: 10, leaderAffinityScore: 50},
+			obligation: obligationLeader,
+			want:       10,
+		},
+		"the leader is already placed, so its score is ignored": {
+			state:      domainState{affinityScore: 10, leaderAffinityScore: 50, leaderCount: 1},
+			obligation: obligationNone,
+			want:       10,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := tc.state.totalAffinityScore(); got != tc.want {
+			if got := tc.state.totalAffinityScore(tc.obligation); got != tc.want {
 				t.Errorf("totalAffinityScore() = %d, want %d", got, tc.want)
 			}
 		})
