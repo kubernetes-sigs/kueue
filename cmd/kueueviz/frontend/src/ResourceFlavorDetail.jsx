@@ -14,13 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect } from 'react';
-import { useParams, Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box, Switch, FormControlLabel, Chip } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import { formatTaint, formatToleration } from './utils/taints';
+import React, { useState, useEffect } from "react";
+import { useParams, Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+  Switch,
+  FormControlLabel,
+  Chip,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import { formatTaint, formatToleration } from "./utils/taints";
 
 const ResourceFlavorDetail = () => {
   const { flavorName } = useParams();
@@ -48,18 +62,26 @@ const ResourceFlavorDetail = () => {
   }
 
   const { details, queues, nodes } = flavor;
-  const sortedNodes = [...(nodes || [])].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  const sortedQueues = [...(queues || [])].sort((a, b) => (a.queueName || '').localeCompare(b.queueName || ''));
+  const sortedNodes = [...(nodes || [])].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const sortedQueues = [...(queues || [])].sort((a, b) =>
+    (a.queueName || "").localeCompare(b.queueName || "")
+  );
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Resource Flavor Detail: {flavorName}</Typography>
+      <Typography variant="h4" gutterBottom>
+        Resource Flavor Detail: {flavorName}
+      </Typography>
       {/* Display Flavor Details */}
       <Box mt={3} width="100%">
-        <Typography variant="h5" gutterBottom>Flavor Details</Typography>
+        <Typography variant="h5" gutterBottom>
+          Flavor Details
+        </Typography>
         <Box display="flex" flexDirection="column" gap={1.5}>
           <Box>
-            <Typography variant="body2" color="text.secondary" gutterBottom><strong>Node Labels</strong></Typography>
+            <Typography variant="body2" color="text.secondary" gutterBottom>
+              <strong>Node Labels</strong>
+            </Typography>
             {details.nodeLabels && Object.keys(details.nodeLabels).length > 0 ? (
               <Box display="flex" flexWrap="wrap" gap={0.5}>
                 {Object.entries(details.nodeLabels).map(([key, value]) => (
@@ -67,31 +89,52 @@ const ResourceFlavorDetail = () => {
                 ))}
               </Box>
             ) : (
-              <Typography variant="body2" color="text.secondary">None</Typography>
+              <Typography variant="body2" color="text.secondary">
+                None
+              </Typography>
             )}
           </Box>
           <Box>
-            <Typography variant="body2" color="text.secondary" gutterBottom><strong>Node Taints</strong></Typography>
+            <Typography variant="body2" color="text.secondary" gutterBottom>
+              <strong>Node Taints</strong>
+            </Typography>
             {details.nodeTaints?.length ? (
               <Box display="flex" flexWrap="wrap" gap={0.5}>
                 {details.nodeTaints.map((taint, index) => (
-                  <Chip key={index} label={formatTaint(taint)} size="small" color="warning" variant="outlined" />
+                  <Chip
+                    key={index}
+                    label={formatTaint(taint)}
+                    size="small"
+                    color="warning"
+                    variant="outlined"
+                  />
                 ))}
               </Box>
             ) : (
-              <Typography variant="body2" color="text.secondary">None</Typography>
+              <Typography variant="body2" color="text.secondary">
+                None
+              </Typography>
             )}
           </Box>
           <Box>
-            <Typography variant="body2" color="text.secondary" gutterBottom><strong>Tolerations</strong></Typography>
+            <Typography variant="body2" color="text.secondary" gutterBottom>
+              <strong>Tolerations</strong>
+            </Typography>
             {details.tolerations?.length ? (
               <Box display="flex" flexWrap="wrap" gap={0.5}>
                 {details.tolerations.map((toleration, index) => (
-                  <Chip key={index} label={formatToleration(toleration)} size="small" variant="outlined" />
+                  <Chip
+                    key={index}
+                    label={formatToleration(toleration)}
+                    size="small"
+                    variant="outlined"
+                  />
                 ))}
               </Box>
             ) : (
-              <Typography variant="body2" color="text.secondary">None</Typography>
+              <Typography variant="body2" color="text.secondary">
+                None
+              </Typography>
             )}
           </Box>
         </Box>
@@ -100,7 +143,10 @@ const ResourceFlavorDetail = () => {
       {/* Display Queues Using This Flavor */}
       <Box mt={5} width="100%">
         <Typography variant="h5" gutterBottom>
-          Queues Using This Flavor {sortedQueues.length > 0 && <Chip label={sortedQueues.length} size="small" sx={{ ml: 1 }} />}
+          Queues Using This Flavor{" "}
+          {sortedQueues.length > 0 && (
+            <Chip label={sortedQueues.length} size="small" sx={{ ml: 1 }} />
+          )}
         </Typography>
         {sortedQueues.length === 0 ? (
           <Typography>No cluster queues are using this flavor.</Typography>
@@ -142,10 +188,19 @@ const ResourceFlavorDetail = () => {
       <Box mt={5} width="100%">
         <Box display="flex" alignItems="center" gap={2} mb={1}>
           <Typography variant="h5" sx={{ mb: 0 }}>
-            Nodes Matching This Flavor {sortedNodes.length > 0 && <Chip label={sortedNodes.length} size="small" sx={{ ml: 1 }} />}
+            Nodes Matching This Flavor{" "}
+            {sortedNodes.length > 0 && (
+              <Chip label={sortedNodes.length} size="small" sx={{ ml: 1 }} />
+            )}
           </Typography>
           <FormControlLabel
-            control={<Switch checked={showLabels} onChange={(e) => setShowLabels(e.target.checked)} size="small" />}
+            control={
+              <Switch
+                checked={showLabels}
+                onChange={(e) => setShowLabels(e.target.checked)}
+                size="small"
+              />
+            }
             label="Show Labels"
             sx={{ ml: 1 }}
           />
@@ -170,7 +225,12 @@ const ResourceFlavorDetail = () => {
                       <TableCell>
                         <Box display="flex" flexWrap="wrap" gap={0.5}>
                           {Object.entries(node.labels).map(([key, value]) => (
-                            <Chip key={key} label={`${key}: ${value}`} size="small" variant="outlined" />
+                            <Chip
+                              key={key}
+                              label={`${key}: ${value}`}
+                              size="small"
+                              variant="outlined"
+                            />
                           ))}
                         </Box>
                       </TableCell>
@@ -179,11 +239,19 @@ const ResourceFlavorDetail = () => {
                       {node.taints?.length > 0 ? (
                         <Box display="flex" flexWrap="wrap" gap={0.5}>
                           {node.taints.map((taint, index) => (
-                            <Chip key={index} label={formatTaint(taint)} size="small" color="warning" variant="outlined" />
+                            <Chip
+                              key={index}
+                              label={formatTaint(taint)}
+                              size="small"
+                              color="warning"
+                              variant="outlined"
+                            />
                           ))}
                         </Box>
                       ) : (
-                        <Typography variant="body2" color="text.secondary">—</Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          —
+                        </Typography>
                       )}
                     </TableCell>
                   </TableRow>
