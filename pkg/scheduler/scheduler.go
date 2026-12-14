@@ -978,13 +978,18 @@ func (e *entry) checkFits(log logr.Logger, snapshot *schdcache.Snapshot, cq *sch
 
 // checkFitsWithDevices is checkFits that, with KueueDRADeviceFeasibility on, also treats
 // devices taken earlier in this cycle as a placement that no longer fits.
-func (e *entry) checkFitsWithDevices(
+func (s *Scheduler) checkFitsWithDevices(
 	ctx context.Context,
 	log logr.Logger,
+	e *entry,
 	snapshot *schdcache.Snapshot,
 	cq *schdcache.ClusterQueueSnapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads,
 ) schdcache.FitsCheck {
+	if e.assignment.NeedsUnmanagedPodPreemption {
+		revert, _ := snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, e.Obj, s.client)
+		defer revert()
+	}
 	fitsCheck := e.checkFits(log, snapshot, cq, preemptedWorkloads)
 	if fitsCheck == schdcache.FitsCheckOk && features.Enabled(features.KueueDRADeviceFeasibility) && !e.devicesFit(ctx, log, snapshot, cq, preemptedWorkloads) {
 		return schdcache.FitsCheckNoTAS
@@ -1106,7 +1111,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	snapshot *schdcache.Snapshot,
 	cq *schdcache.ClusterQueueSnapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads) (bool, error) {
-	fitsCheck := e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	fitsCheck := s.checkFitsWithDevices(ctx, log, e, snapshot, cq, preemptedWorkloads)
 	if e.assignment.WaitingForResidualTASPods && fitsCheck == schdcache.FitsCheckNoTAS {
 		return false, nil
 	}
@@ -1179,11 +1184,11 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	// assignment already fits (quota and TAS capacity) while those victims still run.
 	if needsLimitsRecompute &&
 		e.assignment.RepresentativeMode() == flavorassigner.Fit &&
-		e.checkFitsWithDevices(ctx, log, snapshot, cq, nil) != schdcache.FitsCheckOk {
+		s.checkFitsWithDevices(ctx, log, e, snapshot, cq, nil) != schdcache.FitsCheckOk {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
 		e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
 	}
-	fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	fitsCheck = s.checkFitsWithDevices(ctx, log, e, snapshot, cq, preemptedWorkloads)
 	log.V(3).Info("Re-computed assignment", "newMode", e.assignment.RepresentativeMode(), "fitsCheck", fitsCheck)
 
 	// Determine the overlap recomputation result for metrics reporting.
@@ -1932,7 +1937,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	}
 
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
-	assignmentPlan := planner.Plan(ctx, &initialAssignment)
+	assignmentPlan := planner.Plan(ctx, &initialAssignment, assignment.WithClient(s.client))
 
 	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
@@ -1940,7 +1945,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 		var bestPartialPlan *assignment.Plan
 		fitsFn := func(nextCounts workload.PodSetsCounts) bool {
 			initialAssignment := flvAssigner.AssignFlavors(ctx, log, nextCounts)
-			if partialPlan := planner.Plan(ctx, &initialAssignment); partialPlan.CanFit() {
+			if partialPlan := planner.Plan(ctx, &initialAssignment, assignment.WithClient(s.client)); partialPlan.CanFit() {
 				// A reduced count may fit only by evicting another victim. Keep
 				// waiting for residual Pods unless it fits without preemption.
 				if assignmentPlan.Assignment.WaitingForResidualTASPods &&

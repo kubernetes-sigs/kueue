@@ -25,9 +25,12 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -85,6 +88,8 @@ type tasPodUsageValue struct {
 	ownerAPIVersion      string
 	deleting             bool
 	releasing            bool
+	priority             int32
+	unmanaged            bool
 }
 
 type releasedTASWorkload struct {
@@ -223,7 +228,12 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
 		deleting: pod.DeletionTimestamp != nil,
-		podSet:   utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
+		priority: ptr.Deref(pod.Spec.Priority, constants.DefaultPriority),
+		unmanaged: pod.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] == "true" &&
+			pod.Labels[controllerconstants.QueueLabel] == "" &&
+			pod.Labels[constants.ManagedByKueueLabelKey] != constants.ManagedByKueueLabelValue &&
+			pod.Annotations[corev1.MirrorPodAnnotationKey] == "",
+		podSet: utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
 		value.workload = workload.NewReference(pod.Namespace, name)
