@@ -180,11 +180,26 @@ def mark_comment_processed(issue_body: str, comment_id: int) -> str:
     return f"{trimmed}\n\n{section}\n"
 
 
+def _is_command_comment(
+    comment: dict[str, Any],
+    authorized_actors: set[str],
+) -> list[str]:
+    """Return parsed commands if the comment is unedited, non-bot, and by an authorized actor."""
+    if is_edited_comment(comment):
+        return []
+    if (comment.get("user") or {}).get("type") == "Bot":
+        return []
+    actor = (comment.get("user") or {}).get("login")
+    if actor not in authorized_actors:
+        return []
+    return parse_commands(comment.get("body") or "")
+
+
 def _seed_pre_migration_comments(
     issue_body: str,
     comments: list[dict[str, Any]],
     event_comment: dict[str, Any] | None,
-    authorized_actors: set[str] | None,
+    authorized_actors: set[str],
 ) -> str:
     """When an issue has no processed section yet, mark every command comment
     older than the triggering comment as processed.
@@ -215,14 +230,7 @@ def _seed_pre_migration_comments(
         )
         if not is_older:
             continue
-        if (comment.get("user") or {}).get("type") == "Bot":
-            continue
-        actor = (comment.get("user") or {}).get("login")
-        if authorized_actors is not None and actor not in authorized_actors:
-            continue
-        if is_edited_comment(comment):
-            continue
-        if parse_commands(comment.get("body") or ""):
+        if _is_command_comment(comment, authorized_actors):
             updated = mark_comment_processed(updated, comment_id)
     return updated
 
@@ -237,7 +245,7 @@ def is_edited_comment(comment: dict[str, Any]) -> bool:
 def _select_next_comment(
     comments: list[dict[str, Any]],
     issue_body: str,
-    authorized_actors: set[str] | None,
+    authorized_actors: set[str],
 ) -> tuple[dict[str, Any], list[str]] | None:
     """Return the oldest unprocessed, unedited non-bot comment containing command lines."""
     processed = processed_comment_ids(issue_body)
@@ -248,14 +256,7 @@ def _select_next_comment(
         comment_id = int(comment["id"])
         if comment_id in processed:
             continue
-        if is_edited_comment(comment):
-            continue
-        if (comment.get("user") or {}).get("type") == "Bot":
-            continue
-        actor = (comment.get("user") or {}).get("login")
-        if authorized_actors is not None and actor not in authorized_actors:
-            continue
-        commands = parse_commands(comment.get("body") or "")
+        commands = _is_command_comment(comment, authorized_actors)
         if commands:
             return comment, commands
     return None
@@ -278,7 +279,7 @@ def select_and_prepare(
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
     event_comment: dict[str, Any] | None,
-    authorized_actors: set[str] | None = None,
+    authorized_actors: set[str],
 ) -> tuple[int, dict[str, str], str | None]:
     """Select the next command, mark it processed, and build workflow outputs.
 
@@ -306,7 +307,7 @@ def select_and_prepare(
             if event_id in processed:
                 return 0, {"command": ""}, seeded_body
             actor = (live_comment.get("user") or {}).get("login")
-            if authorized_actors is not None and actor not in authorized_actors:
+            if actor not in authorized_actors:
                 print(f"Ignored comment {event_id} from an unauthorized author.")
                 return 0, {"command": ""}, seeded_body
             comment_url = live_comment.get("html_url") or ""
@@ -337,13 +338,6 @@ def select_and_prepare(
         return (
             1,
             {"actor": actor, "error_message": str(error)},
-            updated_body,
-        )
-
-    if not actor:
-        return (
-            1,
-            {"error_message": f"❌ Selected comment {comment_url} has no author."},
             updated_body,
         )
 

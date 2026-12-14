@@ -57,7 +57,8 @@ class SelectReleaseCommandTest(unittest.TestCase):
         }
 
         # First run arrives from c2 out of order: must pick and mark c1 with alice as actor.
-        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [c2, c1], c2)
+        actors = {"alice", "bob"}
+        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [c2, c1], c2, actors)
         self.assertEqual(0, code)
         self.assertEqual("publish-release", outputs["command"])
         self.assertEqual("alice", outputs["actor"])
@@ -70,7 +71,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
 
         # Second run (triggered by c1) sees c1 already marked and picks c2 with bob as actor.
         issue["body"] = updated_body
-        code2, outputs2, updated_body2 = select_release_command.select_and_prepare(issue, [c1, c2], c1)
+        code2, outputs2, updated_body2 = select_release_command.select_and_prepare(issue, [c1, c2], c1, actors)
         self.assertEqual(0, code2)
         self.assertEqual("update-krew-index", outputs2["command"])
         self.assertEqual("bob", outputs2["actor"])
@@ -81,7 +82,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
 
         # A third run finds no unprocessed command and exits cleanly as a no-op.
         issue["body"] = updated_body2
-        code3, outputs3, updated_body3 = select_release_command.select_and_prepare(issue, [c1, c2], c2)
+        code3, outputs3, updated_body3 = select_release_command.select_and_prepare(issue, [c1, c2], c2, actors)
         self.assertEqual(0, code3)
         self.assertEqual("", outputs3["command"])
         self.assertIsNone(updated_body3)
@@ -98,7 +99,8 @@ class SelectReleaseCommandTest(unittest.TestCase):
         issue = {"title": "Release v0.21.0", "body": ""}
 
         # Edited older comment is skipped in favor of valid comment.
-        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [edited, valid], valid)
+        actors = {"alice", "bob"}
+        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [edited, valid], valid, actors)
         self.assertEqual(0, code)
         self.assertEqual("tag-release", outputs["command"])
         self.assertEqual("bob", outputs["actor"])
@@ -113,6 +115,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
                 {"title": "Release v0.21.0", "body": ""},
                 [edited],
                 edited,
+                actors,
             )
         self.assertEqual(0, code2)
         self.assertEqual("", outputs2["command"])
@@ -130,7 +133,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
         prose = make_comment(11, "Don't run /publish-release yet", author="alice", created_at="2026-12-01T10:00:02Z")
         issue = {"title": "Release v0.21.0", "body": ""}
 
-        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [bot, prose], prose)
+        code, outputs, updated_body = select_release_command.select_and_prepare(issue, [bot, prose], prose, {"alice"})
         self.assertEqual(1, code)
         self.assertIn("Invalid command format", outputs["error_message"])
         self.assertIsNone(updated_body)
@@ -252,7 +255,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             "<!-- release-changelog-end -->\n"
         )
         issue = {"title": "Release v0.21.0", "body": current_body}
-        code, outputs, _ = select_release_command.select_and_prepare(issue, [c1], c1)
+        code, outputs, _ = select_release_command.select_and_prepare(issue, [c1], c1, {"alice"})
         self.assertEqual(0, code)
         self.assertEqual("- Synced changelog", outputs["changelog"])
 
@@ -266,6 +269,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": issue_body},
             [c1],
             c1,
+            {"alice"},
         )
         self.assertEqual(0, code)
         self.assertEqual("tag-release", outputs["command"])
@@ -302,6 +306,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": issue_body},
             [c1],
             c1,
+            {"alice"},
         )
         self.assertEqual(0, code)
         self.assertEqual("tag-release", outputs["command"])
@@ -311,6 +316,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": updated_body},
             [c1],
             c1,
+            {"alice"},
         )
         self.assertEqual(0, code2)
         self.assertEqual("", outputs2["command"])
@@ -334,6 +340,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": "## Checklist\n"},
             [old_cmd, old_bot, new_cmd2, new_cmd],
             new_cmd,
+            {"alice", "bob"},
         )
         self.assertEqual(0, code)
         self.assertEqual("tag-release", outputs["command"])
@@ -350,6 +357,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": "## Checklist\n"},
             [stale_cmd, reposted_cmd],
             reposted_cmd,
+            {"alice", "bob"},
         )
         self.assertEqual(0, code)
         self.assertEqual("wait-for-images", outputs["command"])
@@ -385,6 +393,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": body},
             [c1, c2],
             c2,
+            {"alice", "bob"},
         )
         self.assertEqual(0, code)
         self.assertEqual("update-krew-index", outputs["command"])
@@ -406,8 +415,9 @@ class SelectReleaseCommandTest(unittest.TestCase):
         )
         issue = {"title": "Release v0.21.0", "body": ""}
 
+        actors = {"alice", "bob"}
         code, outputs, updated_body = select_release_command.select_and_prepare(
-            issue, [multi, valid], multi
+            issue, [multi, valid], multi, actors
         )
         self.assertEqual(1, code)
         self.assertEqual("❌ Post one command per comment.", outputs["error_message"])
@@ -421,6 +431,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Release v0.21.0", "body": updated_body},
             [multi, valid],
             valid,
+            actors,
         )
         self.assertEqual(0, code2)
         self.assertEqual("sync-release-notes", outputs2["command"])
@@ -433,6 +444,7 @@ class SelectReleaseCommandTest(unittest.TestCase):
             {"title": "Invalid title", "body": ""},
             [c1],
             c1,
+            {"alice"},
         )
         self.assertEqual(1, code)
         self.assertEqual("alice", outputs["actor"])
