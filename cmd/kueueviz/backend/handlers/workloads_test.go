@@ -323,11 +323,14 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			if localQueueGets != tc.wantLocalQueueGets {
 				t.Errorf("local queue gets = %d, want %d", localQueueGets, tc.wantLocalQueueGets)
 			}
-			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
-				t.Fatalf("fetchWorkloadDetails() error (-want,+got):\n%s", diff)
+			if tc.wantErr != nil {
+				if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+					t.Fatalf("fetchWorkloadDetails() error (-want,+got):\n%s", diff)
+				}
+				return
 			}
 			if err != nil {
-				return
+				t.Fatalf("fetchWorkloadDetails() unexpected error: %v", err)
 			}
 
 			// Check the JSON the frontend receives: the workload object

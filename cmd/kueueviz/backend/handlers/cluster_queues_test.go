@@ -217,11 +217,14 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, authorizer)
 
 			got, err := h.fetchClusterQueueDetails(t.Context(), tc.queueName, middleware.Identity{Username: "alice"})
-			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
-				t.Fatalf("fetchClusterQueueDetails() error (-want,+got):\n%s", diff)
+			if tc.wantErr != nil {
+				if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+					t.Fatalf("fetchClusterQueueDetails() error (-want,+got):\n%s", diff)
+				}
+				return
 			}
 			if err != nil {
-				return
+				t.Fatalf("fetchClusterQueueDetails() unexpected error: %v", err)
 			}
 
 			result := got.(map[string]any)

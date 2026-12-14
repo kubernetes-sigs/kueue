@@ -111,11 +111,14 @@ func TestFetchLocalQueueDetails(t *testing.T) {
 			h := New(newFakeClient(t, nil, tc.objs...), nil, nil)
 
 			got, err := h.fetchLocalQueueDetails(t.Context(), tc.namespace, tc.name)
-			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
-				t.Fatalf("fetchLocalQueueDetails() error (-want,+got):\n%s", diff)
+			if tc.wantErr != nil {
+				if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+					t.Fatalf("fetchLocalQueueDetails() error (-want,+got):\n%s", diff)
+				}
+				return
 			}
 			if err != nil {
-				return
+				t.Fatalf("fetchLocalQueueDetails() unexpected error: %v", err)
 			}
 
 			lq := got.(*kueue.LocalQueue)

@@ -286,11 +286,14 @@ func TestFetchCohortDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchCohortDetails(t.Context(), tc.cohortName, middleware.Identity{Username: "alice"})
-			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
-				t.Fatalf("fetchCohortDetails() error (-want,+got):\n%s", diff)
+			if tc.wantErr != nil {
+				if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+					t.Fatalf("fetchCohortDetails() error (-want,+got):\n%s", diff)
+				}
+				return
 			}
 			if err != nil {
-				return
+				t.Fatalf("fetchCohortDetails() unexpected error: %v", err)
 			}
 
 			if got["cohort"] != tc.cohortName {
