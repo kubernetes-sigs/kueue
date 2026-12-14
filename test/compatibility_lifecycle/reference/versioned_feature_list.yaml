@@ -891,6 +891,12 @@
     lockToDefault: true
     preRelease: GA
     version: "0.21"
+- name: TASWithStrictPrebuiltWorkloadEquivalence
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: TLSOptions
   versionedSpecs:
   - default: true
