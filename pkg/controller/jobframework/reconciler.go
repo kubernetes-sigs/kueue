@@ -78,9 +78,10 @@ import (
 )
 
 const (
-	FailedToStartFinishedReason = "FailedToStart"
-	managedOwnersChainLimit     = 10
-	scaleUpProbeExtra           = "scale-up-probe"
+	FailedToStartFinishedReason      = "FailedToStart"
+	managedOwnersChainLimit          = 10
+	scaleUpProbeExtra                = "scale-up-probe"
+	maxWorkloadNameCollisionAttempts = 10
 )
 
 var (
@@ -2320,22 +2321,42 @@ func (r *JobReconciler) constructWorkload(ctx context.Context, job GenericJob) (
 
 // newWorkloadName generates a new workload name for the given job, incorporating the job's name, UID,
 // and GroupVersionKind (GVK). If workload slicing is enabled, it includes the job's generation
-// in the generated workload name.
-func newWorkloadName(job GenericJob, probeExtra string) string {
+// in the generated workload name and disambiguates hash collisions against existing Workloads.
+func newWorkloadName(ctx context.Context, c client.Client, job GenericJob, probeExtra string) (string, error) {
 	object := job.Object()
-	if WorkloadSliceEnabled(job) {
-		// Keep both the job revision and admitted level in probe names to avoid
-		// collisions between revisions and successive partial admissions.
-		baseExtra := strconv.FormatInt(object.GetGeneration(), 10)
-		if provider, ok := job.(ElasticWorkloadNameProvider); ok {
-			baseExtra = provider.GetWorkloadNameExtraPart()
-		}
-		if probeExtra != "" {
-			baseExtra += "-" + probeExtra
-		}
-		return GenerateWorkloadNameWithExtra(object.GetName(), object.GetUID(), job.GVK(), baseExtra)
+	if !WorkloadSliceEnabled(job) {
+		return GetWorkloadNameForOwnerWithGVK(object.GetName(), object.GetUID(), job.GVK()), nil
 	}
-	return GetWorkloadNameForOwnerWithGVK(object.GetName(), object.GetUID(), job.GVK())
+	// Keep both the job revision and admitted level in probe names to avoid
+	// collisions between revisions and successive partial admissions.
+	baseExtra := strconv.FormatInt(object.GetGeneration(), 10)
+	if provider, ok := job.(ElasticWorkloadNameProvider); ok {
+		baseExtra = provider.GetWorkloadNameExtraPart()
+	}
+	if probeExtra != "" {
+		baseExtra += "-" + probeExtra
+	}
+	for attempt := range maxWorkloadNameCollisionAttempts {
+		extra := baseExtra
+		if attempt > 0 {
+			extra = fmt.Sprintf("%s-collision-%d", baseExtra, attempt)
+		}
+		name := GenerateWorkloadNameWithExtra(object.GetName(), object.GetUID(), job.GVK(), extra)
+		err := c.Get(ctx, types.NamespacedName{Namespace: object.GetNamespace(), Name: name}, &kueue.Workload{})
+		if apierrors.IsNotFound(err) {
+			return name, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("checking existing workload name %q: %w", name, err)
+		}
+		ctrl.LoggerFrom(ctx).V(3).Info(
+			"Generated workload slice name already exists, retrying with disambiguated name",
+			"workload", klog.KRef(object.GetNamespace(), name),
+			"attempt", attempt+1,
+		)
+	}
+	return "", fmt.Errorf("failed to generate a non-colliding workload name for %s after %d attempts",
+		klog.KObj(object), maxWorkloadNameCollisionAttempts)
 }
 
 func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, labelKeysToCopy, annotationsToCopy sets.Set[string]) (*kueue.Workload, error) {
@@ -2354,7 +2375,11 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
 		}
 	}
 
-	wl := NewWorkload(newWorkloadName(job, extra), object, podSets, labelKeysToCopy, annotationsToCopy)
+	wlName, err := newWorkloadName(ctx, c, job, extra)
+	if err != nil {
+		return nil, err
+	}
+	wl := NewWorkload(wlName, object, podSets, labelKeysToCopy, annotationsToCopy)
 	if wl.Labels == nil {
 		wl.Labels = make(map[string]string)
 	}
