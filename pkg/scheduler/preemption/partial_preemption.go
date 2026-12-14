@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 
@@ -112,20 +113,19 @@ func (v *victim) shrunk() int32 {
 //
 // A strategy offers its candidates one at a time: it removes a candidate from
 // the snapshot, yields it, and looks at the snapshot again to pick the next one.
-// The search without partial preemption walks the candidates leaving each one
-// removed, until the workload fits (see getTargets). The plan adds a walk that
-// puts each victim back with the least it keeps without a new eviction, so the
-// strategy offers the candidates that follow as if the victim had shrunk.
+// The plan walks the bands of the strategy in order (see candidateBands). For
+// each band it:
 //
-// The plan memorizes the victims of both walks, and takes from them in two
-// steps:
+//  1. shrinks the victims of the band to the least they keep without a new
+//     eviction, in the order in which the strategy offers them, until the
+//     workload fits, leaving them shrunk in the snapshot. The victims the
+//     strategy offers first are the ones it would preempt first, so this takes
+//     from them rather than from the rest of the band;
+//  2. if that is not enough, evicts the victims of the band, in the same order,
+//     on top of the shrinks, until the workload fits.
 //
-//  1. shrink pass: every victim keeps the least it can without a new eviction: its
-//     floor if it can shrink, and otherwise what an eviction or a shrink that is
-//     already in progress leaves it;
-//  2. eviction pass: if that is not enough, the targets of the search without partial
-//     preemption are evicted on top of the shrinks, in the order in which they
-//     were offered, until the workload fits.
+// Because the snapshot is not restored between the two steps, the strategy
+// offers only the candidates that are still preemptible after the shrinks.
 //
 // Then it fills back what the workload does not need, starting with what
 // disrupts the victims most (fillBack).
@@ -137,8 +137,6 @@ type partialPlan struct {
 	// byKey indexes the victims by Workload, for a walk to find a victim that
 	// was offered before.
 	byKey map[workload.Reference]*victim
-	// done tells that the plan has nothing to try: no victim can shrink.
-	done bool
 }
 
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
@@ -150,80 +148,80 @@ func newPartialPlan(strategy PreemptionStrategy) *partialPlan {
 	return &partialPlan{strategy: strategy, byKey: make(map[workload.Reference]*victim)}
 }
 
-// shrinkPass walks the candidates and returns the targets that make the workload
-// fit without a new eviction, the first step of the plan. It returns nil if
-// there are none, and leaves the snapshot as it found it.
-func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
+// search returns the targets that make the workload fit, nil if the plan finds
+// none and the search without partial preemption goes on. It leaves the snapshot
+// as it found it.
+func (p *partialPlan) search(ctx context.Context) []*Target {
 	if p == nil {
 		return nil
 	}
 	defer p.restore()
+	if p.creditInProgress(ctx) {
+		return p.buildTargets(ctx)
+	}
+	for band := range p.strategy.candidateBands() {
+		if p.shrinkBand(ctx, band) || p.evictBand(ctx, band) {
+			return p.buildTargets(ctx)
+		}
+	}
+	return nil
+}
+
+// creditInProgress takes the preemptions that are already in progress into
+// account, so that the plan does not take from new victims when they suffice by
+// themselves. It returns whether the workload fits then.
+func (p *partialPlan) creditInProgress(ctx context.Context) bool {
+	credited := false
+	for band := range p.strategy.candidateBands() {
+		for candidate := range band {
+			v := p.observe(candidate)
+			p.setKeep(v, v.inProgress())
+			credited = credited || v.keep != keepAll
+		}
+	}
+	return credited && p.fits(ctx)
+}
+
+// shrinkBand leaves victims of the band in the snapshot with the least they keep
+// without a new eviction, in the order in which the strategy offers them, until
+// the workload fits. It returns whether it fits. The victims offered last keep
+// what they had.
+func (p *partialPlan) shrinkBand(ctx context.Context, band iter.Seq[*Target]) bool {
 	p.strategy.pCtx.shrinkingPlan = p
-	for candidate := range p.strategy.candidates {
+	defer func() { p.strategy.pCtx.shrinkingPlan = nil }()
+	for candidate := range band {
 		v := p.observe(candidate)
-		p.setKeep(v, v.shrunk())
-	}
-	p.strategy.pCtx.shrinkingPlan = nil
-	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
-		// The search without partial preemption finds the same targets.
-		p.done = true
-		return nil
-	}
-	if !p.fits(ctx) {
-		return nil
-	}
-	return p.buildTargets(ctx)
-}
-
-// walkOrder returns a copy of the candidates that the search without partial
-// preemption removed from the snapshot, in that order, for evictionPass: the fill-back
-// of the search reorders them. It returns nil if the plan has nothing to try.
-func (p *partialPlan) walkOrder(walked []*Target) []*Target {
-	if p == nil || p.done {
-		return nil
-	}
-	return slices.Clone(walked)
-}
-
-// evictionPass returns the targets that make the workload fit by evicting victims on
-// top of the shrinks, the second step of the plan. walked are the candidates
-// that the search without partial preemption removed from the snapshot, in
-// that order. The ones that its fill-back did not put back are its targets: the
-// plan evicts no other victim. If evict returns targets, the snapshot is as the
-// search found it. Otherwise it is as evictionPass found it.
-func (p *partialPlan) evictionPass(ctx context.Context, walked []*Target) []*Target {
-	if p == nil || p.done {
-		return nil
-	}
-	var evictions []*victim
-	for _, candidate := range walked {
-		if v := p.observe(candidate); v.keep == keepNone {
-			v.eviction = candidate
-			evictions = append(evictions, v)
+		keep := v.shrunk()
+		if keep == v.keep {
+			continue
+		}
+		p.setKeep(v, keep)
+		if p.fits(ctx) {
+			return true
 		}
 	}
-	for _, v := range p.victims {
-		p.setKeep(v, v.shrunk())
-	}
-	// The workload fits at the latest when all of these are evicted, as in the
-	// search without partial preemption.
-	fits := p.fits(ctx)
-	for i := 0; !fits && i < len(evictions); i++ {
-		p.setKeep(evictions[i], keepNone)
-		fits = p.fits(ctx)
-	}
-	var targets []*Target
-	if fits {
-		targets = p.buildTargets(ctx)
-	}
-	p.restore()
-	if targets == nil {
-		// The search without partial preemption goes on with its own targets.
-		for _, v := range evictions {
-			p.setKeep(v, keepNone)
+	return false
+}
+
+// evictBand evicts the victims of the band, in the order in which the strategy
+// offers them, on top of the shrinks, until the workload fits. It returns whether
+// it fits.
+func (p *partialPlan) evictBand(ctx context.Context, band iter.Seq[*Target]) bool {
+	for candidate := range band {
+		v := p.observe(candidate)
+		if v.eviction == nil {
+			// The victim as the search without partial preemption evicts it. The
+			// candidate may be the instance that holds the shrunk usage.
+			eviction := *candidate
+			eviction.WorkloadInfo = v.info()
+			v.eviction = &eviction
+		}
+		p.setKeep(v, keepNone)
+		if p.fits(ctx) {
+			return true
 		}
 	}
-	return targets
+	return false
 }
 
 // observe returns the victim for the candidate, and records what the search

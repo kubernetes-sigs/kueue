@@ -100,6 +100,27 @@ func expectPreemptionRetainedCount(wl *kueue.Workload, want *int32) {
 	}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 }
 
+// elasticWl returns an elastic workload that partial preemption may shrink down
+// to minRetained Pods of 1 CPU each.
+func elasticWl(namespace, queue, name string, priority int32, count int, minRetained int32) *kueue.Workload {
+	return utiltestingapi.MakeWorkload(name, namespace).
+		Annotation(apiconstants.ElasticJobAnnotation, "true").
+		Annotation(apiconstants.PartialPreemptionAnnotation, "true").
+		Priority(priority).
+		Queue(kueue.LocalQueueName(queue)).
+		PodSets(*utiltestingapi.MakePodSet("main", count).
+			PartialPreemptionMinRetainedCount(minRetained).
+			Request(corev1.ResourceCPU, "1").Obj()).
+		Obj()
+}
+
+// expectAdmitted creates the workload and waits until it is admitted.
+func expectAdmitted(wl *kueue.Workload) {
+	ginkgo.GinkgoHelper()
+	behavioral.MustCreate(ctx, k8sClient, wl)
+	behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+}
+
 var _ = ginkgo.Describe("Preemption", func() {
 	var (
 		alphaFlavor *kueue.ResourceFlavor
@@ -2032,6 +2053,145 @@ var _ = ginkgo.Describe("Preemption", func() {
 			setResizeCount(victim, 3)
 			expectAdmittedCount(victim, 3)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
+		})
+	})
+
+	ginkgo.Context("Partial preemption priority bands", func() {
+		var (
+			cq *kueue.ClusterQueue
+			q  *kueue.LocalQueue
+		)
+
+		ginkgo.BeforeEach(func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemptionPriorityOrder, true)
+
+			cq = utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("alpha").Resource(corev1.ResourceCPU, "12").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cq)
+
+			q = utiltestingapi.MakeLocalQueue("q", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, q)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, q, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		})
+
+		ginkgo.It("should exhaust the low-priority band in shrinks before evicting it and shrinking the next band", func() {
+			ginkgo.By("Admitting two low-priority elastic victims and a mid-priority one that fill the quota")
+			lowA := elasticWl(ns.Name, q.Name, "low-a", lowPriority, 4, 1)
+			expectAdmitted(lowA)
+			lowB := elasticWl(ns.Name, q.Name, "low-b", lowPriority, 4, 2)
+			expectAdmitted(lowB)
+			mid := elasticWl(ns.Name, q.Name, "mid", midPriority, 4, 1)
+			expectAdmitted(mid)
+
+			ginkgo.By("Creating a first preemptor requesting 5 CPU")
+			first := utiltestingapi.MakeWorkload("first", ns.Name).
+				Priority(highPriority).
+				Queue(kueue.LocalQueueName(q.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 5).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, first)
+
+			ginkgo.By("Both low-priority victims are shrunk to their floors, nobody is evicted and the mid-priority band is not reached")
+			// The floors free exactly the 5 CPU the preemptor needs: the low band is
+			// exhausted by shrinks alone, so no victim is evicted and the search
+			// never gets to the higher-priority band.
+			expectPreemptionRetainedCount(lowA, new(int32(1)))
+			expectPreemptionRetainedCount(lowB, new(int32(2)))
+			expectPreemptionRetainedCount(mid, nil)
+			expectAdmittedCount(mid, 4)
+			behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, lowA, lowB, mid)
+
+			ginkgo.By("Scaling the victims down to their floors admits the first preemptor")
+			setResizeCount(lowA, 1)
+			setResizeCount(lowB, 2)
+			expectAdmittedCount(lowA, 1)
+			expectAdmittedCount(lowB, 2)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, first)
+
+			ginkgo.By("Creating a second preemptor requesting 6 CPU")
+			second := utiltestingapi.MakeWorkload("second", ns.Name).
+				Priority(highPriority).
+				Queue(kueue.LocalQueueName(q.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 6).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, second)
+
+			ginkgo.By("The low-priority band is at its floors, so it is evicted, and only then the mid-priority band is shrunk")
+			// Evicting both low-priority workloads frees 3 CPU and leaves the
+			// search 3 short: it moves on to the mid-priority band and shrinks it
+			// to its floor instead of evicting it.
+			behavioral.ExpectWorkloadsToBeEvictedByKeys(ctx, k8sClient,
+				client.ObjectKeyFromObject(lowA), client.ObjectKeyFromObject(lowB))
+			expectPreemptionRetainedCount(mid, new(int32(1)))
+			gomega.Consistently(func(g gomega.Gomega) {
+				got := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(mid), got)).Should(gomega.Succeed())
+				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
+				g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Completing the evictions and the mid-priority scale-down admits the second preemptor")
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowA, lowB)
+			setResizeCount(mid, 1)
+			expectAdmittedCount(mid, 1)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, second)
+		})
+
+		ginkgo.It("should credit a shrink in progress instead of evicting a new victim", func() {
+			ginkgo.By("Admitting an elastic victim at 8 CPU")
+			victim := elasticWl(ns.Name, q.Name, "victim", midPriority, 8, 1)
+			expectAdmitted(victim)
+
+			ginkgo.By("Preempting it with an 8 CPU preemptor, which shrinks it to 4 CPU")
+			first := utiltestingapi.MakeWorkload("first", ns.Name).
+				Priority(veryHighPriority).
+				Queue(kueue.LocalQueueName(q.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 8).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, first)
+			expectPreemptionRetainedCount(victim, new(int32(4)))
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, first)
+
+			ginkgo.By("Deleting the preemptor while the victim has not scaled down yet")
+			gomega.Expect(k8sClient.Delete(ctx, first)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, first, false)
+
+			ginkgo.By("Admitting a lower-priority unshrinkable workload in the quota charged so far")
+			other := utiltestingapi.MakeWorkload("other", ns.Name).
+				Priority(lowPriority).
+				Queue(kueue.LocalQueueName(q.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			expectAdmitted(other)
+
+			ginkgo.By("A second preemptor is satisfied by the shrink in progress")
+			second := utiltestingapi.MakeWorkload("second", ns.Name).
+				Priority(veryHighPriority).
+				Queue(kueue.LocalQueueName(q.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, second)
+
+			expectPreemptionRetainedCount(victim, new(int32(4)))
+			expectPreemptionRetainedCount(other, nil)
+			expectAdmittedCount(other, 4)
+			gomega.Consistently(func(g gomega.Gomega) {
+				got := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), got)).Should(gomega.Succeed())
+				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
+				g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, second)
 		})
 	})
 })

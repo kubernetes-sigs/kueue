@@ -95,6 +95,12 @@ type PreemptionStrategy struct {
 	// candidates is a dynamic iterator over preemption candidates
 	// in order of decreasig preemption appeal.
 	candidates iter.Seq[*Target]
+	// bands, when non-nil, splits the candidates into bands, in order of
+	// decreasing preemption appeal. Partial preemption searches the bands one at
+	// a time, and credits the preemptions that are already in progress. Nil means
+	// that the candidates form a single band, and that the strategy does not tell
+	// which preemptions are in progress.
+	bands iter.Seq[iter.Seq[*Target]]
 	// allowBorrowing determines wheteher borrowing is enabled in the scope of this strategy.
 	allowBorrowing bool
 	// pCtx represents the active preemption context.
@@ -116,6 +122,12 @@ type strategyOption func(*PreemptionStrategy)
 func withVerify(verify func(targets []*Target) (bool, string)) strategyOption {
 	return func(ps *PreemptionStrategy) {
 		ps.verify = verify
+	}
+}
+
+func withBands(bands iter.Seq[iter.Seq[*Target]]) strategyOption {
+	return func(ps *PreemptionStrategy) {
+		ps.bands = bands
 	}
 }
 
@@ -237,9 +249,9 @@ type preemptionCtx struct {
 	frsNeedPreemption        sets.Set[resources.FlavorResource]
 	configurableEvaluator    *configurable.PreemptionEvaluator
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
-	// shrinkingPlan is the plan whose shrink pass is walking the candidates of
-	// a strategy right now, nil otherwise. A candidate that the strategy offers
-	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
+	// shrinkingPlan is the plan that is walking the candidates of a strategy to
+	// shrink them right now, nil otherwise. A candidate that the strategy offers
+	// to that walk is not evicted: it shrinks, or stays as it is if it cannot
 	// shrink.
 	shrinkingPlan *partialPlan
 }
@@ -683,8 +695,8 @@ func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[Preempti
 // searchTargets restores the snapshot before returning. A nil plan uses the
 // original whole-eviction algorithm.
 func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) []*Target {
-	if planned := plan.shrinkPass(ctx); planned != nil {
-		return planned
+	if targets := plan.search(ctx); targets != nil {
+		return targets
 	}
 	var targets []*Target
 	for candidate := range ps.candidates {
@@ -692,11 +704,7 @@ func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPl
 		if !workloadFits(ctx, ps.pCtx, ps.allowBorrowing) {
 			continue
 		}
-		walked := plan.walkOrder(targets)
 		targets = fillBackWorkloads(ctx, ps.pCtx, targets, ps.allowBorrowing)
-		if planned := plan.evictionPass(ctx, walked); planned != nil {
-			return planned
-		}
 		if !ps.accepts(ctx, targets) {
 			break
 		}
@@ -705,6 +713,18 @@ func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPl
 	}
 	restoreSnapshot(ps.pCtx.snapshot, targets)
 	return nil
+}
+
+// candidateBands returns the candidates split into bands of decreasing
+// preemption appeal, for partial preemption. A strategy that does not split
+// them has a single band.
+func (ps *PreemptionStrategy) candidateBands() iter.Seq[iter.Seq[*Target]] {
+	if ps.bands != nil {
+		return ps.bands
+	}
+	return func(yield func(iter.Seq[*Target]) bool) {
+		yield(ps.candidates)
+	}
 }
 
 // accepts tells whether the targets satisfy the invariants of the strategy, and

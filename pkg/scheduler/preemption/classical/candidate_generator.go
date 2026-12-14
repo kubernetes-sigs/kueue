@@ -18,6 +18,7 @@ package classical
 
 import (
 	"context"
+	"iter"
 	"maps"
 	"slices"
 	"sort"
@@ -42,6 +43,9 @@ type CandidateIterator interface {
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
 	Next(borrow bool) (*workload.Info, string)
+	// Bands splits the candidates into bands, in the order in which Next
+	// returns them.
+	Bands(borrow bool) iter.Seq[Band]
 }
 
 type candidateIterator struct {
@@ -73,6 +77,8 @@ type candidateElem struct {
 	// candidates above priority threshold cannot be preempted if at the same time
 	// cq would borrow from other queues/cohorts
 	preemptionVariant preemptionVariant
+	// segment is the segment of the candidate in the iterator order.
+	segment int
 }
 
 func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resources.FlavorResource]) bool {
@@ -175,11 +181,18 @@ func newCandidateIterator(
 }
 
 // evictedFirst concatenates the groups with all evicted candidates first,
-// preserving the relative order of the groups within each part.
+// preserving the relative order of the groups within each part. It also records
+// the segment of each candidate, so that bands can split on segment boundaries.
 func evictedFirst(groups ...[]*candidateElem) []*candidateElem {
 	var evicted, nonEvicted []*candidateElem
-	for _, group := range groups {
+	for i, group := range groups {
 		evictedPrefix, rest := splitEvicted(group)
+		for _, candidate := range evictedPrefix {
+			candidate.segment = i
+		}
+		for _, candidate := range rest {
+			candidate.segment = len(groups) + i
+		}
 		evicted = append(evicted, evictedPrefix...)
 		nonEvicted = append(nonEvicted, rest...)
 	}
@@ -243,6 +256,41 @@ func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
 		return c.Next(borrow)
 	}
 	return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+}
+
+func (c *candidateIterator) Bands(borrow bool) iter.Seq[Band] {
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, borrow)
+}
+
+func (c *candidateIterator) save() func() {
+	runIndex := c.runIndex
+	return func() { c.runIndex = runIndex }
+}
+
+// top returns the candidate that next would consume, leaving the position
+// unchanged. It implements segmentCursor.
+func (c *candidateIterator) top(borrow bool) (bandMember, bool) {
+	candidates := c.candidates
+	if borrow && c.borrowCandidates != nil {
+		candidates = c.borrowCandidates
+	}
+	for c.runIndex < len(candidates) {
+		elem := candidates[c.runIndex]
+		if c.candidateIsValid(elem, borrow) {
+			return bandMember{
+				wl:      elem.wl,
+				reason:  elem.preemptionVariant.PreemptionReason(),
+				segment: elem.segment,
+			}, true
+		}
+		c.runIndex++
+	}
+	return bandMember{}, false
+}
+
+// next consumes the candidate that top returned. It implements segmentCursor.
+func (c *candidateIterator) next(bool) {
+	c.runIndex++
 }
 
 // candidateIsValid checks if candidate is valid,

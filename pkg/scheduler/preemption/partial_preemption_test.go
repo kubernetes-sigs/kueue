@@ -329,8 +329,7 @@ func TestPartialPlan(t *testing.T) {
 		verify      func([]*Target) (bool, string)
 
 		wantTargets []planTarget
-		// wantYielded is the number of candidates the search asks for, in the
-		// shrinking walk and in the eviction walk together.
+		// wantYielded is the number of candidates the search asks for.
 		wantYielded int
 	}{
 		"gate off: the walk stops at the first fit and unneeded victims are added back": {
@@ -360,7 +359,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{fixed("a", 2).Obj(), fixed("b", 4).Obj(), fixed("c", 1).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("b")},
-			wantYielded:       5,
+			wantYielded:       8,
 		},
 		"a victim shrinks only as far as the workload needs": {
 			partialPreemption: true,
@@ -368,7 +367,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("v", 5, 1).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("v", 2)},
-			wantYielded:       1,
+			wantYielded:       2,
 		},
 		"a later candidate shrinks instead of an earlier one being evicted": {
 			partialPreemption: true,
@@ -376,7 +375,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{fixed("a", 4).Obj(), shrinkable("b", 6, 2).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("b", 2)},
-			wantYielded:       2,
+			wantYielded:       4,
 		},
 		"gate off: a candidate that is only offered while an earlier one is not evicted is not reached": {
 			quota:       "10",
@@ -393,7 +392,7 @@ func TestPartialPlan(t *testing.T) {
 			onlyWith:          map[string]string{"b": "a"},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("b", 2)},
-			wantYielded:       2,
+			wantYielded:       4,
 		},
 		"a victim that is not offered once an earlier one is evicted is not evicted": {
 			partialPreemption: true,
@@ -402,7 +401,7 @@ func TestPartialPlan(t *testing.T) {
 			onlyWith:          map[string]string{"b": "a"},
 			incomingCPU:       "8",
 			wantTargets:       []planTarget{evict("a"), evict("c")},
-			wantYielded:       5,
+			wantYielded:       8,
 		},
 		"gate off: a victim that the workload does not need is added back": {
 			quota:       "16",
@@ -411,13 +410,16 @@ func TestPartialPlan(t *testing.T) {
 			wantTargets: []planTarget{evict("b")},
 			wantYielded: 2,
 		},
-		"a victim that is added back without partial preemption is not evicted": {
+		// Shrinking both to their floors is not enough. a, the first target of the
+		// search without partial preemption, is evicted, and b keeps the most that
+		// fits with that.
+		"an eviction is used before a victim is shrunk further": {
 			partialPreemption: true,
 			quota:             "16",
 			candidates:        []*kueue.Workload{shrinkable("a", 6, 3).Obj(), shrinkable("b", 8, 6).Obj()},
 			incomingCPU:       "9",
-			wantTargets:       []planTarget{evict("b")},
-			wantYielded:       4,
+			wantTargets:       []planTarget{evict("a"), shrink("b", 7)},
+			wantYielded:       5,
 		},
 		"an eviction is given back before a shrink": {
 			partialPreemption: true,
@@ -425,7 +427,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{fixed("a", 1).Obj(), fixed("b", 5).Obj(), shrinkable("c", 3, 1).Obj()},
 			incomingCPU:       "7",
 			wantTargets:       []planTarget{evict("b"), shrink("c", 2)},
-			wantYielded:       5,
+			wantYielded:       8,
 		},
 		"an eviction is given back before a shrink that is already in progress": {
 			partialPreemption: true,
@@ -433,7 +435,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{fixed("a", 1).Obj(), fixed("b", 6).Obj(), shrinking("c", 3, 1, 2).Obj()},
 			incomingCPU:       "7",
 			wantTargets:       []planTarget{evict("b"), shrink("c", 2)},
-			wantYielded:       5,
+			wantYielded:       8,
 		},
 		"evictions come on top of the shrinks, and an evicted victim that can shrink gets its floor back": {
 			partialPreemption: true,
@@ -441,7 +443,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("a", 5, 1).Obj(), fixed("b", 5).Obj()},
 			incomingCPU:       "8",
 			wantTargets:       []planTarget{shrink("a", 2), evict("b")},
-			wantYielded:       4,
+			wantYielded:       6,
 		},
 		// Shrinking l1 and h1 to their floors is not enough. Evicting l1, the first
 		// target of the search without partial preemption, is: l2 is left alone.
@@ -451,17 +453,18 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("l1", 4, 2).Obj(), fixed("l2", 3).Obj(), shrinkable("h1", 4, 2).Obj()},
 			incomingCPU:       "5",
 			wantTargets:       []planTarget{evict("l1"), shrink("h1", 3)},
-			wantYielded:       5,
+			wantYielded:       7,
 		},
 		// Without partial preemption a, b and c are removed, and a is added back.
-		// With s shrunk, evicting b, the first of the two in the walk, is enough.
+		// With s shrunk, evicting b, the first of the two in the walk, is enough,
+		// and s keeps the most that fits.
 		"victims are evicted in the order of the walk, also when an earlier one is added back": {
 			partialPreemption: true,
 			quota:             "20",
 			candidates:        []*kueue.Workload{fixed("a", 1).Obj(), fixed("b", 5).Obj(), fixed("c", 5).Obj(), shrinkable("s", 9, 5).Obj()},
 			incomingCPU:       "8",
 			wantTargets:       []planTarget{evict("b"), shrink("s", 6)},
-			wantYielded:       7,
+			wantYielded:       10,
 		},
 		"a shrunk victim that is not needed after an eviction is left alone": {
 			partialPreemption: true,
@@ -469,7 +472,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("a", 4, 3).Obj(), fixed("b", 6).Obj()},
 			incomingCPU:       "6",
 			wantTargets:       []planTarget{evict("b")},
-			wantYielded:       4,
+			wantYielded:       6,
 		},
 		"a shrink that is already in progress counts as done": {
 			partialPreemption: true,
@@ -493,7 +496,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinking("v", 5, 1, 3).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("v", 2)},
-			wantYielded:       1,
+			wantYielded:       2,
 		},
 		"an in-flight victim never gets more than its in-flight target": {
 			partialPreemption: true,
@@ -525,7 +528,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{beingEvicted(shrinkable("v", 5, 1)).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("v")},
-			wantYielded:       2,
+			wantYielded:       1,
 		},
 		"a victim that has not reached readiness is evicted": {
 			partialPreemption: true,
@@ -535,7 +538,7 @@ func TestPartialPlan(t *testing.T) {
 				Obj()},
 			incomingCPU: "4",
 			wantTargets: []planTarget{evict("v")},
-			wantYielded: 2,
+			wantYielded: 3,
 		},
 		"a victim that MultiKueue sent to a worker is evicted": {
 			partialPreemption: true,
@@ -543,7 +546,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("v", 5, 1).Label(kueue.MultiKueueOriginLabel, "manager").Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("v")},
-			wantYielded:       2,
+			wantYielded:       3,
 		},
 		"a victim waiting for recovery still shrinks": {
 			partialPreemption: true,
@@ -553,7 +556,7 @@ func TestPartialPlan(t *testing.T) {
 				Obj()},
 			incomingCPU: "4",
 			wantTargets: []planTarget{shrink("v", 2)},
-			wantYielded: 1,
+			wantYielded: 2,
 		},
 		"a victim that reached readiness still shrinks": {
 			partialPreemption: true,
@@ -563,7 +566,7 @@ func TestPartialPlan(t *testing.T) {
 				Obj()},
 			incomingCPU: "4",
 			wantTargets: []planTarget{shrink("v", 2)},
-			wantYielded: 1,
+			wantYielded: 2,
 		},
 		"a victim with an undetermined readiness is evicted": {
 			partialPreemption: true,
@@ -573,7 +576,7 @@ func TestPartialPlan(t *testing.T) {
 				Obj()},
 			incomingCPU: "4",
 			wantTargets: []planTarget{evict("v")},
-			wantYielded: 2,
+			wantYielded: 3,
 		},
 		"a victim selected by a PreemptionConfig rule is evicted": {
 			partialPreemption: true,
@@ -582,7 +585,7 @@ func TestPartialPlan(t *testing.T) {
 			reasons:           map[string]string{"v": kueue.ConfigurablePreemptionReason},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("v")},
-			wantYielded:       2,
+			wantYielded:       3,
 		},
 		"no targets when the workload does not fit even without any candidate": {
 			partialPreemption: true,
@@ -590,7 +593,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("train", 3, 2).Obj()},
 			others:            []*kueue.Workload{fixed("serve", 6).Obj()},
 			incomingCPU:       "6",
-			wantYielded:       2,
+			wantYielded:       4,
 		},
 		"the eviction result is used when the result with a shrink is rejected": {
 			partialPreemption: true,
@@ -599,7 +602,7 @@ func TestPartialPlan(t *testing.T) {
 			incomingCPU:       "4",
 			verify:            rejectShrinks,
 			wantTargets:       []planTarget{evict("v")},
-			wantYielded:       2,
+			wantYielded:       3,
 		},
 		"the eviction result is used when the result with a shrink and an eviction is rejected": {
 			partialPreemption: true,
@@ -608,7 +611,7 @@ func TestPartialPlan(t *testing.T) {
 			incomingCPU:       "8",
 			verify:            rejectShrinks,
 			wantTargets:       []planTarget{evict("a"), evict("b")},
-			wantYielded:       4,
+			wantYielded:       8,
 		},
 		"no targets when the eviction result is rejected too": {
 			partialPreemption: true,
@@ -616,7 +619,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{shrinkable("v", 5, 1).Obj()},
 			incomingCPU:       "4",
 			verify:            reject,
-			wantYielded:       2,
+			wantYielded:       3,
 		},
 		"gate off: no targets when the eviction result is rejected": {
 			quota:       "6",
@@ -638,6 +641,132 @@ func TestPartialPlan(t *testing.T) {
 				false,
 				fixture.pCtx,
 				withVerify(tc.verify),
+			)
+
+			got := fixture.targets(t, func(yield func(PreemptionStrategy) bool) { yield(strategy) })
+
+			if diff := cmp.Diff(tc.wantTargets, got, planTargetCmpOpts); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+			}
+			if yielded != tc.wantYielded {
+				t.Errorf("The search asked for %d candidates, want %d", yielded, tc.wantYielded)
+			}
+		})
+	}
+}
+
+// bandedCandidates offers the candidates band by band, in the given order.
+func bandedCandidates(pCtx *preemptionCtx, bands [][]*kueue.Workload, yielded *int) iter.Seq[iter.Seq[*Target]] {
+	return func(yield func(iter.Seq[*Target]) bool) {
+		for _, band := range bands {
+			if !yield(scriptedCandidates(pCtx, band, nil, nil, yielded)) {
+				return
+			}
+		}
+	}
+}
+
+// TestPartialPlanBands checks that the plan credits the preemptions that are
+// already in progress in every band, and that it walks the bands in order.
+func TestPartialPlanBands(t *testing.T) {
+	cases := map[string]struct {
+		quota string
+		// candidates are offered as a single band, when bands is nil.
+		candidates []*kueue.Workload
+		// bands are offered one at a time, in order.
+		bands       [][]*kueue.Workload
+		incomingCPU string
+
+		wantTargets []planTarget
+		// wantYielded is the number of candidates the search asks for.
+		wantYielded int
+	}{
+		"an in-flight shrink in a later band is credited": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 4).Obj()},
+				{shrinking("s", 5, 1, 3).Obj()},
+			},
+			incomingCPU: "3",
+			wantTargets: []planTarget{shrink("s", 3)},
+			wantYielded: 2,
+		},
+		"an in-flight eviction in a later band is credited": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 4).Obj()},
+				{beingEvicted(fixed("e", 4)).Obj()},
+			},
+			incomingCPU: "4",
+			wantTargets: []planTarget{evict("e")},
+			wantYielded: 2,
+		},
+		"every band is credited": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{shrinking("a", 5, 1, 3).Obj()},
+				{shrinking("b", 5, 1, 3).Obj()},
+			},
+			incomingCPU: "3",
+			wantTargets: []planTarget{shrink("a", 3), shrink("b", 3)},
+			wantYielded: 2,
+		},
+		"without bands the single band is credited": {
+			quota:       "10",
+			candidates:  []*kueue.Workload{fixed("a", 4).Obj(), beingEvicted(fixed("e", 4)).Obj()},
+			incomingCPU: "4",
+			wantTargets: []planTarget{evict("e")},
+			wantYielded: 2,
+		},
+		"nothing is in progress, so the first band shrinks a victim": {
+			quota: "6",
+			bands: [][]*kueue.Workload{
+				{shrinkable("v", 5, 1).Obj()},
+			},
+			incomingCPU: "4",
+			wantTargets: []planTarget{shrink("v", 2)},
+			wantYielded: 2,
+		},
+		"victims are taken from the first band that fits": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{shrinkable("a", 5, 1).Obj()},
+				{shrinkable("b", 5, 1).Obj()},
+			},
+			incomingCPU: "4",
+			wantTargets: []planTarget{shrink("a", 1)},
+			wantYielded: 3,
+		},
+		"a later band is used when the first cannot free enough": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 4).Obj()},
+				{shrinkable("b", 6, 1).Obj()},
+			},
+			incomingCPU: "5",
+			wantTargets: []planTarget{shrink("b", 1)},
+			wantYielded: 5,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			offered := tc.candidates
+			if tc.bands != nil {
+				offered = slices.Concat(tc.bands...)
+			}
+			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)},
+				offered, utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
+			yielded := 0
+			var opts []strategyOption
+			if tc.bands != nil {
+				opts = append(opts, withBands(bandedCandidates(fixture.pCtx, tc.bands, &yielded)))
+			}
+			strategy := newPreemptionStrategy(
+				scriptedCandidates(fixture.pCtx, offered, nil, nil, &yielded),
+				false,
+				fixture.pCtx,
+				opts...,
 			)
 
 			got := fixture.targets(t, func(yield func(PreemptionStrategy) bool) { yield(strategy) })
@@ -1043,8 +1172,10 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
 			wantTargets: []planTarget{evict("victim")},
 		},
-		// The other workload did not opt in to partial preemption.
-		"fair sharing: evicts the victim whole when shrinking is not enough": {
+		// The other workload did not opt in to partial preemption. It is the first
+		// candidate of the walk, and evicting it is what makes the workload fit, so
+		// the victim only shrinks to its floor.
+		"fair sharing: the first candidate is evicted and the victim keeps its floor": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			fairSharing:  []*config.FairSharing{defaultStrategies},
 			clusterQueues: []*kueue.ClusterQueue{
@@ -1073,14 +1204,15 @@ func TestPartialPreemption(t *testing.T) {
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "3").Obj(),
-			wantTargets: []planTarget{evict("victim")},
+			wantTargets: []planTarget{evict("fixed"), shrink("victim", 2)},
 		},
 		// Cohort "coh1" has 10 CPUs: 8 of P, 2 of A, none of B. A uses 4 (floor 2),
 		// and B uses 4 (floor 3). The 8 used leave 2 free, so a request of 7 needs
 		// 5 more. Shrinking both victims to their floors frees only 2+1=3, so the
-		// first candidate is evicted on top of that, and the other one stays at
-		// its floor.
-		"cohort: a victim is evicted on top of the shrinks, and the other one stays at its floor": {
+		// first candidate, a1, is evicted on top of that. But shrinking a1 to its
+		// floor brings A back within its nominal 2, and the search stops offering
+		// a1: b1 is evicted instead, and a1 gets back the most that fits.
+		"cohort: the victim whose queue is back within its nominal is not evicted": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("P").
@@ -1118,7 +1250,7 @@ func TestPartialPreemption(t *testing.T) {
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(0).Request(corev1.ResourceCPU, "7").Obj(),
-			wantTargets: []planTarget{evict("a1"), shrink("b1", 3)},
+			wantTargets: []planTarget{shrink("a1", 3), evict("b1")},
 		},
 		// Cohort "coh2" has 13 CPUs: 8 of P2, and 5 of A2, which uses 10 (floor 5,
 		// equal to its quota). P2 requests 11.

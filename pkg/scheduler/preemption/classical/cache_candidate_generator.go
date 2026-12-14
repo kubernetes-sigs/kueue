@@ -18,6 +18,7 @@ package classical
 
 import (
 	"context"
+	"iter"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -45,10 +46,14 @@ type cacheCandidateIterator struct {
 	segmentIndex int
 	segmentHeap  *utilheap.Heap[bucket, int]
 	cmp          schdcache.CandidateOrderComparator
-	// pending is the last returned bucket, whose next eligible head must be
-	// found after the caller has updated the snapshot. Callers remove yielded
-	// workloads; quota changes in other buckets are checked when they are popped.
+	// pending is the bucket of the candidate that top returned, whose next
+	// eligible head must be found after the caller has updated the snapshot.
+	// Callers remove yielded workloads; quota changes in other buckets are
+	// checked when they are popped.
 	pending *bucket
+	// current is the candidate that top returned and next has not consumed yet.
+	current    bandMember
+	hasCurrent bool
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -206,6 +211,21 @@ func (c *cacheCandidateIterator) lessBuckets(a, b *bucket) bool {
 }
 
 func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
+	m, ok := c.top(borrow)
+	if !ok {
+		return nil, ""
+	}
+	c.next(borrow)
+	return m.wl, m.reason
+}
+
+// top returns the candidate at the cursor without consuming it. It implements
+// segmentCursor. The bucket of the candidate stays in pending, so that the
+// caller can update the snapshot before next is called.
+func (c *cacheCandidateIterator) top(borrow bool) (bandMember, bool) {
+	if c.hasCurrent {
+		return c.current, true
+	}
 	if c.pending != nil {
 		if _, ok := c.advanceToEligible(c.pending, borrow); ok {
 			c.segmentHeap.PushOrUpdate(c.pending)
@@ -234,20 +254,96 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 				continue
 			}
 
-			wl := b.top()
-			b.advance()
-			if !b.empty() {
-				// Push the bucket back in the next Next(), keyed by its next eligible
-				// head. With AFS, the ordering is not transitive across ClusterQueues,
-				// so keying the bucket by an ineligible head could misplace it.
-				c.pending = b
-			}
-			return wl, variant.PreemptionReason()
+			// Push the bucket back in the next top(), keyed by its next eligible
+			// head. With AFS, the ordering is not transitive across ClusterQueues,
+			// so keying the bucket by an ineligible head could misplace it.
+			c.pending = b
+			c.current = bandMember{wl: b.top(), reason: variant.PreemptionReason(), segment: c.segmentIndex}
+			c.hasCurrent = true
+			return c.current, true
 		}
 		c.segmentIndex++
 		c.segmentHeap = nil
 	}
-	return nil, ""
+	return bandMember{}, false
+}
+
+// next consumes the candidate that top returned. It implements segmentCursor.
+func (c *cacheCandidateIterator) next(borrow bool) {
+	if !c.hasCurrent {
+		if _, ok := c.top(borrow); !ok {
+			return
+		}
+	}
+	c.hasCurrent = false
+	c.pending.advance()
+	if c.pending.empty() {
+		c.pending = nil
+	}
+}
+
+func (c *cacheCandidateIterator) Bands(borrow bool) iter.Seq[Band] {
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, borrow)
+}
+
+// cursorState is a position of the iterator. Next moves the segment index, the
+// pending bucket, the heap and the bucket cursors, so save copies all four.
+type cursorState struct {
+	segmentIndex int
+	pending      *bucket
+	// heap holds the buckets of segmentHeap, nil if there is no segment heap.
+	heap []*bucket
+	// cursors holds the idx of every bucket, in segments order.
+	cursors []int
+}
+
+// save returns a function restoring the current position of the iterator. It
+// implements segmentCursor.
+func (c *cacheCandidateIterator) save() func() {
+	state := cursorState{segmentIndex: c.segmentIndex, pending: c.pending}
+	if c.segmentHeap != nil {
+		state.heap = c.segmentHeap.List()
+	}
+	for _, seg := range c.segments {
+		for _, b := range seg {
+			state.cursors = append(state.cursors, b.idx)
+		}
+	}
+	return func() {
+		c.segmentIndex, c.pending = state.segmentIndex, state.pending
+		// Drop the memoized candidate so that top re-checks eligibility against
+		// the snapshot as it is now, which may have changed since the save.
+		c.hasCurrent = false
+		i := 0
+		for _, seg := range c.segments {
+			for _, b := range seg {
+				b.idx = state.cursors[i]
+				i++
+			}
+		}
+		c.segmentHeap = nil
+		if state.heap != nil {
+			c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
+			for _, b := range state.heap {
+				c.segmentHeap.PushOrUpdate(b)
+			}
+		}
+	}
+}
+
+// peek returns the candidate that Next would return and the function that
+// consumes it, leaving the position unchanged. It implements segmentCursor.
+func (c *cacheCandidateIterator) peek(borrow bool) (bandMember, func(), bool) {
+	restore := c.save()
+	wl, reason := c.Next(borrow)
+	if wl == nil {
+		restore()
+		return bandMember{}, nil, false
+	}
+	// Next returns the workload of the segment it stopped at.
+	member := bandMember{wl: wl, reason: reason, segment: c.segmentIndex}
+	restore()
+	return member, func() { c.Next(borrow) }, true
 }
 
 func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
@@ -293,6 +389,7 @@ func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
 	c.segmentHeap = nil
 	c.pending = nil
+	c.hasCurrent = false
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()

@@ -120,11 +120,17 @@ the evicted Pods have terminated, Kueue lowers the PodSet's admitted count to th
 releases their quota for the preemptor. The job grows back through the existing elastic scale-up path
 when quota is available again.
 
-In Alpha, the preemption decision uses two passes over eligible candidates. In the first
-pass, eligible candidates are reduced to their configured `partialPreemption.minRetainedCount` in order
-until the preemptor fits. If it still does not fit, the second pass whole-evicts candidates. Fill-back
-then raises shrunk victims back as far as the preemptor allows. There is no priority-band rule in
-Alpha. Classical preemption and Fair Sharing are both supported.
+In Alpha, the preemption decision walks the eligible candidates in bands: a band is a maximal run of
+consecutive candidates of the same candidate group with the same effective priority. Kueue first
+credits reductions already in progress; if they do not suffice, it takes each band in turn, shrinking
+its eligible candidates to their configured `partialPreemption.minRetainedCount` and then
+whole-evicting its candidates, keeping the shrinks, and stops as soon as the preemptor fits. A later
+band is touched only when the earlier ones do not free enough quota, so a more appealing victim is not
+reduced while a less appealing one still could give capacity. Fill-back then raises shrunk victims back
+as far as the preemptor allows. This band walk is behind the `PartialPreemptionPriorityOrder` gate;
+with it off, Kueue shrinks every eligible candidate before it evicts any. Classical preemption and
+Fair Sharing are both supported; the band walk refines classical preemption, while Fair Sharing offers
+its candidates as a single band.
 
 ### User Stories
 
@@ -458,24 +464,25 @@ Workloads/slices.
 ### Scheduler / Preemption
 
 Whole eviction picks candidates in one pass: order them, then evict in order until the preemptor
-fits. Partial preemption uses two passes:
+fits. Partial preemption walks the candidates band by band (see [Shrink and evict passes](#shrink-and-evict-passes)):
 
-1. **Shrink pass** — visit eligible partial-preemption candidates in the existing candidate order,
-   set each one's target to its configured `partialPreemption.minRetainedCount`, and stop as soon as the
-   preemptor fits.
-2. **Whole-eviction pass** — if the preemptor still does not fit after the shrink pass, evict
-   candidates whole in the existing order until it fits.
+1. **Credit in-progress reductions.** Candidates with an in-flight target are counted at that target.
+   If the preemptor fits, the plan takes nothing new from the candidates.
+2. **Take each band in turn.** For a band, shrink its eligible partial-preemption candidates to their
+   configured `partialPreemption.minRetainedCount`, then, if that is still not enough, whole-evict its
+   candidates on top of the shrinks. Stop as soon as the preemptor fits. Otherwise move to the next
+   band, keeping the shrinks and evictions already made.
 
-This algorithm covers both classical preemption and Fair Sharing, both supported in Alpha. If the
-gate is turned off while a partial-preemption target is pending, Kueue ignores that target and
-handles the Workload through the regular full-eviction path. The algorithm makes no
-priority-band guarantee: a higher-priority candidate can be partially shrunk before or after a
-lower-priority candidate according to the existing ordering and candidate groups.
+This algorithm covers classical preemption in Alpha. With Fair Sharing, the strategy offers a single
+band, so the walk degenerates to shrinking every eligible candidate before evicting any. If the gate
+is turned off while a partial-preemption target is pending, Kueue ignores that target and handles the
+Workload through the regular full-eviction path.
 Flavor assignment runs the same selection through the preemption oracle (`SimulatePreemption`),
 which counts a partial target at its reduced usage.
 
-With the `PartialPreemption` gate off, the shrink pass is skipped and today's whole-eviction pass is
-used, so there is no behavioral change.
+The band walk is behind the `PartialPreemptionPriorityOrder` gate, which requires `PartialPreemption`.
+With the band walk off, Kueue shrinks every eligible candidate in order, and only then whole-evicts
+candidates in order; both gates off leave today's whole eviction unchanged.
 
 #### Eligibility
 
@@ -494,20 +501,39 @@ whole.
 
 #### Candidate ordering
 
-Alpha uses today's candidate ordering. This ordering is independent of partial-preemption cost and
-has no priority-band behavior guarantee. A future cost model may compare candidates by priority,
-queue relationships, and the amount of quota reclaimed (see [Cost model and candidate ordering](FUTURE_WORK.md#cost-model-and-candidate-ordering)).
+The order of the candidates is today's candidate order: the existing candidate groups, then the
+ordering within each group. Partial preemption does not reorder them by cost; it only groups
+consecutive candidates of one group that share an effective priority into a band, and takes the bands
+in order (see [Shrink and evict passes](#shrink-and-evict-passes)). A future cost model may compare
+candidates by priority, queue relationships, and the amount of quota reclaimed (see
+[Cost model and candidate ordering](FUTURE_WORK.md#cost-model-and-candidate-ordering)).
 
 #### Shrink and evict passes
 
-Candidates retain the existing candidate groups and order. The scheduler first walks the candidates
-that can be partially preempted. Each selected partial-preemption target is set directly to that
-PodSet's `partialPreemption.minRetainedCount`; it is not incrementally reduced. If these targets do not free
-enough quota, the scheduler then walks the candidates again for whole eviction until the preemptor
-fits. A candidate whose effective count is already at its minimum is not shrunk again and remains
-eligible for whole eviction.
+Candidates keep the existing candidate groups and order. Grouping them for partial preemption yields
+`bands`: a band is a maximal run of consecutive candidates that belong to the same candidate group and
+share the same effective priority. The order of the candidates, and therefore the bands, is fixed for
+the cycle; shrinking a victim does not move it.
 
-An in-flight victim is considered at its target count in the shrink pass. A later scheduling cycle
+The scheduler walks the bands in order:
+
+1. **Shrink the band.** Visit the band's candidates in order and set each one's target directly to its
+   PodSet's `partialPreemption.minRetainedCount`; a candidate is not reduced incrementally. Stop as soon
+   as the preemptor fits.
+2. **Evict the band.** If the band's shrinks do not suffice, whole-evict the band's candidates in order,
+   on top of the shrinks. The shrinks are not rolled back, so a victim already at its floor is evicted
+   from there, and the plan does not restore the snapshot between the two steps.
+
+If the preemptor still does not fit, the scheduler moves to the next band, keeping the shrinks and
+evictions of the bands before it. A candidate whose effective count is already at its minimum is not
+shrunk again and remains eligible for whole eviction. Because a later band is only reached when the
+earlier ones do not free enough quota, a victim of an early band may be shrunk or evicted while a
+victim of a later band stays untouched, whichever priorities the candidate order puts first.
+
+With the `PartialPreemptionPriorityOrder` gate off, all candidates form one band, so the walk is a
+single shrink pass over every eligible candidate followed by a single whole-eviction pass.
+
+An in-flight victim is considered at its target count when its band is reached. A later scheduling cycle
 may lower that target if needed, but never raises it. Lowering a target does not cancel evictions
 already requested for the old target: Pods selected for eviction under that target continue
 terminating, even if they would not be selected under the new target. Quota remains charged until no
@@ -517,8 +543,8 @@ Pod above the new target remains, including terminating Pods.
 
 For a selected candidate, the initial target is its configured `partialPreemption.minRetainedCount`.
 Fill-back may then raise the target of a victim that was shrunk but not evicted, using a binary search 
-for the largest count that still lets the preemptor fit, so it takes about log2(count - minRetainedCount) fit checks per victim. If shrinking every eligible candidate to its minimum
-is insufficient, whole eviction is used for additional quota.
+for the largest count that still lets the preemptor fit, so it takes about log2(count - minRetainedCount) fit checks per victim. If shrinking the candidates of all bands to their minimum
+is insufficient, whole eviction within the bands is used for additional quota.
 
 #### Issuing preemptions
 
@@ -541,21 +567,27 @@ is dropped. Otherwise, if the victim was shrunk but not evicted, Kueue raises it
 largest count that still lets the preemptor fit, without exceeding an existing in-flight victim's
 target. A victim evicted whole stays evicted.
 
-If the two passes find no target set that fits, the tentative partial and whole-eviction targets
+If no band yields a target set that fits, the tentative partial and whole-eviction targets
 are discarded and the Kueue scheduler runs today's whole-eviction planner, so partial preemption
 never leaves a preemptor `Pending` that whole eviction would admit. The preemptor remains `Pending`
 for a later scheduling cycle only if that also fails.
 
 #### Example
 
-`L1` and `H1` are partial-preemption candidates, each with `count=4` and `minRetainedCount=2`. `L2` is not
-partial-preemptible. Their existing candidate order is `L1`, `L2`, `H1`, and a preemptor needs 5
-units of quota. Alpha first prioritizes partial-preemption candidates, so the shrink pass targets both
-`L1` and `H1` to 2, regardless of `L2`'s position between them in the existing order. If that is
-still insufficient, the whole-eviction pass follows the existing candidate order and evicts `L1`
-whole. That reclaims more quota than needed, so fill-back then partially restores `H1` from 2 to 3.
-The final result is `L1` evicted, `L2` untouched, and `H1` running with 3 replicas, freeing exactly 5
-units in total.
+`V1`, `V2` and `V3` are partial-preemption candidates, each with `count=4` and
+`minRetainedCount=2`. `V1` and `V2` share a candidate group and an effective priority, so they form
+the first band; `V3` sits in a later band. A preemptor needs 5 units of quota.
+
+With the band walk on, the scheduler stays in the first band. It shrinks `V1` to 2, then `V2` to 2,
+which frees 4 units and is still not enough, then evicts `V1` whole from its floor, which frees 6.
+Fill-back partially restores `V2` to 3, keeping exactly the 5 units needed, and leaves `V1` evicted.
+`V3` is never touched. The plan takes from two victims because two suffice.
+
+With the band walk off, all candidates form one band. The shrink pass visits `V1`, `V2` and `V3` in
+order and stops once the three of them at 2 free enough quota, so no victim is evicted, but all three
+lose replicas. Fill-back then raises `V3` back to 3, since `V1` and `V2` at their floor already free 4
+of the 5 units needed. The same 5 units are reclaimed in the end, but spread over three jobs instead
+of two, and without any whole eviction.
 
 When quota later becomes available, `H1` may grow back. Alpha does not guarantee that this regrowth
 will preserve `L2`'s lower-priority allocation: `H1` can reclaim quota currently used by `L2`, which
@@ -658,7 +690,7 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
 | `ConfigurablePreemptions` | In Alpha, victims selected by a `PreemptionConfig` rule are evicted whole. Shrinking them is a Beta criterion. |
 | `RecomputeAssignmentUponPreemptionTargetsOverlap` | May be enabled together with `PartialPreemption` in Alpha, but overlap recomputation may use lower quota usage than the victims will actually retain after partial preemption. Full support for their interaction is deferred to Beta (see [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)). |
 | Fair Sharing | Supported in Alpha. |
-| `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key. |
+| `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key. Bands are split by candidate group and effective priority only, so one band may mix victims from several ClusterQueues. Ordering candidates by LocalQueue usage inside a band is deferred (see [LocalQueue-usage bands](FUTURE_WORK.md#localqueue-usage-bands)). |
 | `PriorityBoost` | No change: candidate ordering uses the effective priority. |
 | Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim. |
 | Topology-Aware Scheduling | In Alpha, a PodSet with a topology assignment is not eligible, so partial preemption never applies to such a PodSet. |
@@ -748,7 +780,9 @@ make this code solid enough prior to committing the changes necessary to impleme
 - The spec count drops after the release, and the Workload is evicted whole after it; the admitted
   count follows both.
 - A victim is shrunk to its configured minimum and fill-back raises it as far as the preemptor
-  allows, and it is evicted whole if the shrink pass is not enough to admit the preemptor.
+  allows, and it is evicted whole if the band's shrinks are not enough to admit the preemptor.
+- Two lower-priority victims: the band walk shrinks both, and only then evicts, before it looks at a
+  less appealing band.
 - Known Alpha limitation: a shrunk higher-priority Workload's scale-up slice preempts a
   lower-priority Workload that the shrink spared.
 - The gate is turned off with a target set.
@@ -766,17 +800,21 @@ make this code solid enough prior to committing the changes necessary to impleme
 #### Alpha
 
 - The `PartialPreemption` feature gate, disabled by default.
+- The `PartialPreemptionPriorityOrder` feature gate, disabled by default and requiring
+  `PartialPreemption`. When enabled, classical preemption walks the candidates band by band, shrinking
+  and then evicting the victims of one band before touching the next; when disabled, it shrinks every
+  eligible victim before it evicts any.
 - Reactive downscaling for batch/Job, RayCluster, RayJob, RayService and SparkApplication.
 - Eligible victims are first shrunk to their configured minimum, and whole eviction is used if that
   is not enough. Fill-back raises shrunk victims to the largest count that still lets the
   preemptor fit.
-- Classical preemption and Fair Sharing are both supported.
+- Classical preemption uses the band walk; with Fair Sharing, partial preemption uses a single band.
 - The tests in the Test Plan.
 - Docs on opting in, setting the partial-preemption minimum, and the recommended Ray and Spark settings.
 
 #### Beta
 
-- The gate is enabled by default, and all reported bugs are fixed.
+- The gates are enabled by default, and all reported bugs are fixed.
 - Support PodSets with a topology assignment, and MultiKueue.
 - Shrink victims selected by `PreemptionConfig` rules.
 - Cover JobSet and the other elastic integrations.
@@ -786,9 +824,10 @@ make this code solid enough prior to committing the changes necessary to impleme
   `RecomputeAssignmentUponPreemptionTargetsOverlap`, with defined behavior and guarantees (see
   [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)).
 - Define priority-aware coordination between regrowth and preemption to avoid quota oscillation;
-  re-evaluate the cost model and candidate ordering, priority-band behavior, the fill-back order,
-  spreading reductions across victims, and a timeout for shrinks that do not converge (see
-  [FUTURE_WORK.md](FUTURE_WORK.md)).
+  re-evaluate the band definition, the cost model and candidate ordering, the fill-back order,
+  spreading reductions across victims, splitting bands by LocalQueue usage (see
+  [LocalQueue-usage bands](FUTURE_WORK.md#localqueue-usage-bands)), and a timeout for shrinks that do
+  not converge (see [FUTURE_WORK.md](FUTURE_WORK.md)).
 - Decide on proactive downscaling, with user feedback.
 
 ## Implementation History
@@ -809,6 +848,11 @@ make this code solid enough prior to committing the changes necessary to impleme
   `retainedCount`); `retainedCount` is no longer cleared after release — completion is detected
   by `count <= retainedCount`.
 - 2026-11-16: Fair Sharing support moved from Beta to Alpha.
+- 2026-12-12: Alpha candidate selection walks the candidates band by band behind the
+  `PartialPreemptionPriorityOrder` gate: a band is a run of consecutive candidates of one candidate
+  group with the same effective priority, and it is shrunk and then evicted before the next band is
+  touched. Splitting bands by LocalQueue fair sharing usage is deferred (see
+  [LocalQueue-usage bands](FUTURE_WORK.md#localqueue-usage-bands)).
 
 ## Drawbacks
 
@@ -860,6 +904,7 @@ the largest count that still fits. Spreading the reduction across victims is fut
 ## Future Work Ideas
 
 Ideas deferred from Alpha are in [FUTURE_WORK.md](FUTURE_WORK.md): the cost model and candidate
-ordering (including priority-band behavior), priority-aware coordination of regrowth and preemption,
-spreading reductions across victims, supporting multiple shrinkable PodSets per Workload, a timeout
-for shrinks that do not converge, and proactive downscaling.
+ordering (including how far a band should be split, e.g. by LocalQueue usage), priority-aware
+coordination of regrowth and preemption, spreading reductions across victims, supporting multiple
+shrinkable PodSets per Workload, a timeout for shrinks that do not converge, and proactive
+downscaling.
