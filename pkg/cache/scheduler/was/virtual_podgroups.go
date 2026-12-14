@@ -95,30 +95,15 @@ func virtualGroupName(prefix, wlName, groupID string) schedulingGroupName {
 	basePrefix := fmt.Sprintf("virtual-%s-", prefix)
 	hashSuffix := "-" + hash
 	maxBodyLen := maxPodNameLength - len(basePrefix) - len(hashSuffix)
-	if maxBodyLen <= 0 {
-		return schedulingGroupName(basePrefix + hash)
-	}
 
 	if groupID == "" {
-		if len(wlName) > maxBodyLen {
-			wlName = strings.TrimRight(wlName[:maxBodyLen], ".-")
-		}
-		if wlName == "" {
-			return schedulingGroupName(basePrefix + hash)
-		}
-		return schedulingGroupName(basePrefix + wlName + hashSuffix)
+		return formatBoundedGroupName(basePrefix, wlName, hash, maxBodyLen)
 	}
 
 	// Reserve room for "-" + groupID inside the body when possible, truncating wlName first.
 	maxWlLen := maxBodyLen - len(groupID) - 1
 	if maxWlLen <= 0 {
-		if len(groupID) > maxBodyLen {
-			groupID = strings.TrimRight(groupID[:maxBodyLen], ".-")
-		}
-		if groupID == "" {
-			return schedulingGroupName(basePrefix + hash)
-		}
-		return schedulingGroupName(basePrefix + groupID + hashSuffix)
+		return formatBoundedGroupName(basePrefix, groupID, hash, maxBodyLen)
 	}
 	if len(wlName) > maxWlLen {
 		wlName = strings.TrimRight(wlName[:maxWlLen], ".-")
@@ -127,6 +112,17 @@ func virtualGroupName(prefix, wlName, groupID string) schedulingGroupName {
 		return schedulingGroupName(basePrefix + groupID + hashSuffix)
 	}
 	return schedulingGroupName(fmt.Sprintf("%s%s-%s%s", basePrefix, wlName, groupID, hashSuffix))
+}
+
+func formatBoundedGroupName(basePrefix, body, hash string, maxBodyLen int) schedulingGroupName {
+	if len(body) > maxBodyLen {
+		body = body[:maxBodyLen]
+	}
+	body = strings.TrimRight(body, ".-")
+	if body == "" {
+		return schedulingGroupName(basePrefix + hash)
+	}
+	return schedulingGroupName(basePrefix + body + "-" + hash)
 }
 
 // newVPG creates a leaf virtual PodGroup with gang count and optional topology constraint
