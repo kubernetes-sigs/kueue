@@ -133,56 +133,46 @@ For this target, the summary is written to
 A worker reconnect is routine: by default the API server ends MultiKueue's
 watches every 30 to 60 minutes. Each reconnect requeues the Workloads of that
 worker. This scenario measures how long new Workloads take to be admitted while
-that requeue runs, and fails when they wait behind it.
+that requeue runs.
 
 ```bash
 make run-performance-multikueue-reconnect
 make test-performance-multikueue-reconnect
 ```
 
-The first target only runs the scenario. The second also checks the result
-against
+The second target also checks the result against
 [`configs/reconnect/expectations.yaml`](configs/reconnect/expectations.yaml)
-and retries once, like the baseline target. Both use
-[`configs/reconnect/configuration.yaml`](configs/reconnect/configuration.yaml),
-and write the same artifacts as the baseline, plus `queue-depth.csv`.
+and retries once, like the baseline target. Both write the baseline artifacts
+plus `queue-depth.csv`.
 
-`reconnect.workerMinRequestTimeout` sets `--min-request-timeout` on the worker
-API servers only, so their watches end within minutes instead of 30 to 60, and
-the manager reconnects through the production code path for the whole run. The
-manager API server keeps its default, so the runner's own Workload watch is not
-affected. The scenario then runs in two steps:
+[`configs/reconnect/configuration.yaml`](configs/reconnect/configuration.yaml)
+adds a `reconnect` section. The runner first admits `workloadCount` Workloads,
+then creates probe Workloads:
 
-1. Preload: create `workloadCount` Workloads, wait until all are admitted, and
-   wait until the MultiKueue workload queue stays empty. The Workloads stay
-   admitted because the benchmark runs no Jobs or Pods.
-2. Probes: create one probe Workload every `reconnect.probeInterval` until
-   `reconnect.reconnects` reconnects have drained and
-   `reconnect.probesAfterReconnects` has passed, then wait until every probe is
-   admitted.
+| Field | Meaning |
+|---|---|
+| `workerMinRequestTimeout` | `--min-request-timeout` of the worker API servers only, so the manager reconnects within minutes. Whole seconds, at least 1s. |
+| `probeInterval` | Interval between probe Workloads. |
+| `reconnects` | Reconnects to observe before probing stops. |
+| `probesAfterReconnects` | How long probing continues after those reconnects. |
 
-A reconnect window starts with a new `multikueue_cluster` reconcile and ends
-when `workqueue_depth{name="multikueue_workload"}` is back to zero. The
-`reconnect` section of the summary reports probe admission latency before,
-during, and after reconnect windows, each window, and the peak queue depth by
-priority: without the low priority, the backlog appears under priority `0`
-instead of `-100`. `queue-depth.csv` holds the sampled queue depth over time.
+The scenario sets `workloadConcurrency: 1`, controller-runtime's default when
+`groupKindConcurrency` is unset. At the shipped value of 10, the requeue drains
+too fast for the scenario to detect a regression. For the same reason, its
+preload throughput and latency are not comparable with the baseline.
 
-The scenario uses `workloadConcurrency: 1`, controller-runtime's default when
-`groupKindConcurrency` is unset. At the shipped value of 10, the burst drains
-before it delays new Workloads in this setup, and the scenario no longer
-detects the regression. The preload also reports the usual throughput and
-latency fields, but at this concurrency they are not comparable with the
-baseline.
+`expectations.yaml` adds a `reconnect` section:
 
-The checker requires at least `reconnect.reconnects` windows and
-`minDuringReconnectProbes` probes during reconnects, and fails when the P90
-latency of those probes exceeds `maxDuringReconnectProbeAdmissionP90Ms`.
+| Field | Meaning |
+|---|---|
+| `maxDuringReconnectProbeAdmissionP90Ms` | Upper bound on the P90 admission latency of probes pending during a reconnect. |
+| `minDuringReconnectProbes` | Minimum number of such probes, so the P90 is meaningful. |
 
-The committed bounds come from local macOS runs, where probes during
-reconnects stayed near 40 ms P90 and reached about 3.4 s with the low priority
-reverted. Recalibrate from at least five runs on the dedicated CI worker before
-relying on them there.
+The checker also requires at least `reconnect.reconnects` reconnects. The
+committed bounds come from local macOS runs, where probes during reconnects
+stayed near 40 ms P90 and reached about 3.4 s with the low priority reverted.
+Recalibrate from at least five runs on the dedicated CI worker before relying
+on them there.
 
 ## Worker-client configuration
 
