@@ -2040,6 +2040,10 @@ func tasOffPlacement(pod *corev1.Pod, info podset.PodSetInfo, ta *kueue.Topology
 	if err := utilmaps.HaveConflict(info.NodeSelector, nodeLabels); err != nil {
 		return nil, podset.BadPodSetsUpdateError("nodeSelector", err)
 	}
+	// A gated Pod can gain node selector entries after admission.
+	if err := utilmaps.HaveConflict(pod.Spec.NodeSelector, nodeLabels); err != nil {
+		return nil, podset.BadPodSetsUpdateError("nodeSelector", err)
+	}
 	return nodeLabels, nil
 }
 
