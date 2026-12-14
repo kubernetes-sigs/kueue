@@ -1487,6 +1487,8 @@ func TestRefillDeferralKeepsPreemptorStatus(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			features.SetFeatureGateDuringTest(t, features.FairSharingRefill, tc.refill)
+			// The preemptor status only changes scheduling with this gate.
+			features.SetFeatureGateDuringTest(t, features.PrioritizePreemptorWorkloads, true)
 
 			now := time.Now().Truncate(time.Second)
 			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
@@ -1605,9 +1607,35 @@ func TestRefillDeferralKeepsPreemptorStatus(t *testing.T) {
 			gotPreemptors := make(map[workload.Reference]bool)
 			for _, head := range qManager.Heads(ctx) {
 				gotPreemptors[workload.Key(head.Obj)] = head.IsPreemptor
+				// Heads pops the workload; give it back without touching its
+				// preemptor record, which RefillDeferred neither sets nor clears.
+				qManager.RequeueWorkload(ctx, &head.Info, qcache.RequeueReasonRefillDeferred, "")
 			}
 			if diff := cmp.Diff(wantPreemptors, gotPreemptors); diff != "" {
 				t.Errorf("Unexpected preemptor status of the heads after the second cycle (-want,+got):\n%s", diff)
+			}
+
+			// Cycle 3: pre-victim finishes terminating and releases its quota, so
+			// pre-preemptor admits.
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(victim), &gotVictim); err != nil {
+				t.Fatalf("Getting workload %s: %v", victim.Name, err)
+			}
+			workload.UnsetQuotaReservationWithCondition(&gotVictim, "Preempted", "Eviction complete", now)
+			if err := cl.Status().Update(ctx, &gotVictim); err != nil {
+				t.Fatalf("Releasing the quota of %s: %v", victim.Name, err)
+			}
+			if err := cqCache.DeleteWorkload(log, workload.Key(&gotVictim)); err != nil {
+				t.Fatalf("Deleting %s from the cache: %v", victim.Name, err)
+			}
+			scheduler.schedule(ctx)
+			wg.Wait()
+
+			var gotPreemptor kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(preemptor), &gotPreemptor); err != nil {
+				t.Fatalf("Getting workload %s: %v", preemptor.Name, err)
+			}
+			if !workload.HasQuotaReservation(&gotPreemptor) {
+				t.Errorf("Workload %s has no quota reservation after the victim released its quota", preemptor.Name)
 			}
 		})
 	}
