@@ -885,16 +885,15 @@ func workloadFits(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrow
 
 // fastFail returns the option which makes the configurable evaluator yield no
 // candidate when all its candidates together cannot help. It only applies to a
-// workload using TAS, as the fit check is cheap otherwise. With the
-// ConfigurablePreemptionsTopologyMonotonicFastFail feature gate, it applies when
-// the topology fit of the workload is evidently monotonic. The
-// ConfigurablePreemptionsTopologyGeneralFastFail feature gate extends it to every
+// workload using TAS, as the fit check is cheap otherwise, and when the topology
+// fit of the workload is evidently monotonic. The
+// ConfigurablePreemptionsGeneralFastFail feature gate extends it to every
 // workload using TAS.
 func fastFail(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrowing bool) []configurable.FindCandidatesOption {
-	if !features.Enabled(features.ConfigurablePreemptionsTopologyMonotonicFastFail) || len(preemptionCtx.tasRequests) == 0 {
+	if len(preemptionCtx.tasRequests) == 0 {
 		return nil
 	}
-	if !features.Enabled(features.ConfigurablePreemptionsTopologyGeneralFastFail) &&
+	if !features.Enabled(features.ConfigurablePreemptionsGeneralFastFail) &&
 		!preemptionCtx.preemptorCQ.TopologyFitIsEvidentlyMonotonic(&preemptionCtx.preemptor, preemptionCtx.tasRequests, preemptionCtx.snapshot.DRAChecker) {
 		return nil
 	}

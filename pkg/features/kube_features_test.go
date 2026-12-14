@@ -461,67 +461,38 @@ func TestFeatureGateDependencies(t *testing.T) {
 			wantErr: cmpopts.AnyError,
 		},
 
-		"ConfigurablePreemptionsTopologyMonotonicFastFail: disabled by default": {
-			feature: ConfigurablePreemptionsTopologyMonotonicFastFail,
+		"ConfigurablePreemptionsGeneralFastFail: disabled by default": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
 			wantEnabled: map[featuregate.Feature]bool{
-				ConfigurablePreemptionsTopologyMonotonicFastFail: false,
+				ConfigurablePreemptionsGeneralFastFail: false,
 			},
 		},
-		"ConfigurablePreemptionsTopologyMonotonicFastFail: enabled with its dependencies": {
-			feature: ConfigurablePreemptionsTopologyMonotonicFastFail,
+		"ConfigurablePreemptionsGeneralFastFail: enabled with its dependencies": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
 			set: map[string]bool{
-				string(ConfigurablePreemptionsTopologyMonotonicFastFail): true,
-				string(ConfigurablePreemptions):                          true,
-				string(TopologyAwareScheduling):                          true,
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                true,
+				string(TopologyAwareScheduling):                true,
 			},
 			wantEnabled: map[featuregate.Feature]bool{
-				ConfigurablePreemptionsTopologyMonotonicFastFail: true,
+				ConfigurablePreemptionsGeneralFastFail: true,
 			},
 		},
-		"ConfigurablePreemptionsTopologyMonotonicFastFail: requires ConfigurablePreemptions": {
-			feature: ConfigurablePreemptionsTopologyMonotonicFastFail,
+		"ConfigurablePreemptionsGeneralFastFail: requires ConfigurablePreemptions": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
 			set: map[string]bool{
-				string(ConfigurablePreemptionsTopologyMonotonicFastFail): true,
-				string(ConfigurablePreemptions):                          false,
-				string(TopologyAwareScheduling):                          true,
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                false,
+				string(TopologyAwareScheduling):                true,
 			},
 			wantErr: cmpopts.AnyError,
 		},
-		"ConfigurablePreemptionsTopologyMonotonicFastFail: requires TopologyAwareScheduling": {
-			feature: ConfigurablePreemptionsTopologyMonotonicFastFail,
+		"ConfigurablePreemptionsGeneralFastFail: requires TopologyAwareScheduling": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
 			set: map[string]bool{
-				string(ConfigurablePreemptionsTopologyMonotonicFastFail): true,
-				string(ConfigurablePreemptions):                          true,
-				string(TopologyAwareScheduling):                          false,
-			},
-			wantErr: cmpopts.AnyError,
-		},
-
-		"ConfigurablePreemptionsTopologyGeneralFastFail: disabled by default": {
-			feature: ConfigurablePreemptionsTopologyGeneralFastFail,
-			wantEnabled: map[featuregate.Feature]bool{
-				ConfigurablePreemptionsTopologyGeneralFastFail: false,
-			},
-		},
-		"ConfigurablePreemptionsTopologyGeneralFastFail: enabled with its dependencies": {
-			feature: ConfigurablePreemptionsTopologyGeneralFastFail,
-			set: map[string]bool{
-				string(ConfigurablePreemptionsTopologyGeneralFastFail):   true,
-				string(ConfigurablePreemptionsTopologyMonotonicFastFail): true,
-				string(ConfigurablePreemptions):                          true,
-				string(TopologyAwareScheduling):                          true,
-			},
-			wantEnabled: map[featuregate.Feature]bool{
-				ConfigurablePreemptionsTopologyGeneralFastFail: true,
-			},
-		},
-		"ConfigurablePreemptionsTopologyGeneralFastFail: requires ConfigurablePreemptionsTopologyMonotonicFastFail": {
-			feature: ConfigurablePreemptionsTopologyGeneralFastFail,
-			set: map[string]bool{
-				string(ConfigurablePreemptionsTopologyGeneralFastFail):   true,
-				string(ConfigurablePreemptionsTopologyMonotonicFastFail): false,
-				string(ConfigurablePreemptions):                          true,
-				string(TopologyAwareScheduling):                          true,
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                true,
+				string(TopologyAwareScheduling):                false,
 			},
 			wantErr: cmpopts.AnyError,
 		},

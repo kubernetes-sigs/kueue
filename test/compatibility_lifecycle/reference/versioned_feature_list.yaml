@@ -97,13 +97,7 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
-- name: ConfigurablePreemptionsTopologyGeneralFastFail
-  versionedSpecs:
-  - default: false
-    lockToDefault: false
-    preRelease: Alpha
-    version: "0.22"
-- name: ConfigurablePreemptionsTopologyMonotonicFastFail
+- name: ConfigurablePreemptionsGeneralFastFail
   versionedSpecs:
   - default: false
     lockToDefault: false

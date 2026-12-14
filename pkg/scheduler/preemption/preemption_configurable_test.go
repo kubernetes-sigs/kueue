@@ -369,7 +369,6 @@ func TestConfigurablePreemptions(t *testing.T) {
 		targetCQ                       kueue.ClusterQueueReference
 		fairSharing                    *config.FairSharing
 		configurablePreemptionDisabled bool
-		monotonicFastFail              bool
 		generalFastFail                bool
 		wantPreempted                  sets.Set[workload.Reference]
 		wantReasons                    map[workload.Reference]string
@@ -1205,50 +1204,20 @@ func TestConfigurablePreemptions(t *testing.T) {
 			targetCQ:      "a",
 			wantPreempted: sets.New[workload.Reference]("/b1"),
 		},
-		"without the fast fail feature gates: the candidates are evaluated one by one": {
+		"one by one evaluation is skipped if preempting all the candidates would not help": {
 			clusterQueues:        append(tasCQs("5"), tasOverlapCQ),
 			resourceFlavors:      []*kueue.ResourceFlavor{tasFlavor, tasOverlapFlavor},
 			topologies:           []*kueue.Topology{tasTopology},
 			nodes:                slices.Concat(tasNodes, []corev1.Node{tasNode("x3")}),
 			config:               lowTierThenTopologyConfig,
 			admitted:             unhelpfulCandidates(),
-			incoming:             tasIncomingWl,
-			assignment:           tasAssignment,
-			targetCQ:             "a",
-			wantPreempted:        sets.New[workload.Reference](),
-			wantTopologySearches: new(3),
-		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: one by one evaluation is skipped if preempting all the candidates would not help": {
-			clusterQueues:        append(tasCQs("5"), tasOverlapCQ),
-			resourceFlavors:      []*kueue.ResourceFlavor{tasFlavor, tasOverlapFlavor},
-			topologies:           []*kueue.Topology{tasTopology},
-			nodes:                slices.Concat(tasNodes, []corev1.Node{tasNode("x3")}),
-			config:               lowTierThenTopologyConfig,
-			admitted:             unhelpfulCandidates(),
-			monotonicFastFail:    true,
 			incoming:             tasIncomingWl,
 			assignment:           tasAssignment,
 			targetCQ:             "a",
 			wantPreempted:        sets.New[workload.Reference](),
 			wantTopologySearches: new(1),
 		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: the candidates are evaluated one by one when preempting them all would help": {
-			clusterQueues:   tasCQs("4"),
-			resourceFlavors: []*kueue.ResourceFlavor{tasFlavor},
-			topologies:      []*kueue.Topology{tasTopology},
-			nodes:           tasNodes,
-			config:          topologyTriggerConfig,
-			admitted: []kueue.Workload{
-				tasAdmittedWl("a1", "x1"),
-				tasAdmittedWl("a2", "x2"),
-			},
-			monotonicFastFail: true,
-			incoming:          tasIncomingWl,
-			assignment:        tasAssignment,
-			targetCQ:          "a",
-			wantPreempted:     sets.New[workload.Reference]("/a1"),
-		},
-		"with ConfigurablePreemptionsTopologyMonotonicFastFail: the candidates are evaluated one by one for several PodSets": {
+		"the candidates are evaluated one by one for several PodSets": {
 			clusterQueues:   rackCQs,
 			resourceFlavors: []*kueue.ResourceFlavor{rackFlavor},
 			topologies:      []*kueue.Topology{rackTopology},
@@ -1262,13 +1231,12 @@ func TestConfigurablePreemptions(t *testing.T) {
 			// room (2 CPUs on y2) than r1, and the large Pod takes y1.
 			// With a2 preempted as well, r1 is the rack with less room, so the
 			// small Pod takes y1, and no node has 3 free CPUs for the large Pod.
-			monotonicFastFail: true,
-			incoming:          twoPodSetsIncomingWl,
-			assignment:        twoPodSetsAssignment,
-			targetCQ:          "a",
-			wantPreempted:     sets.New[workload.Reference]("/a1"),
+			incoming:      twoPodSetsIncomingWl,
+			assignment:    twoPodSetsAssignment,
+			targetCQ:      "a",
+			wantPreempted: sets.New[workload.Reference]("/a1"),
 		},
-		"with ConfigurablePreemptionsTopologyGeneralFastFail: the candidates are checked at once for several PodSets": {
+		"with ConfigurablePreemptionsGeneralFastFail: the candidates are checked at once for several PodSets": {
 			clusterQueues:   rackCQs,
 			resourceFlavors: []*kueue.ResourceFlavor{rackFlavor},
 			topologies:      []*kueue.Topology{rackTopology},
@@ -1280,12 +1248,11 @@ func TestConfigurablePreemptions(t *testing.T) {
 			},
 			// As above, the incoming workload does not fit with both a1 and a2
 			// preempted, so the preemption of a1 alone is missed.
-			monotonicFastFail: true,
-			generalFastFail:   true,
-			incoming:          twoPodSetsIncomingWl,
-			assignment:        twoPodSetsAssignment,
-			targetCQ:          "a",
-			wantPreempted:     sets.New[workload.Reference](),
+			generalFastFail: true,
+			incoming:        twoPodSetsIncomingWl,
+			assignment:      twoPodSetsAssignment,
+			targetCQ:        "a",
+			wantPreempted:   sets.New[workload.Reference](),
 		},
 	}
 
@@ -1296,11 +1263,8 @@ func TestConfigurablePreemptions(t *testing.T) {
 			// Only the cases exercising the QuotaFeasibleAndInsufficientTopology trigger need
 			// TAS; the others keep running without it, as most deployments do.
 			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, len(tc.topologies) > 0)
-			if tc.monotonicFastFail {
-				features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionsTopologyMonotonicFastFail, true)
-			}
 			if tc.generalFastFail {
-				features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionsTopologyGeneralFastFail, true)
+				features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptionsGeneralFastFail, true)
 			}
 			if tc.wantTopologySearches != nil {
 				// Make every topology assignment search ask the node evaluator.
