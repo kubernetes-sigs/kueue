@@ -889,36 +889,45 @@ test-performance-multikueue-runner: gotestsum
 	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit-performance-multikueue-runner.xml -- \
 		$(GOFLAGS) $(GO_TEST_FLAGS) ./test/performance/multikueue/...
 
+# Runs one MultiKueue scenario into $(ARTIFACTS)/<target>. $(1): configuration file.
+define run-performance-multikueue-scenario
+mkdir -p "$(ARTIFACTS)/$@"
+KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" \
+$(MULTIKUEUE_PERFORMANCE_RUNNER) \
+	--o "$(ARTIFACTS)/$@" \
+	--crds=$(PROJECT_DIR)/config/components/crd/bases \
+	--config=$(1) $(MULTIKUEUE_PERFORMANCE_ARGS)
+endef
+
+# Checks the summary of one MultiKueue scenario. $(1): run target, $(2): configuration file,
+# $(3): expectations file, $(4): JUnit report name.
+define check-performance-multikueue-scenario
+$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit-$(4).xml -- \
+	$(GOFLAGS) $(GO_TEST_FLAGS) ./test/performance/multikueue/checker \
+	--summary=$(ARTIFACTS)/$(1)/summary.yaml \
+	--config=$(2) \
+	--expectations=$(3)
+endef
+
 .PHONY: run-performance-multikueue
 run-performance-multikueue: envtest performance-multikueue-runner
-	mkdir -p "$(ARTIFACTS)/$@"
-	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" \
-	$(MULTIKUEUE_PERFORMANCE_RUNNER) \
-		--o "$(ARTIFACTS)/$@" \
-		--crds=$(PROJECT_DIR)/config/components/crd/bases \
-		--config=$(MULTIKUEUE_PERFORMANCE_CONFIG) $(MULTIKUEUE_PERFORMANCE_ARGS)
+	$(call run-performance-multikueue-scenario,$(MULTIKUEUE_PERFORMANCE_CONFIG))
 
 .PHONY: test-performance-multikueue-once
 test-performance-multikueue-once: test-performance-multikueue-runner run-performance-multikueue
-	$(GOTESTSUM) --junitfile $(ARTIFACTS)/junit-performance-multikueue.xml -- \
-		$(GOFLAGS) $(GO_TEST_FLAGS) ./test/performance/multikueue/checker \
-		--summary=$(ARTIFACTS)/run-performance-multikueue/summary.yaml \
-		--config=$(MULTIKUEUE_PERFORMANCE_CONFIG) \
-		--expectations=$(MULTIKUEUE_PERFORMANCE_EXPECTATIONS)
+	$(call check-performance-multikueue-scenario,run-performance-multikueue,$(MULTIKUEUE_PERFORMANCE_CONFIG),$(MULTIKUEUE_PERFORMANCE_EXPECTATIONS),performance-multikueue)
 
 .PHONY: test-performance-multikueue
 test-performance-multikueue:
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-performance-multikueue-once
 
-# The worker reconnect scenario reuses the targets above with its own configuration and expectations.
 .PHONY: run-performance-multikueue-reconnect
-run-performance-multikueue-reconnect: MULTIKUEUE_PERFORMANCE_CONFIG = $(MULTIKUEUE_RECONNECT_PERFORMANCE_CONFIG)
-run-performance-multikueue-reconnect: run-performance-multikueue
+run-performance-multikueue-reconnect: envtest performance-multikueue-runner
+	$(call run-performance-multikueue-scenario,$(MULTIKUEUE_RECONNECT_PERFORMANCE_CONFIG))
 
 .PHONY: test-performance-multikueue-reconnect-once
-test-performance-multikueue-reconnect-once: MULTIKUEUE_PERFORMANCE_CONFIG = $(MULTIKUEUE_RECONNECT_PERFORMANCE_CONFIG)
-test-performance-multikueue-reconnect-once: MULTIKUEUE_PERFORMANCE_EXPECTATIONS = $(MULTIKUEUE_RECONNECT_PERFORMANCE_EXPECTATIONS)
-test-performance-multikueue-reconnect-once: test-performance-multikueue-once
+test-performance-multikueue-reconnect-once: test-performance-multikueue-runner run-performance-multikueue-reconnect
+	$(call check-performance-multikueue-scenario,run-performance-multikueue-reconnect,$(MULTIKUEUE_RECONNECT_PERFORMANCE_CONFIG),$(MULTIKUEUE_RECONNECT_PERFORMANCE_EXPECTATIONS),performance-multikueue-reconnect)
 
 .PHONY: test-performance-multikueue-reconnect
 test-performance-multikueue-reconnect:
