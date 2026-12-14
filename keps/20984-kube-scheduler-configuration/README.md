@@ -114,8 +114,9 @@ Add `KubeScheduler` to `Configuration` in `apis/config/v1beta2/configuration_typ
 type Configuration struct {
     // ... existing fields ...
 
-    // KubeScheduler configures kube-scheduler integration options used when
-    // SchedulerLibraryIntegration is enabled.
+    // KubeScheduler configures kube-scheduler integration options.
+    // This is an alpha-level field and requires the SchedulerLibraryIntegration
+    // feature gate.
     // +optional
     KubeScheduler *KubeSchedulerOptions `json:"kubeScheduler,omitempty"`
 }
