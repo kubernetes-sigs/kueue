@@ -61,9 +61,8 @@ func TestMultiKueueAdapter(t *testing.T) {
 		Generation(2).
 		FirstWorkerGroupReplicas(3, 0, 5)
 	autoscalingGates := map[featuregate.Feature]bool{
-		features.WorkloadIdentifierAnnotations:      false,
-		features.MultiKueueRayInTreeAutoscaling:     true,
-		features.KubeRayServiceUsingTopLevelSuspend: true,
+		features.WorkloadIdentifierAnnotations:  false,
+		features.MultiKueueRayInTreeAutoscaling: true,
 	}
 
 	cases := map[string]struct {
@@ -204,10 +203,9 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"autoscaling: sync reflects an autoscaler resize but does not forward serveConfigV2 when MultiKueueRemoteSpecSync is disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.WorkloadIdentifierAnnotations:      false,
-				features.MultiKueueRayInTreeAutoscaling:     true,
-				features.KubeRayServiceUsingTopLevelSuspend: true,
-				features.MultiKueueRemoteSpecSync:           false,
+				features.WorkloadIdentifierAnnotations:  false,
+				features.MultiKueueRayInTreeAutoscaling: true,
+				features.MultiKueueRemoteSpecSync:       false,
 			},
 			managersRayServices: []rayv1.RayService{
 				*autoscalingRayServiceBuilder.Clone().WithServeConfigV2("new-config").Obj(),

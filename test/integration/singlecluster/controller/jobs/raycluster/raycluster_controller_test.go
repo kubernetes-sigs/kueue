@@ -517,7 +517,6 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			},
 		}),
 		ginkgo.Entry("Head ready before cluster state becomes ready", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{features.RayClusterHeadPodReady: true},
 			jobStatus: rayv1.RayClusterStatus{
 				Conditions: []metav1.Condition{{
 					Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue,
@@ -530,7 +529,6 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			},
 		}),
 		ginkgo.Entry("Head loses readiness while cluster state remains ready", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{features.RayClusterHeadPodReady: true},
 			beforeJobStatus: &rayv1.RayClusterStatus{
 				State: rayv1.Ready,
 				Conditions: []metav1.Condition{{

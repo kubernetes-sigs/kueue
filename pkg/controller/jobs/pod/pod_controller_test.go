@@ -513,7 +513,6 @@ func TestRun(t *testing.T) {
 	kataRuntimeClass := utiltesting.MakeRuntimeClass("kata", "kata").
 		PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).
 		Obj()
-	verifyRoleRequests := map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true}
 
 	testCases := map[string]struct {
 		initObjects  []client.Object
@@ -534,24 +533,22 @@ func TestRun(t *testing.T) {
 			wantPods: []corev1.Pod{*testingpod.MakePod("test-pod", metav1.NamespaceDefault).Obj()},
 		},
 		"honest group within reservation is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{Key: types.NamespacedName{Name: "p2", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"forged hash requesting more than the role reserves keeps only that pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{
@@ -563,12 +560,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"pod requesting a resource the role reserves none of is kept gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedOversizedPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedOversizedPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedOversizedPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedOversizedPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -577,19 +573,17 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod requesting less than the role reserves is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "500m")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "500m")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "500m")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "500m")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"unknown role name is a permanent error": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
+			wl: wlWithRoleA("1"),
 			pods: []corev1.Pod{
 				*testingpod.MakePod("p1", metav1.NamespaceDefault).
 					Image("", nil).
@@ -611,12 +605,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"init-container requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedInitContainerPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedInitContainerPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedInitContainerPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedInitContainerPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -625,12 +618,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"sidecar requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedSidecarPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedSidecarPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedSidecarPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedSidecarPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -639,12 +631,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod-level resource requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedPodLevelResourcesPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedPodLevelResourcesPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -653,23 +644,21 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose template sets only limits is ungated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("1", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("1", false)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("1", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("1", false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than a limits-only role reserves is kept gated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("2", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("2", true)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("2", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("2", true)},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -678,25 +667,23 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose requests come from the LimitRange defaultRequest is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "1")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{ungatedGroupPod("p1", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than the LimitRange defaultRequest is kept gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedGroupPod("p1", "2")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "2")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{gatedGroupPod("p1", "2")},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -705,20 +692,18 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod with RuntimeClass overhead fitting its role is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
-			wl:           wlWithRoleARuntimeClass,
-			pods:         []corev1.Pod{runtimeClassPod(true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{runtimeClassPod(false)},
+			initObjects: []client.Object{kataRuntimeClass},
+			wl:          wlWithRoleARuntimeClass,
+			pods:        []corev1.Pod{runtimeClassPod(true)},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{runtimeClassPod(false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"RuntimeClass overhead increase keeps an oversized replacement pod gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
+			initObjects: []client.Object{kataRuntimeClass},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
 				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
 					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
@@ -737,7 +722,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead increase still allows a pod fitting the original role": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -755,7 +739,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead decrease preserves the original role overhead": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -3581,7 +3564,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is removed for all pods in the group if workload is admitted": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -3688,7 +3670,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is kept for a group pod requesting more than its role reserves": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -4364,7 +4345,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for pod group of size 1": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -4457,7 +4437,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for set of Running, Failed, Succeeded pods": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -6178,7 +6157,6 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
-			featureGates:    map[featuregate.Feature]bool{features.DeclareWorkloadFailureOnUnretriablePodGroups: true},
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
@@ -8644,7 +8622,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"deleted unschedulable pods are finalized": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().

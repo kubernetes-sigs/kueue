@@ -937,7 +937,6 @@ func TestWlReconcile(t *testing.T) {
 			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout, Priority: new(handler.LowPriority)},
 		},
 		"tolerations added to the local workload are copied to the admitted remote workload": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -1010,7 +1009,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"remote workload is kept and the job is synced when the worker rejects the added tolerations": {
-			featureGates:         map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: apierrors.NewForbidden(kueue.Resource("workloads"), "wl1", errors.New("podSets are immutable")),
 			managersWorkloads: []kueue.Workload{
@@ -1581,9 +1579,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority boost change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.PriorityBoost:                     true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.PriorityBoost:                 true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1964,8 +1961,7 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -2108,9 +2104,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"non-Forbidden update error on added tolerations is returned": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: errFake,
 			managersWorkloads: []kueue.Workload{
@@ -5543,8 +5536,7 @@ func TestFinishLeaderWorkerSetGroupWhenWorkerFailsToAddTolerations(t *testing.T)
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.WorkloadIdentifierAnnotations:     false,
-				features.AllowAddingPodTemplateTolerations: true,
+				features.WorkloadIdentifierAnnotations: false,
 			})
 			ctx, _ := utiltesting.ContextWithLog(t)
 
