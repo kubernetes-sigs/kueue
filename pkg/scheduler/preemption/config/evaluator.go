@@ -186,6 +186,30 @@ func (p *PreemptionEvaluator) FindCandidates(
 	workloadQuotaFits func() bool,
 	yield func(*policy.Target) bool,
 ) (interrupted bool) {
+	return p.findCandidates(snapshot, frsNeedPreemption, workloadQuotaFits, false, yield)
+}
+
+// FindEvictedCandidates is like FindCandidates, but only yields candidates that
+// are already being evicted (workload.IsEvicted). Already-evicted victims do not
+// consume PreemptionLimit budgets or record BlockingLimit/RetryAt state, so
+// partial preemption's shrink pass can account for their pending evictions
+// without evaluating fresh configurable victims.
+func (p *PreemptionEvaluator) FindEvictedCandidates(
+	snapshot *schdcache.Snapshot,
+	frsNeedPreemption sets.Set[resources.FlavorResource],
+	workloadQuotaFits func() bool,
+	yield func(*policy.Target) bool,
+) (interrupted bool) {
+	return p.findCandidates(snapshot, frsNeedPreemption, workloadQuotaFits, true, yield)
+}
+
+func (p *PreemptionEvaluator) findCandidates(
+	snapshot *schdcache.Snapshot,
+	frsNeedPreemption sets.Set[resources.FlavorResource],
+	workloadQuotaFits func() bool,
+	evictedOnly bool,
+	yield func(*policy.Target) bool,
+) (interrupted bool) {
 	yield = policy.YieldFromSnapshot(snapshot, yield)
 
 	if !p.HasRules() {
@@ -197,7 +221,7 @@ func (p *PreemptionEvaluator) FindCandidates(
 	if err != nil {
 		return
 	}
-	if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
+	if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
 		return true
 	}
 
@@ -212,7 +236,7 @@ func (p *PreemptionEvaluator) FindCandidates(
 		if err != nil {
 			return
 		}
-		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
 			return true
 		}
 	}
@@ -225,7 +249,7 @@ func (p *PreemptionEvaluator) FindCandidates(
 		if err != nil {
 			return
 		}
-		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, evictedOnly, yield) {
 			return true
 		}
 	}
@@ -237,10 +261,14 @@ func (p *PreemptionEvaluator) iterateOverCandidates(
 	snapshot *schdcache.Snapshot,
 	candidates []*configurableCandidate,
 	budget *limits.PreemptionLimitBudget,
+	evictedOnly bool,
 	yield func(*policy.Target) bool,
 ) (interrupted bool) {
 	preemptorCQ := snapshot.ClusterQueue(p.preemptor.ClusterQueue)
 	for _, candidate := range candidates {
+		if evictedOnly && !workload.IsEvicted(candidate.WlInfo.Obj) {
+			continue
+		}
 		targetCQ := snapshot.ClusterQueue(candidate.WlInfo.ClusterQueue)
 		consumedLimits, blockingLimit, withinLimits := budget.TryConsume(p.preemptor, candidate.WlInfo, preemptorCQ, targetCQ)
 		if !withinLimits {
