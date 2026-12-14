@@ -691,11 +691,13 @@ type PreemptionConfigSpec struct {
   // The first pass after which the workload fits and the pass-level constraints hold wins;
   // on failure, all simulated evictions roll back before the next pass starts.
   // When omitted, a single default pass runs all Rules with preemptorBorrowing: Allowed.
+  // The order of passes matters, so the list is atomic: an update replaces it as a whole.
+  // Pass names must be unique.
   //
   // +optional
-  // +listType=map
-  // +listMapKey=name
+  // +listType=atomic
   // +kubebuilder:validation:MaxItems=8
+  // +kubebuilder:validation:XValidation:rule="self.all(p, self.exists_one(q, q.name == p.name))",message="pass names must be unique"
   Passes []PreemptionConfigPass `json:"passes,omitempty"`
 }
 
@@ -1392,6 +1394,9 @@ Some policies instead need an all-or-nothing attempt that rolls back if the fina
 
 `spec.rules` stays flat (preserving `v1alpha1` compatibility), and `spec.passes` adds an optional ordered list of isolated passes (capped with `MaxItems` to bound scheduler latency):
 
+- Passes run in the order they are listed.
+  The list is atomic (`+listType=atomic`), so an update always replaces it as a whole and the stored order is the order that was written.
+  A validation rule keeps pass names unique.
 - Each pass runs the rules listed in its `ruleNames` through the trigger tiers.
 - The first pass after which the workload fits and the pass-level constraints hold wins.
   Fitting refers to the preemption simulation; admission happens later and can still fail (for example, because of overlapping preemption targets).
@@ -1719,7 +1724,7 @@ to implement this enhancement.
    - Passes run in order and the first one after which the workload fits and the pass-level constraints hold wins; a failed pass rolls back its simulated evictions before the next pass starts.
    - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Allowed` does not.
    - Omitting `spec.passes` runs all rules in a single pass with `preemptorBorrowing: Allowed`.
-   - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass.
+   - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass, and duplicate pass names.
 8. Translation of `spec.preemption` (`ConfigurablePreemptionsTranslateSpecPreemption`):
    - Table tests of the translation: every combination of `withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort` (policy and `maxPriorityThreshold`), and the supported global `preemptionStrategies` lists produces the config in the [mapping file](SPEC_PREEMPTION_TRANSLATION.md).
    - With the gate on, the `ClusterQueue` webhook rejects the annotation together with a `spec.preemption` policy other than `Never`, and a stored ClusterQueue that sets both is inactive.
