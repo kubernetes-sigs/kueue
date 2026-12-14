@@ -134,6 +134,11 @@ type partialPlan struct {
 	// victims are the memorized candidates, in the order in which the strategy
 	// offered them first.
 	victims []*victim
+	// lastBand holds the victims of the band the search fits with, in the order
+	// in which the strategy offered them. It is the only band that fill-back
+	// returns to: the earlier bands are evicted in full, and filling any of them
+	// back would need what the workload took from this one.
+	lastBand []*victim
 	// byKey indexes the victims by Workload, for a walk to find a victim that
 	// was offered before.
 	byKey map[workload.Reference]*victim
@@ -189,8 +194,10 @@ func (p *partialPlan) creditInProgress(ctx context.Context) bool {
 func (p *partialPlan) shrinkBand(ctx context.Context, band iter.Seq[*Target]) bool {
 	p.strategy.pCtx.shrinkingPlan = p
 	defer func() { p.strategy.pCtx.shrinkingPlan = nil }()
+	p.lastBand = p.lastBand[:0]
 	for candidate := range band {
 		v := p.observe(candidate)
+		p.lastBand = append(p.lastBand, v)
 		keep := v.shrunk()
 		if keep == v.keep {
 			continue
@@ -287,9 +294,15 @@ func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
 }
 
 // fillBack returns to the victims what the workload does not need, starting
-// with what disrupts them most. Each pass goes over the memorized victims in
-// the reverse order. A victim with a shrink in progress never gets more than
-// that shrink leaves it, unless it is left out altogether.
+// with what disrupts them most. Each pass goes over the victims of the last
+// band in the reverse order. A victim with a shrink in progress never gets more
+// than that shrink leaves it, unless it is left out altogether.
+//
+// Only the last band is filled back. The workload fits with the last band only
+// after the search evicted every earlier band in full, and the state with
+// nothing taken from the last band did not fit. So the last band always keeps
+// something preempted, and giving an earlier band back would leave the later
+// one paying: the next search would preempt the earlier band again.
 func (p *partialPlan) fillBack(ctx context.Context) {
 	// tryKeep leaves more to the victim if the workload still fits then.
 	tryKeep := func(v *victim, keep int32) bool {
@@ -305,20 +318,20 @@ func (p *partialPlan) fillBack(ctx context.Context) {
 		return false
 	}
 	// A. A victim that the plan evicted and that can shrink keeps its floor.
-	for _, v := range slices.Backward(p.victims) {
+	for _, v := range slices.Backward(p.lastBand) {
 		if v.keep == keepNone && v.canShrink() {
 			tryKeep(v, v.floor())
 		}
 	}
 	// B. A victim that the plan evicted is not evicted.
-	for _, v := range slices.Backward(p.victims) {
+	for _, v := range slices.Backward(p.lastBand) {
 		if v.keep == keepNone {
 			tryKeep(v, v.inProgress())
 		}
 	}
 	// C. A victim that the plan shrank does not shrink, or else shrinks to the
 	// largest count that still fits.
-	for _, v := range slices.Backward(p.victims) {
+	for _, v := range slices.Backward(p.lastBand) {
 		inProgress := v.inProgress()
 		if v.keep == keepNone || v.keep >= inProgress || tryKeep(v, inProgress) {
 			continue

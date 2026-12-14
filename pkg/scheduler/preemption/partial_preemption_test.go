@@ -744,8 +744,42 @@ func TestPartialPlanBands(t *testing.T) {
 				{shrinkable("b", 6, 1).Obj()},
 			},
 			incomingCPU: "5",
-			wantTargets: []planTarget{shrink("b", 1)},
+			wantTargets: []planTarget{evict("a"), shrink("b", 5)},
 			wantYielded: 5,
+		},
+		"a victim of a later band is evicted when its floor does not free enough": {
+			quota: "10",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 2).Obj()},
+				{shrinkable("b", 8, 1).Obj()},
+			},
+			incomingCPU: "10",
+			wantTargets: []planTarget{evict("a"), evict("b")},
+			wantYielded: 6,
+		},
+		"an earlier band is not filled back while the last band still pays": {
+			quota: "20",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 4).Obj()},
+				{shrinkable("b", 6, 1).Obj()},
+			},
+			incomingCPU: "15",
+			// Restoring a would fit: a, b at its floor and the preemptor need
+			// exactly the quota. The plan leaves a evicted and keeps what b does
+			// not need: b at 5, with 20-15 in use.
+			wantTargets: []planTarget{evict("a"), shrink("b", 5)},
+			wantYielded: 5,
+		},
+		"only the last of three bands is filled back": {
+			quota: "30",
+			bands: [][]*kueue.Workload{
+				{fixed("a", 4).Obj()},
+				{fixed("c", 4).Obj()},
+				{shrinkable("b", 12, 1).Obj()},
+			},
+			incomingCPU: "22",
+			wantTargets: []planTarget{evict("a"), evict("c"), shrink("b", 8)},
+			wantYielded: 8,
 		},
 	}
 	for name, tc := range cases {

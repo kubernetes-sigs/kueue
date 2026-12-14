@@ -331,21 +331,6 @@ func (c *cacheCandidateIterator) save() func() {
 	}
 }
 
-// peek returns the candidate that Next would return and the function that
-// consumes it, leaving the position unchanged. It implements segmentCursor.
-func (c *cacheCandidateIterator) peek(borrow bool) (bandMember, func(), bool) {
-	restore := c.save()
-	wl, reason := c.Next(borrow)
-	if wl == nil {
-		restore()
-		return bandMember{}, nil, false
-	}
-	// Next returns the workload of the segment it stopped at.
-	member := bandMember{wl: wl, reason: reason, segment: c.segmentIndex}
-	restore()
-	return member, func() { c.Next(borrow) }, true
-}
-
 func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
 	c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
 	for i, b := range c.segments[c.segmentIndex] {

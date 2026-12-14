@@ -546,6 +546,13 @@ Fill-back may then raise the target of a victim that was shrunk but not evicted,
 for the largest count that still lets the preemptor fit, so it takes about log2(count - minRetainedCount) fit checks per victim. If shrinking the candidates of all bands to their minimum
 is insufficient, whole eviction within the bands is used for additional quota.
 
+When the band walk is on, fill-back only applies to the last band, that is, the band in which the
+preemptor fits. The victims of the earlier bands stay shrunk or evicted. The scheduler reaches a band
+only after shrinking and evicting every earlier band in full, and the preemptor does not fit even then
+while the last band is untouched. Restoring an earlier band would therefore make the preemptor fit
+only because the last band keeps paying, and the next scheduling cycle would preempt the earlier band
+again. With the band walk off, all candidates form one band and fill-back applies to all of them.
+
 #### Issuing preemptions
 
 For a partial target, Kueue does **not** evict the Workload or call `stopJob`. It patches the
