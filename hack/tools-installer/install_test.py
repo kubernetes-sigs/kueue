@@ -763,6 +763,10 @@ else:
 if [ "$1" = version ]; then echo test-linter; exit 0; fi
 [ "${GOTOOLCHAIN:-}" = go1.27.0 ] || exit 24
 echo "custom build invoked" >&2
+if [ "$KAL_TEST_BUILD_EXIT" -eq 0 ]; then
+    mkdir -p bin
+    echo built > bin/golangci-lint-kube-api-linter
+fi
 exit "$KAL_TEST_BUILD_EXIT"
 ''')
                 linter.chmod(0o755)
@@ -798,6 +802,44 @@ exit "$KAL_TEST_BUILD_EXIT"
                     self.assertIn("move invoked", result.stderr)
                 self.assertNotIn("Could not calculate SHA-256", result.stderr)
                 self.assertEqual(marker.read_text(), "previous marker\n")
+
+    def test_custom_linter_marker_matches_build_when_destination_is_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "hack/testing/kal-linter/.custom-gcl.yaml"
+            config.parent.mkdir(parents=True)
+            config.write_text("name: kal-v1\n")
+            fake_go = root / "go"
+            fake_go.write_text('#!/bin/sh\necho go1.27.0\n')
+            fake_go.chmod(0o755)
+            linter = root / "golangci-lint"
+            linter.write_text('''#!/bin/sh
+set -e
+if [ "$1" = version ]; then echo test-linter; exit 0; fi
+mkdir -p bin
+printf built > bin/golangci-lint-kube-api-linter
+chmod +x bin/golangci-lint-kube-api-linter
+''')
+            linter.chmod(0o755)
+            # Simulate another worktree replacing the shared binary immediately after publication.
+            fake_mv = root / "mv"
+            fake_mv.write_text('''#!/bin/sh
+set -e
+"$REAL_MV" "$@"
+printf replaced > "$2"
+''')
+            fake_mv.chmod(0o755)
+            binary = root / "golangci-lint-kube-api-linter"
+            command = ["bash", str(Path(__file__).resolve().with_name("kal.sh")), str(binary), str(linter), "v9.9.9"]
+            env = {**os.environ, "GO_CMD": str(fake_go)}
+            env.pop("BASH_ENV", None)
+            race_env = {**env, "REAL_MV": shutil.which("mv"), "PATH": f"{root}{os.pathsep}{env['PATH']}"}
+            subprocess.run(command, cwd=root, env=race_env, check=True)
+            self.assertEqual(binary.read_bytes(), b"replaced")
+            marker = binary.with_suffix(".source-version")
+            self.assertEqual(marker.read_text().splitlines()[1], hashlib.sha256(b"built").hexdigest())
+            subprocess.run(command, cwd=root, env=env, check=True)
+            self.assertEqual(binary.read_bytes(), b"built")
 
     def test_custom_linter_rebuilds_on_configuration_toolchain_and_version_changes(self):
         with tempfile.TemporaryDirectory() as temp:
