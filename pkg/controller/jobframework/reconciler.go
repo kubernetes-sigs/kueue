@@ -1335,6 +1335,10 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 			"workload", klog.KObj(wl),
 			"controlledBy", controlledBy,
 		)
+		msg := fmt.Sprintf("Prebuilt workload %q is controlled by %s %q and cannot be used by this job. "+
+			"Select a different prebuilt workload", klog.KObj(wl), controlledBy.Kind, controlledBy.Name)
+		r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadHasAnotherController, "PrebuiltWorkloadRefused",
+			api.TruncateEventMessage(msg))
 		return nil, nil
 	}
 
@@ -1349,6 +1353,18 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 			"Skipping finished prebuilt Workload",
 			"workload", klog.KObj(wl),
 		)
+		// A finished slice that an admitted slice replaced is not a refusal. The
+		// job is pointed at the replacement later, so it gets no warning.
+		replacement, err := r.admittedReplacementOfPrebuiltSlice(ctx, jobObj, wlName)
+		if err != nil {
+			return nil, err
+		}
+		if replacement == nil {
+			msg := fmt.Sprintf("Prebuilt workload %q is already finished and cannot be used by this job. "+
+				"Select a different prebuilt workload", klog.KObj(wl))
+			r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadFinished, "PrebuiltWorkloadRefused",
+				api.TruncateEventMessage(msg))
+		}
 		return nil, nil
 	}
 
