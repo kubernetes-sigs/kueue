@@ -35,6 +35,7 @@
   - [Dynamically Adjusted Candidate Generation (DACG) (since v0.22)](#dynamically-adjusted-candidate-generation-dacg-since-v022)
   - [Integration](#integration)
     - [Interaction with Global Fair Sharing Configuration and Admission Webhooks (since v0.22)](#interaction-with-global-fair-sharing-configuration-and-admission-webhooks-since-v022)
+    - [Translating <code>spec.preemption</code> to <code>PreemptionConfig</code> (since v0.22)](#translating-specpreemption-to-preemptionconfig-since-v022)
   - [Observability](#observability)
     - [Eviction Statistics](#eviction-statistics)
     - [Conditions](#conditions)
@@ -53,6 +54,7 @@
   - [Scope Exclusion (<code>excludeScope</code>)](#scope-exclusion-excludescope)
   - [Splitting <code>quota</code> and <code>fairSharing</code>](#splitting-quota-and-fairsharing)
   - [Global Fair Sharing Interaction](#global-fair-sharing-interaction)
+  - [Where <code>spec.preemption</code> Is Translated](#where-specpreemption-is-translated)
 - [Future Work Ideas](#future-work-ideas)
 <!-- /toc -->
 
@@ -80,6 +82,7 @@ updates.
 This KEP introduces **Configurable Preemptions** in Kueue through the `PreemptionConfig` cluster-scoped CRD (with rate-limiting guardrails via `PreemptionLimit` moved to [KEP-16925](/keps/16925-preemption-limits/README.md)).
 This enables declarative preemption policies for scenarios unsupported by existing heuristics, including topology defragmentation, mission-critical "hero" workloads, Fair Sharing policies composed with custom selectors, and business SLA constraints.
 With `PreemptionConfig`, administrators can configure explicit triggers (quota or topology constraints) and candidate selectors (including priority relations, priority class selectors, queue scope inclusion and exclusion, workload and ClusterQueue label selectors, custom numeric labels, time-based duration constraints (including queue-order time), cohort borrowing checks (including hierarchical subtree reclaim), and Fair Sharing checks). Borrowing and Fair Sharing checks are re-evaluated as victims are picked, and the default ordering includes Fair Sharing Dominant Resource Share (DRS) ranking in tiers with a `fairSharing` selector (while custom ordering and minimal trigger duration remain in [Future Work](FUTURE_WORK.md)). Rules can be grouped into isolated preemption passes (`spec.passes`) that roll back when they do not succeed, and a pass can require the preemptor ClusterQueue to end up within its nominal quota (`preemptorBorrowing: Forbidden`) for non-borrowing reclaim. In Alpha, `PreemptionConfig` is referenced via an annotation on the `ClusterQueue` (`kueue.x-k8s.io/preemption-config-name`), keeping the defaulting of `spec.preemption` intact; configurable preemption candidates are appended after the classical/fair sharing preemption candidates (or run standalone when `spec.preemption` policies are set to `Never`). For Beta+, as `PreemptionConfig` achieves full feature parity with classical/fair sharing preemption, both strategies will become mutually exclusive via a formal API field, and the annotation will be retired.
+An opt-in feature gate (`ConfigurablePreemptionsTranslateSpecPreemption`) additionally translates `spec.preemption` into an equivalent in-memory `PreemptionConfig`, so that all preemption runs on one engine and each ClusterQueue uses either `spec.preemption` or a `PreemptionConfig` (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
 
 ## Motivation
 
@@ -293,6 +296,7 @@ Therefore, the integration is designed with a two-phase evolution:
    - Because `PreemptionConfig` will have full feature parity, running or merging both strategies will no longer be necessary.
    - A formal field will be introduced on `ClusterQueueSpec` (or within a unified preemption configuration section) with validation enforcing that only one strategy is active.
    - The annotation will be deprecated and removed.
+   - The `ConfigurablePreemptionsTranslateSpecPreemption` feature gate makes the mutually exclusive behavior available in Alpha, with the annotation as the reference (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
 
 An example of attaching a `PreemptionConfig` to a `ClusterQueue` in Alpha:
 
@@ -1177,6 +1181,15 @@ type PreemptionConfigPriorityConstraint struct {
   //
   // +kubebuilder:validation:Required
   Comparison NumericComparison `json:"comparison"`
+
+  // maxValue specifies the highest priority a candidate workload can have to be considered
+  // for preemption, in the priority selected by mode.
+  // It is an absolute bound that does not depend on the preemptor's priority, and it is
+  // combined with comparison using logical AND.
+  // If not specified, no upper bound is enforced.
+  //
+  // +optional
+  MaxValue *int32 `json:"maxValue,omitempty"`
 }
 
 // PreemptionConfigPriorityClassSelector filters workloads by their priority class
@@ -1468,6 +1481,7 @@ Rules in a `PreemptionConfig` differ from the equivalent `spec.preemption` polic
 - **Exact DRS ties:** On an exact tie where two paths split, the order follows the default ordering (next level of the path, then standard rules) instead of the `spec.preemption` Fair Sharing tie-break.
 - **`LessThanInitialShare` per ClusterQueue:** `spec.preemption` Fair Sharing picks at most one victim per ClusterQueue when this strategy runs second (after `LessThanOrEqualToFinalShare`) and evicts whole workloads. `PreemptionConfig` re-checks shares before each pick, so it can take several while the check holds.
 - **Preemption reason:** All victims get `ConfigurablePreemption` (with the config name in `Evicted.underlyingCause`).
+  Victims of rules generated from `spec.preemption` are the exception: they keep today's reasons (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
 - **Partial preemption:** `PreemptionConfig` victims are always evicted whole; `PartialPreemption` does not shrink them (see [KEP-975](../975-partial-preemption/README.md)).
   A ClusterQueue that moves from `spec.preemption` to a standalone `PreemptionConfig` therefore loses partial preemption.
 
@@ -1533,6 +1547,9 @@ To minimize modifications to existing scheduling and preemption logic during Alp
 
 As a result, when `spec.preemption` is enabled in Alpha, `PreemptionConfig` candidates complement classical/fair sharing preemption instead of competing with it: a configurable candidate is never preferred over a classical/fair sharing candidate, even if the default ordering would place it earlier. When `spec.preemption` policies are set to `Never`, `PreemptionConfig` runs standalone as the sole preemption mechanism for that ClusterQueue.
 
+This section describes the behavior while `ConfigurablePreemptionsTranslateSpecPreemption` is off.
+With that gate on, a ClusterQueue uses either `spec.preemption` or a referenced `PreemptionConfig`, and nothing is appended (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
+
 #### Interaction with Global Fair Sharing Configuration and Admission Webhooks (since v0.22)
 
 Global `fairSharing` in Kueue's `Configuration` still controls cohort admission order, DRS accounting, weights, and metrics across the cluster.
@@ -1558,6 +1575,7 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
   - When global Fair Sharing is on and the config has no `fairSharing` selectors: emits a non-blocking warning if referenced by a standalone `ClusterQueue` (`spec.preemption` policies are `Never`).
 - **`ClusterQueue` validating webhook:**
   - When global Fair Sharing is on, `kueue.x-k8s.io/preemption-config-name` is set, and `spec.preemption` policies are `Never`: checks the referenced `PreemptionConfig` and emits a non-blocking warning if it has no `fairSharing` selectors.
+  - When `ConfigurablePreemptionsTranslateSpecPreemption` is on: rejects creating or updating a ClusterQueue that sets `kueue.x-k8s.io/preemption-config-name` together with a `spec.preemption` policy other than `Never`.
 
 **Mutability and feature gate:**
 - All `PreemptionConfig` fields (including `excludeScope`, `quota`, and `fairSharing`) and the `kueue.x-k8s.io/preemption-config-name` annotation are mutable.
@@ -1565,6 +1583,9 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
 - When `ConfigurablePreemptions` is turned off, Kueue ignores `PreemptionConfig` objects and the annotation.
   They stay stored and apply again when the gate is turned back on.
   Each ClusterQueue then preempts only through `spec.preemption`, so a ClusterQueue with all policies set to `Never` does not preempt.
+- `ConfigurablePreemptionsTranslateSpecPreemption` requires `ConfigurablePreemptions`.
+  When it is off, `spec.preemption` runs on the existing classical and Fair Sharing implementations, and `PreemptionConfig` candidates are appended after them as described in [Integration](#integration).
+  When it is turned on, a stored ClusterQueue that sets both the annotation and a `spec.preemption` policy other than `Never` becomes inactive until one of the two is removed (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
 
 **Global Fair Sharing feature gates:**
 - `FairSharingReevaluatePreemptionCandidates`: Ignored (DACG already wakes parked candidates).
@@ -1588,6 +1609,44 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
 A cohort can mix `ClusterQueue`s using `spec.preemption` and `ClusterQueue`s using `PreemptionConfig` (for example, during migration).
 Quota, DRS accounting, and admission order remain shared across the cohort.
 To avoid cross-CQ preemption loops, use `fairSharing` selectors when global Fair Sharing is on, or strict lower-priority selectors when it is off.
+
+#### Translating `spec.preemption` to `PreemptionConfig` (since v0.22)
+
+Keeping the classical and Fair Sharing implementations next to the `PreemptionConfig` engine means maintaining two preemption mechanisms that can drift apart.
+The `ConfigurablePreemptionsTranslateSpecPreemption` feature gate (Alpha, off by default, requires `ConfigurablePreemptions`) makes the `PreemptionConfig` engine the only one.
+The scheduler translates each ClusterQueue's `spec.preemption`, together with the global Fair Sharing configuration, into a `PreemptionConfig` and evaluates that; the classical and Fair Sharing implementations are no longer used.
+Every `spec.preemption` setting has a translation, listed in [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md).
+
+**Behavior when the gate is on:**
+
+- **One engine, one config per ClusterQueue:** Each ClusterQueue preempts through exactly one config: the one generated from its `spec.preemption`, or the `PreemptionConfig` it references through the annotation.
+  The two are mutually exclusive, so the steps in [Integration](#integration) no longer apply: there are no separate classical or Fair Sharing candidates, and nothing is appended after them.
+  Wherever this KEP describes `PreemptionConfig` candidates running after `spec.preemption` candidates, it describes the behavior with the gate off.
+- **Validation:** The `ClusterQueue` validating webhook rejects creating or updating a ClusterQueue that sets the annotation together with a `spec.preemption` policy other than `Never`.
+  An omitted or empty `spec.preemption` is accepted, because every policy defaults to `Never`.
+  A ClusterQueue that was stored with both before the gate was turned on becomes inactive, with a reason that names the conflict, until one of the two is removed.
+  To keep a policy that was layered on `spec.preemption`, copy the generated rules from the mapping file into the referenced `PreemptionConfig` and set the `spec.preemption` policies to `Never`.
+- **No API objects:** `spec.preemption` stays the source of truth for a ClusterQueue without the annotation.
+  No `PreemptionConfig` object is created for the generated config.
+- **Same reasons:** Victims selected through generated rules keep the preemption reason and message they get today (for example `InClusterQueue` or `InCohortReclamation`) instead of `ConfigurablePreemption`, so conditions, events, and metrics do not change.
+
+**Where and when the translation runs:**
+
+The generated config depends only on `spec.preemption`, the global `fairSharing` configuration, and feature gates.
+The last two cannot change while Kueue is running, so the config only has to be rebuilt when `spec.preemption` changes:
+
+- The scheduler cache translates `spec.preemption` when a ClusterQueue is added or updated, and keeps the result with the cached ClusterQueue.
+- The snapshot of each scheduling cycle shares that result, so a preemption attempt neither translates anything nor reads a config through the API client.
+- ClusterQueues with the same settings share one generated config, because the translation is a pure function of a few enum values.
+- The generated config is logged when it is rebuilt, so that it can be inspected without an API object.
+
+Creating `PreemptionConfig` objects, or translating on every preemption attempt, were considered and rejected; see [Where `spec.preemption` Is Translated](#where-specpreemption-is-translated).
+
+**Differences from `spec.preemption`:**
+
+A generated config behaves like any other `PreemptionConfig`, so the [known differences](#known-differences-from-specpreemption) apply, except for the preemption reason.
+The mapping file lists the [differences specific to the translation](SPEC_PREEMPTION_TRANSLATION.md#differences-from-specpreemption), such as the fixed order of passes.
+Each difference has to be closed or explicitly accepted before the gate graduates to Beta.
 
 ### Observability
 
@@ -1645,7 +1704,7 @@ to implement this enhancement.
 1. Preemption Evaluator:
    - Uses only rules that are applicable according to the trigger.
    - Collects candidates from multiple rules and deduplicates.
-   - Tests each candidate selector: `excludeScope` (all scope pairs), `quota: Borrowing` (flat and hierarchical cohorts, per-resource check, queue dropping), `quota: BorrowingFromPreemptorSubtree` (a preemptor ancestor Cohort within nominal quota while the preemptor ClusterQueue borrows, and waking parked candidates after an eviction in the preemptor's subtree), `timeConstraints.sinceQueueOrder` (bounds and comparison against the preemptor, including after PodsReady-timeout and AdmissionCheck requeues), and `fairSharing` (both strategies, `AlmostLCA`, waking parked candidates after own-CQ eviction, and multiple `LessThanInitialShare` victims from one ClusterQueue).
+   - Tests each candidate selector: `priority.maxValue` (with base and boosted priority), `excludeScope` (all scope pairs), `quota: Borrowing` (flat and hierarchical cohorts, per-resource check, queue dropping), `quota: BorrowingFromPreemptorSubtree` (a preemptor ancestor Cohort within nominal quota while the preemptor ClusterQueue borrows, and waking parked candidates after an eviction in the preemptor's subtree), `timeConstraints.sinceQueueOrder` (bounds and comparison against the preemptor, including after PodsReady-timeout and AdmissionCheck requeues), and `fairSharing` (both strategies, `AlmostLCA`, waking parked candidates after own-CQ eviction, and multiple `LessThanInitialShare` victims from one ClusterQueue).
    - Tests default Fair Sharing ordering: DRS path in flat and hierarchical cohorts, exact ties, mixed `fairSharing` and non-`fairSharing` selectors in one tier, and candidates outside the Cohort tree.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules (including Fair Sharing DRS ranking in tiers with a `fairSharing` selector), and never include workloads already selected by pre-existing preemption mechanisms.
@@ -1661,6 +1720,13 @@ to implement this enhancement.
    - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Allowed` does not.
    - Omitting `spec.passes` runs all rules in a single pass with `preemptorBorrowing: Allowed`.
    - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass.
+8. Translation of `spec.preemption` (`ConfigurablePreemptionsTranslateSpecPreemption`):
+   - Table tests of the translation: every combination of `withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort` (policy and `maxPriorityThreshold`), and the supported global `preemptionStrategies` lists produces the config in the [mapping file](SPEC_PREEMPTION_TRANSLATION.md).
+   - With the gate on, the `ClusterQueue` webhook rejects the annotation together with a `spec.preemption` policy other than `Never`, and a stored ClusterQueue that sets both is inactive.
+   - The generated config is rebuilt when `spec.preemption` changes, is shared between ClusterQueues with the same settings, and is not rebuilt during a preemption attempt.
+   - The existing classical, hierarchical, and Fair Sharing preemption test tables run a second time with the gate on.
+     A case whose expected result changes because of a listed difference states that difference next to its expectation for the gate-on run, rather than being skipped.
+   - Victims of generated rules keep today's preemption reasons.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; configurable preemption logic lives in its `config` subpackage, with webhook validation in `pkg/webhooks`.
 
@@ -1673,6 +1739,9 @@ Small parts of the implementation like integration with the scheduler itself wil
 3. Mixed-cohort integration tests with standard `spec.preemption` ClusterQueues and `PreemptionConfig` ClusterQueues sharing a cohort (both flat and hierarchical).
 4. Admission webhook integration tests covering global Fair Sharing enabled vs. disabled.
 5. Performance benchmark (`test/performance/scheduler/`): compare `PreemptionConfig` (DACG with `excludeScope`, `quota: Borrowing`, `fairSharing`, and DRS ordering) against `spec.preemption` (classical and Fair Sharing) on large flat and hierarchical cohorts, including cases where many candidates are parked, to ensure no significant latency or throughput regression.
+6. The existing preemption and Fair Sharing integration suites run with `ConfigurablePreemptionsTranslateSpecPreemption` on.
+   A ClusterQueue that sets both the annotation and a `spec.preemption` policy other than `Never` is rejected, or is inactive if it was stored before the gate was turned on.
+7. The scheduler performance benchmark runs the same scenarios with `ConfigurablePreemptionsTranslateSpecPreemption` on and off, to compare the generated configs with the existing implementations.
 
 #### e2e tests
 
@@ -1681,6 +1750,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 3. Different CQs can use different preemption configs.
 4. Preexisting classical/fair sharing preemptions can be mixed with new preemption configs.
 5. Fair Sharing preemption expressed via `PreemptionConfig` (with global Fair Sharing enabled).
+6. With `ConfigurablePreemptionsTranslateSpecPreemption` on, a ClusterQueue that only sets `spec.preemption` preempts as before.
 
 ### Graduation Criteria
 
@@ -1695,6 +1765,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 - Lazy defragmentation and Fair Sharing preemption use cases are covered by available configuration rules (with global Fair Sharing webhooks and scheduler performance benchmarks).
 - Isolated preemption passes (`spec.passes`) and non-borrowing reclaim (`preemptorBorrowing`) are implemented.
 - Hierarchical subtree reclaim (`quota: BorrowingFromPreemptorSubtree`) and the queue-order time constraint (`timeConstraints.sinceQueueOrder`) are implemented.
+- `spec.preemption` can be translated to an in-memory `PreemptionConfig` behind the `ConfigurablePreemptionsTranslateSpecPreemption` feature gate (off by default).
 
 #### Beta
 
@@ -1703,6 +1774,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 - API promotion: `PreemptionConfig` reference is promoted to a formal field in `ClusterQueueSpec`, and the Alpha annotation is deprecated and designated for removal.
 - No significant performance regression for existing preemptions translated to new preemption configs.
 - Remaining [Future Work](FUTURE_WORK.md) parity and backfilling fairness items required for full standalone replacement are addressed.
+- With `ConfigurablePreemptionsTranslateSpecPreemption` on, the existing preemption tests pass, and each remaining [difference from `spec.preemption`](SPEC_PREEMPTION_TRANSLATION.md#differences-from-specpreemption) is closed or explicitly accepted.
 - Public documentation explains configurable preemptions and documents the rules and triggers. Examples of recommended preemption configs are available for users. Common pitfalls are documented, and the documentation includes suitable warnings that this is an advanced topic and can lead to continuous preemptions if used inappropriately.
 
 #### Stable
@@ -1758,6 +1830,8 @@ Expose the implementation under feature gate "ConfigurablePreemptions", integrat
 - Isolated preemption passes (`spec.passes`) and non-borrowing reclaim (`preemptorBorrowing: Forbidden`).
 - Hierarchical subtree reclaim (`quota: BorrowingFromPreemptorSubtree`).
 - Queue-order time constraint (`timeConstraints.sinceQueueOrder`).
+- Absolute priority bound for candidates (`priority.maxValue`).
+- Translation of `spec.preemption` to an in-memory `PreemptionConfig` behind the `ConfigurablePreemptionsTranslateSpecPreemption` feature gate.
 - Performance benchmark comparing `PreemptionConfig` against `spec.preemption` Fair Sharing preemption.
 
 **Step 4.** Finish remaining classical and Fair Sharing parity items (tracked in [Future Work](FUTURE_WORK.md)), enforce mutual exclusivity between strategies, introduce a formal API field on `ClusterQueueSpec` for Beta, and deprecate/retire the Alpha annotation.
@@ -1838,6 +1912,9 @@ Instead of matching `Workload.spec.priorityClassRef` directly via `PreemptionCon
      - Can easily take into account boosted values.
      - Can cover many priority classes at once without referencing them all by name.
 
+   An absolute upper bound, `priority.maxValue`, was nevertheless added in v0.22 for a different need: expressing `borrowWithinCohort.maxPriorityThreshold` when `spec.preemption` is translated (see [Translating `spec.preemption` to `PreemptionConfig`](#translating-specpreemption-to-preemptionconfig-since-v022)).
+   Priority class names stay the recommended way to select priority tiers.
+
 3. **Priority class `labelSelector`**:
    Filtering candidates by matching labels defined on `PriorityClass` or `WorkloadPriorityClass` resources via a `metav1.LabelSelector`.
    - _Drawbacks_:
@@ -1877,6 +1954,23 @@ We considered one combined `quota` enum holding both borrowing values and DRS st
 We considered **implicit inheritance**: automatically appending rules from global `fairSharing.preemptionStrategies` when a `PreemptionConfig` has no `fairSharing` selectors in a Fair Sharing cluster:
 - _Drawbacks_: Adds hidden behavior, makes it impossible to opt a ClusterQueue out of Fair Sharing preemption, and conflicts with `PreemptionConfig` being the single source of truth in Beta.
 - _Advantages_: Less risk of turning off Fair Sharing preemption by mistake during migration (addressed instead by the webhook warning).
+
+### Where `spec.preemption` Is Translated
+
+For the `ConfigurablePreemptionsTranslateSpecPreemption` gate, the scheduler cache translates `spec.preemption` in memory when a ClusterQueue changes.
+Two other places were considered:
+
+1. **Creating a `PreemptionConfig` object for each ClusterQueue**, kept in sync with `spec.preemption` by a controller:
+   - _Drawbacks_:
+     - Between a `spec.preemption` update and the controller's reconcile, the scheduler would preempt with a stale or missing config.
+     - Generated objects need an owner, protection from manual edits, names that cannot collide with user configs, and cleanup when the ClusterQueue is deleted or the gate is turned off.
+     - The global Fair Sharing configuration and feature gates are inputs too and are not API objects, so the objects would have to be rebuilt on every restart.
+     - The ClusterQueue would have to reference the generated object, so the controller would have to write the annotation on an object owned by the admin.
+     - Every `spec.preemption` change costs extra API writes.
+   - _Advantages_: The generated config is visible with `kubectl`.
+2. **Translating on every preemption attempt**:
+   - _Drawbacks_: Repeats the same work for every pending workload in every scheduling cycle, although the result changes only when `spec.preemption` does.
+   - _Advantages_: No cached state to keep in sync.
 
 ## Future Work Ideas
 
