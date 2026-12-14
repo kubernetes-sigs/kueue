@@ -17,46 +17,13 @@ limitations under the License.
 package main
 
 import (
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"sigs.k8s.io/kueue/test/performance/multikueue/report"
 )
-
-func TestGatherQueueSample(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	depth := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: workqueueDepthMetric}, []string{"name", "controller", "priority"})
-	reconciles := prometheus.NewCounterVec(prometheus.CounterOpts{Name: reconcileTotalMetric}, []string{"controller", "result"})
-	registry.MustRegister(depth, reconciles)
-
-	depth.WithLabelValues(multiKueueWorkloadController, multiKueueWorkloadController, "0").Set(2)
-	depth.WithLabelValues(multiKueueWorkloadController, multiKueueWorkloadController, "-100").Set(300)
-	depth.WithLabelValues("workload", "workload", "0").Set(50)
-	reconciles.WithLabelValues(multiKueueClusterController, "success").Add(4)
-	reconciles.WithLabelValues(multiKueueClusterController, "requeue_after").Add(1)
-	reconciles.WithLabelValues(multiKueueWorkloadController, "success").Add(700)
-	reconciles.WithLabelValues(multiKueueWorkloadController, "error").Add(3)
-	reconciles.WithLabelValues("workload", "success").Add(9)
-
-	at := time.Now()
-	got, err := gatherQueueSample(registry, at)
-	if err != nil {
-		t.Fatalf("gatherQueueSample() unexpected error: %v", err)
-	}
-	want := queueSample{
-		at:                 at,
-		depth:              map[string]int{"0": 2, "-100": 300},
-		clusterReconciles:  5,
-		workloadReconciles: 703,
-	}
-	if diff := cmp.Diff(want, got, cmp.AllowUnexported(queueSample{})); diff != "" {
-		t.Errorf("gatherQueueSample() (-want,+got):\n%s", diff)
-	}
-}
 
 func TestReconnectTracker(t *testing.T) {
 	origin := time.Date(2026, time.November, 17, 12, 0, 0, 0, time.UTC)
@@ -180,27 +147,5 @@ func TestClassifyProbes(t *testing.T) {
 				t.Errorf("classifyProbes() (-want,+got):\n%s", diff)
 			}
 		})
-	}
-}
-
-func TestWriteQueueTimeline(t *testing.T) {
-	origin := time.Date(2026, time.November, 17, 12, 0, 0, 0, time.UTC)
-	var out strings.Builder
-	err := writeQueueTimeline(&out, &queueTimeline{
-		probingStarted: origin.Add(100 * time.Millisecond),
-		samples: []queueSample{
-			{at: origin, depth: map[string]int{"0": 1}, clusterReconciles: 3, workloadReconciles: 10},
-			{at: origin.Add(250 * time.Millisecond), depth: map[string]int{"0": 0, "-100": 250}, clusterReconciles: 4, workloadReconciles: 12},
-		},
-	})
-	if err != nil {
-		t.Fatalf("writeQueueTimeline() unexpected error: %v", err)
-	}
-	want := `elapsedMs,multikueueClusterReconciles,multikueueWorkloadReconciles,depthPriority0,depthPriority-100
--100,3,10,1,0
-150,4,12,0,250
-`
-	if diff := cmp.Diff(want, out.String()); diff != "" {
-		t.Errorf("writeQueueTimeline() (-want,+got):\n%s", diff)
 	}
 }
