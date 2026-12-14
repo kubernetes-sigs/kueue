@@ -44,6 +44,7 @@ import (
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("LeaderWorkerSet controller with annotationKeysToCopy", ginkgo.Label("job:leaderworkerset", "area:jobs"), func() {
@@ -556,10 +557,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLWS)).To(gomega.Succeed())
 				g.Expect(createdLWS.Status.ReadyReplicas).To(gomega.BeZero())
 				createdLWS.Labels[controllerconstants.QueueLabel] = lq2.Name
-				g.Expect(k8sClient.Update(ctx, createdLWS, client.DryRunAll)).To(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("field is immutable")),
-				))
+				g.Expect(k8sClient.Update(ctx, createdLWS, client.DryRunAll)).To(integration.BeForbiddenErrorWithMessage("field is immutable"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
@@ -580,10 +578,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 					GroupIdentity(leaderworkersetv1.GroupIdentityHash).
 					RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
 					Obj()
-				g.Expect(k8sClient.Create(ctx, newLWS, client.DryRunAll)).To(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("spec.groupIdentity")),
-				))
+				g.Expect(k8sClient.Create(ctx, newLWS, client.DryRunAll)).To(integration.BeForbiddenErrorWithMessage("spec.groupIdentity"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
