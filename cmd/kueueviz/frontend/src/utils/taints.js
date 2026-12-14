@@ -19,7 +19,7 @@ limitations under the License.
 
 // formatTaint returns key=value:Effect, or key:Effect when there is no value.
 export const formatTaint = (taint) => {
-  let text = taint?.key || '';
+  let text = taint?.key || "";
   if (taint?.value) text += `=${taint.value}`;
   if (taint?.effect) text += `:${taint.effect}`;
   return text;
@@ -29,11 +29,11 @@ export const formatTaint = (taint) => {
 // Exists operator and " for Ns" when tolerationSeconds is set.
 export const formatToleration = (toleration) => {
   const parts = [];
-  let text = toleration?.key || '';
+  let text = toleration?.key || "";
   if (toleration?.value) text += `=${toleration.value}`;
   if (toleration?.effect) text += `:${toleration.effect}`;
   if (text) parts.push(text);
-  if (toleration?.operator === 'Exists') parts.push('op=Exists');
+  if (toleration?.operator === "Exists") parts.push("op=Exists");
   if (toleration?.tolerationSeconds != null) parts.push(`for ${toleration.tolerationSeconds}s`);
-  return parts.join(' ');
+  return parts.join(" ");
 };

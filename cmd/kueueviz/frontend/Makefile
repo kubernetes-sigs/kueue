@@ -39,6 +39,16 @@ test-coverage:
 lint:
 	npm run lint
 
+# Format target: formats sources with Prettier
+.PHONY: format
+format:
+	npm run format
+
+# Format check target: checks the Prettier formatting
+.PHONY: format-check
+format-check:
+	npm run format:check
+
 # Clean target: cleans the build directory
 .PHONY: clean
 clean:
