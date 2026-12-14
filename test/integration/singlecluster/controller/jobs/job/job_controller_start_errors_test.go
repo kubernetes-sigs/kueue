@@ -25,7 +25,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -34,6 +33,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -43,9 +43,8 @@ import (
 
 var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch", "area:jobs"), func() {
 	var (
-		ns                   *corev1.Namespace
-		failStart            atomic.Bool
-		startFailureObserved chan struct{}
+		ns        *corev1.Namespace
+		failStart atomic.Bool
 	)
 
 	newTransientStartFailingClient := func(config *rest.Config, options client.Options) (client.Client, error) {
@@ -56,7 +55,6 @@ var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch",
 		return interceptor.NewClient(baseClient, interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				if _, ok := obj.(*batchv1.Job); ok && failStart.CompareAndSwap(true, false) {
-					close(startFailureObserved)
 					return apierrors.NewServiceUnavailable("simulated transient start failure")
 				}
 				return c.Patch(ctx, obj, patch, opts...)
@@ -66,7 +64,6 @@ var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch",
 
 	ginkgo.BeforeEach(func() {
 		failStart.Store(false)
-		startFailureObserved = make(chan struct{})
 		fwk.StartManagerForSpec(ctx, cfg,
 			managerSetup(),
 			framework.WithNewClient(newTransientStartFailingClient))
@@ -93,7 +90,7 @@ var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch",
 		admission := utiltestingapi.MakeAdmission("cq").Obj()
 		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
 		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
-		gomega.Eventually(startFailureObserved, behavioral.Timeout).Should(gomega.BeClosed())
+		gomega.Eventually(failStart.Load, behavioral.Timeout, behavioral.Interval).Should(gomega.BeFalse())
 
 		ginkgo.By("checking a later reconciliation starts the Job without finishing the Workload")
 		createdJob := &batchv1.Job{}
@@ -101,7 +98,7 @@ var _ = ginkgo.Describe("Job controller start errors", ginkgo.Label("job:batch",
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).To(gomega.Succeed())
 			g.Expect(ptr.Deref(createdJob.Spec.Suspend, true)).To(gomega.BeFalse())
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
-			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadFinished)).To(gomega.BeNil())
+			g.Expect(createdWorkload.Status.Conditions).ShouldNot(utiltesting.HaveCondition(kueue.WorkloadFinished))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 })
