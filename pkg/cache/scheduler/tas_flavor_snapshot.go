@@ -1035,6 +1035,15 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	trs FlavorTASRequests,
 	laterGroups bool,
 ) string {
+	// The placement paths below can assign at most a leader and a worker PodSet.
+	if len(trs) > 2 {
+		reason := fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
+		for _, tr := range trs {
+			state.result[tr.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
+		}
+		return reason
+	}
+
 	opts := state.opts
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload

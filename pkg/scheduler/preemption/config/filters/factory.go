@@ -246,6 +246,8 @@ func buildClusterQueueLabelFilter(
 	selector *metav1.LabelSelector,
 ) (ClusterQueueFilter, *FilterBuildError) {
 	if selector == nil {
+		// The API server defaults this field to {}, also for objects stored before the default was added.
+		// nil is possible only for objects built in code (e.g. unit tests); treat it as "match all".
 		return nil, nil
 	}
 	ls, err := metav1.LabelSelectorAsSelector(selector)

@@ -554,6 +554,12 @@ rbac-role-coverage-verify: yq ## Validate every resource granted to the manager 
 kustomization-resources-verify: yq ## Validate manifests shipped by the Helm chart are listed in kustomizations.
 	$(_kustomization_resources_verify_recipe)
 
+.PHONY: trivy-scan
+trivy-scan: PLATFORMS=$(HOST_IMAGE_PLATFORM)
+trivy-scan: PUSH=--load
+trivy-scan: image-build ## Build the manager image and scan it for fixed vulnerabilities with Trivy.
+	$(PROJECT_DIR)/hack/testing/trivy/scan.sh $(IMAGE_TAG)
+
 .PHONY: verify-website-links
 verify-website-links: ## Check for broken internal links on the public website.
 	$(PROJECT_DIR)/hack/testing/linkchecker/verify.sh

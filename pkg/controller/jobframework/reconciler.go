@@ -820,7 +820,10 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 	if workload.IsAdmitted(wl) {
 		log.V(4).Info("Job admitted, unsuspending")
 		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
-			if podset.IsPermanent(err) {
+			// A composable job may have partially started before returning an error.
+			// Finishing its Workload here would release quota while those members are still running.
+			_, isComposable := job.(ComposableJob)
+			if podset.IsPermanent(err) || (!isComposable && apierrors.IsInvalid(err)) {
 				log.Error(err, "Job cannot start because of a permanent error")
 				// Mark the workload as finished with failure since the is no point to retry.
 				if errUpdateStatus := workload.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
@@ -1344,6 +1347,10 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 			"workload", klog.KObj(wl),
 			"controlledBy", controlledBy,
 		)
+		msg := fmt.Sprintf("Prebuilt workload %q is controlled by %s %q and cannot be used by this job. "+
+			"Select a different prebuilt workload", klog.KObj(wl), controlledBy.Kind, controlledBy.Name)
+		r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadHasAnotherController, "PrebuiltWorkloadRefused",
+			api.TruncateEventMessage(msg))
 		return nil, nil
 	}
 
@@ -1358,6 +1365,18 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 			"Skipping finished prebuilt Workload",
 			"workload", klog.KObj(wl),
 		)
+		// A finished slice that an admitted slice replaced is not a refusal. The
+		// job is pointed at the replacement later, so it gets no warning.
+		replacement, err := r.admittedReplacementOfPrebuiltSlice(ctx, jobObj)
+		if err != nil {
+			return nil, err
+		}
+		if replacement == nil {
+			msg := fmt.Sprintf("Prebuilt workload %q is already finished and cannot be used by this job. "+
+				"Select a different prebuilt workload", klog.KObj(wl))
+			r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadFinished, "PrebuiltWorkloadRefused",
+				api.TruncateEventMessage(msg))
+		}
 		return nil, nil
 	}
 
