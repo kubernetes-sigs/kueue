@@ -347,6 +347,11 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		if err := clientutil.Patch(ctx, c, &p.pod, func() (bool, error) {
 			return true, prepare(log, &p.pod, podSetsInfo[0])
 		}); err != nil {
+			if apierrors.IsInvalid(err) {
+				// Composable jobs retry Invalid errors because some members may have started.
+				// A single Pod starts with one atomic patch, so an Invalid error is permanent.
+				return podset.PermanentStartError(err)
+			}
 			return err
 		}
 
