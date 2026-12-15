@@ -9,6 +9,10 @@ inputs:
     description: 'Command alias'
     required: false
     default: ''
+  actor:
+    description: 'GitHub login of the user who triggered the command'
+    required: false
+    default: ''
   message:
     description: 'The message/log content to post'
     required: false
@@ -36,6 +40,7 @@ runs:
         ISSUE_NUMBER: ${{ github.event.issue.number }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_ALIAS: ${{ inputs.alias }}
+        INPUT_ACTOR: ${{ inputs.actor }}
         INPUT_MESSAGE: ${{ inputs.message }}
         INPUT_CLEANUP: ${{ inputs.cleanup }}
         INPUT_KEEP_HISTORY: ${{ inputs.keep-history }}
