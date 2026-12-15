@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -39,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -46,6 +48,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
@@ -128,6 +131,59 @@ func NewController(c client.Client, record events.EventRecorder, roleTracker *ro
 		clock:       realClock,
 		roleTracker: roleTracker,
 	}, nil
+}
+
+// SetupWhenAPIServed sets up the indexes and the controllers of the
+// CapacityBuffer admission check. When the CapacityBuffer or
+// CapacityBufferConfig API is not served yet, for example because the
+// autoscaler is installed after Kueue starts, it sets up the Ungater and
+// replaces it with the controllers once both APIs are served.
+func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
+	err := ServerSupportsCapacityBuffer(mgr)
+	if err == nil {
+		return setup(ctx, mgr, roleTracker)
+	}
+	log.Info("Deferring the capacity buffer controller setup until the CapacityBuffer and CapacityBufferConfig APIs are served "+
+		"(Possible cause: missing or unsupported autoscaler, or Kueue alpha APIs not installed)", "error", err)
+	// Pods gated while the API was served would otherwise stay gated.
+	ungater := NewUngater(mgr.GetClient(), roleTracker)
+	if err := ungater.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
+	}
+	// A manager runnable, unlike the bare goroutine used for Job integrations, waits with the
+	// manager context and runs only on the leader, like the controllers it sets up.
+	return mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+		var setupErr error
+		jobframework.WaitForAPI(runCtx, mgr, log, autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer"), func() {
+			if err := ServerSupportsCapacityBuffer(mgr); err != nil {
+				log.Info("The CapacityBuffer API is served, waiting for the CapacityBufferConfig API", "error", err)
+			}
+			jobframework.WaitForAPI(runCtx, mgr, log, configGVK, func() {
+				// Disable the Ungater before the controller starts, so it never removes a gate
+				// that the controller adds.
+				ungater.disable()
+				if setupErr = setup(runCtx, mgr, roleTracker); setupErr == nil {
+					log.Info("Set up the capacity buffer controller as the CapacityBuffer and CapacityBufferConfig APIs are now served")
+				}
+			})
+		})
+		// A setup error stops the manager, so Kueue restarts and sets up the controller at startup.
+		if setupErr != nil {
+			return fmt.Errorf("could not setup capacity buffer controller: %w", setupErr)
+		}
+		return nil
+	}))
+}
+
+func setup(ctx context.Context, mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) error {
+	if err := SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("could not setup capacity buffer indexer: %w", err)
+	}
+	c, err := NewController(mgr.GetClient(), mgr.GetEventRecorder("kueue-capacity-buffer-controller"), roleTracker)
+	if err != nil {
+		return fmt.Errorf("could not create the capacity buffer controller: %w", err)
+	}
+	return c.SetupWithManager(mgr)
 }
 
 func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
