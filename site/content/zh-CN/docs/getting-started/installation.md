@@ -1,7 +1,9 @@
 ---
 title: "安装"
 linkTitle: "安装"
-weight: 2
+weight: 1
+aliases:
+  - /zh-cn/docs/installation/
 description: >
   将 Kueue 安装到 Kubernetes 集群
 ---
