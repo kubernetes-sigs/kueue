@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"iter"
 	"maps"
 	"sync"
 
@@ -141,11 +142,9 @@ func (n *nonTasUsageCache) deleteWorkload(ref workload.Reference, uid types.UID)
 	// than attributing a future same-name Workload's Pods to this intent.
 	entry.pods = make(map[client.ObjectKey]types.UID)
 	for _, alias := range append([]workload.Reference{ref}, entry.aliases...) {
-		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[alias], n.tasPodsBySliceWorkload[alias]} {
-			for _, pod := range pods {
-				if entry.owners.covers(pod) {
-					entry.pods[pod.podKey] = pod.podUID
-				}
+		for pod := range n.tasPodsReferencing(alias) {
+			if entry.owners.covers(pod) {
+				entry.pods[pod.podKey] = pod.podUID
 			}
 		}
 	}
@@ -287,6 +286,21 @@ func (n *nonTasUsageCache) removeTASPodIndexes(pod *tasPodUsageValue) {
 	delete(n.tasPodsBySliceWorkload[pod.sliceWorkload], pod.podKey)
 	if len(n.tasPodsBySliceWorkload[pod.sliceWorkload]) == 0 {
 		delete(n.tasPodsBySliceWorkload, pod.sliceWorkload)
+	}
+}
+
+// tasPodsReferencing returns the tracked Pods that carry ref as their Workload
+// or slice reference. A Pod that carries ref as both is returned twice. The
+// caller must hold the lock while it ranges over the Pods.
+func (n *nonTasUsageCache) tasPodsReferencing(ref workload.Reference) iter.Seq[*tasPodUsageValue] {
+	return func(yield func(*tasPodUsageValue) bool) {
+		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[ref], n.tasPodsBySliceWorkload[ref]} {
+			for _, pod := range pods {
+				if !yield(pod) {
+					return
+				}
+			}
+		}
 	}
 }
 
