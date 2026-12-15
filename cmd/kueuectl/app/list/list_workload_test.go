@@ -17,6 +17,7 @@ limitations under the License.
 package list
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -991,15 +992,54 @@ wl2               j2         lq2          cq2            PENDING   22           
 			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
 wl1               j1         lq1          cq1            PENDING                                   60m
 `,
-			wantOutErr: "Warning: access to ClusterQueue pendingworkloads is forbidden; Position in Queue will be empty\n",
+			wantOutErr: "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty\n",
 			wantAuxiliaryGetCalls: map[string]int{
 				"clusterqueues": 1,
 				"discovery":     1,
 			},
 		},
+		"should warn once when ClusterQueue pendingworkloads is Forbidden across pages": {
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewForbidden(kueue.Resource("clusterqueues"), name, nil)
+			},
+			listPages: []runtime.Object{
+				&kueue.WorkloadList{
+					Continue: "page2",
+					Items: []kueue.Workload{
+						*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+							OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "uid1").
+							Queue("lq1").
+							Active(true).
+							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+							Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+							Obj(),
+					},
+				},
+				&kueue.WorkloadList{
+					Items: []kueue.Workload{
+						*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).
+							OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j2", "uid2").
+							Queue("lq2").
+							Active(true).
+							Admission(utiltestingapi.MakeAdmission("cq2").Obj()).
+							Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+							Obj(),
+					},
+				},
+			},
+			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1               j1         lq1          cq1            PENDING                                   120m
+wl2               j2         lq2          cq2            PENDING                                   60m
+`,
+			wantOutErr: "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty\n",
+			wantAuxiliaryGetCalls: map[string]int{
+				"clusterqueues": 2,
+				"discovery":     1,
+			},
+		},
 		"should fail when ClusterQueue pendingworkloads returns InternalError": {
 			pendingSummaryErr: func(name string) error {
-				return apierrors.NewInternalError(fmt.Errorf("boom"))
+				return apierrors.NewInternalError(errors.New("boom"))
 			},
 			objs: []runtime.Object{
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
