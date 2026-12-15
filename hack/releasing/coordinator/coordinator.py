@@ -48,19 +48,17 @@ Options:
                              (default: https://api.github.com; override for mock servers).
   --retry-attempts <N>       Number of retries for transient GitHub API GET errors
                              (default: 3; 0 disables retries).
-  --mock-local-scripts       Simulate local release scripts without executing them
-                             (recommended when using --api-url).
-  --allow-live-scripts       Allow invoking live local release scripts even when
-                             --api-url is non-default.
 
 Testing with a mock GitHub REST API server:
-  Pass `--api-url <URL>` (e.g. `http://127.0.0.1:8787`) and `--mock-local-scripts`
-  to point `GitHubClient` at a local mock server instead of `https://api.github.com`.
+  Pass `--api-url <URL>` (e.g. `http://127.0.0.1:8787`) to point `GitHubClient` at a
+  local mock server instead of `https://api.github.com`. In mock API mode, local release
+  scripts are disallowed and automatically fall back to manual PR entry.
   A mock server must implement the following GitHub REST API v3 endpoints:
     - GET /repos/{repo}/issues?state=open&labels=area/release&per_page=100
+        (plus `&page={page}` for page > 1)
         Returns list of issue objects (`number`, `title`, `html_url`).
     - GET /repos/{repo}/issues/{issue_number}
-        Returns issue object (`body`) — called ONCE at startup.
+        Returns issue object (`body`) — called at startup and refreshed before non-skipped steps.
     - GET /repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}
         Returns paginated list of comment objects (`id`, `body`, `created_at`,
         `user.login`).
@@ -70,9 +68,9 @@ Testing with a mock GitHub REST API server:
         Accepts `{"state": "closed"}` to close the release issue.
     - GET /repos/{pr_repo}/pulls/{pr_number}
         Returns PR object (`state`, `merged`, `html_url`).
-    - GET /repos/{repo}/actions/workflows/release-utils.yml/runs?per_page=20
+    - GET /repos/{repo}/actions/workflows/release-utils.yml/runs?per_page=100
         Returns `{"workflow_runs": [{"id": ..., "display_title": ..., "status": ...}]}`.
-    - GET /repos/{repo}/releases?per_page=50
+    - GET /repos/{repo}/releases?per_page=100
         Returns list of release objects (`tag_name`, `draft`, `prerelease`).
     - GET /user
         Returns authenticated user object (`login`), verified against `--user`.
@@ -104,6 +102,7 @@ from api import (
     ReleaseAPIHandler,
     ReleaseContext,
     Version,
+    normalize_api_url,
     parse_pr_ref_text,
     parse_version,
 )
@@ -409,7 +408,7 @@ class ReleaseCoordinator:
         self._pending_steps: dict[str, PendingStepHandle] = {}
 
     def run(self) -> None:
-        # --- Phase 1: Startup (the ONLY time the issue body is read) ---
+        # --- Phase 1: Startup ---
         if not validate_author(self.github_user, allow_human=True):
             raise RuntimeError(
                 f"GitHub user {self.github_user!r} is not authorized in OWNERS_ALIASES "
@@ -467,7 +466,7 @@ class ReleaseCoordinator:
             else:
                 self.cli.info("✅ Release issue verification passed.")
 
-        # --- Phase 2: Runtime execution (comments, workflow runs, and PR API only) ---
+        # --- Phase 2: Runtime execution ---
         for step_id, step in self.graph.items():
             self._execute_step(step_id, step)
         self._wait_for_pending_steps()
@@ -523,54 +522,64 @@ class ReleaseCoordinator:
             self._step_prs[step_id] = pr
         return handle
 
+    def _ordered_pending_handles(self) -> list[PendingStepHandle]:
+        return [self._pending_steps[sid] for sid in sorted(self._pending_steps, key=step_key)]
+
     def _wait_for_pending_steps(
         self,
         step_ids: Optional[tuple[str, ...]] = None,
         before_step_id: Optional[str] = None,
     ) -> None:
-        if not self._pending_steps:
-            return
-        if step_ids is None:
-            still_waiting = list(self._pending_steps.values())
-            self._pending_steps.clear()
-        else:
-            target = set(step_ids)
-            still_waiting = [h for sid, h in self._pending_steps.items() if sid in target]
-            for h in still_waiting:
-                self._pending_steps.pop(h.step_id, None)
-        if not still_waiting:
+        target_ids = set(self._pending_steps) if step_ids is None else set(step_ids)
+        if not any(sid in self._pending_steps for sid in target_ids):
             return
 
-        self.cli.print_pending_wait([h.wait_message() for h in still_waiting], before_step_id)
+        self.cli.print_pending_wait(
+            [h.wait_message() for h in self._ordered_pending_handles()], before_step_id
+        )
 
-        while still_waiting:
+        while any(sid in self._pending_steps for sid in target_ids):
             cmd = self.cli.wait_for_command(self.poll_interval)
             if cmd is not None:
-                should_poll = self._handle_wait_command(cmd, still_waiting, before_step_id)
+                should_poll = self._handle_wait_command(
+                    cmd, self._ordered_pending_handles(), before_step_id
+                )
                 if not should_poll:
                     continue
 
-            remaining: list[PendingStepHandle] = []
-            changed = False
-            all_active_handles = list(still_waiting) + list(self._pending_steps.values())
-            for handle in still_waiting:
-                next_handle, handle_changed = self._poll_pending_step(
-                    handle, active_handles=all_active_handles
-                )
+            handles = self._ordered_pending_handles()
+            done: list[tuple[PendingStepHandle, Optional[str]]] = []
+            waiting: list[PendingStepHandle] = []
+            failed: list[tuple[PendingStepHandle, Optional[str]]] = []
+            for handle in handles:
+                status, detail = self._check_pending_step(handle, active_handles=handles)
+                if status == "done":
+                    done.append((handle, detail))
+                elif status == "failed":
+                    failed.append((handle, detail))
+                else:
+                    waiting.append(handle)
+
+            changed = bool(done)
+            for handle, detail in done:
+                self.cli.info(handle.completed_message(detail))
+            self._pending_steps = {h.step_id: h for h in waiting}
+
+            for handle, detail in failed:
+                next_handle, handle_changed = self._resolve_failed_handle(handle, detail)
                 changed = changed or handle_changed
                 if next_handle is not None:
-                    remaining.append(next_handle)
+                    self._pending_steps[next_handle.step_id] = next_handle
 
-            still_waiting = remaining
-            if changed and still_waiting:
+            if changed and any(sid in self._pending_steps for sid in target_ids):
                 self.cli.print_pending_wait(
-                    [h.wait_message() for h in still_waiting], before_step_id
+                    [h.wait_message() for h in self._ordered_pending_handles()], before_step_id
                 )
 
     def _handle_wait_command(
         self,
         cmd: WaitCommand,
-        still_waiting: list[PendingStepHandle],
+        pending_handles: list[PendingStepHandle],
         before_step_id: Optional[str],
     ) -> bool:
         """Process a live wait-loop command. Return True to poll immediately, False to keep waiting."""
@@ -586,7 +595,7 @@ class ReleaseCoordinator:
             )
             return False
         if cmd.kind == "status":
-            self.cli.print_pending_wait([h.wait_message() for h in still_waiting], before_step_id)
+            self.cli.print_pending_wait([h.wait_message() for h in pending_handles], before_step_id)
             return True
         if cmd.kind == "set_pr":
             assert cmd.step_id is not None and cmd.raw_pr is not None
@@ -600,7 +609,7 @@ class ReleaseCoordinator:
                 self.cli.info(f"⚠️ Could not parse PR reference from {cmd.raw_pr!r}.")
                 return False
             self._step_prs[cmd.step_id] = pr
-            for handle in still_waiting + list(self._pending_steps.values()):
+            for handle in pending_handles:
                 if isinstance(handle, PRHandle) and handle.step_id == cmd.step_id:
                     handle.set_pr(pr)
                     self.cli.info(f"ℹ️ Step [{cmd.step_id}]: Updated tracked PR to {pr.display}.")
@@ -629,17 +638,16 @@ class ReleaseCoordinator:
                 return True
         return False
 
-    def _poll_pending_step(
+    def _check_pending_step(
         self,
         handle: PendingStepHandle,
         *,
         active_handles: Optional[list[PendingStepHandle]] = None,
-    ) -> tuple[Optional[PendingStepHandle], bool]:
-        """Poll a single pending handle, returning `(next_handle_or_None, wait_banner_changed)`."""
+    ) -> tuple[str, Optional[str]]:
         assert self.context is not None
         other_active = self._has_earlier_chatops_handle(handle, active_handles or [])
         try:
-            status, detail = handle.check(
+            return handle.check(
                 ctx=self.context,
                 api=self.api,
                 cli=self.cli,
@@ -648,19 +656,18 @@ class ReleaseCoordinator:
             )
         except RuntimeError as err:
             if isinstance(handle, PRHandle) and "HTTP 404" in str(err):
-                status, detail = "failed", str(err)
-            else:
-                self.cli.warn(
-                    f"⚠️ Step [{handle.step_id}]: Transient error while polling (will retry): {err}"
-                )
-                return handle, False
+                return "failed", str(err)
+            self.cli.warn(
+                f"⚠️ Step [{handle.step_id}]: Transient error while polling (will retry): {err}"
+            )
+            return "pending", None
 
-        if status == "done":
-            self.cli.info(handle.completed_message(detail))
-            return None, True
-        if status != "failed":
-            return handle, False
-
+    def _resolve_failed_handle(
+        self,
+        handle: PendingStepHandle,
+        detail: Optional[str],
+    ) -> tuple[Optional[PendingStepHandle], bool]:
+        assert self.context is not None
         action = self.cli.prompt_on_failure(
             handle.step_id,
             detail or "Command failed.",
@@ -679,10 +686,44 @@ class ReleaseCoordinator:
             return None, True
         return new_handle, new_handle.wait_message() != handle.wait_message()
 
+    def _poll_pending_step(
+        self,
+        handle: PendingStepHandle,
+        *,
+        active_handles: Optional[list[PendingStepHandle]] = None,
+    ) -> tuple[Optional[PendingStepHandle], bool]:
+        """Poll a single pending handle, returning `(next_handle_or_None, wait_banner_changed)`."""
+        status, detail = self._check_pending_step(handle, active_handles=active_handles)
+        if status == "done":
+            self.cli.info(handle.completed_message(detail))
+            return None, True
+        if status != "failed":
+            return handle, False
+        return self._resolve_failed_handle(handle, detail)
+
+    def _refresh_issue_state(self) -> None:
+        assert self.context is not None
+        try:
+            body = self.api.get_issue_body(self.context.issue_number)
+        except RuntimeError as err:
+            self.cli.warn(
+                f"⚠️ Failed to refresh issue #{self.context.issue_number} body "
+                f"(continuing with cached state): {err}"
+            )
+            return
+        fresh = parse_initial_issue_state(body, self.graph, self.api.repo)
+        self._initial_state.checked_steps |= fresh.checked_steps
+        for sid, pr in fresh.body_prs.items():
+            self._initial_state.body_prs.setdefault(sid, pr)
+            self._step_prs.setdefault(sid, pr)
+
     def _should_skip_step(self, step_id: str, step: Step) -> bool:
         if isinstance(step, PrereqStep):
             return True
         reason = step_completion_reason(self._initial_state, self.graph, step_id)
+        if reason is None:
+            self._refresh_issue_state()
+            reason = step_completion_reason(self._initial_state, self.graph, step_id)
         if reason is not None:
             self.cli.info(f"✅ Step [{step_id}] is {reason} — skipping.")
             return True
@@ -747,23 +788,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_RETRY_ATTEMPTS,
         help=f"Number of retries for transient GitHub API GET errors (default: {DEFAULT_RETRY_ATTEMPTS}; 0 disables retries).",
     )
-    parser.add_argument(
-        "--mock-local-scripts",
-        action="store_true",
-        help="Simulate local release scripts without executing them (safe for --api-url mock runs).",
-    )
-    parser.add_argument(
-        "--allow-live-scripts",
-        action="store_true",
-        help="Allow invoking live local release scripts even when --api-url is non-default.",
-    )
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    is_default_api = args.api_url.rstrip("/") == DEFAULT_API_URL
+    try:
+        normalized_api_url = normalize_api_url(args.api_url)
+    except ValueError as err:
+        parser.error(str(err))
+    is_default_api = normalized_api_url == DEFAULT_API_URL
     if args.poll_interval < (1 if is_default_api else 0):
         if is_default_api:
             parser.error("--poll-interval must be >= 1 when using the default GitHub API.")
@@ -781,7 +816,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         api = GitHubClient(
             repo=args.repo,
-            api_url=args.api_url,
+            api_url=normalized_api_url,
             user=github_user,
             retry_attempts=args.retry_attempts,
         )
@@ -793,8 +828,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     cli = TerminalCLIHandler(
         repo_root=REPO_ROOT,
         is_mock_api=api.is_mock_api,
-        allow_live_scripts=args.allow_live_scripts,
-        mock_local_scripts=args.mock_local_scripts,
     )
     coordinator = ReleaseCoordinator(
         version=version,
