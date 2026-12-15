@@ -18,6 +18,7 @@ package rayjob
 
 import (
 	"context"
+	"maps"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -40,6 +42,7 @@ var (
 	headGroupSpecsPath   = field.NewPath("spec", "rayClusterSpec", "headGroupSpec")
 	headGroupMetaPath    = headGroupSpecsPath.Child("template", "metadata")
 	workerGroupSpecsPath = field.NewPath("spec", "rayClusterSpec", "workerGroupSpecs")
+	submitterMetaPath    = field.NewPath("spec", "submitterPodTemplate", "metadata")
 )
 
 type RayJobWebhook struct {
@@ -115,11 +118,37 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
-	if obj.Spec.RayClusterSpec != nil && obj.Spec.SubmissionMode == rayv1.K8sJobMode && obj.Spec.SubmitterPodTemplate != nil {
-		submitterMetaPath := field.NewPath("spec", "submitterPodTemplate", "metadata")
-		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, &obj.Spec.SubmitterPodTemplate.ObjectMeta)...)
+	if meta := submitterMeta(obj); meta != nil {
+		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, meta)...)
+		validationErrs = append(validationErrs, validateSubmitterTopologyRequest(meta)...)
 	}
 	return nil, validationErrs.ToAggregate()
+}
+
+// submitterMeta returns the metadata of the submitter Pod template that the
+// submitter PodSet is built from, or nil when the RayJob has no such PodSet or
+// uses the default submitter template.
+func submitterMeta(job *rayv1.RayJob) *metav1.ObjectMeta {
+	if job.Spec.RayClusterSpec == nil || job.Spec.SubmissionMode != rayv1.K8sJobMode || job.Spec.SubmitterPodTemplate == nil {
+		return nil
+	}
+	return &job.Spec.SubmitterPodTemplate.ObjectMeta
+}
+
+// validateSubmitterTopologyRequest checks the TAS annotations of the submitter
+// Pod template, as ValidateTopologyRequest does for the head and worker groups.
+// Otherwise an invalid value is only rejected when the Workload is created, and
+// the RayJob stays suspended.
+func validateSubmitterTopologyRequest(meta *metav1.ObjectMeta) field.ErrorList {
+	if !features.Enabled(features.TopologyAwareScheduling) {
+		return nil
+	}
+	allErrs := jobframeworktas.ValidateTASPodSetRequest(submitterMetaPath, meta)
+	if len(allErrs) > 0 {
+		return allErrs
+	}
+	// The submitter PodSet has a single Pod.
+	return jobframeworktas.ValidateSliceSizeAnnotationUpperBound(submitterMetaPath, meta, &kueue.PodSet{Name: submitterJobPodSetName, Count: 1})
 }
 
 func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
@@ -204,6 +233,13 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	// Check the submitter annotations only when they change, so that RayJobs
+	// created before this check can still be updated.
+	if newMeta := submitterMeta(newObj); newMeta != nil {
+		if oldMeta := submitterMeta(oldObj); oldMeta == nil || !maps.Equal(oldMeta.Annotations, newMeta.Annotations) {
+			allErrors = append(allErrors, validateSubmitterTopologyRequest(newMeta)...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 

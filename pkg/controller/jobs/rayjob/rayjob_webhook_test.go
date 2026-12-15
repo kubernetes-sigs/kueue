@@ -358,6 +358,75 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
 		},
+		"invalid submitter topology request - more than one topology annotation": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation:  "cloud.com/block",
+						kueue.PodSetPreferredTopologyAnnotation: "cloud.com/rack",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations"), field.OmitValueType{},
+					fmt.Sprintf("must not contain more than one topology annotation: [%q, %q, %q]",
+						kueue.PodSetRequiredTopologyAnnotation, kueue.PodSetPreferredTopologyAnnotation, kueue.PodSetUnconstrainedTopologyAnnotation)),
+			}.ToAggregate(),
+		},
+		"invalid submitter topology request - slice size is zero": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetSliceRequiredTopologyAnnotation: "cloud.com/block",
+						kueue.PodSetSliceSizeAnnotation:             "0",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations").Key(kueue.PodSetSliceSizeAnnotation), "0",
+					"must be greater than or equal to 1"),
+			}.ToAggregate(),
+		},
+		"invalid submitter topology request - slice size greater than the submitter pod count": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetSliceRequiredTopologyAnnotation: "cloud.com/block",
+						kueue.PodSetSliceSizeAnnotation:             "2",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations").Key(kueue.PodSetSliceSizeAnnotation), "2",
+					"must not be greater than pod set count 1"),
+			}.ToAggregate(),
+		},
+		"submitter topology request with a slice is accepted": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation:      "cloud.com/block",
+						kueue.PodSetSliceRequiredTopologyAnnotation: "cloud.com/rack",
+						kueue.PodSetSliceSizeAnnotation:             "1",
+					},
+				}).
+				Obj(),
+		},
+		"ignored submitter template in SidecarMode is not validated": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.SidecarMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation:  "cloud.com/block",
+						kueue.PodSetPreferredTopologyAnnotation: "cloud.com/rack",
+					},
+				}).
+				Obj(),
+		},
 		"valid topology request": {
 			job: testingrayutil.MakeJob("rayjob", "ns").Queue("queue").
 				WithHeadGroupSpec(rayv1.HeadGroupSpec{
@@ -774,6 +843,18 @@ func TestValidateUpdate(t *testing.T) {
 		Obj()
 	unsuspendedElasticJob := elasticJobWithSubmitterRequiredTopology.DeepCopy()
 	unsuspendedElasticJob.Spec.Suspend = false
+	jobWithSubmitterRequiredTopology := testingrayutil.MakeJob("job", "ns").Queue("queue").
+		WithSubmissionMode(rayv1.K8sJobMode).
+		WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+			Annotations: map[string]string{
+				kueue.PodSetRequiredTopologyAnnotation: "cloud.com/block",
+			},
+		}).
+		Obj()
+	jobWithInvalidSubmitterTopology := jobWithSubmitterRequiredTopology.DeepCopy()
+	jobWithInvalidSubmitterTopology.Spec.SubmitterPodTemplate.Annotations[kueue.PodSetPreferredTopologyAnnotation] = "cloud.com/rack"
+	relabeledJobWithInvalidSubmitterTopology := jobWithInvalidSubmitterTopology.DeepCopy()
+	relabeledJobWithInvalidSubmitterTopology.Labels["test-label"] = "test-value"
 
 	testcases := map[string]struct {
 		oldJob               *rayv1.RayJob
@@ -788,6 +869,19 @@ func TestValidateUpdate(t *testing.T) {
 			oldJob:       elasticJobWithSubmitterRequiredTopology,
 			newJob:       unsuspendedElasticJob,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
+		},
+		"unchanged invalid submitter topology annotations are not re-validated on update": {
+			oldJob: jobWithInvalidSubmitterTopology,
+			newJob: relabeledJobWithInvalidSubmitterTopology,
+		},
+		"changed invalid submitter topology annotations are rejected on update": {
+			oldJob: jobWithSubmitterRequiredTopology,
+			newJob: jobWithInvalidSubmitterTopology,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations"), field.OmitValueType{},
+					fmt.Sprintf("must not contain more than one topology annotation: [%q, %q, %q]",
+						kueue.PodSetRequiredTopologyAnnotation, kueue.PodSetPreferredTopologyAnnotation, kueue.PodSetUnconstrainedTopologyAnnotation)),
+			}.ToAggregate(),
 		},
 		"invalid unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
