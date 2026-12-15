@@ -2757,7 +2757,15 @@ func (s *TASFlavorSnapshot) prioritizeLeaderDomain(domains []*domain, count, lea
 // The shape's partial slice is placed alongside the whole ones. It is empty
 // unless slices are being distributed and the PodSet count is not a multiple of
 // the slice size.
-func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(domains []*domain, count int32, leaderCount int32, shape sliceShape, unconstrained bool, distributeSlices bool, spreadRules map[int]utiltas.SpreadingRule) []*domain {
+func (s *TASFlavorSnapshot) updateCountsToMinimumGeneric(
+	domains []*domain,
+	count int32,
+	leaderCount int32,
+	shape sliceShape,
+	unconstrained bool,
+	distributeSlices bool,
+	spreadRules map[int]utiltas.SpreadingRule,
+) []*domain {
 	domains = s.prioritizeLeaderDomain(domains, count, leaderCount, shape, distributeSlices)
 	result := make([]*domain, 0)
 	remainingPrimary := count
@@ -2972,7 +2980,12 @@ func (s *TASFlavorSnapshot) sortedDomainsRankingLeaderAffinity(domains []*domain
 // sortedDomainsWithAncestorTieBreak sorts domains using BestFit or LeastFreeCapacity
 // and optionally breaks equal-capacity ties by comparing ancestor free capacity
 // bottom-up when packAncestors is true.
-func (s *TASFlavorSnapshot) sortedDomainsWithAncestorTieBreak(domains []*domain, obligation, affinityObligation obligationMask, unconstrained, packAncestors bool, spreadRules map[int]utiltas.SpreadingRule) []*domain {
+func (s *TASFlavorSnapshot) sortedDomainsWithAncestorTieBreak(
+	domains []*domain,
+	obligation, affinityObligation obligationMask,
+	unconstrained, packAncestors bool,
+	spreadRules map[int]utiltas.SpreadingRule,
+) []*domain {
 	isLeastFreeCapacity := useLeastFreeCapacityAlgorithm(unconstrained)
 	respectNodeAffinityPreferred := features.Enabled(features.TASRespectNodeAffinityPreferred)
 	podIdx := obligation.podIndex()
