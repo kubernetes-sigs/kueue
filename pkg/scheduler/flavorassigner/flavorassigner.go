@@ -490,10 +490,11 @@ func (a *FlavorAssigner) assignGroupFlavors(
 	assignedRequests resources.FlavorResourceQuantities,
 ) (ResourceAssignment, Status, map[kueue.ResourceFlavorReference]FlavorAssignmentAttempt) {
 	groupRequests := resources.NewRequests()
-	psIDs := make([]int, len(podSets))
-	for idx, podset := range podSets {
-		psIDs[idx] = podset.originalIndex
+	for _, podset := range podSets {
 		groupRequests.Add(podset.podSet.Requests)
+		if status := a.checkDirectFlavorCreditRequests(podset.podSet); status != nil {
+			return nil, *status, nil
+		}
 	}
 	probeRequests := a.probeRequestsFor(podSets)
 
@@ -524,7 +525,7 @@ func (a *FlavorAssigner) assignGroupFlavors(
 			continue
 		}
 
-		flavors, status, considered, fallback := a.findFlavorWithProbeFallback(ctx, log, psIDs, groupRequests, probeRequests, resName, quotaUsage, assignedRequests)
+		flavors, status, considered, fallback := a.findFlavorWithProbeFallback(ctx, log, podSets, groupRequests, probeRequests, resName, quotaUsage, assignedRequests)
 		if fallback != nil && len(flavors) > 0 && !status.IsError() {
 			if assignment.ZeroCountFlavorFallback != "" {
 				assignment.ZeroCountFlavorFallback += " "
@@ -556,7 +557,7 @@ type probeFallback struct {
 func (a *FlavorAssigner) findFlavorWithProbeFallback(
 	ctx context.Context,
 	log logr.Logger,
-	psIDs []int,
+	podSets []indexedPodSet,
 	groupRequests resources.Requests,
 	probeRequests resources.Requests,
 	resName corev1.ResourceName,
@@ -564,12 +565,12 @@ func (a *FlavorAssigner) findFlavorWithProbeFallback(
 	assignedRequests resources.FlavorResourceQuantities,
 ) (ResourceAssignment, *Status, FlavorAssignmentAttempts, *probeFallback) {
 	zeroCount := probeRequests != nil
-	flavors, status, considered := a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests)
+	flavors, status, considered := a.findFlavorForPodSets(ctx, log, podSets, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests)
 	if !zeroCount || len(flavors) != 0 || status.IsError() {
 		return flavors, status, considered, nil
 	}
 	fallback := &probeFallback{probeReason: status.Message()}
-	flavors, status, considered = a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, nil, zeroCount, resName, quotaUsage, assignedRequests)
+	flavors, status, considered = a.findFlavorForPodSets(ctx, log, podSets, groupRequests, nil, zeroCount, resName, quotaUsage, assignedRequests)
 	return flavors, status, considered, fallback
 }
 
@@ -592,6 +593,7 @@ func (a *FlavorAssigner) recordGroupAssignment(
 		podSet.podSetAssignment.FlavorAssignmentAttempts = finalConsidered
 
 		assignment.append(podSet.originalIndex, podSet.podSet.Requests, podSet.podSetAssignment)
+		a.recordReleasedFlavorCredits(assignment, podSet)
 		if podSet.podSet.Requests != nil {
 			for resName, flavor := range podSet.podSetAssignment.Flavors {
 				fr := resources.FlavorResource{Flavor: flavor.Name, Resource: resName}
@@ -753,9 +755,8 @@ func (a *FlavorAssigner) groupShrinkingQuotaDeltas(podSets []indexedPodSet) reso
 			if ips.podSet.Requests != nil {
 				newVal = ips.podSet.Requests.ResourceValue(rName)
 			}
-			if a.isFlavorCredit(rName) {
-				// Credit deltas are only known once a candidate's GPU flavor is evaluated.
-				return
+			if a.isFlavorCredit(rName) && ips.podSet.Flavors[rName] == "" {
+				newVal = a.projectReplacementCredit(ips.podSet, oldPS, rName)
 			}
 			if deltas == nil {
 				deltas = make(resources.FlavorResourceQuantities)
@@ -879,7 +880,7 @@ func (a *FlavorAssigner) zeroCountFallbackMessage(podSets []indexedPodSet, flavo
 func (a *FlavorAssigner) findFlavorForPodSets(
 	ctx context.Context,
 	log logr.Logger,
-	psIDs []int,
+	indexedPodSets []indexedPodSet,
 	requests resources.Requests,
 	probeRequests resources.Requests,
 	zeroCount bool,
@@ -895,14 +896,16 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	}
 
 	status := NewStatus()
-	allRequests := requests
 	requests = filterRequestedResources(requests, resourceGroup.CoveredResources)
 	if probeRequests != nil {
 		probeRequests = filterRequestedResources(probeRequests, resourceGroup.CoveredResources)
 	}
 
-	podSets := make([]*kueue.PodSet, len(psIDs))
-	for idx, psID := range psIDs {
+	psIDs := make([]int, len(indexedPodSets))
+	podSets := make([]*kueue.PodSet, len(indexedPodSets))
+	for idx, indexed := range indexedPodSets {
+		psID := indexed.originalIndex
+		psIDs[idx] = psID
 		podSets[idx] = &a.wl.Obj.Spec.PodSets[psID]
 	}
 
@@ -939,7 +942,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 
 		result := a.evaluateFlavorResources(ctx, log, fName, psIDs, requests, assignmentUsage)
 		if result.mode.preemptionMode != noFit {
-			a.evaluateFlavorCredits(ctx, fName, psIDs, requests, allRequests, assignmentUsage, &result)
+			a.evaluateFlavorCredits(ctx, fName, indexedPodSets, requests, assignmentUsage, &result)
 		}
 		status.reasons = append(status.reasons, result.quotaReasons...)
 		if result.mode.preemptionMode > noPreemptionCandidates {
