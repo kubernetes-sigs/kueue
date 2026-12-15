@@ -91,7 +91,6 @@ var _ jobframework.GenericJob = (*RayService)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*RayService)(nil)
 var _ jobframework.JobWithManagedBy = (*RayService)(nil)
 var _ jobframework.ElasticWorkloadNameProvider = (*RayService)(nil)
-var _ jobframework.JobWithSkip = (*RayService)(nil)
 var _ jobframework.JobWithCustomEquivalenceOptions = (*RayService)(nil)
 var _ jobframework.JobWithPartialPreemption = (*RayService)(nil)
 
@@ -120,17 +119,6 @@ func (j *RayService) Suspend() {
 		return
 	}
 	j.Spec.Suspend = true
-}
-
-// If GCS fault tolerance is enabled, a Redis cleanup K8s Job may be created to clean up the RayCluster's Redis namespace.
-// Defer the finalization of the RayService's Workload until the cleanup Job completes, to avoid the Redis cleanup Job hanging.
-//
-// TODO(#12820): this is gated by DeferRayServiceFinalizationForRedisCleanup as a temporary workaround. Remove the gate
-// once the generic FinishOrphanedWorkloads owner-deletion check lands.
-func (j *RayService) Skip(context.Context) bool {
-	return features.Enabled(features.DeferRayServiceFinalizationForRedisCleanup) &&
-		!j.DeletionTimestamp.IsZero() &&
-		rayutils.IsGCSFaultToleranceEnabled(&j.Spec.RayClusterSpec, j.Annotations)
 }
 
 func (j *RayService) GVK() schema.GroupVersionKind {
