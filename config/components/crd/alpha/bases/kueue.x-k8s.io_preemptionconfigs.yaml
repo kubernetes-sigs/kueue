@@ -139,9 +139,10 @@ spec:
                             type: object
                             x-kubernetes-map-type: atomic
                           labelSelector:
+                            default: {}
                             description: |-
                               labelSelector defines label selector constraints on candidate Workloads.
-                              Accepts all if not set.
+                              Defaults to an empty selector, which accepts all Workloads.
                             properties:
                               matchExpressions:
                                 description: matchExpressions is a list of label selector
@@ -586,9 +587,10 @@ spec:
                               == ''WorkloadPriorityClass'' : true'
                       type: object
                     preemptorSelector:
+                      default: {}
                       description: |-
                         preemptorSelector is a label selector indicating which workloads can trigger preemptions
-                        using this rule. Accepts all workloads if not set.
+                        using this rule. Defaults to an empty selector, which accepts all workloads.
                       properties:
                         matchExpressions:
                           description: matchExpressions is a list of label selector
