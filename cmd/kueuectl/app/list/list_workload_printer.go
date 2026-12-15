@@ -43,6 +43,9 @@ type listWorkloadResources struct {
 	pendingWorkloads          map[workload.Reference]*visibility.PendingWorkload
 	pendingWorkloadsSummaries map[kueue.ClusterQueueReference]*visibility.PendingWorkloadsSummary
 	apiResourceLists          map[string]*metav1.APIResourceList
+	// warnedForbiddenVisibility is listing-scoped so a Forbidden warning is
+	// printed only once across pages.
+	warnedForbiddenVisibility bool
 }
 
 func newListWorkloadResources() *listWorkloadResources {

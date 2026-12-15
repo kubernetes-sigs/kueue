@@ -486,7 +486,6 @@ func (o *WorkloadOptions) localQueues(ctx context.Context, list *kueue.WorkloadL
 }
 
 func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.WorkloadList, resources *listWorkloadResources) error {
-	warnedForbiddenVisibility := false
 	for _, wl := range list.Items {
 		if !workloadPending(&wl) {
 			continue
@@ -501,14 +500,15 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
 			// Users without ClusterQueue visibility access still get the list, just with empty positions.
-			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
-				return err
-			}
-			if apierrors.IsForbidden(err) && !warnedForbiddenVisibility {
-				fmt.Fprintln(o.ErrOut, "Warning: access to ClusterQueue pendingworkloads is forbidden; Position in Queue will be empty")
-				warnedForbiddenVisibility = true
-			}
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					if !resources.warnedForbiddenVisibility {
+						fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
+						resources.warnedForbiddenVisibility = true
+					}
+				} else if !apierrors.IsNotFound(err) {
+					return err
+				}
 				pendingWorkloadsSummary = nil
 			}
 			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary
