@@ -9491,6 +9491,15 @@ spec:
                         - reason
                         - underlyingCause
                       x-kubernetes-list-type: map
+                    quotaReleaseCount:
+                      description: |-
+                        quotaReleaseCount tracks how many times this Workload has released a quota
+                        reservation, including releases without eviction. An absent count is treated
+                        as zero. MultiKueue uses it with the Workload UID to distinguish successive
+                        reservations, even when they occur within the same second.
+                      format: int64
+                      minimum: 0
+                      type: integer
                   type: object
                 unhealthyNodes:
                   description: |-

@@ -133,13 +133,6 @@ type wlReconciler struct {
 	// workload changed since it was last admitted. It is filled from update events
 	// rather than in the dispatchers, so it also covers external dispatchers.
 	nominationRounds *utilmaps.SyncMap[workload.Reference, int]
-
-	// quotaUnreservations counts how many times a workload lost its quota
-	// reservation since the manager started, so dispatchAttempt distinguishes
-	// reservations that happen within the same second without an intervening
-	// eviction (for example after a LocalQueue or ClusterQueue Hold unreserves
-	// a non-admitted workload).
-	quotaUnreservations *utilmaps.SyncMap[workload.Reference, int]
 }
 
 var _ reconcile.Reconciler = (*wlReconciler)(nil)
@@ -762,7 +755,7 @@ func (w *wlReconciler) readGroup(ctx context.Context, local *kueue.Workload, acN
 		jobAdapter:          adapter,
 		controllerKey:       types.NamespacedName{Name: controllerName, Namespace: local.Namespace},
 		unavailableClusters: unavailable,
-		dispatchAttempt:     w.dispatchAttempt(local),
+		dispatchAttempt:     dispatchAttempt(local),
 	}
 
 	for remote, rClient := range rClients {
@@ -1316,36 +1309,18 @@ func isDeactivatedOnWorker(local, remote *kueue.Workload, attempt string) bool {
 	return attempt != "" && remote.Annotations[dispatchAttemptAnnotation] == attempt
 }
 
-// dispatchAttempt identifies the local workload's current quota-reservation attempt
-// using values from the manager only, so equality checks are unaffected by clock
-// skew between clusters. Including the UID, eviction count, and observed
-// unreservation count distinguishes attempts that fall within the same second
-// (including after a Hold unreservation without an eviction, or workload recreation
-// under the same name), since metav1.Time has one-second resolution.
-func (w *wlReconciler) dispatchAttempt(wl *kueue.Workload) string {
-	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
-	if cond == nil || cond.Status != metav1.ConditionTrue {
+// A quota release ends a dispatch attempt, even if the workload reserves quota
+// again in the same second without an eviction. Read both values from the same
+// persisted workload so the marker survives manager restarts and missed events.
+func dispatchAttempt(wl *kueue.Workload) string {
+	if !workload.HasQuotaReservation(wl) {
 		return ""
 	}
-	var unreservations int
-	if w.quotaUnreservations != nil {
-		unreservations, _ = w.quotaUnreservations.Get(workload.Key(wl))
+	var releases int64
+	if stats := wl.Status.SchedulingStats; stats != nil {
+		releases = ptr.Deref(stats.QuotaReleaseCount, 0)
 	}
-	if wl.UID != "" {
-		return fmt.Sprintf("%s/%d/%d/%s", wl.UID, totalEvictions(wl), unreservations, cond.LastTransitionTime.UTC().Format(time.RFC3339))
-	}
-	return fmt.Sprintf("%d/%d/%s", totalEvictions(wl), unreservations, cond.LastTransitionTime.UTC().Format(time.RFC3339))
-}
-
-func totalEvictions(wl *kueue.Workload) int64 {
-	if wl.Status.SchedulingStats == nil {
-		return 0
-	}
-	var total int64
-	for _, eviction := range wl.Status.SchedulingStats.Evictions {
-		total += int64(eviction.Count)
-	}
-	return total
+	return fmt.Sprintf("%s/%d", wl.UID, releases)
 }
 
 // isDeactivatedByManagerEviction reports whether the remote workload was deactivated
@@ -1687,9 +1662,6 @@ func (w *wlReconciler) Delete(de event.DeleteEvent) bool {
 		// The garbage collector removes the remote objects of a deleted workload.
 		w.previousClusterNames.Delete(key)
 		w.nominationRounds.Delete(workload.Key(wl))
-		if w.quotaUnreservations != nil {
-			w.quotaUnreservations.Delete(workload.Key(wl))
-		}
 		if !de.DeleteStateUnknown {
 			w.deletedWlCache.Add(key, wl)
 		}
@@ -1705,28 +1677,8 @@ func (w *wlReconciler) Update(e event.UpdateEvent) bool {
 			w.addPreviousClusterName(client.ObjectKeyFromObject(newWl).String(), clusterName)
 		}
 		w.trackNominationRounds(oldWl, newWl)
-		w.trackQuotaUnreservations(oldWl, newWl)
 	}
 	return true
-}
-
-// trackQuotaUnreservations increments a workload's unreservation count whenever it
-// loses a quota reservation, and resets the entry when a workload is recreated under
-// the same name with a new UID.
-func (w *wlReconciler) trackQuotaUnreservations(oldWl, newWl *kueue.Workload) {
-	if w.quotaUnreservations == nil {
-		return
-	}
-	key := workload.Key(newWl)
-	if oldWl.UID != newWl.UID {
-		w.quotaUnreservations.Delete(key)
-		return
-	}
-	if workload.HasQuotaReservation(oldWl) && !workload.HasQuotaReservation(newWl) {
-		w.quotaUnreservations.Update(key, func(count int, _ bool) int {
-			return count + 1
-		})
-	}
 }
 
 // addPreviousClusterName records that clusterName may still hold remote objects of the
@@ -1797,7 +1749,6 @@ func newWlReconciler(c client.Client, helper *admissioncheck.MultiKueueStoreHelp
 
 		previousClusterNames: utilmaps.NewSyncMap[string, sets.Set[string]](0),
 		nominationRounds:     utilmaps.NewSyncMap[workload.Reference, int](0),
-		quotaUnreservations:  utilmaps.NewSyncMap[workload.Reference, int](0),
 	}
 	for _, option := range options {
 		option(r)

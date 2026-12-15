@@ -3549,6 +3549,16 @@ words, it's the used quota that is over the nominalQuota.</p>
 <tbody>
     
   
+<tr><td><code>quotaReleaseCount</code><br/>
+<code>int64</code>
+</td>
+<td>
+   <p>quotaReleaseCount tracks how many times this Workload has released a quota
+reservation, including releases without eviction. An absent count is treated
+as zero. MultiKueue uses it with the Workload UID to distinguish successive
+reservations, even when they occur within the same second.</p>
+</td>
+</tr>
 <tr><td><code>evictions</code><br/>
 <a href="#kueue-x-k8s-io-v1beta2-WorkloadSchedulingStatsEviction"><code>[]WorkloadSchedulingStatsEviction</code></a>
 </td>

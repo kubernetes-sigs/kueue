@@ -64,6 +64,7 @@ import (
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -87,9 +88,9 @@ func TestWlReconcile(t *testing.T) {
 	baseWorkloadBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace)
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace).Suspend(false)
 	baseJobManagedByKueueBuilder := baseJobBuilder.Clone().ManagedBy(kueue.MultiKueueControllerName)
-	currentAttempt := "0/0/" + now.UTC().Format(time.RFC3339)
-	earlierAttempt := "0/0/" + earlier.UTC().Format(time.RFC3339)
-	secondAttempt := "1/0/" + now.UTC().Format(time.RFC3339)
+	// The fake client leaves the Workload UID empty unless explicitly set.
+	const firstAttempt = "/0"
+	const secondAttempt = "/1"
 	workerDeactivatedWorkloadWithoutAttemptBuilder := baseWorkloadBuilder.Clone().
 		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
 		Active(false).
@@ -100,7 +101,7 @@ func TestWlReconcile(t *testing.T) {
 			Message: "The workload is deactivated due to Admission check(s): [prov-req], were rejected",
 		})
 	workerDeactivatedWorkloadBuilder := workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
-		Annotation(dispatchAttemptAnnotation, currentAttempt)
+		Annotation(dispatchAttemptAnnotation, firstAttempt)
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -440,7 +441,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -482,7 +483,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -719,7 +720,7 @@ func TestWlReconcile(t *testing.T) {
 			worker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadEvicted,
@@ -741,7 +742,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -761,7 +762,7 @@ func TestWlReconcile(t *testing.T) {
 			worker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadDeactivationTarget,
@@ -783,12 +784,12 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
 		},
-		"wl that reserved quota again recreates a deactivated remote workload from an earlier attempt": {
+		"wl with two releases and one eviction recreates a deactivated remote from the second attempt": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			reconcileFor: "wl1",
 			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
@@ -797,6 +798,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(2).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -807,7 +809,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 			worker1Workloads: []kueue.Workload{
 				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
-					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
 					Obj(),
 			},
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
@@ -816,6 +818,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(2).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -827,7 +830,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, secondAttempt).
+					Annotation(dispatchAttemptAnnotation, "/2").
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -841,6 +844,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -851,7 +855,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 			worker1Workloads: []kueue.Workload{
 				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Obj(),
 			},
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
@@ -860,6 +864,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -885,12 +890,13 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					NominatedClusterNames("worker1").
 					Obj(),
 			},
 			worker1Workloads: []kueue.Workload{
 				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
-					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Obj(),
 			},
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
@@ -899,13 +905,14 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					NominatedClusterNames("worker1").
 					Obj(),
 			},
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -937,7 +944,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -951,6 +958,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -961,7 +969,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 			worker1Workloads: []kueue.Workload{
 				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
-					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Obj(),
 			},
 			useSecondWorker: true,
@@ -976,6 +984,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					QuotaReleaseCount(1).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
 						Reason:          kueue.WorkloadDeactivated,
 						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
@@ -1016,7 +1025,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -1048,7 +1057,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -1084,7 +1093,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -1116,7 +1125,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -3995,7 +4004,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -4591,14 +4600,14 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Annotation(dispatchAttemptAnnotation, firstAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -6311,7 +6320,7 @@ func TestRejectLeaderWorkerSetGroupDeactivatedOnItsWorker(t *testing.T) {
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 		ClusterName("worker1").
 		Obj()
-	pendingGroup := baseWorkloadBuilder.Clone().Name("wl1").
+	pendingGroup := baseWorkloadBuilder.Clone().Name("wl1").UID("wl-uid-1").
 		Annotation(constants.ComponentWorkloadIndexAnnotation, "1").
 		AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
@@ -6338,7 +6347,7 @@ func TestRejectLeaderWorkerSetGroupDeactivatedOnItsWorker(t *testing.T) {
 		"worker1": {
 			baseWorkloadBuilder.Clone().Name("wl1").
 				Annotation(constants.ComponentWorkloadIndexAnnotation, "1").
-				Annotation(dispatchAttemptAnnotation, "0/0/"+now.UTC().Format(time.RFC3339)).
+				Annotation(dispatchAttemptAnnotation, "wl-uid-1/0").
 				Label(kueue.MultiKueueOriginLabel, defaultOrigin).
 				Active(false).
 				Condition(metav1.Condition{
@@ -6399,12 +6408,21 @@ func TestWlReconcileSameSecondHoldReReservation(t *testing.T) {
 
 	now := time.Now().Truncate(time.Second)
 	fakeClock := testingclock.NewFakeClock(now)
-	ts := now.UTC().Format(time.RFC3339)
+	req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
+	const attempt1 = "wl-uid-1/0"
+	const attempt2 = "wl-uid-1/1"
 
-	setup := func(t *testing.T, localWl *kueue.Workload, worker1Wl *kueue.Workload) (context.Context, *wlReconciler, client.Client, client.Client) {
+	setup := func(t *testing.T, uid types.UID) (context.Context, func() *wlReconciler, client.Client, client.Client) {
 		t.Helper()
 		ctx, _ := utiltesting.ContextWithLog(t)
 
+		localWl := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+			UID(uid).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+			ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "job-uid-1").
+			NominatedClusterNames("worker1").
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+			Obj()
 		managerJob := testingjob.MakeJob("job1", TestNamespace).
 			Suspend(false).
 			ManagedBy(kueue.MultiKueueControllerName).
@@ -6423,11 +6441,21 @@ func TestWlReconcileSameSecondHoldReReservation(t *testing.T) {
 
 		adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
 		cRec := newClustersReconciler(managerClient, TestNamespace, withAdapters(adapters))
-		workerBuilder := getClientBuilder(ctx).WithStatusSubresource(&kueue.Workload{}, &batchv1.Job{})
-		if worker1Wl != nil {
-			workerBuilder = workerBuilder.WithObjects(worker1Wl)
-		}
-		workerClient := workerBuilder.Build()
+		worker1Wl := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+			Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+			Annotation(dispatchAttemptAnnotation, attempt1).
+			Active(false).
+			Condition(metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  "DeactivatedDueToAdmissionCheck",
+				Message: "The workload is deactivated due to Admission check(s): [prov-req], were rejected",
+			}).
+			Obj()
+		workerClient := getClientBuilder(ctx).
+			WithStatusSubresource(&kueue.Workload{}, &batchv1.Job{}).
+			WithObjects(worker1Wl).
+			Build()
 		remoteClient := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "worker1", adapters)
 		remoteClient.client = NewNeverCachingClient(workerClient)
 		remoteClient.connState.markConnected()
@@ -6437,134 +6465,101 @@ func TestWlReconcileSameSecondHoldReReservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error creating store helper: %v", err)
 		}
-		reconciler := newWlReconciler(
-			managerClient,
-			helper,
-			cRec,
-			defaultOrigin,
-			&utiltesting.EventRecorder{},
-			defaultWorkerLostTimeout,
-			time.Second,
-			adapters,
-			config.MultiKueueDispatcherModeAllAtOnce,
-			nil,
-			WithClock(t, fakeClock),
-		)
-		return ctx, reconciler, managerClient, workerClient
-	}
-
-	makeLocalWl := func(uid types.UID, reserved bool) *kueue.Workload {
-		b := utiltestingapi.MakeWorkload("wl1", TestNamespace).
-			UID(uid).
-			AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
-			ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "job-uid-1").
-			NominatedClusterNames("worker1")
-		if reserved {
-			b = b.ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now)
-		} else {
-			b = b.Condition(metav1.Condition{
-				Type:               kueue.WorkloadQuotaReserved,
-				Status:             metav1.ConditionFalse,
-				Reason:             kueue.WorkloadQuotaReservedReasonSuspended,
-				Message:            "LocalQueue lq is stopped",
-				LastTransitionTime: metav1.NewTime(now),
-			})
+		newReconciler := func() *wlReconciler {
+			return newWlReconciler(managerClient, helper, cRec, defaultOrigin, &utiltesting.EventRecorder{},
+				defaultWorkerLostTimeout, time.Second, adapters, config.MultiKueueDispatcherModeAllAtOnce,
+				nil, WithClock(t, fakeClock))
 		}
-		return b.Obj()
+		return ctx, newReconciler, managerClient, workerClient
 	}
 
-	makeDeactivatedRemote := func(attempt string) *kueue.Workload {
-		return utiltestingapi.MakeWorkload("wl1", TestNamespace).
-			Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-			Annotation(dispatchAttemptAnnotation, attempt).
-			Active(false).
-			Condition(metav1.Condition{
+	for _, useMergePatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-second Hold re-reservation survives restart with merge patch %t", useMergePatch), func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+			ctx, newReconciler, managerClient, workerClient := setup(t, "wl-uid-1")
+			reconciler := newReconciler()
+
+			// Persist both transitions before MultiKueue observes either update.
+			local := &kueue.Workload{}
+			if err := managerClient.Get(ctx, req.NamespacedName, local); err != nil {
+				t.Fatal(err)
+			}
+			if err := workloadpatching.PatchAdmissionStatus(ctx, managerClient, local, fakeClock, func(wl *kueue.Workload) (bool, error) {
+				return workload.UnsetQuotaReservationWithCondition(wl, kueue.WorkloadQuotaReservedReasonSuspended, "LocalQueue lq is stopped", now), nil
+			}); err != nil {
+				t.Fatalf("releasing quota: %v", err)
+			}
+			if err := managerClient.Get(ctx, req.NamespacedName, local); err != nil {
+				t.Fatal(err)
+			}
+			if err := workloadpatching.PatchAdmissionStatus(ctx, managerClient, local, fakeClock, func(wl *kueue.Workload) (bool, error) {
+				return workload.SetQuotaReservation(wl, utiltestingapi.MakeAdmission("q1").Obj(), fakeClock), nil
+			}); err != nil {
+				t.Fatalf("reserving quota again: %v", err)
+			}
+
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("unexpected reconcile error after Hold re-reservation: %v", err)
+			}
+
+			gotLocal := &kueue.Workload{}
+			if err := managerClient.Get(ctx, req.NamespacedName, gotLocal); err != nil {
+				t.Fatalf("getting manager workload: %v", err)
+			}
+			if ac := admissioncheck.FindAdmissionCheck(gotLocal.Status.AdmissionChecks, "ac1"); ac == nil || ac.State != kueue.CheckStatePending {
+				t.Fatalf("expected admission check to stay Pending after stale remote recreation, got %+v", ac)
+			}
+
+			gotRemote := &kueue.Workload{}
+			if err := workerClient.Get(ctx, req.NamespacedName, gotRemote); err != nil {
+				t.Fatalf("getting worker1 workload: %v", err)
+			}
+			if !workload.IsActive(gotRemote) {
+				t.Fatalf("expected recreated remote workload to be active")
+			}
+			if got := gotRemote.Annotations[dispatchAttemptAnnotation]; got != attempt2 {
+				t.Fatalf("expected recreated remote attempt annotation %q, got %q", attempt2, got)
+			}
+
+			// The worker rejects the new attempt just before the manager restarts.
+			gotRemote.Spec.Active = new(false)
+			if err := workerClient.Update(ctx, gotRemote); err != nil {
+				t.Fatalf("deactivating worker1 workload: %v", err)
+			}
+			apimeta.SetStatusCondition(&gotRemote.Status.Conditions, metav1.Condition{
 				Type:    kueue.WorkloadEvicted,
 				Status:  metav1.ConditionTrue,
 				Reason:  "DeactivatedDueToAdmissionCheck",
 				Message: "The workload is deactivated due to Admission check(s): [prov-req], were rejected",
-			}).
-			Obj()
+			})
+			if err := workerClient.Status().Update(ctx, gotRemote); err != nil {
+				t.Fatalf("updating worker1 workload status: %v", err)
+			}
+
+			reconciler = newReconciler()
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("unexpected reconcile error after attempt2 deactivation: %v", err)
+			}
+			if err := managerClient.Get(ctx, req.NamespacedName, gotLocal); err != nil {
+				t.Fatalf("getting manager workload: %v", err)
+			}
+			if ac := admissioncheck.FindAdmissionCheck(gotLocal.Status.AdmissionChecks, "ac1"); ac == nil || ac.State != kueue.CheckStateRejected {
+				t.Fatalf("expected admission check to be Rejected for current attempt deactivation, got %+v", ac)
+			}
+
+			if err := workerClient.Get(ctx, req.NamespacedName, gotRemote); err != nil {
+				t.Fatal(err)
+			}
+			if workload.IsActive(gotRemote) || gotRemote.Annotations[dispatchAttemptAnnotation] != attempt2 || !workload.IsEvicted(gotRemote) {
+				t.Errorf("expected the rejected remote for %q to be preserved after restart, got %+v", attempt2, gotRemote)
+			}
+		})
 	}
 
-	t.Run("same-second Hold unreservation and re-reservation refreshes the attempt marker", func(t *testing.T) {
-		attempt1 := "wl-uid-1/0/0/" + ts
-		attempt2 := "wl-uid-1/0/1/" + ts
-		localWl := makeLocalWl("wl-uid-1", true)
-		ctx, reconciler, managerClient, workerClient := setup(t, localWl, makeDeactivatedRemote(attempt1))
-		req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
-
-		// Simulate LocalQueue Hold unreserving the non-admitted workload and
-		// re-reserving quota within the same second without an eviction, while
-		// MultiKueue does not reconcile the intermediate unreserved state.
-		unreservedWl := makeLocalWl("wl-uid-1", false)
-		reconciler.Update(event.UpdateEvent{ObjectOld: localWl, ObjectNew: unreservedWl})
-		reconciler.Update(event.UpdateEvent{ObjectOld: unreservedWl, ObjectNew: localWl})
-
-		if _, err := reconciler.Reconcile(ctx, req); err != nil {
-			t.Fatalf("unexpected reconcile error after Hold re-reservation: %v", err)
-		}
-
-		gotLocal := &kueue.Workload{}
-		if err := managerClient.Get(ctx, req.NamespacedName, gotLocal); err != nil {
-			t.Fatalf("getting manager workload: %v", err)
-		}
-		if ac := admissioncheck.FindAdmissionCheck(gotLocal.Status.AdmissionChecks, "ac1"); ac == nil || ac.State != kueue.CheckStatePending {
-			t.Fatalf("expected admission check to stay Pending after stale remote recreation, got %+v", ac)
-		}
-
-		gotRemote := &kueue.Workload{}
-		if err := workerClient.Get(ctx, req.NamespacedName, gotRemote); err != nil {
-			t.Fatalf("getting worker1 workload: %v", err)
-		}
-		if !workload.IsActive(gotRemote) {
-			t.Fatalf("expected recreated remote workload to be active")
-		}
-		if got := gotRemote.Annotations[dispatchAttemptAnnotation]; got != attempt2 {
-			t.Fatalf("expected recreated remote attempt annotation %q, got %q", attempt2, got)
-		}
-
-		// Deactivating the recreated remote for attempt2 must keep it and reject
-		// the check, confirming the attempt marker stays stable within the attempt.
-		gotRemote.Spec.Active = new(false)
-		if err := workerClient.Update(ctx, gotRemote); err != nil {
-			t.Fatalf("deactivating worker1 workload: %v", err)
-		}
-		apimeta.SetStatusCondition(&gotRemote.Status.Conditions, metav1.Condition{
-			Type:    kueue.WorkloadEvicted,
-			Status:  metav1.ConditionTrue,
-			Reason:  "DeactivatedDueToAdmissionCheck",
-			Message: "The workload is deactivated due to Admission check(s): [prov-req], were rejected",
-		})
-		if err := workerClient.Status().Update(ctx, gotRemote); err != nil {
-			t.Fatalf("updating worker1 workload status: %v", err)
-		}
-
-		if _, err := reconciler.Reconcile(ctx, req); err != nil {
-			t.Fatalf("unexpected reconcile error after attempt2 deactivation: %v", err)
-		}
-		if err := managerClient.Get(ctx, req.NamespacedName, gotLocal); err != nil {
-			t.Fatalf("getting manager workload: %v", err)
-		}
-		if ac := admissioncheck.FindAdmissionCheck(gotLocal.Status.AdmissionChecks, "ac1"); ac == nil || ac.State != kueue.CheckStateRejected {
-			t.Fatalf("expected admission check to be Rejected for current attempt deactivation, got %+v", ac)
-		}
-
-		reconciler.Delete(event.DeleteEvent{Object: gotLocal})
-		if n := reconciler.quotaUnreservations.Len(); n != 0 {
-			t.Errorf("expected quotaUnreservations to be empty after workload delete, got %d", n)
-		}
-	})
-
 	t.Run("same-second workload recreation under the same name gets a fresh attempt marker", func(t *testing.T) {
-		oldAttempt := "wl-uid-1/0/0/" + ts
-		newAttempt := "wl-uid-2/0/0/" + ts
-		oldWl := makeLocalWl("wl-uid-1", true)
-		newWl := makeLocalWl("wl-uid-2", true)
-		ctx, reconciler, managerClient, workerClient := setup(t, newWl, makeDeactivatedRemote(oldAttempt))
-		req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
-
-		reconciler.Update(event.UpdateEvent{ObjectOld: oldWl, ObjectNew: newWl})
+		const newAttempt = "wl-uid-2/0"
+		ctx, newReconciler, managerClient, workerClient := setup(t, "wl-uid-2")
+		reconciler := newReconciler()
 
 		if _, err := reconciler.Reconcile(ctx, req); err != nil {
 			t.Fatalf("unexpected reconcile error: %v", err)

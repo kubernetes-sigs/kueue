@@ -827,6 +827,15 @@ type WorkloadStatus struct {
 }
 
 type SchedulingStats struct {
+	// quotaReleaseCount tracks how many times this Workload has released a quota
+	// reservation, including releases without eviction. An absent count is treated
+	// as zero. MultiKueue uses it with the Workload UID to distinguish successive
+	// reservations, even when they occur within the same second.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	QuotaReleaseCount *int64 `json:"quotaReleaseCount,omitempty"`
+
 	// evictions tracks eviction statistics by reason and underlyingCause.
 	//
 	// +optional

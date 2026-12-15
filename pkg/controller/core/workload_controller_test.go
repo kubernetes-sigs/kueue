@@ -2977,6 +2977,7 @@ func TestReconcile(t *testing.T) {
 			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
 			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				Annotation(constants.AdmissionGatedByAnnotation, "example.com/controller1").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
@@ -2994,6 +2995,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				Annotation(constants.AdmissionGatedByAnnotation, "example.com/controller1").
 				Condition(metav1.Condition{
@@ -3393,6 +3395,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
 				AdmissionCheck(kueue.AdmissionCheckState{
@@ -3426,6 +3429,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:       "check",
@@ -3470,6 +3474,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
 				Condition(metav1.Condition{
@@ -3498,6 +3503,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadEvicted,
@@ -3538,6 +3544,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				Active(false).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
@@ -3567,6 +3574,7 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Queue("lq").
 				Active(false).
 				Condition(metav1.Condition{

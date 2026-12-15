@@ -21,6 +21,11 @@ package v1beta2
 // SchedulingStatsApplyConfiguration represents a declarative configuration of the SchedulingStats type for use
 // with apply.
 type SchedulingStatsApplyConfiguration struct {
+	// quotaReleaseCount tracks how many times this Workload has released a quota
+	// reservation, including releases without eviction. An absent count is treated
+	// as zero. MultiKueue uses it with the Workload UID to distinguish successive
+	// reservations, even when they occur within the same second.
+	QuotaReleaseCount *int64 `json:"quotaReleaseCount,omitempty"`
 	// evictions tracks eviction statistics by reason and underlyingCause.
 	Evictions []WorkloadSchedulingStatsEvictionApplyConfiguration `json:"evictions,omitempty"`
 }
@@ -29,6 +34,14 @@ type SchedulingStatsApplyConfiguration struct {
 // apply.
 func SchedulingStats() *SchedulingStatsApplyConfiguration {
 	return &SchedulingStatsApplyConfiguration{}
+}
+
+// WithQuotaReleaseCount sets the QuotaReleaseCount field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the QuotaReleaseCount field is set to the value of the last call.
+func (b *SchedulingStatsApplyConfiguration) WithQuotaReleaseCount(value int64) *SchedulingStatsApplyConfiguration {
+	b.QuotaReleaseCount = &value
+	return b
 }
 
 // WithEvictions adds the given value to the Evictions field in the declarative configuration

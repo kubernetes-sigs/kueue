@@ -602,6 +602,8 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, managerWlKey, managerWl)).To(gomega.Succeed())
 				g.Expect(workload.IsActive(managerWl)).To(gomega.BeFalse())
 				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+				g.Expect(managerWl.Status.SchedulingStats).NotTo(gomega.BeNil())
+				g.Expect(managerWl.Status.SchedulingStats.QuotaReleaseCount).To(gomega.HaveValue(gomega.Equal(int64(1))))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 

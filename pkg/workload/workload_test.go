@@ -3419,6 +3419,46 @@ func TestSetDeactivationTarget(t *testing.T) {
 	}
 }
 
+func TestUnsetQuotaReservationWithCondition(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	base := utiltestingapi.MakeWorkload("wl", "ns")
+	reserved := base.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	eviction := kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}
+
+	cases := map[string]struct {
+		wl        *kueue.Workload
+		wantStats *kueue.SchedulingStats
+	}{
+		"no previous reservation": {
+			wl: base.Clone().Obj(),
+		},
+		"first release": {
+			wl:        reserved.Clone().Obj(),
+			wantStats: &kueue.SchedulingStats{QuotaReleaseCount: new(int64(1))},
+		},
+		"release after a previous eviction preserves eviction statistics": {
+			wl: reserved.Clone().SchedulingStatsEviction(eviction).QuotaReleaseCount(1).Obj(),
+			wantStats: &kueue.SchedulingStats{
+				QuotaReleaseCount: new(int64(2)),
+				Evictions:         []kueue.WorkloadSchedulingStatsEviction{eviction},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			UnsetQuotaReservationWithCondition(tc.wl, kueue.WorkloadQuotaReservedReasonSuspended, "LocalQueue is stopped", now)
+			if diff := cmp.Diff(tc.wantStats, tc.wl.Status.SchedulingStats); diff != "" {
+				t.Fatalf("unexpected scheduling stats after release (-want,+got):\n%s", diff)
+			}
+			// An updated pending reason does not release quota a second time.
+			UnsetQuotaReservationWithCondition(tc.wl, kueue.WorkloadQuotaReservedReasonPendingEvaluation, "Waiting for quota", now)
+			if diff := cmp.Diff(tc.wantStats, tc.wl.Status.SchedulingStats); diff != "" {
+				t.Errorf("unexpected scheduling stats after pending update (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSetQuotaReservation(t *testing.T) {
 	// test clock and time "constants" uses in conditions.
 	testClock := testingclock.NewFakeClock(time.Now())
