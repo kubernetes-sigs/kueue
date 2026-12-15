@@ -2516,8 +2516,7 @@ func TestWASLoggerName(t *testing.T) {
 func TestNewWASSimulatorFactory_NilFactoryOnError(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
 	factory, err := NewWASSimulatorFactory(ctx, &rest.Config{Host: "["})
-	var urlErr *url.Error
-	if !errors.As(err, &urlErr) {
+	if _, ok := errors.AsType[*url.Error](err); !ok {
 		t.Fatalf("NewWASSimulatorFactory() error = %v, want *url.Error", err)
 	}
 	if factory != nil {
