@@ -631,6 +631,71 @@ func TestFindTopologyAssignments(t *testing.T) {
 					`; all pods must fit in a single "kubernetes.io/hostname" topology domain`,
 			}},
 		},
+		// group-z is split around group-a in the request list. The block holds
+		// two CPUs, and group-z's two PodSets take one each. First-seen order
+		// places that group before group-a, so group-a finds no CPU left.
+		// Placing group-a first admits group-a and rejects group-z. Placing
+		// each PodSet on its own admits group-a and only the first member of
+		// group-z.
+		"interleaved PodSet groups are placed in first-seen order": {
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label(tasBlockLabel, "b1").
+					Label(tasRackLabel, "r1").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("x2").
+					Label(tasBlockLabel, "b1").
+					Label(tasRackLabel, "r1").
+					Label(corev1.LabelHostname, "x2").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			},
+			levels: defaultThreeLevels,
+			podSets: []PodSetTestCase{
+				{
+					podSetName:      "z-first",
+					podSetGroupName: new("group-z"),
+					topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasBlockLabel)},
+					requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+					count:           1,
+					wantAssignment: &tas.TopologyAssignment{
+						Levels:  defaultOneLevel,
+						Domains: []tas.TopologyDomainAssignment{{Count: 1, Values: []string{"x2"}}},
+					},
+				},
+				{
+					podSetName:      "a",
+					podSetGroupName: new("group-a"),
+					topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasBlockLabel)},
+					requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+					count:           1,
+					wantReason: `topology "default" doesn't allow to fit any of 1 pod(s)` +
+						`; all pods must fit in a single "cloud.com/topology-block" topology domain` +
+						`. Total nodes: 2; excluded: resource "cpu": 2`,
+				},
+				{
+					podSetName:      "z-second",
+					podSetGroupName: new("group-z"),
+					topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasBlockLabel)},
+					requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+					count:           1,
+					wantAssignment: &tas.TopologyAssignment{
+						Levels:  defaultOneLevel,
+						Domains: []tas.TopologyDomainAssignment{{Count: 1, Values: []string{"x1"}}},
+					},
+				},
+			},
+		},
 		"node replacement skipped for single-Pod-owned workload; gate on": {
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
