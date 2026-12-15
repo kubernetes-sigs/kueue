@@ -73,6 +73,9 @@ func TestInsert(t *testing.T) {
 			if diff := cmp.Diff(tc.wantGroups, groups, cmp.AllowUnexported(OrderedGroups[string, int]{})); diff != "" {
 				t.Errorf("Processed result (-want,+got):\n%s", diff)
 			}
+			if got, want := groups.Len(), len(tc.wantGroups.insertionOrder); got != want {
+				t.Errorf("Len() = %d, want %d", got, want)
+			}
 		})
 	}
 }
@@ -105,6 +108,9 @@ func TestInOrder(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantOrder, ordering, cmp.AllowUnexported(OrderedGroups[string, int]{})); diff != "" {
 				t.Errorf("Processed result (-want,+got):\n%s", diff)
+			}
+			if got, want := tc.groups.Len(), len(tc.wantOrder); got != want {
+				t.Errorf("Len() = %d, want %d", got, want)
 			}
 		})
 	}

@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -153,6 +154,44 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 			Type:   corev1.EventTypeNormal,
 			Note:   "Updated workload spec WaitForPodsReady to timeoutSeconds=50",
 		})
+	})
+
+	ginkgo.It("Should finish the Workload when the API server rejects starting the job", func() {
+		ginkgo.By("creating a job whose pod template annotations are at the API size limit")
+		const annotationKey = "example.com/data"
+		job := testingjob.MakeJob(jobName, ns.Name).
+			Queue("queue").
+			PodAnnotation(annotationKey, strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB-len(annotationKey))).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("admitting the Workload")
+		admission := utiltestingapi.MakeAdmission("cq").Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+
+		ginkgo.By("checking the Workload finishes with FailedToStart")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(createdWorkload.Status.Conditions).Should(
+				utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadFinished, jobframework.FailedToStartFinishedReason),
+			)
+			finished := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadFinished)
+			g.Expect(finished.Message).Should(gomega.ContainSubstring("spec.template.annotations"))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("checking the job remains suspended")
+		createdJob := &batchv1.Job{}
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+			g.Expect(ptr.Deref(createdJob.Spec.Suspend, false)).Should(gomega.BeTrue())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("Should not crash the reconcile when a Workload has a non-controller owner reference matching the job", func() {
@@ -3041,6 +3080,19 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 
 			ginkgo.By("deleting the job", func() {
+				ginkgo.DeferCleanup(func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						gotJob := &batchv1.Job{}
+						err := k8sClient.Get(ctx, lookupKey, gotJob)
+						if apierrors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).Should(gomega.Succeed())
+						if controllerutil.RemoveFinalizer(gotJob, metav1.FinalizerOrphanDependents) {
+							g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, gotJob))).Should(gomega.Succeed())
+						}
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
 				gomega.Expect(k8sClient.Delete(ctx, job)).Should(gomega.Succeed())
 			})
 
@@ -5295,13 +5347,15 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and triggering reconciliation", func() {
+		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and waiting for reconciliation", func() {
+			stopManager()
+			// Ensure this is the only Job across all namespaces so the controller-wide reconcile counter reflects it.
+			var jobs batchv1.JobList
+			gomega.Expect(k8sClient.List(ctx, &jobs)).To(gomega.Succeed())
+			gomega.Expect(jobs.Items).To(gomega.HaveLen(1))
+			before := behavioral.SuccessfulReconciles("job")
 			restartManagerWithTAS(true)
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).To(gomega.Succeed())
-				metav1.SetMetaDataLabel(&testJob.ObjectMeta, "test-reconcile", "true")
-				g.Expect(k8sClient.Update(ctx, testJob)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectSuccessfulReconcile("job", before)
 		})
 
 		ginkgo.By("verifying the Workload is consistently preserved and the Job remains unsuspended", func() {
@@ -5819,6 +5873,260 @@ var _ = ginkgo.Describe("Job controller with TAS and ElasticJobsViaWorkloadSlice
 			g.Expect(worker.Spec.SchedulingGates).To(gomega.BeEmpty())
 			g.Expect(worker.Spec.NodeSelector).To(gomega.HaveKeyWithValue(tasBlockLabel, pods[7].Spec.NodeSelector[tasBlockLabel]))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("should admit a pending workload into a trailing topology slice released by an elastic shrink", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
+		job := testingjob.MakeJob("slice-shrink", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(workloadjob.JobCompletionsEqualParallelismAnnotation, "true").
+			Queue(kueue.LocalQueueName(localQueue.Name)).Indexed(true).Parallelism(4).Completions(4).
+			PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+			PodAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, tasBlockLabel).
+			PodAnnotation(kueue.PodSetSliceSizeAnnotation, "2").
+			Request(corev1.ResourceCPU, "500m").Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		origin := behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, &origin)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(job))
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+		originUID := origin.UID
+		// Each block fits one slice of two workers; ranks fill the slices in assignment order.
+		domains := tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains
+		gomega.Expect(domains).To(gomega.ConsistOf(
+			tas.TopologyDomainAssignment{Values: []string{"b1"}, Count: 2},
+			tas.TopologyDomainAssignment{Values: []string{"b2"}, Count: 2},
+		))
+		keptBlock, freedBlock := domains[0].Values[0], domains[1].Values[0]
+
+		ginkgo.By("running two topology slices of two ranked workers")
+		// envtest has no Job controller or kubelet, so bind Pods from the admitted template.
+		pods := make([]*corev1.Pod, 0, 4)
+		ginkgo.DeferCleanup(func() {
+			for _, pod := range pods {
+				gomega.Expect(client.IgnoreNotFound(k8sClient.Patch(ctx, pod, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`))))).To(gomega.Succeed())
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
+			}
+		})
+		for i := range 4 {
+			pod := &corev1.Pod{ObjectMeta: *job.Spec.Template.ObjectMeta.DeepCopy(), Spec: *job.Spec.Template.Spec.DeepCopy()}
+			pod.Name, pod.Namespace = fmt.Sprintf("slice-shrink-%d", i), ns.Name
+			pod.Spec.TerminationGracePeriodSeconds = new(int64(0))
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
+			metav1.SetMetaDataLabel(&pod.ObjectMeta, batchv1.JobCompletionIndexAnnotation, strconv.Itoa(i))
+			if i >= 2 {
+				// The trailing slice's Pods stay terminating until the test lets them go.
+				pod.Finalizers = []string{"test.kueue.x-k8s.io/hold-termination"}
+			}
+			behavioral.MustCreate(ctx, k8sClient, pod)
+			pods = append(pods, pod)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+				g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(tasBlockLabel, domains[i/2].Values[0]))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.BindPodWithNode(ctx, k8sClient, pod.Spec.NodeSelector[tasBlockLabel], pod)
+			integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+		}
+
+		ginkgo.By("queuing a competitor that fits quota but only the trailing slice's block")
+		waiting := testingjob.MakeJob("waiting", ns.Name).Queue(kueue.LocalQueueName(localQueue.Name)).
+			Parallelism(2).Completions(2).NodeSelector(tasBlockLabel, freedBlock).
+			PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+			Request(corev1.ResourceCPU, "500m").Obj()
+		behavioral.MustCreate(ctx, k8sClient, waiting)
+		waitingWL := behavioral.AwaitAndVerifyCreatedWorkload(ctx, k8sClient,
+			types.NamespacedName{Namespace: ns.Name, Name: workloadjob.GetWorkloadNameForJob(waiting.Name, waiting.UID)}, waiting)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, waitingWL)
+
+		ginkgo.By("shrinking to one slice and deleting the trailing slice's Pods")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+			job.Spec.Parallelism = new(int32(2))
+			job.Spec.Completions = new(int32(2))
+			g.Expect(k8sClient.Update(ctx, job)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		for _, pod := range pods[2:] {
+			gomega.Expect(k8sClient.Delete(ctx, pod)).To(gomega.Succeed())
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+			g.Expect(origin.Spec.PodSets[0].Count).To(gomega.Equal(int32(2)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("keeping both blocks reserved while the trailing slice's Pods are terminating")
+		// The long duration spans the ungater's batched reconcile after the deletions.
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(waitingWL), waitingWL)).To(gomega.Succeed())
+			g.Expect(workload.IsAdmitted(waitingWL)).To(gomega.BeFalse(), "terminating Pods still occupy the trailing block")
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+			g.Expect(tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.ConsistOf(
+				tas.TopologyDomainAssignment{Values: []string{keptBlock}, Count: 2},
+				tas.TopologyDomainAssignment{Values: []string{freedBlock}, Count: 2},
+			))
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("finishing the trailing slice's Pods and releasing their block")
+		for _, pod := range pods[2:] {
+			gomega.Expect(k8sClient.Patch(ctx, pod, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`)))).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+			g.Expect(origin.Status.Admission).NotTo(gomega.BeNil())
+			g.Expect(tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.Equal(
+				[]tas.TopologyDomainAssignment{{Values: []string{keptBlock}, Count: 2}}))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("admitting the competitor into the released block")
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, waitingWL)
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(waitingWL), waitingWL)).To(gomega.Succeed())
+		gomega.Expect(tas.InternalFrom(waitingWL.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.Equal(
+			[]tas.TopologyDomainAssignment{{Values: []string{freedBlock}, Count: 2}}))
+		for _, pod := range pods[:2] {
+			var survivor corev1.Pod
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &survivor)).To(gomega.Succeed())
+			gomega.Expect(survivor.UID).To(gomega.Equal(pod.UID))
+			gomega.Expect(survivor.Spec.NodeName).To(gomega.Equal(keptBlock))
+			gomega.Expect(survivor.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+		}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+		gomega.Expect(origin.UID).To(gomega.Equal(originUID))
+		gomega.Expect(workload.IsAdmitted(&origin)).To(gomega.BeTrue())
+		gomega.Expect(tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.Equal(
+			[]tas.TopologyDomainAssignment{{Values: []string{keptBlock}, Count: 2}}))
+	})
+
+	ginkgo.It("should keep the surviving Pods when an elastic Job regrows after releasing a trailing topology slice", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
+		job := testingjob.MakeJob("slice-regrow", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(workloadjob.JobCompletionsEqualParallelismAnnotation, "true").
+			Queue(kueue.LocalQueueName(localQueue.Name)).Indexed(true).Parallelism(4).Completions(4).
+			PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+			PodAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, tasBlockLabel).
+			PodAnnotation(kueue.PodSetSliceSizeAnnotation, "2").
+			Request(corev1.ResourceCPU, "500m").Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		origin := behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, &origin)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(job))
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+		domains := tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains
+		gomega.Expect(domains).To(gomega.ConsistOf(
+			tas.TopologyDomainAssignment{Values: []string{"b1"}, Count: 2},
+			tas.TopologyDomainAssignment{Values: []string{"b2"}, Count: 2},
+		))
+		keptBlock, freedBlock := domains[0].Values[0], domains[1].Values[0]
+
+		ginkgo.By("running two topology slices of two ranked workers")
+		// envtest has no Job controller or kubelet, so bind Pods from the admitted template.
+		pods := make([]*corev1.Pod, 0, 6)
+		ginkgo.DeferCleanup(func() {
+			for _, pod := range pods {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
+			}
+		})
+		for i := range 4 {
+			pod := &corev1.Pod{ObjectMeta: *job.Spec.Template.ObjectMeta.DeepCopy(), Spec: *job.Spec.Template.Spec.DeepCopy()}
+			pod.Name, pod.Namespace = fmt.Sprintf("slice-regrow-%d", i), ns.Name
+			pod.Spec.TerminationGracePeriodSeconds = new(int64(0))
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
+			metav1.SetMetaDataLabel(&pod.ObjectMeta, batchv1.JobCompletionIndexAnnotation, strconv.Itoa(i))
+			behavioral.MustCreate(ctx, k8sClient, pod)
+			pods = append(pods, pod)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+				g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(tasBlockLabel, domains[i/2].Values[0]))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.BindPodWithNode(ctx, k8sClient, pod.Spec.NodeSelector[tasBlockLabel], pod)
+			integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+		}
+		survivors := pods[:2]
+
+		ginkgo.By("shrinking to one slice and releasing the trailing slice")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+			job.Spec.Parallelism = new(int32(2))
+			job.Spec.Completions = new(int32(2))
+			g.Expect(k8sClient.Update(ctx, job)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		for _, pod := range pods[2:] {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
+			g.Expect(origin.Status.Admission).NotTo(gomega.BeNil())
+			g.Expect(tas.InternalFrom(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.Equal(
+				[]tas.TopologyDomainAssignment{{Values: []string{keptBlock}, Count: 2}}))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("growing back to two slices around the surviving slice")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+			job.Spec.Parallelism = new(int32(4))
+			job.Spec.Completions = new(int32(4))
+			g.Expect(k8sClient.Update(ctx, job)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		replacement := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, &origin)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, replacement)
+		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(&origin))
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(gomega.Succeed())
+		gomega.Expect(tas.InternalFrom(replacement.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.ConsistOf(
+			tas.TopologyDomainAssignment{Values: []string{keptBlock}, Count: 2},
+			tas.TopologyDomainAssignment{Values: []string{freedBlock}, Count: 2},
+		))
+		for _, pod := range survivors {
+			var survivor corev1.Pod
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &survivor)).To(gomega.Succeed())
+			gomega.Expect(survivor.UID).To(gomega.Equal(pod.UID))
+			gomega.Expect(survivor.Spec.NodeName).To(gomega.Equal(keptBlock))
+			gomega.Expect(survivor.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+			gomega.Expect(survivor.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+		}
+
+		ginkgo.By("ungating the regrown workers into the released block")
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(job))
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
+		for i := 2; i < 4; i++ {
+			pod := &corev1.Pod{ObjectMeta: *job.Spec.Template.ObjectMeta.DeepCopy(), Spec: *job.Spec.Template.Spec.DeepCopy()}
+			pod.Name, pod.Namespace = fmt.Sprintf("slice-regrown-%d", i), ns.Name
+			pod.Spec.TerminationGracePeriodSeconds = new(int64(0))
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
+			metav1.SetMetaDataLabel(&pod.ObjectMeta, batchv1.JobCompletionIndexAnnotation, strconv.Itoa(i))
+			behavioral.MustCreate(ctx, k8sClient, pod)
+			pods = append(pods, pod)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+				g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(tasBlockLabel, freedBlock))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
+
+		ginkgo.By("keeping the regrown admission and the surviving Pods after the regrown workers are ungated")
+		// The long duration spans the ungater's next batched reconcile after the last ungate.
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(gomega.Succeed())
+			g.Expect(workload.IsAdmitted(replacement)).To(gomega.BeTrue())
+			g.Expect(replacement.Status.Conditions).NotTo(utiltesting.HaveConditionStatusTrue(kueue.WorkloadEvicted))
+			g.Expect(tas.InternalFrom(replacement.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.ConsistOf(
+				tas.TopologyDomainAssignment{Values: []string{keptBlock}, Count: 2},
+				tas.TopologyDomainAssignment{Values: []string{freedBlock}, Count: 2},
+			))
+			for _, pod := range survivors {
+				var survivor corev1.Pod
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &survivor)).To(gomega.Succeed())
+				g.Expect(survivor.UID).To(gomega.Equal(pod.UID))
+				g.Expect(survivor.Spec.NodeName).To(gomega.Equal(keptBlock))
+				g.Expect(survivor.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				g.Expect(survivor.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+			}
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("should release topology capacity at zero and readmit an elastic job on regrowth", func() {

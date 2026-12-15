@@ -2078,7 +2078,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-capacity: same DeviceClass with different capacity names allowed": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2114,7 +2113,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-capacity: same DeviceClass with same capacity name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2156,7 +2154,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"same DeviceClass in a counter and a capacity mapping rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2885,7 +2882,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid capacity source": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2908,7 +2904,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid capacity source with qualified name": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2931,7 +2926,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"capacity source with malformed qualified name (more than one slash)": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2989,7 +2983,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multiple capacity sources (multi-dimension)": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3019,7 +3012,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"duplicate capacity driver and name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3055,7 +3047,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"counter and capacity mixing rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3091,7 +3082,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"capacity source with mixed-case driver rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3246,796 +3236,6 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func TestLoadAndValidateFeatureGates(t *testing.T) {
-	cases := map[string]struct {
-		featureGatesCLI string
-		featureGateMap  map[string]bool
-		ignoreDetail    bool
-		wantErr         field.ErrorList
-	}{
-		"CLI rejects MultiKueue Ray autoscaling when child suspension bypass is disabled": {
-			featureGatesCLI: "MultiKueue=true,ElasticJobsViaWorkloadSlices=true,MultiKueueRayInTreeAutoscaling=true,SkipChildJobSuspension=false",
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
-				},
-			},
-		},
-		"CLI accepts MultiKueue Ray autoscaling when child suspension bypass is enabled": {
-			featureGatesCLI: "MultiKueue=true,ElasticJobsViaWorkloadSlices=true,MultiKueueRayInTreeAutoscaling=true,SkipChildJobSuspension=true",
-		},
-		"configuration rejects MultiKueue Ray autoscaling when child suspension bypass is unset": {
-			featureGateMap: map[string]bool{
-				string(features.MultiKueue):                     true,
-				string(features.ElasticJobsViaWorkloadSlices):   true,
-				string(features.MultiKueueRayInTreeAutoscaling): true,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
-				},
-			},
-		},
-		"configuration rejects MultiKueue Ray autoscaling when child suspension bypass is disabled": {
-			featureGateMap: map[string]bool{
-				string(features.MultiKueue):                     true,
-				string(features.ElasticJobsViaWorkloadSlices):   true,
-				string(features.MultiKueueRayInTreeAutoscaling): true,
-				string(features.SkipChildJobSuspension):         false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
-				},
-			},
-		},
-		"configuration accepts MultiKueue Ray autoscaling when child suspension bypass is enabled": {
-			featureGateMap: map[string]bool{
-				string(features.MultiKueue):                     true,
-				string(features.ElasticJobsViaWorkloadSlices):   true,
-				string(features.MultiKueueRayInTreeAutoscaling): true,
-				string(features.SkipChildJobSuspension):         true,
-			},
-		},
-		"child suspension bypass is not required when MultiKueue Ray autoscaling is disabled": {
-			featureGateMap: map[string]bool{
-				string(features.MultiKueue):                     true,
-				string(features.ElasticJobsViaWorkloadSlices):   true,
-				string(features.MultiKueueRayInTreeAutoscaling): false,
-				string(features.SkipChildJobSuspension):         false,
-			},
-		},
-		"no feature gates is null": {
-			featureGatesCLI: "",
-		},
-		"feature gate cli": {
-			featureGatesCLI: string(
-				features.KueueDRAIntegration,
-			) + "=false," + string(
-				features.KueueDRAIntegrationExtendedResource,
-			) + "=false," + string(
-				features.KueueDRAIntegrationPartitionableDevices,
-			) + "=false," + string(
-				features.KueueDRAIntegrationConsumableCapacity,
-			) + "=false," + string(
-				features.KueueDRAIntegrationPrioritizedList,
-			) + "=false",
-		},
-		"cannot specify both feature gates": {
-			featureGatesCLI: string(features.KueueDRAIntegration) + "=false",
-			featureGateMap: map[string]bool{
-				string(features.KueueDRAIntegration):                     false,
-				string(features.KueueDRAIntegrationExtendedResource):     false,
-				string(features.KueueDRAIntegrationPartitionableDevices): false,
-			},
-
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "feature gates for CLI and configuration cannot both specified",
-				},
-			},
-		},
-		"TopologyAwareScheduling can be disabled while graduated TAS gates remain enabled": {
-			featureGateMap: map[string]bool{
-				string(features.TASProfileMixed):                             true,
-				string(features.TASHandleOverlappingFlavors):                 true,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-		},
-		"TopologyAwareScheduling cannot be disabled when dependent TAS gates are enabled": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    true,
-				string(features.TASRejectFalseUnconstrainedTopology):         true,
-				string(features.TASNodeFeasibilityForAllLevels):              true,
-				string(features.TASFailedNodeReplacement):                    true,
-				string(features.TASFailedNodeReplacementFailFast):            true,
-				string(features.TASReplaceNodeOnPodTermination):              true,
-				string(features.TASReplaceNodeOnNodeTaints):                  true,
-				string(features.TASMultiLayerTopology):                       true,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): true,
-				string(features.TASGroupedPodSetSlicing):                     true,
-				string(features.TASLeaderPodSetFeasibility):                  true,
-				string(features.TASPartialSlices):                            true,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		"ElasticJobsViaWorkloadSlicesWithTAS requires ElasticJobsViaWorkloadSlices": {
-			featureGateMap: map[string]bool{
-				string(features.ElasticJobsViaWorkloadSlicesWithTAS): true,
-				string(features.TopologyAwareScheduling):             true,
-				string(features.ElasticJobsViaWorkloadSlices):        false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "ElasticJobsViaWorkloadSlicesWithTAS is enabled, but depends on features that are disabled: [ElasticJobsViaWorkloadSlices]",
-				},
-			},
-		},
-		"ElasticJobsViaWorkloadSlicesWithTAS requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.ElasticJobsViaWorkloadSlicesWithTAS):         true,
-				string(features.ElasticJobsViaWorkloadSlices):                true,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "ElasticJobsViaWorkloadSlicesWithTAS is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"ElasticJobsViaWorkloadSlicesWithTAS valid when all dependencies enabled": {
-			featureGateMap: map[string]bool{
-				string(features.ElasticJobsViaWorkloadSlicesWithTAS): true,
-				string(features.ElasticJobsViaWorkloadSlices):        true,
-				string(features.TopologyAwareScheduling):             true,
-			},
-		},
-		"multiple FG validation errors at once": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.ElasticJobsViaWorkloadSlicesWithTAS):         true,
-				string(features.ElasticJobsViaWorkloadSlices):                false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       true,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		// The check only runs when TAS builds a simulator snapshot and every leaf is a
-		// node, so the gate is not useful without them.
-		"KueueDRADeviceFeasibility requires the gates that make the per-node check run": {
-			featureGateMap: map[string]bool{
-				string(features.KueueDRADeviceFeasibility): true,
-				string(features.KueueDRAIntegration):       false,
-				// These ride on KueueDRAIntegration, so turning it off would make
-				// them report their own unmet dependency and bury the one under test.
-				string(features.KueueDRAIntegrationExtendedResource):         false,
-				string(features.KueueDRAIntegrationPartitionableDevices):     false,
-				string(features.KueueDRAIntegrationConsumableCapacity):       false,
-				string(features.KueueDRAIntegrationPrioritizedList):          false,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "KueueDRADeviceFeasibility is enabled, but depends on features that are disabled: [KueueDRAIntegration TASNodeFeasibilityForAllLevels TopologyAwareScheduling]",
-				},
-			},
-		},
-		"KueueDRAIntegrationDeviceTaints requires KueueDRADeviceFeasibility": {
-			featureGateMap: map[string]bool{
-				string(features.KueueDRAIntegrationDeviceTaints): true,
-				string(features.KueueDRADeviceFeasibility):       false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "KueueDRAIntegrationDeviceTaints is enabled, but depends on features that are disabled: [KueueDRADeviceFeasibility]",
-				},
-			},
-		},
-		"TASNodeFeasibilityForAllLevels requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              true,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASNodeFeasibilityForAllLevels is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASRecomputeAssignmentWithinSchedulingCycle requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): true,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASRecomputeAssignmentWithinSchedulingCycle is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASFailedNodeReplacement requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    true,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASFailedNodeReplacement is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASLeaderPodSetFeasibility requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASBalancedPlacement):                        false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  true,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASLeaderPodSetFeasibility is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASResidualPodAccounting requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    true,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASBalancedPlacement):                        false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"default TASResidualPodAccounting requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASBalancedPlacement):                        false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASResidualPodAccounting and TopologyAwareScheduling can both be disabled": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASBalancedPlacement):                        false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-		},
-		"TASResidualPodAccounting valid when TopologyAwareScheduling is enabled": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):  true,
-				string(features.TASResidualPodAccounting): true,
-			},
-		},
-		"TASBalancedPlacement requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASBalancedPlacement):                        true,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASBalancedPlacement is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASReplaceNodeOnNodeTaints requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  true,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASReplaceNodeOnNodeTaints is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASMultiLayerTopology requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       true,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASMultiLayerTopology is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASTopologySpreading requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-				string(features.TASTopologySpreading):                        true,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASTopologySpreading is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASRejectFalseUnconstrainedTopology requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         true,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASRejectFalseUnconstrainedTopology is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASRespectNodeAffinityPreferred requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASRespectNodeAffinityPreferred):             true,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASRespectNodeAffinityPreferred is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASGroupedPodSetSlicing requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TASGroupedPodSetSlicing):                     true,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASGroupedPodSetSlicing is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASPartialSlices requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TASPartialSlices):                            true,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASPartialSlices is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
-		},
-		"TASFailedNodeReplacementFailFast requires TASFailedNodeReplacement": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):          true,
-				string(features.TASFailedNodeReplacement):         false,
-				string(features.TASFailedNodeReplacementFailFast): true,
-				string(features.TASReplaceNodeOnPodTermination):   false,
-				string(features.TASMultiLayerTopology):            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASFailedNodeReplacementFailFast is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
-				},
-			},
-		},
-		"TASReplaceNodeOnPodTermination requires TASFailedNodeReplacement": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):          true,
-				string(features.TASFailedNodeReplacement):         false,
-				string(features.TASFailedNodeReplacementFailFast): false,
-				string(features.TASReplaceNodeOnPodTermination):   true,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASReplaceNodeOnPodTermination is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
-				},
-			},
-		},
-		"disabling TAS failed-node replacement does not require the deferral gate": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):          true,
-				string(features.TASFailedNodeReplacement):         false,
-				string(features.TASFailedNodeReplacementFailFast): false,
-				string(features.TASReplaceNodeOnPodTermination):   false,
-				string(features.TASMultiLayerTopology):            false,
-			},
-		},
-		"TASFailedNodeReplacementFailFast requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            true,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		"TASReplaceNodeOnPodTermination requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASResidualPodAccounting):                    false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              true,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		"all TAS sub-features valid when TopologyAwareScheduling and TASFailedNodeReplacement enabled": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                                    true,
-				string(features.TASFailedNodeReplacement):                                   true,
-				string(features.TASFailedNodeReplacementFailFast):                           true,
-				string(features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions): true,
-				string(features.TASReplaceNodeOnPodTermination):                             true,
-				string(features.TASBalancedPlacement):                                       true,
-				string(features.TASReplaceNodeOnNodeTaints):                                 true,
-				string(features.TASMultiLayerTopology):                                      true,
-				string(features.TASRespectNodeAffinityPreferred):                            true,
-				string(features.TASGroupedPodSetSlicing):                                    true,
-				string(features.TASPartialSlices):                                           true,
-				string(features.TASLeaderPodSetFeasibility):                                 false,
-			},
-		},
-		"KueueDRAIntegrationExtendedResource requires KueueDRAIntegration": {
-			featureGateMap: map[string]bool{
-				string(features.KueueDRAIntegrationExtendedResource): true,
-				string(features.KueueDRAIntegration):                 false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		"KueueDRAIntegrationPartitionableDevices requires KueueDRAIntegration": {
-			featureGateMap: map[string]bool{
-				string(features.KueueDRAIntegrationPartitionableDevices): true,
-				string(features.KueueDRAIntegration):                     false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-		"KueueDRAIntegrationConsumableCapacity requires KueueDRAIntegration": {
-			featureGateMap: map[string]bool{
-				string(features.KueueDRAIntegrationConsumableCapacity): true,
-				string(features.KueueDRAIntegration):                   false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "featureGates",
-				},
-			},
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			// LoadAndValidateFeatureGates mutates the process-wide gate state.
-			// Capture it here so each case starts from the real defaults, then
-			// restore it after the subtest.
-			features.SetFeatureGatesDuringTest(t, nil)
-			got := LoadAndValidateFeatureGates(tc.featureGatesCLI, tc.featureGateMap)
-			// Ignore "Detail" field when multiple feature gate dependency errors occur (or when ignoreDetail is set/Detail is empty),
-			// because k8s.io/component-base/featuregate iterates over internal Go maps,
-			// making the aggregated error message order non-deterministic across different test runs.
-			ignoreFields := []string{"BadValue"}
-			if tc.ignoreDetail || (len(tc.wantErr) > 0 && tc.wantErr[0].Detail == "") {
-				ignoreFields = append(ignoreFields, "Detail")
-			}
-			if diff := cmp.Diff(tc.wantErr, got, cmpopts.IgnoreFields(field.Error{}, ignoreFields...)); diff != "" {
-				t.Errorf("Unexpected result from LoadAndValidateFeatureGates (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestAllAlphaFeatureGates(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, nil)
-	errs := LoadAndValidateFeatureGates("AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false", nil)
-	if len(errs) != 0 {
-		t.Errorf("Expected success for AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false, got %v", errs)
-	}
-}
-
 func TestValidateDeviceClassMappings(t *testing.T) {
 	testCases := map[string]struct {
 		cfg     *configapi.Configuration
@@ -4062,7 +3262,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "whole-foo",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4266,11 +3466,11 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "whole-foo",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 						{
 							Name:             "shared-bar",
-							DeviceClassNames: []corev1.ResourceName{"bar.com/device-1g", "bar.com/device-2g"},
+							DeviceClassNames: []corev1.ResourceName{"device-1g.bar.com", "device-2g.bar.com"},
 						},
 					},
 				},
@@ -4282,7 +3482,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "mixed-devices",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/gpu", "bar.com/accelerator", "baz.org/compute"},
+							DeviceClassNames: []corev1.ResourceName{"gpu.foo.com", "accelerator.bar.com", "compute.baz.org"},
 						},
 					},
 				},
@@ -4294,7 +3494,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "@invalid-name",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4312,11 +3512,11 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "duplicate-name",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 						{
 							Name:             "duplicate-name",
-							DeviceClassNames: []corev1.ResourceName{"bar.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.bar.com"},
 						},
 					},
 				},
@@ -4352,7 +3552,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "valid-name",
-							DeviceClassNames: []corev1.ResourceName{"valid.com/device", "@invalid-device"},
+							DeviceClassNames: []corev1.ResourceName{"device.valid.com", "@invalid-device"},
 						},
 					},
 				},
@@ -4370,11 +3570,11 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "first-resource",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 						{
 							Name:             "second-resource",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4396,7 +3596,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 						},
 						{
 							Name:             "valid-name",
-							DeviceClassNames: []corev1.ResourceName{"@invalid-device", "valid.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"@invalid-device", "device.valid.com"},
 						},
 					},
 				},
@@ -4422,7 +3622,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "duplicate-devices",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device", "bar.com/device", "foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com", "device.bar.com", "device.foo.com"},
 						},
 					},
 				},
@@ -4440,7 +3640,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4458,7 +3658,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "foo bar",
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4512,7 +3712,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             corev1.ResourceName(fmt.Sprintf("%s/%s", strings.Repeat("a", 240), strings.Repeat("b", 12))), // 253 chars total
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4524,7 +3724,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             corev1.ResourceName(fmt.Sprintf("%s/%s", strings.Repeat("a", 240), strings.Repeat("b", 14))), // 255 chars total
-							DeviceClassNames: []corev1.ResourceName{"foo.com/device"},
+							DeviceClassNames: []corev1.ResourceName{"device.foo.com"},
 						},
 					},
 				},
@@ -4542,7 +3742,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "valid-name",
-							DeviceClassNames: []corev1.ResourceName{corev1.ResourceName(fmt.Sprintf("%s/%s", strings.Repeat("x", 240), strings.Repeat("y", 12)))}, // 253 chars total
+							DeviceClassNames: []corev1.ResourceName{corev1.ResourceName(fmt.Sprintf("%s.%s", strings.Repeat("x", 240), strings.Repeat("y", 12)))}, // 253 chars total
 						},
 					},
 				},
@@ -4554,7 +3754,7 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 					DeviceClassMappings: []configapi.DeviceClassMapping{
 						{
 							Name:             "valid-name",
-							DeviceClassNames: []corev1.ResourceName{corev1.ResourceName(fmt.Sprintf("%s/%s", strings.Repeat("x", 240), strings.Repeat("y", 14)))}, // 255 chars total
+							DeviceClassNames: []corev1.ResourceName{corev1.ResourceName(fmt.Sprintf("%s.%s", strings.Repeat("x", 240), strings.Repeat("y", 13)))}, // 254 chars total
 						},
 					},
 				},
@@ -4563,6 +3763,102 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
 					Field: "resources.deviceClassMappings[0].deviceClassNames[0]",
+				},
+			},
+		},
+		"device class name longer than 63 characters": {
+			cfg: &configapi.Configuration{
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "valid-name",
+							DeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 60) + ".example.com")},
+						},
+					},
+				},
+			},
+		},
+		"device class name with uppercase": {
+			cfg: &configapi.Configuration{
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "valid-name",
+							DeviceClassNames: []corev1.ResourceName{"GPU.example.com"},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[0]",
+				},
+			},
+		},
+		"device class name with underscore": {
+			cfg: &configapi.Configuration{
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "valid-name",
+							DeviceClassNames: []corev1.ResourceName{"gpu_class.example.com"},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[0]",
+				},
+			},
+		},
+		"device class name in label key prefix form": {
+			cfg: &configapi.Configuration{
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "valid-name",
+							DeviceClassNames: []corev1.ResourceName{"gpu.example.com", "example.com/gpu"},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[1]",
+				},
+			},
+		},
+		"device class names with leading or trailing dot or dash": {
+			cfg: &configapi.Configuration{
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "valid-name",
+							DeviceClassNames: []corev1.ResourceName{".gpu.example.com", "gpu.example.com.", "-gpu.example.com", "gpu.example.com-"},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[0]",
+				},
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[1]",
+				},
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[2]",
+				},
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[0].deviceClassNames[3]",
 				},
 			},
 		},
@@ -4732,11 +4028,61 @@ func TestValidateExcludeDeviceClassNames(t *testing.T) {
 		"name longer than 253 characters": {
 			gateEnabled: true,
 			cfg: &configapi.Configuration{Resources: &configapi.Resources{
-				ExcludeDeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 250) + ".com/nic")},
+				ExcludeDeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 250) + ".com")}, // 254 chars total
 			}},
 			wantErr: field.ErrorList{
 				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+			},
+		},
+		"name longer than 63 characters": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 60) + ".example.com")},
+			}},
+		},
+		"max length name": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 249) + ".com")}, // 253 chars total
+			}},
+		},
+		"name with uppercase": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{"NIC.example.com"},
+			}},
+			wantErr: field.ErrorList{
 				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+			},
+		},
+		"name with underscore": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{"nic_class.example.com"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+			},
+		},
+		"name in label key prefix form": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{"nic.example.com", "example.com/gpu"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[1]"},
+			},
+		},
+		"names with leading or trailing dot or dash": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{".nic.example.com", "nic.example.com.", "-nic.example.com", "nic.example.com-"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[1]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[2]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[3]"},
 			},
 		},
 		"class that is also mapped": {

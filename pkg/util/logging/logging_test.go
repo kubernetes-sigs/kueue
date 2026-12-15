@@ -124,7 +124,7 @@ func TestCustomLogProcessor(t *testing.T) {
 
 			logs := observedLogs.TakeAll()
 			if len(logs) != 1 {
-				t.Errorf("Unexpected number of log entries %v, expected 1\n", len(logs))
+				t.Fatalf("Unexpected number of log entries %d, expected 1", len(logs))
 			}
 
 			log := logs[0]

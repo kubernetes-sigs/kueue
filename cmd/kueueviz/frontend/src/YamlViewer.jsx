@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   Dialog,
   DialogTitle,
@@ -23,39 +23,36 @@ import {
   CircularProgress,
   Box,
   IconButton,
-} from '@mui/material';
-import {
-  Close as CloseIcon,
-} from '@mui/icons-material';
-import ReactAce from 'react-ace';
+} from "@mui/material";
+import { Close as CloseIcon } from "@mui/icons-material";
+import ReactAce from "react-ace";
 
 // CJS default interop under Vite: ensure we pass the component, not a module object.
-const AceEditor =
-    typeof ReactAce === 'function' ? ReactAce : ReactAce?.default ?? ReactAce;
-import { buildResourceUrl } from './utils/urlHelper';
-import { useAuthFetch } from './AuthContext';
+const AceEditor = typeof ReactAce === "function" ? ReactAce : (ReactAce?.default ?? ReactAce);
+import { buildResourceUrl } from "./utils/urlHelper";
+import { useAuthFetch } from "./AuthContext";
 
 // Import Ace Editor modes and themes
-import 'ace-builds/src-noconflict/mode-yaml';
-import 'ace-builds/src-noconflict/ext-searchbox';
+import "ace-builds/src-noconflict/mode-yaml";
+import "ace-builds/src-noconflict/ext-searchbox";
 
 const useYamlFetcher = (open, resourceType, resourceName, namespace) => {
-  const [yamlContent, setYamlContent] = useState('');
+  const [yamlContent, setYamlContent] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState("");
   const authFetch = useAuthFetch();
 
   const fetchYaml = useCallback(async () => {
     if (!open || !resourceType || !resourceName) return;
 
     setLoading(true);
-    setError('');
-    setYamlContent('');
+    setError("");
+    setYamlContent("");
 
     try {
       const apiUrl = buildResourceUrl(resourceType, resourceName, {
         namespace,
-        output: 'yaml'
+        output: "yaml",
       });
 
       const response = await authFetch(apiUrl);
@@ -81,18 +78,23 @@ const useYamlFetcher = (open, resourceType, resourceName, namespace) => {
 };
 
 const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = null }) => {
-  const { yamlContent, loading, error } = useYamlFetcher(open, resourceType, resourceName, namespace);
+  const { yamlContent, loading, error } = useYamlFetcher(
+    open,
+    resourceType,
+    resourceName,
+    namespace
+  );
   const editorRef = useRef(null);
 
   // Handle keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === 'f') {
+      if ((event.metaKey || event.ctrlKey) && event.key === "f") {
         return;
       }
-      
+
       // ESC to close dialog
-      if (event.key === 'Escape') {
+      if (event.key === "Escape") {
         if (open) {
           handleClose();
         }
@@ -100,53 +102,44 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
     };
 
     if (open) {
-      document.addEventListener('keydown', handleKeyDown);
+      document.addEventListener("keydown", handleKeyDown);
       return () => {
-        document.removeEventListener('keydown', handleKeyDown);
+        document.removeEventListener("keydown", handleKeyDown);
       };
     }
   }, [open]);
-
-
 
   const handleClose = () => {
     onClose();
   };
 
-
   const getResourceTitle = () => {
     const resourceTypeName = resourceType.charAt(0).toUpperCase() + resourceType.slice(1);
-    const namespaceStr = namespace ? ` (${namespace})` : '';
+    const namespaceStr = namespace ? ` (${namespace})` : "";
     return `${resourceTypeName}: ${resourceName}${namespaceStr}`;
   };
 
-
   return (
-    <Dialog
-      open={open}
-      onClose={handleClose}
-      maxWidth="lg"
-      fullWidth
-    >
+    <Dialog open={open} onClose={handleClose} maxWidth="lg" fullWidth>
       <DialogTitle>
         <Box display="flex" justifyContent="space-between" alignItems="center">
-          <Typography variant="h6" sx={{ color: 'text.primary' }}>
+          <Typography variant="h6" sx={{ color: "text.primary" }}>
             {getResourceTitle()}
           </Typography>
-          <IconButton onClick={handleClose} size="small" sx={{color: 'text.primary'}}>
+          <IconButton onClick={handleClose} size="small" sx={{ color: "text.primary" }}>
             <CloseIcon />
           </IconButton>
         </Box>
       </DialogTitle>
-      
-      <DialogContent 
-        dividers 
-        sx={{ 
-          backgroundColor: 'background.default', 
-          padding: 0, 
-          display: 'flex', 
-          flexDirection: 'column',
-          height: '70vh'
+
+      <DialogContent
+        dividers
+        sx={{
+          backgroundColor: "background.default",
+          padding: 0,
+          display: "flex",
+          flexDirection: "column",
+          height: "70vh",
         }}
       >
         {loading && (

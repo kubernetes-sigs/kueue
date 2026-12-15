@@ -1361,6 +1361,67 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.It("should allow updating a Workload with unchanged invalid podSet template metadata", func() {
+			ginkgo.By("Creating a Workload with invalid podSet template metadata while WorkloadValidationForPodSetMetadata is disabled")
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidationForPodSetMetadata, false)
+			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Labels(map[string]string{"team": "invalid value with spaces"}).
+					Annotations(map[string]string{"invalid/annotation/key": "val"}).
+					Obj()).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidationForPodSetMetadata, true)
+
+			ginkgo.By("Writing an Evicted condition")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  "ByTest",
+					Message: "Evicted by test",
+				})
+				g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Deactivating the Workload")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Spec.Active = new(false)
+				g.Expect(k8sClient.Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Removing the finalizer")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Finalizers = nil
+				g.Expect(k8sClient.Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should refuse changing invalid podSet template labels stored while WorkloadValidationForPodSetMetadata was disabled", func() {
+			ginkgo.By("Creating a Workload with invalid podSet template labels while WorkloadValidationForPodSetMetadata is disabled")
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidationForPodSetMetadata, false)
+			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Labels(map[string]string{"team": "invalid value with spaces"}).
+					Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidationForPodSetMetadata, true)
+
+			ginkgo.By("Changing the labels to another invalid value")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Spec.PodSets[0].Template.Labels = map[string]string{"team": "another invalid value"}
+				g.Expect(k8sClient.Update(ctx, wl)).Should(utiltesting.BeForbiddenError())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.It("Should not allow workload podSets count increase even when ElasticJobsViaWorkloadSlices feature gate is enabled", func() {
 			ginkgo.By("Creating a new Workload")
 			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).
@@ -1949,10 +2010,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 						Obj()).
 					Obj()
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
-			)),
+			integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation)),
 		ginkgo.Entry("rejects a spreading annotation without a structured required topology",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("ann-only", ns.Name).PodSets(
@@ -1964,10 +2022,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 						Obj(),
 				).Obj()
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("topologyRequest.required")),
-			)),
+			integration.BeForbiddenErrorWithMessage("topologyRequest.required")),
 		ginkgo.Entry("accepts a matching spreading group with equivalent parsed annotations",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
@@ -2009,10 +2064,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 			func(wl *kueue.Workload) {
 				wl.Spec.PodSets[0].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = "not-json"
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
-			)),
+			integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation)),
 		ginkgo.Entry("rejects a mismatched spreading annotation in a group",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
@@ -2032,8 +2084,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 				wl.Spec.PodSets[1].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = webhookOtherSpreadingJSON
 			},
 			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
+				integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation),
 				gomega.MatchError(gomega.ContainSubstring("spec.podSets[1].template.metadata.annotations["+kueue.PodSetTopologySpreadingAnnotation+"]")),
 			)),
 	)

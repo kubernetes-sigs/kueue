@@ -106,7 +106,9 @@ It offers two options:
   scheduling requirements: 
   - `spec.containers[*].resources.requests`
   - `spec.initContainers[*].resources.requests`
+  - whether each of `spec.initContainers` is a sidecar (`restartPolicy: Always`)
   - `spec.resources`
+  - `spec.overhead`
   - `spec.nodeSelector`
   - `spec.tolerations`
   - `spec.affinity`

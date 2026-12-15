@@ -14,12 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { AppBar, Toolbar, Button, Box, IconButton, Menu, MenuItem } from '@mui/material';
-import MenuIcon from '@mui/icons-material/Menu';
-import { useAuth } from './AuthContext';
-import './App.css';
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import { AppBar, Toolbar, Button, Box, IconButton, Menu, MenuItem } from "@mui/material";
+import MenuIcon from "@mui/icons-material/Menu";
+import { useAuth } from "./AuthContext";
+import "./App.css";
 
 const Navbar = () => {
   const { token, logout, authMode } = useAuth();
@@ -34,12 +34,12 @@ const Navbar = () => {
   };
 
   const navItems = [
-    { label: 'Dashboard', to: '/' },
-    { label: 'Workloads', to: '/workloads' },
-    { label: 'Local Queues', to: '/local-queues' },
-    { label: 'Cluster Queues', to: '/cluster-queues' },
-    { label: 'Cohorts', to: '/cohorts' },
-    { label: 'Resource Flavors', to: '/resource-flavors' },
+    { label: "Dashboard", to: "/" },
+    { label: "Workloads", to: "/workloads" },
+    { label: "Local Queues", to: "/local-queues" },
+    { label: "Cluster Queues", to: "/cluster-queues" },
+    { label: "Cohorts", to: "/cohorts" },
+    { label: "Resource Flavors", to: "/resource-flavors" },
   ];
 
   return (
@@ -50,7 +50,7 @@ const Navbar = () => {
         </Link>
 
         {/* Mobile Navigation Menu */}
-        <Box sx={{ display: { xs: 'flex', md: 'none' }, ml: 'auto' }}>
+        <Box sx={{ display: { xs: "flex", md: "none" }, ml: "auto" }}>
           <IconButton
             size="large"
             aria-label="menu"
@@ -65,28 +65,23 @@ const Navbar = () => {
             id="menu-appbar"
             anchorEl={anchorEl}
             anchorOrigin={{
-              vertical: 'bottom',
-              horizontal: 'right',
+              vertical: "bottom",
+              horizontal: "right",
             }}
             keepMounted
             transformOrigin={{
-              vertical: 'top',
-              horizontal: 'right',
+              vertical: "top",
+              horizontal: "right",
             }}
             open={Boolean(anchorEl)}
             onClose={handleCloseMenu}
           >
             {navItems.map((item) => (
-              <MenuItem
-                key={item.label}
-                component={Link}
-                to={item.to}
-                onClick={handleCloseMenu}
-              >
+              <MenuItem key={item.label} component={Link} to={item.to} onClick={handleCloseMenu}>
                 {item.label}
               </MenuItem>
             ))}
-            {authMode !== 'Disabled' && token && (
+            {authMode !== "Disabled" && token && (
               <MenuItem
                 onClick={() => {
                   handleCloseMenu();
@@ -100,22 +95,17 @@ const Navbar = () => {
         </Box>
 
         {/* Desktop Navigation Buttons */}
-        <Box sx={{ display: { xs: 'none', md: 'flex' }, gap: 1, ml: 2 }}>
+        <Box sx={{ display: { xs: "none", md: "flex" }, gap: 1, ml: 2 }}>
           {navItems.map((item) => (
-            <Button
-              key={item.label}
-              color="inherit"
-              component={Link}
-              to={item.to}
-            >
+            <Button key={item.label} color="inherit" component={Link} to={item.to}>
               {item.label}
             </Button>
           ))}
         </Box>
 
         {/* Desktop Logout Button */}
-        {authMode !== 'Disabled' && token && (
-          <Box sx={{ display: { xs: 'none', md: 'flex' }, ml: 'auto' }}>
+        {authMode !== "Disabled" && token && (
+          <Box sx={{ display: { xs: "none", md: "flex" }, ml: "auto" }}>
             <Button color="inherit" onClick={logout}>
               Logout
             </Button>
@@ -127,5 +117,3 @@ const Navbar = () => {
 };
 
 export default Navbar;
-
-

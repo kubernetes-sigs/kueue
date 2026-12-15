@@ -14,20 +14,35 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
-import useWebSocket from './useWebSocket';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box } from '@mui/material';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
-import UsageBar, { aggregateResourceForQueue, computeEffectiveQuota, discoverResourceNames } from './UsageBar';
+import React from "react";
+import { Link } from "react-router-dom";
+import useWebSocket from "./useWebSocket";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+} from "@mui/material";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
+import UsageBar, {
+  aggregateResourceForQueue,
+  computeEffectiveQuota,
+  discoverResourceNames,
+} from "./UsageBar";
 
 const ClusterQueues = () => {
-  const { data: clusterQueues, error } = useWebSocket('/ws/cluster-queues');
+  const { data: clusterQueues, error } = useWebSocket("/ws/cluster-queues");
   const queues = React.useMemo(() => {
     if (!clusterQueues || !Array.isArray(clusterQueues)) return [];
-    return [...clusterQueues].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return [...clusterQueues].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [clusterQueues]);
 
   const resourceNames = discoverResourceNames(queues);
@@ -36,7 +51,9 @@ const ClusterQueues = () => {
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Cluster Queues</Typography>
+      <Typography variant="h4" gutterBottom>
+        Cluster Queues
+      </Typography>
       {clusterQueues === null ? (
         <Box display="flex" justifyContent="center" my={4}>
           <CircularProgress />
@@ -54,7 +71,7 @@ const ClusterQueues = () => {
                 <TableCell>Admitted Workloads</TableCell>
                 <TableCell>Pending Workloads</TableCell>
                 <TableCell>Reserving Workloads</TableCell>
-                {resourceNames.map(r => (
+                {resourceNames.map((r) => (
                   <TableCell key={r}>{r}</TableCell>
                 ))}
                 <TableCell align="right">Actions</TableCell>
@@ -67,41 +84,44 @@ const ClusterQueues = () => {
                     <Link to={`/cluster-queue/${queue.name}`}>{queue.name}</Link>
                   </TableCell>
                   <TableCell>
-                    {queue.cohort ? <Link to={`/cohort/${queue.cohort}`}>{queue.cohort}</Link> : ''}
+                    {queue.cohort ? <Link to={`/cohort/${queue.cohort}`}>{queue.cohort}</Link> : ""}
                   </TableCell>
                   <TableCell>
-                    {queue.flavors ? (
-                      queue.flavors.map((flavor, index) => (
-                        <React.Fragment key={flavor}>
-                          <Link to={`/resource-flavor/${flavor}`}>{flavor}</Link>
-                          {index < queue.flavors.length - 1 && ', '}
-                        </React.Fragment>
-                      ))
-                    ) : (
-                      'N/A'
-                    )}
+                    {queue.flavors
+                      ? queue.flavors.map((flavor, index) => (
+                          <React.Fragment key={flavor}>
+                            <Link to={`/resource-flavor/${flavor}`}>{flavor}</Link>
+                            {index < queue.flavors.length - 1 && ", "}
+                          </React.Fragment>
+                        ))
+                      : "N/A"}
                   </TableCell>
-                  <TableCell>{queue.admittedWorkloads ?? 'N/A'}</TableCell>
-                  <TableCell>{queue.pendingWorkloads ?? 'N/A'}</TableCell>
-                  <TableCell>{queue.reservingWorkloads ?? 'N/A'}</TableCell>
-                  {resourceNames.map(resName => {
+                  <TableCell>{queue.admittedWorkloads ?? "N/A"}</TableCell>
+                  <TableCell>{queue.pendingWorkloads ?? "N/A"}</TableCell>
+                  <TableCell>{queue.reservingWorkloads ?? "N/A"}</TableCell>
+                  {resourceNames.map((resName) => {
                     const r = aggregateResourceForQueue(queue, resName);
                     return (
                       <TableCell key={resName}>
                         {r.quota > 0 || r.usage > 0 ? (
-                          <UsageBar usage={r.usage} borrowed={r.borrowed} quota={r.quota}
-                            effectiveQuota={computeEffectiveQuota(r)} unlimitedBorrowing={r.unlimitedBorrowing}
-                            label={resName} compact />
-                        ) : '-'}
+                          <UsageBar
+                            usage={r.usage}
+                            borrowed={r.borrowed}
+                            quota={r.quota}
+                            effectiveQuota={computeEffectiveQuota(r)}
+                            unlimitedBorrowing={r.unlimitedBorrowing}
+                            label={resName}
+                            compact
+                          />
+                        ) : (
+                          "-"
+                        )}
                       </TableCell>
                     );
                   })}
                   <TableCell align="right">
                     <Box display="flex" justifyContent="flex-end">
-                      <ViewYamlButton
-                        resourceType="clusterqueue"
-                        resourceName={queue.name}
-                      />
+                      <ViewYamlButton resourceType="clusterqueue" resourceName={queue.name} />
                     </Box>
                   </TableCell>
                 </TableRow>
