@@ -3557,14 +3557,16 @@ func TestReconcileVariantCreation(t *testing.T) {
 		Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", parent.Namespace).ClusterQueue(cq.Name).Obj()
 
-	variant := func(flavor kueue.ResourceFlavorReference) kueue.Workload {
-		name := jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), string(flavor))
-		return *utiltestingapi.MakeWorkload(name, parent.Namespace).
-			Queue("lq").Request(corev1.ResourceCPU, "1").AllowedFlavors(flavor).PreemptionGates(caGate()).
-			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.GetName(), string(parent.GetUID())).
-			Obj()
-	}
-	bothVariants := []kueue.Workload{variant("on-demand"), variant("spot")}
+	variant := utiltestingapi.MakeWorkload("", parent.Namespace).
+		Queue("lq").Request(corev1.ResourceCPU, "1").PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.GetName(), string(parent.GetUID()))
+	onDemand := variant.Clone().
+		Name(jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), "on-demand")).
+		AllowedFlavors("on-demand").Obj()
+	spot := variant.Clone().
+		Name(jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), "spot")).
+		AllowedFlavors("spot").Obj()
+	bothVariants := []kueue.Workload{*onDemand, *spot}
 
 	// Use a separate reader to simulate changes since the cached snapshot and count live reads.
 	testCases := map[string]struct {
@@ -3618,7 +3620,7 @@ func TestReconcileVariantCreation(t *testing.T) {
 		},
 		"one variant already exists": {
 			parentSnapshot:       jobParent,
-			existingVariants:     []kueue.Workload{variant("on-demand")},
+			existingVariants:     []kueue.Workload{*onDemand},
 			liveObjects:          []client.Object{jobParent, job.Obj()},
 			wantParentReads:      1,
 			wantOwnerReads:       1,
