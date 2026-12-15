@@ -93,6 +93,20 @@ func makeCapacityBuffer(name, check, podSet string, created time.Time, condition
 	}
 }
 
+// withCheckAnnotation moves the check from the label to the annotation, as for
+// a check name longer than a label value.
+func withCheckAnnotation(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
+	cb.Annotations = map[string]string{admissionCheckLabelKey: cb.Labels[admissionCheckLabelKey]}
+	delete(cb.Labels, admissionCheckLabelKey)
+	return cb
+}
+
+// withoutCheck drops the check label.
+func withoutCheck(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
+	delete(cb.Labels, admissionCheckLabelKey)
+	return cb
+}
+
 // reservedAt sets when the workload reserved quota, which the timeout is measured from.
 func reservedAt(wl *kueue.Workload, t time.Time) *kueue.Workload {
 	apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime = metav1.NewTime(t)
@@ -685,6 +699,28 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 			wantNoBuffers:    []string{CapacityBufferName("wl", "removed-check", "trainer")},
 		},
+		"matches a buffer whose check is recorded in the annotation": {
+			workload: baseWorkload.Clone().Obj(),
+			config:   gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				withCheckAnnotation(makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity))),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"deletes a buffer without a check label or annotation as stale": {
+			workload: baseWorkload.Clone().Obj(),
+			config:   gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+				withoutCheck(makeCapacityBuffer(CapacityBufferName("wl", "unknown-check", "trainer"), "unknown-check", "trainer", now)),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+			wantNoBuffers:    []string{CapacityBufferName("wl", "unknown-check", "trainer")},
+		},
 		"deletes the buffers when the workload is evicted": {
 			workload: baseWorkload.Clone().
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByAdmissionCheck}).
@@ -1208,33 +1244,6 @@ func TestCapacityBufferName(t *testing.T) {
 			other := CapacityBufferName(tc.workloadName, tc.check, "other")
 			if got == other {
 				t.Errorf("CapacityBufferName() returned %q for two PodSets", got)
-			}
-		})
-	}
-}
-
-func TestBufferCheck(t *testing.T) {
-	longCheck := "check-" + strings.Repeat("x", 60)
-	cases := map[string]struct {
-		labels      map[string]string
-		annotations map[string]string
-		want        kueue.AdmissionCheckReference
-	}{
-		"check in the label": {
-			labels: map[string]string{admissionCheckLabelKey: "check"},
-			want:   "check",
-		},
-		"check longer than a label value in the annotation": {
-			annotations: map[string]string{admissionCheckLabelKey: longCheck},
-			want:        kueue.AdmissionCheckReference(longCheck),
-		},
-		"no check": {},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			cb := &autoscaling.CapacityBuffer{Labels: tc.labels, Annotations: tc.annotations}
-			if got := bufferCheck(cb); got != tc.want {
-				t.Errorf("bufferCheck() = %q, want %q", got, tc.want)
 			}
 		})
 	}
