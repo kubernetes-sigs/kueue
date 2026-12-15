@@ -309,12 +309,13 @@ func TestValidateUpdate(t *testing.T) {
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 		ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate})
 	testcases := map[string]struct {
-		oldSparkApp          *sparkappv1beta2.SparkApplication
-		newSparkApp          *sparkappv1beta2.SparkApplication
-		defaultLqExist       bool
-		featureGates         map[featuregate.Feature]bool
-		wantErr              error
-		maxTimeoutOnWorkload *metav1.Duration
+		oldSparkApp                *sparkappv1beta2.SparkApplication
+		newSparkApp                *sparkappv1beta2.SparkApplication
+		defaultLqExist             bool
+		manageJobsWithoutQueueName bool
+		featureGates               map[featuregate.Feature]bool
+		wantErr                    error
+		maxTimeoutOnWorkload       *metav1.Duration
 	}{
 		"elastic job must not drop the ElasticJobSchedulingGate": {
 			oldSparkApp:  elasticSparkApp.Clone().Obj(),
@@ -383,7 +384,7 @@ func TestValidateUpdate(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			wantErr:      field.ErrorList{field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, 2, "should be less than 2")}.ToAggregate(),
 		},
-		"unchanged partial preemption floor is rejected when suspended app gains a queue": {
+		"unchanged negative partial preemption floor is rejected when suspended app gains a queue": {
 			oldSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
 			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
@@ -394,6 +395,22 @@ func TestValidateUpdate(t *testing.T) {
 			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			wantErr:      field.ErrorList{field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, 4, "should be less than 4")}.ToAggregate(),
+		},
+		"valid unchanged partial preemption floor is accepted when suspended app gains a queue": {
+			oldSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "2").Obj(),
+			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "2").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"unqueued app with unchanged invalid partial preemption floor is accepted when gaining a queue with manageJobsWithoutQueueName enabled": {
+			manageJobsWithoutQueueName: true,
+			oldSparkApp:                testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			newSparkApp:                testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			featureGates:               map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"removing queue-name while setting an invalid partial preemption floor is accepted when manageJobsWithoutQueueName is disabled": {
+			oldSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).Obj(),
+			newSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 		},
 		"queue name unchanged while unsuspended": {
 			oldSparkApp: testSparkApp.Clone().Queue("local-queue").Obj(),
@@ -496,9 +513,10 @@ func TestValidateUpdate(t *testing.T) {
 				}
 			}
 			webhook := &SparkApplicationWebhook{
-				queues:               queueManager,
-				cache:                cqCache,
-				maxTimeoutOnWorkload: tc.maxTimeoutOnWorkload,
+				queues:                     queueManager,
+				cache:                      cqCache,
+				maxTimeoutOnWorkload:       tc.maxTimeoutOnWorkload,
+				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
 			}
 			warnings, gotErr := webhook.ValidateUpdate(ctx, tc.oldSparkApp, tc.newSparkApp)
 			if diff := cmp.Diff(tc.wantErr, gotErr); diff != "" {
