@@ -121,7 +121,7 @@ func TestLoadMetricsConfiguration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if errs := LoadAndValidateFeatureGates("", cfg.FeatureGates); len(errs) != 0 {
+			if errs := features.LoadAndValidateFeatureGatesDuringTest(t, "", cfg.FeatureGates); len(errs) != 0 {
 				t.Fatalf("unexpected feature gate errors: %v", errs)
 			}
 			if diff := cmp.Diff(tc.wantAddress, cfg.Metrics.BindAddress); diff != "" {
