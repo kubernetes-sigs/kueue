@@ -101,7 +101,12 @@ var _ = ginkgo.Describe("CapacityBuffer with the CapacityBuffer API installed af
 		})
 
 		ginkgo.By("Checking that the admission check and the queues become active", func() {
-			behavioral.ExpectAdmissionChecksToBeActive(ctx, k8sClient, ac)
+			// The controller finds the API on its next poll, which backs off to a few tens of seconds.
+			gomega.Eventually(func(g gomega.Gomega) {
+				readAc := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), readAc)).To(gomega.Succeed())
+				g.Expect(readAc.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.AdmissionCheckActive))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
 			behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
 		})
