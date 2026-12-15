@@ -585,3 +585,65 @@ func ExpectSuccessfulReconcile(controllerName string, before float64) {
 		g.Expect(SuccessfulReconciles(controllerName)).Should(gomega.BeNumerically(">", before))
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
+
+func ExpectCQDRADevicesReservedMetric(cq *kueue.ClusterQueue, deviceClass, flavor string, value float64) {
+	ginkgo.GinkgoHelper()
+	expectDRAGauge("kueue_cluster_queue_dra_devices_reserved", map[string]string{
+		"cluster_queue": cq.Name, "device_class": deviceClass, "replica_role": roletracker.RoleStandalone, "flavor": flavor,
+	}, gomega.Equal(value))
+}
+
+func ExpectCQDRADevicesPendingMetric(cq *kueue.ClusterQueue, deviceClass string, matcher gomegatypes.GomegaMatcher) {
+	ginkgo.GinkgoHelper()
+	expectDRAGauge("kueue_cluster_queue_dra_devices_pending", map[string]string{
+		"cluster_queue": cq.Name, "device_class": deviceClass, "replica_role": roletracker.RoleStandalone,
+	}, matcher)
+}
+
+// ExpectNoCQDRADevicesReservedMetric observes removal without touching the GaugeVec.
+func ExpectNoCQDRADevicesReservedMetric(cq *kueue.ClusterQueue, deviceClass, flavor string) {
+	ginkgo.GinkgoHelper()
+	labels := map[string]string{
+		"cluster_queue": cq.Name, "device_class": deviceClass, "replica_role": roletracker.RoleStandalone, "flavor": flavor,
+	}
+	gomega.Eventually(func(g gomega.Gomega) {
+		_, found, err := findDRAGauge("kueue_cluster_queue_dra_devices_reserved", labels)
+		g.Expect(err).To(gomega.Succeed())
+		g.Expect(found).To(gomega.BeFalse())
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+// Observe the registered series without creating a zero-valued series during lookup.
+func expectDRAGauge(name string, labels map[string]string, matcher gomegatypes.GomegaMatcher) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
+		value, found, err := findDRAGauge(name, labels)
+		g.Expect(err).To(gomega.Succeed())
+		g.Expect(found).To(gomega.BeTrue(), "missing metric %s with labels %v", name, labels)
+		g.Expect(value).To(matcher)
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+func findDRAGauge(name string, labels map[string]string) (float64, bool, error) {
+	families, err := controllermetrics.Registry.Gather()
+	if err != nil {
+		return 0, false, err
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			matched := 0
+			for _, label := range metric.GetLabel() {
+				if v, ok := labels[label.GetName()]; ok && v == label.GetValue() {
+					matched++
+				}
+			}
+			if matched == len(labels) {
+				return metric.GetGauge().GetValue(), true, nil
+			}
+		}
+	}
+	return 0, false, nil
+}

@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 // celCache is a package-level CEL compilation cache that avoids recompiling
@@ -78,7 +79,7 @@ const deviceClassNotFoundError = "deviceClassNotFound"
 // request features (AllocationMode All, FirstAvailable unless the prioritized-list
 // gate is on, or unmapped DeviceClasses). AdminAccess requests and requests for
 // excluded, counter-configured, or capacity-configured DeviceClasses are skipped.
-func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
+func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper, reportDevice ...func(corev1.ResourceName, corev1.ResourceName, int64)) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
 	charges := map[corev1.ResourceName]resources.Amount{}
 	if claimSpec == nil {
 		return charges, nil
@@ -171,6 +172,9 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 		}
 		// Counts are user-controlled up to MaxInt64, and the sum is exact.
 		charges[logical] = charges[logical].AddInt64(q)
+		for _, report := range reportDevice {
+			report(dc, logical, q)
+		}
 	}
 	return charges, nil
 }
@@ -292,8 +296,9 @@ func GetResourceRequestsForResourceClaimTemplates(
 	sliceCache *ResourceSliceCache,
 	mapper *ResourceMapper,
 	wl *kueue.Workload,
-	skipDeviceCheck bool) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
+	skipDeviceCheck bool) (map[kueue.PodSetReference]corev1.ResourceList, []workload.DRADeviceRequest, field.ErrorList) {
 	perPodSet := make(map[kueue.PodSetReference]corev1.ResourceList)
+	var draRequests []workload.DRADeviceRequest
 	var allErrs field.ErrorList
 
 	for i := range wl.Spec.PodSets {
@@ -310,13 +315,17 @@ func GetResourceRequestsForResourceClaimTemplates(
 					field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j),
 					fmt.Errorf("failed to get claim spec for ResourceClaimTemplate %s in podset %s: %w", *prc.ResourceClaimTemplateName, ps.Name, err),
 				))
-				return nil, allErrs
+				return nil, nil, allErrs
 			}
 			if spec == nil {
 				continue
 			}
 
-			charges, fieldErrs := chargesForClaimSpec(spec, mapper)
+			charges, fieldErrs := chargesForClaimSpec(spec, mapper, func(dc, logical corev1.ResourceName, count int64) {
+				draRequests = append(draRequests, workload.DRADeviceRequest{
+					PodSet: ps.Name, DeviceClass: string(dc), LogicalResource: logical, CountPerPod: count,
+				})
+			})
 			if len(fieldErrs) > 0 {
 				// Prefix the field paths with the podset and resource claim context
 				for _, fieldErr := range fieldErrs {
@@ -334,7 +343,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 						Detail:   fmt.Sprintf("ResourceClaimTemplate %s: %s", *prc.ResourceClaimTemplateName, fieldErr.Detail),
 					})
 				}
-				return nil, allErrs
+				return nil, nil, allErrs
 			}
 
 			// Validate the claim against the DeviceClasses and devices in the cluster.
@@ -353,7 +362,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 							Detail:   fmt.Sprintf("ResourceClaimTemplate %s: %s", *prc.ResourceClaimTemplateName, deviceErr.Detail),
 						})
 					}
-					return nil, allErrs
+					return nil, nil, allErrs
 				}
 			}
 
@@ -367,7 +376,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 		}
 	}
 
-	return perPodSet, nil
+	return perPodSet, draRequests, nil
 }
 
 // validateDeviceClassesExist returns an error for each DeviceClass the claim names that

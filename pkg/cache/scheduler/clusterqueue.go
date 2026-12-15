@@ -140,6 +140,7 @@ type clusterQueue struct {
 
 	// admittedActiveResync does the same for the ClusterQueue series.
 	admittedActiveResync sync.Mutex
+	draUsage             map[workload.DRADeviceFlavorKey]resources.Amount
 }
 
 func (c *clusterQueue) GetName() kueue.ClusterQueueReference {
@@ -314,6 +315,13 @@ func (c *clusterQueue) updateQuotasAndResourceGroups(in []kueue.ResourceGroup) b
 	oldQuotas := c.resourceNode.Quotas
 	c.ResourceGroups = createdResourceGroups(in)
 	c.resourceNode.Quotas = createResourceQuotas(in)
+	// Zero-valued series are useful while their flavor is configured, but
+	// rotating ResourceFlavors on a live queue must not accumulate history.
+	for key, count := range c.draUsage {
+		if count.Sign() == 0 && !c.hasDRAFlavor(key.Flavor) {
+			c.pruneDRAFlavorSeries(key)
+		}
+	}
 
 	// Start at 1, for backwards compatibility.
 	// Use maps.EqualFunc with ResourceQuota.Equal for the Quotas map: it holds
@@ -586,7 +594,10 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		c.sliceTracker.forget(k)
 		chain, isSlice = sliceChainOf(wi)
 	}
-	if _, exist := c.Workloads[k]; exist {
+	if old, exist := c.Workloads[k]; exist {
+		if len(wi.DRADeviceRequests()) == 0 && len(old.DRADeviceRequests()) > 0 && workload.HasResourceClaimTemplates(wi.Obj) {
+			wi.SetDRADeviceRequests(old.DRADeviceRequests())
+		}
 		c.deleteWorkload(log, k)
 	}
 	if isSlice && c.coveredByChargedSlice(chain, wi) {
@@ -794,6 +805,33 @@ func (c *clusterQueue) reportResourceMetrics(fairSharingEnabled bool) {
 	}
 }
 
+func (c *clusterQueue) hasDRAFlavor(flavor string) bool {
+	for _, group := range c.ResourceGroups {
+		for _, f := range group.Flavors {
+			if string(f) == flavor {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *clusterQueue) pruneDRAFlavorSeries(key workload.DRADeviceFlavorKey) {
+	delete(c.draUsage, key)
+	metrics.ClearClusterQueueDRADevicesReserved(string(c.Name), key.DeviceClass, key.Flavor)
+}
+
+func (c *clusterQueue) reportDRAResourceMetrics() {
+	if !features.Enabled(features.KueueDRAIntegration) {
+		return
+	}
+	cqName := string(c.Name)
+	clVals := c.GetCustomLabelValues()
+	for key, count := range c.draUsage {
+		metrics.ReportClusterQueueDRADevicesReserved(cqName, key.DeviceClass, key.Flavor, count.AsApproximateFloat64("devices"), clVals, c.roleTracker)
+	}
+}
+
 func (c *clusterQueue) reportWeightedShare(cohort kueue.CohortReference) {
 	if c.HasParent() && hierarchy.HasCycle(c.Parent()) {
 		return
@@ -828,6 +866,7 @@ func (c *clusterQueue) updateWorkloadUsage(log logr.Logger, wi *workload.Info, o
 		}
 	}
 	c.updateWorkloadTASUsage(log, wi, op)
+	c.updateWorkloadDRAUsage(wi, op)
 	if admitted {
 		updateFlavorUsage(frUsage, c.AdmittedUsage, op)
 
@@ -866,6 +905,32 @@ func (c *clusterQueue) updateWorkloadTASUsage(log logr.Logger, wi *workload.Info
 		return
 	}
 	c.tasCache.updateWorkloadUsage(log.WithValues("workload", klog.KObj(wi.Obj)), wi, op)
+}
+
+func (c *clusterQueue) updateWorkloadDRAUsage(wi *workload.Info, op usageOp) {
+	if !features.Enabled(features.KueueDRAIntegration) {
+		return
+	}
+	if c.draUsage == nil {
+		c.draUsage = make(map[workload.DRADeviceFlavorKey]resources.Amount)
+	}
+	cqName := string(c.Name)
+	clVals := c.GetCustomLabelValues()
+	for key, count := range wi.DRADeviceReservedCounts() {
+		if op == add {
+			c.draUsage[key] = c.draUsage[key].Add(count)
+		} else {
+			c.draUsage[key] = c.draUsage[key].Sub(count)
+			if c.draUsage[key].Sign() < 0 {
+				c.draUsage[key] = resources.Amount{}
+			}
+		}
+		if c.draUsage[key].Sign() == 0 && !c.hasDRAFlavor(key.Flavor) {
+			c.pruneDRAFlavorSeries(key)
+			continue
+		}
+		metrics.ReportClusterQueueDRADevicesReserved(cqName, key.DeviceClass, key.Flavor, c.draUsage[key].AsApproximateFloat64("devices"), clVals, c.roleTracker)
+	}
 }
 
 func updateFlavorUsage(newUsage resources.FlavorResourceQuantities, oldUsage resources.FlavorResourceQuantities, op usageOp) {

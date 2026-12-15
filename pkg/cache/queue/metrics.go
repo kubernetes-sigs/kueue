@@ -108,6 +108,13 @@ func reportCQPendingWorkloads(m *Manager, cq *ClusterQueue) {
 			metrics.ReportClusterQueueResourcePending(string(cq.name), string(resourceName), utilresource.QuantityToFloat(&q), cqCustomLabels, m.roleTracker)
 		}
 	}
+
+	if features.Enabled(features.KueueDRAIntegration) {
+		pendingDRADevices := cq.pendingDRADevices()
+		for deviceClass, count := range pendingDRADevices {
+			metrics.ReportClusterQueueDRADevicesPending(string(cq.name), deviceClass, count.AsApproximateFloat64("devices"), cqCustomLabels, m.roleTracker)
+		}
+	}
 }
 
 func reportOrClearPendingWorkloads(m *Manager, cq kueue.ClusterQueueReference, pendingStatus string, count int, customLabels []string) {

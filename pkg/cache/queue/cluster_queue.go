@@ -304,17 +304,18 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 	)
 	return &ClusterQueue{
 		workloads: &PendingWorkloads{
-			customLabels:          cl,
-			active:                *heap.New(workloadKey, lessFunc),
-			activeTracker:         metrics.NewLabelValsTracker(),
-			inadmissible:          make(inadmissibleWorkloads),
-			inadmissibleTracker:   metrics.NewLabelValsTracker(),
-			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
-			variantResources:      newVariantPendingResources(),
-			schedulingHashes:      newSchedulingHashCounts(),
-			variantParents:        newVariantParentCounts(),
-			inflight:              make(map[workload.Reference]*workload.Info),
-			localQueueCounts:      newLocalQueueCounts(cl),
+			customLabels:           cl,
+			active:                 *heap.New(workloadKey, lessFunc),
+			activeTracker:          metrics.NewLabelValsTracker(),
+			inadmissible:           make(inadmissibleWorkloads),
+			inadmissibleTracker:    metrics.NewLabelValsTracker(),
+			pendingResourcesTotal:  make(map[corev1.ResourceName]resources.Amount),
+			pendingDRADevicesTotal: make(map[string]resources.Amount),
+			variantResources:       newVariantPendingResources(),
+			schedulingHashes:       newSchedulingHashCounts(),
+			variantParents:         newVariantParentCounts(),
+			inflight:               make(map[workload.Reference]*workload.Info),
+			localQueueCounts:       newLocalQueueCounts(cl),
 		},
 		hashToBulkMoveReason:   make(map[workload.EquivalenceHash]QuotaReservedReason),
 		finishedWorkloads:      sets.New[workload.Reference](),
@@ -449,7 +450,8 @@ func draRequestsChanged(oldInfo, newInfo *workload.Info) bool {
 	if !features.Enabled(features.KueueDRAIntegration) {
 		return false
 	}
-	return !workload.Semantic.DeepEqual(oldInfo.TotalRequests, newInfo.TotalRequests)
+	return !workload.Semantic.DeepEqual(oldInfo.TotalRequests, newInfo.TotalRequests) ||
+		!workload.Semantic.DeepEqual(oldInfo.DRADeviceRequests(), newInfo.DRADeviceRequests())
 }
 
 func (c *ClusterQueue) GetNoFitReason(wl workload.Reference) (string, bool) {
@@ -651,6 +653,12 @@ func (c *ClusterQueue) pendingResources() map[corev1.ResourceName]resources.Amou
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
 	return c.workloads.PendingResources()
+}
+
+func (c *ClusterQueue) pendingDRADevices() map[string]resources.Amount {
+	c.rwm.RLock()
+	defer c.rwm.RUnlock()
+	return c.workloads.PendingDRADevices()
 }
 
 // PendingTotal returns the total number of pending workloads.
