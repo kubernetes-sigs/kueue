@@ -36,22 +36,91 @@ import urllib.request
 DEFAULT_REPO = "kubernetes-sigs/kueue"
 DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_RETRY_ATTEMPTS = 3
+DEFAULT_PAGE_SIZE = 100
 MAX_RETRY_AFTER_SECONDS = 60.0
+MAX_PAGINATION_PAGES = 5
+MAX_ERROR_BODY_BYTES = 4096
+MAX_ERROR_DETAIL_CHARS = 500
 RETRY_ON_GET_RESPONSE = frozenset({429, 500, 502, 503, 504})
 RELEASE_WORKFLOW_FILE = "release-utils.yml"
+_AUTH_ALLOWED_ORIGIN = ("https", "api.github.com", 443)
 
-VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
-PR_REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+_REPO_SLUG_PATTERN = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+_POSITIVE_INT_PATTERN = r"[1-9]\d*"
+VERSION_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+REPO_SLUG_RE = re.compile(_REPO_SLUG_PATTERN)
+PR_URL_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.-])https://github\.com/({_REPO_SLUG_PATTERN})/pull/({_POSITIVE_INT_PATTERN})(?![A-Za-z0-9_-])"
+)
+PR_REF_RE = re.compile(
+    rf"(?<![A-Za-z0-9_./-])(?:({_REPO_SLUG_PATTERN}))?#({_POSITIVE_INT_PATTERN})(?![A-Za-z0-9_-])"
+)
+BARE_PR_NUM_RE = re.compile(_POSITIVE_INT_PATTERN)
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
 
 
 def is_valid_repo_slug(repo: str) -> bool:
     """Return True if `repo` is a valid `owner/name` slug without dot path segments."""
-    if not REPO_SLUG_RE.match(repo):
+    if not REPO_SLUG_RE.fullmatch(repo):
         return False
     owner, name = repo.split("/", 1)
     return owner not in (".", "..") and name not in (".", "..")
+
+
+def normalize_api_url(api_url: str) -> str:
+    """Validate and canonicalize a GitHub API base URL (scheme, host, default port, trailing slash)."""
+    if "\n" in api_url or "\r" in api_url:
+        raise ValueError(
+            f"Invalid API URL {api_url!r}. Expected an http:// or https:// URL without control characters."
+        )
+    cleaned = api_url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"Invalid API URL {api_url!r}. Expected an http:// or https:// URL with a host "
+            "and no credentials, query string, or fragment."
+        )
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise ValueError(f"Invalid API URL {api_url!r}: {err}") from err
+    host = parsed.hostname.lower()
+    host_display = f"[{host}]" if ":" in host else host
+    netloc = host_display if port is None or port == _default_port(scheme) else f"{host_display}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Unconditionally refuse all HTTP 3xx redirects to prevent token leakage and redirect SSRF."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) refused",
+            headers,
+            fp,
+        )
 
 
 @dataclass(frozen=True)
@@ -78,7 +147,7 @@ class Version:
 
 
 def parse_version(raw: str) -> Version:
-    match = VERSION_RE.match(raw.strip())
+    match = None if ("\n" in raw or "\r" in raw) else VERSION_RE.fullmatch(raw.strip())
     if not match:
         raise ValueError(f"Invalid release version {raw!r}. Expected format: vX.Y.Z (e.g. v0.20.8).")
     return Version(int(match.group(1)), int(match.group(2)), int(match.group(3)))
@@ -127,7 +196,7 @@ def parse_pr_ref_text(text: str, default_repo: str) -> Optional[PullRequestRef]:
             return None
         return PullRequestRef(repo=repo, number=int(ref_match.group(2)))
     bare = text.strip()
-    if bare.isdigit():
+    if BARE_PR_NUM_RE.fullmatch(bare):
         if not is_valid_repo_slug(default_repo):
             return None
         return PullRequestRef(repo=default_repo, number=int(bare))
@@ -178,7 +247,7 @@ class ReleaseAPIHandler(ABC):
 
     @abstractmethod
     def get_issue_body(self, issue_number: int) -> str:
-        """Fetch the release issue body (used at startup only)."""
+        """Fetch the release issue body."""
 
     @abstractmethod
     def list_issue_comments(self, issue_number: int) -> list[IssueComment]:
@@ -224,16 +293,20 @@ class GitHubClient(ReleaseAPIHandler):
     ) -> None:
         if not is_valid_repo_slug(repo):
             raise ValueError(f"Invalid repository {repo!r}. Expected OWNER/REPO.")
-        cleaned_api_url = api_url.rstrip("/")
-        parsed_api_url = urllib.parse.urlparse(cleaned_api_url)
-        if parsed_api_url.scheme not in ("http", "https") or not parsed_api_url.netloc:
-            raise ValueError(
-                f"Invalid API URL {api_url!r}. Expected an http:// or https:// URL with a host."
-            )
         self.repo = repo
-        self.api_url = cleaned_api_url
+        self.api_url = normalize_api_url(api_url)
         self.user = user.strip()
-        self.token = token if token is not None else self._resolve_token(self.api_url, self.user)
+        if token is not None:
+            if self.is_mock_api:
+                if token != "":
+                    raise ValueError(
+                        "Refusing to configure an authentication token for a non-default --api-url."
+                    )
+                self.token: Optional[str] = None
+            else:
+                self.token = token
+        else:
+            self.token = self._resolve_token(self.api_url, self.user)
         self.timeout = timeout
         self.retry_attempts = retry_attempts
         self.sleep_fn = sleep_fn
@@ -245,7 +318,7 @@ class GitHubClient(ReleaseAPIHandler):
     @staticmethod
     def _resolve_token(api_url: str, user: str = "") -> Optional[str]:
         # Never forward live GitHub credentials to a non-default (mock) API endpoint.
-        if api_url.rstrip("/") != DEFAULT_API_URL:
+        if normalize_api_url(api_url) != DEFAULT_API_URL:
             return None
         for env_var in ("GH_TOKEN", "GITHUB_TOKEN"):
             val = os.environ.get(env_var)
@@ -306,7 +379,13 @@ class GitHubClient(ReleaseAPIHandler):
             "User-Agent": "kueue-release-coordinator",
             "X-GitHub-Api-Version": "2022-11-28",
         }
+        parsed_url = urllib.parse.urlparse(url)
         if self.token:
+            effective_port = parsed_url.port or _default_port(parsed_url.scheme)
+            if (parsed_url.scheme, parsed_url.hostname, effective_port) != _AUTH_ALLOWED_ORIGIN:
+                raise ValueError(
+                    f"Refusing to send Authorization header to unauthorized endpoint {url!r}."
+                )
             headers["Authorization"] = f"Bearer {self.token}"
         data = None
         if payload is not None:
@@ -314,12 +393,10 @@ class GitHubClient(ReleaseAPIHandler):
             headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        host = urllib.parse.urlparse(url).hostname
-        opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in ("127.0.0.1", "localhost", "::1")
-            else urllib.request.build_opener()
-        )
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if parsed_url.hostname in ("127.0.0.1", "localhost", "::1"):
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         max_retries = max(0, self.retry_attempts) if method == "GET" else 0
         for attempt in range(max_retries + 1):
             try:
@@ -327,7 +404,14 @@ class GitHubClient(ReleaseAPIHandler):
                     raw = resp.read().decode("utf-8")
                     return json.loads(raw) if raw.strip() else None
             except urllib.error.HTTPError as err:
-                detail = err.read().decode("utf-8", errors="replace").strip()
+                raw_err = err.read(MAX_ERROR_BODY_BYTES) if err.fp is not None else b""
+                detail = raw_err.decode("utf-8", errors="replace").strip()
+                if not detail and err.reason:
+                    detail = str(err.reason)
+                if self.token:
+                    detail = detail.replace(self.token, "[REDACTED]")
+                if len(detail) > MAX_ERROR_DETAIL_CHARS:
+                    detail = f"{detail[:MAX_ERROR_DETAIL_CHARS]}..."
                 if attempt < max_retries and err.code in RETRY_ON_GET_RESPONSE:
                     self.sleep_fn(self._retry_delay(attempt, err.headers))
                     continue
@@ -344,19 +428,43 @@ class GitHubClient(ReleaseAPIHandler):
                 reason = err.reason if isinstance(err, urllib.error.URLError) else err
                 raise RuntimeError(f"GitHub API {method} {url} connection error: {reason}") from err
 
-    def find_release_issue(self, version: Version) -> tuple[int, str, str]:
-        url = self._url(
-            f"/repos/{self.repo}/issues",
-            query={"state": "open", "labels": "area/release", "per_page": "100"},
+    def _get_paginated(
+        self,
+        path: str,
+        *,
+        resource_label: str,
+        query: Optional[dict[str, str]] = None,
+        omit_first_page: bool = False,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        base_query = dict(query or {})
+        base_query["per_page"] = str(DEFAULT_PAGE_SIZE)
+        for page in range(1, MAX_PAGINATION_PAGES + 1):
+            page_query = dict(base_query)
+            if page > 1 or not omit_first_page:
+                page_query["page"] = str(page)
+            page_items = self._request("GET", self._url(path, query=page_query)) or []
+            results.extend(page_items)
+            if len(page_items) < DEFAULT_PAGE_SIZE:
+                return results
+        raise RuntimeError(
+            f"{resource_label} exceeded maximum pagination limit ({MAX_PAGINATION_PAGES} pages)."
         )
-        issues = self._request("GET", url) or []
+
+    def find_release_issue(self, version: Version) -> tuple[int, str, str]:
+        issues = self._get_paginated(
+            f"/repos/{self.repo}/issues",
+            query={"state": "open", "labels": "area/release"},
+            resource_label=f"Open release issues in {self.repo}",
+            omit_first_page=True,
+        )
         # Match release-utils.yml's exact title rule (single space, no leading/trailing whitespace).
-        exact = re.compile(rf"^(?:📦 )?Release {re.escape(version.raw)}$")
-        loose = re.compile(rf"^(?:📦\s+)?Release\s+{re.escape(version.raw)}$")
+        exact = re.compile(rf"(?:📦 )?Release {re.escape(version.raw)}")
+        loose = re.compile(rf"(?:📦\s+)?Release\s+{re.escape(version.raw)}")
         open_issues = [issue for issue in issues if "pull_request" not in issue]
-        matches = [issue for issue in open_issues if exact.match(issue.get("title", ""))]
+        matches = [issue for issue in open_issues if exact.fullmatch(issue.get("title", ""))]
         if not matches:
-            near = [issue for issue in open_issues if loose.match(issue.get("title", "").strip())]
+            near = [issue for issue in open_issues if loose.fullmatch(issue.get("title", "").strip())]
             if near:
                 bad = near[0]
                 raise RuntimeError(
@@ -378,29 +486,19 @@ class GitHubClient(ReleaseAPIHandler):
         return data.get("body") or ""
 
     def list_issue_comments(self, issue_number: int) -> list[IssueComment]:
-        comments: list[IssueComment] = []
-        page = 1
-        while True:
-            items = self._request(
-                "GET",
-                self._url(
-                    f"/repos/{self.repo}/issues/{issue_number}/comments",
-                    query={"per_page": "100", "page": str(page)},
-                ),
-            ) or []
-            for item in items:
-                comments.append(
-                    IssueComment(
-                        id=int(item.get("id", 0)),
-                        body=str(item.get("body") or ""),
-                        created_at=parse_utc_timestamp(item.get("created_at")),
-                        author=str((item.get("user") or {}).get("login") or ""),
-                    )
-                )
-            if len(items) < 100:
-                break
-            page += 1
-        return comments
+        items = self._get_paginated(
+            f"/repos/{self.repo}/issues/{issue_number}/comments",
+            resource_label=f"Issue #{issue_number} comments",
+        )
+        return [
+            IssueComment(
+                id=int(item.get("id", 0)),
+                body=str(item.get("body") or ""),
+                created_at=parse_utc_timestamp(item.get("created_at")),
+                author=str((item.get("user") or {}).get("login") or ""),
+            )
+            for item in items
+        ]
 
     def post_comment(self, issue_number: int, body: str) -> Optional[IssueComment]:
         data = self._request(
@@ -422,7 +520,7 @@ class GitHubClient(ReleaseAPIHandler):
             "GET",
             self._url(
                 f"/repos/{self.repo}/actions/workflows/{RELEASE_WORKFLOW_FILE}/runs",
-                query={"per_page": "20"},
+                query={"per_page": str(DEFAULT_PAGE_SIZE)},
             ),
         ) or {}
         active_ids: list[str] = []
@@ -443,7 +541,7 @@ class GitHubClient(ReleaseAPIHandler):
     def list_published_release_tags(self) -> list[str]:
         releases = self._request(
             "GET",
-            self._url(f"/repos/{self.repo}/releases", query={"per_page": "50"}),
+            self._url(f"/repos/{self.repo}/releases", query={"per_page": str(DEFAULT_PAGE_SIZE)}),
         ) or []
         return [
             r["tag_name"]

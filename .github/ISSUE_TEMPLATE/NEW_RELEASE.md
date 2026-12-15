@@ -23,7 +23,7 @@ Please do not remove items from the checklist
   - Extract the changelog from the issue description.
   - Create the release tag at the tip of the release branch.
   - Push the tag upstream (triggers Prow to build and publish staging container image: `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:$VERSION`).
-- [ ] **[7]** Use `/wait-for-images` to await for the staging images. <!-- step:wait-for-images --> <!-- step-meta:{"kind":"chatops","description":"Wait for staging images","command":"wait-for-images","success_markers":["✅","### Images Ready"]} -->
+- [ ] **[7]** Use `/wait-for-images` to await for the staging images. <!-- step:wait-for-images --> <!-- step-meta:{"kind":"chatops","description":"Wait for staging images","command":"wait-for-images"} -->
 - [ ] **[8]** Create the draft release and promote images and Helm Charts to production (the two steps below are independent and can run in parallel):
   - [ ] **[8.1]** Run ChatOps command `/create-draft-release` on this issue. This will: <!-- step:create-draft-release --> <!-- step-meta:{"kind":"chatops","description":"Create draft release","command":"create-draft-release","required_steps":["7"]} -->
     - Extract the changelog from the issue description.
@@ -36,10 +36,10 @@ Please do not remove items from the checklist
   - [ ] **[8.2]** Promote images and Helm Charts to production:
     - [ ] **[8.2.1]** Run `GITHUB_USER=<your-user> ./hack/releasing/promote_pull.sh $VERSION` to submit the promotion PR <!-- step:promote-pull --> <!-- step-meta:{"kind":"local_script","description":"Promote staging images and Helm charts for {version}","command":["./hack/releasing/promote_pull.sh","{version}"],"required_steps":["7"]} -->
     - [ ] **[8.2.2]** Wait for the PR to be merged <!-- K8S_IO_PULL --> <!-- example kubernetes/k8s.io#7899 --> <!-- step-meta:{"kind":"wait_pr","description":"kubernetes/k8s.io promotion PR","pr_default_repo":"kubernetes/k8s.io"} -->
-    - [ ] **[8.2.3]** Use `/wait-for-prod-images` to verify that the promoted images are available. <!-- step:wait-for-prod-images --> <!-- step-meta:{"kind":"chatops","description":"Wait for production images","command":"wait-for-prod-images","success_markers":["✅","### Images Ready"]} -->
+    - [ ] **[8.2.3]** Use `/wait-for-prod-images` to verify that the promoted images are available. <!-- step:wait-for-prod-images --> <!-- step-meta:{"kind":"chatops","description":"Wait for production images","command":"wait-for-prod-images"} -->
 - [ ] **[9]** Use `/publish-release` to publish the release prepared at the [GitHub releases page](https://github.com/kubernetes-sigs/kueue/releases). <!-- step:publish-release --> <!-- step-meta:{"kind":"chatops","description":"Publish release","command":"publish-release","required_steps":["8.1","8.2.3"]} -->
       Link: <!-- RELEASE_LINK --> <!-- example https://github.com/kubernetes-sigs/kueue/releases/tag/v0.1.0 -->
-- [ ] **[10]** For the latest published release, run ChatOps command `/update-krew-index` on this issue to submit the krew plugin release. <!-- step:update-krew-index --> <!-- step-meta:{"kind":"chatops","description":"Update krew index","command":"update-krew-index","only_if_latest":true,"success_markers":["✅","⚠️ Skipped"]} -->
+- [ ] **[10]** For the latest published release, run ChatOps command `/update-krew-index` on this issue to submit the krew plugin release. <!-- step:update-krew-index --> <!-- step-meta:{"kind":"chatops","description":"Update krew index","command":"update-krew-index","only_if_latest":true} -->
 - [ ] **[11]** Update the `main` branch :
   - [ ] **[11.1]** Run `GITHUB_USER=<your-user> ./hack/releasing/prepare_pull.sh --target main $VERSION` locally. <!-- step:prepare-pull-main --> <!-- step-meta:{"kind":"local_script","description":"Prepare main branch PR for {version}","command":["./hack/releasing/prepare_pull.sh","--target","main","{version}"]} -->
     - *Note: The script automatically detects if a newer version is already out and skips version updates if so. Specifying `--skip-version-updates` is not necessary in a default workflow.*

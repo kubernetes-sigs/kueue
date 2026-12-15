@@ -373,6 +373,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(steps["Publish Release"].get("id"), "publish")
         self.assertEqual(steps["Report Success"].get("id"), "report-success")
 
+    def test_report_validation_failure_uses_explicit_repo_and_is_untagged(self) -> None:
+        step = self.job_steps("authorize")["Report Validation Failure"]
+        run_script = str(step.get("run", ""))
+        self.assertIn('gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"', run_script)
+        self.assertNotIn("release-result", run_script)
+
 
 class MainTest(unittest.TestCase):
     def run_main(self, env: dict[str,str], issue_body: str = TEMPLATE_PATH.read_text()) -> str:
