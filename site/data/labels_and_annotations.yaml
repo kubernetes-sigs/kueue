@@ -349,7 +349,7 @@
     [Replace Node on Pod termination](/docs/concepts/topology_aware_scheduling/#replace-node-on-pod-termination).
 
     Used with [Topology Aware Scheduling](/docs/concepts/topology_aware_scheduling/).
-    This annotation is alpha-level for the `TASKeepNodeWithSucceededPods` feature gate.
+    This annotation is beta-level for the `TASKeepNodeWithSucceededPods` feature gate.
 
 - key: kueue.x-k8s.io/podset-group-name
   type: Annotation

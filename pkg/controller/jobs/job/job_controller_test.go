@@ -351,6 +351,7 @@ func TestPodSetsInfo(t *testing.T) {
 					Value:    "new-t-val",
 					Effect:   corev1.TaintEffectNoSchedule,
 				}).
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -410,6 +411,7 @@ func TestPodSetsInfo(t *testing.T) {
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
 				Parallelism(1).
 				PodAnnotation(kueue.WorkloadSliceNameAnnotation, "new-slice").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -433,6 +435,7 @@ func TestPodSetsInfo(t *testing.T) {
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
 				Parallelism(2).
 				SetAnnotation(JobMinParallelismAnnotation, "2").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -459,6 +462,7 @@ func TestPodSetsInfo(t *testing.T) {
 				Parallelism(5).
 				SetAnnotation(constants.ElasticJobAnnotation, "true").
 				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -1319,6 +1323,7 @@ func TestReconciler(t *testing.T) {
 			},
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -1347,6 +1352,7 @@ func TestReconciler(t *testing.T) {
 		"Pod cluster queue label is not set when cluster queue name is too long": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -1449,6 +1455,7 @@ func TestReconciler(t *testing.T) {
 		"when workload is admitted the PodSetUpdates are propagated to job": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel("ac-key", "ac-value").
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -2746,6 +2753,7 @@ func TestReconciler(t *testing.T) {
 		"when workload is admitted the PodSetUpdates values matching for key": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodAnnotation("annotation-key1", "common-value").
 				PodAnnotation("annotation-key2", "only-in-check1").
@@ -2859,6 +2867,7 @@ func TestReconciler(t *testing.T) {
 			},
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -2897,6 +2906,7 @@ func TestReconciler(t *testing.T) {
 				SetAnnotation(constants.ElasticJobAnnotation, "true").
 				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
 				UID("test-uid").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -3199,6 +3209,7 @@ func TestReconciler(t *testing.T) {
 				Obj(),
 			wantJob: *baseJobWrapper.Clone().
 				SetAnnotation(JobMinParallelismAnnotation, "5").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Parallelism(8).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).

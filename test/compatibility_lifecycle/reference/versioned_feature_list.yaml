@@ -777,9 +777,9 @@
     version: "0.21"
 - name: TASKeepNodeWithSucceededPods
   versionedSpecs:
-  - default: false
+  - default: true
     lockToDefault: false
-    preRelease: Alpha
+    preRelease: Beta
     version: "0.22"
 - name: TASLeaderPodSetFeasibility
   versionedSpecs:

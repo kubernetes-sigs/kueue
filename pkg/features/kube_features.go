@@ -1293,7 +1293,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 	},
 	TASKeepNodeWithSucceededPods: {
-		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 	TASReplaceMultipleFailedNodes: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
