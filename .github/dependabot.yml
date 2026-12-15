@@ -144,6 +144,10 @@ updates:
       mui-packages:
         patterns:
           - "@mui/*"
+      # Prettier output can change even in patch releases; one PR keeps reformatting separate from other bumps.
+      prettier:
+        patterns:
+          - "prettier"
       # vite, @vitejs/*, and vitest share peer/version expectations; one PR avoids npm ERESOLVE in CI.
       vite-stack:
         patterns:
@@ -162,6 +166,7 @@ updates:
           - "patch"
         exclude-patterns:
           - "@mui/*"
+          - "prettier"
           - "vite"
           - "@vitejs/*"
           - "vitest"
