@@ -5,7 +5,6 @@ filters:
   ".*":
     approvers:
       - kueue-approvers
-      - kueue-code-approvers
     reviewers:
       - kueue-reviewers
     emeritus_approvers:

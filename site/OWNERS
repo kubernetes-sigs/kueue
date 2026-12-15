@@ -6,6 +6,7 @@ filters:
     approvers:
       - moficodes
       - kannon92
+      - kueue-code-approvers
 
 
   # Exclude exactly static/ descendants; Go regex does not support negative lookahead.
