@@ -18,6 +18,7 @@ package flavorassigner
 
 import (
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -33,9 +34,13 @@ import (
 func (a *Assignment) CandidateVirtualPods(
 	wl *workload.Info,
 	cq *schdcache.ClusterQueueSnapshot,
-	vPgs *was.WorkloadVirtualPodGroups) ([]*corev1.Pod, error) {
+	vPgs *was.WorkloadVirtualPodGroups,
+	includePodSets ...kueue.PodSetReference) ([]*corev1.Pod, error) {
 	var allPods []*corev1.Pod
 	for _, psAssignment := range a.PodSets {
+		if len(includePodSets) > 0 && !slices.Contains(includePodSets, psAssignment.Name) {
+			continue
+		}
 		if psAssignment.Status.IsError() {
 			return nil, fmt.Errorf("podset %q is failing: %w", psAssignment.Name, psAssignment.Status.err)
 		}

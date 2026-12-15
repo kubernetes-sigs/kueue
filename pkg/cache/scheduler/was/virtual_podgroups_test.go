@@ -233,6 +233,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 
 	cases := map[string]struct {
 		workload               *kueue.Workload
+		includePodSets         []kueue.PodSetReference
 		wantPodGroups          []*schedulingv1beta1.PodGroup
 		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
 		wantUnsupportable      *UnsupportableReason
@@ -647,6 +648,30 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 			checkFn: checkGroupNameLengths,
 		},
+		"includePodSets filters to subset of podsets": {
+			workload: utiltestingapi.MakeWorkload("wl-filter", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("active", 2).
+						RequiredTopologyRequest("cloud.com/rack").
+						Obj(),
+					*utiltestingapi.MakePodSet("delayed", 2).
+						PreferredTopologyRequest("cloud.com/rack").
+						Obj(),
+				).Obj(),
+			includePodSets: []kueue.PodSetReference{"active"},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-filter", "p.active", "cloud.com/rack", 2, ""),
+			},
+		},
+		"includePodSets excludes all podsets": {
+			workload: utiltestingapi.MakeWorkload("wl-none", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("main", 2).
+						RequiredTopologyRequest("cloud.com/rack").
+						Obj(),
+				).Obj(),
+			includePodSets: []kueue.PodSetReference{"other"},
+		},
 	}
 
 	cmpOpts := cmp.Options{
@@ -664,7 +689,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			res, err := BuildVirtualPodGroups(tc.workload)
+			res, err := BuildVirtualPodGroups(tc.workload, tc.includePodSets...)
 
 			if tc.wantErr != nil {
 				if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {

@@ -234,6 +234,17 @@ func (c *ClusterQueueSnapshot) DominantResourceShare() DRS {
 
 type WorkloadTASRequests map[kueue.ResourceFlavorReference]FlavorTASRequests
 
+// PodSetNames returns the names of all PodSets present in the requests.
+func (r WorkloadTASRequests) PodSetNames() []kueue.PodSetReference {
+	var podSets []kueue.PodSetReference
+	for _, requests := range r {
+		for _, req := range requests {
+			podSets = append(podSets, req.PodSet.Name)
+		}
+	}
+	return podSets
+}
+
 func (c *ClusterQueueSnapshot) FindTopologyAssignmentsForWorkload(
 	ctx context.Context,
 	tasRequestsByFlavor WorkloadTASRequests,

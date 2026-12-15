@@ -35,6 +35,7 @@ import (
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -53,6 +54,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -410,7 +412,6 @@ var podSetAssignmentCmpOpts = cmp.Options{
 		"Flavors",
 		"Requests",
 		"Count",
-		"DelayedTopologyRequest",
 	),
 	// The per-flavor reasons are verbose quota messages already covered by
 	// the flavor assigner tests.
@@ -1637,6 +1638,355 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 			if freeCapacityAfter := freeCapacity(t, snapshot); freeCapacityAfter != freeCapacityBefore {
 				t.Errorf("Plan() modified snapshot TAS free capacity: before %s, after %s", freeCapacityBefore, freeCapacityAfter)
+			}
+		})
+	}
+}
+
+func TestPlanDelayedTAS(t *testing.T) {
+	const (
+		provFlavor = "prov-flavor"
+		provACName = "prov-check"
+		mkACName   = "mk-check"
+	)
+
+	now := time.Now().Truncate(time.Second)
+
+	makeNode := func(name, flavor string, extraLabels map[string]string) *corev1.Node {
+		n := testingnode.MakeNode(name).
+			Label("tas", flavor).
+			Label(testBlockLabel, testBlock).
+			Label(corev1.LabelHostname, name).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse(testNodeCPUs),
+				corev1.ResourcePods: resource.MustParse("32"),
+			}).
+			Ready()
+		for k, v := range extraLabels {
+			n.Label(k, v)
+		}
+		return n.Obj()
+	}
+
+	provAC := utiltestingapi.MakeAdmissionCheck(provACName).
+		ControllerName(kueue.ProvisioningRequestControllerName).
+		Active(metav1.ConditionTrue).
+		Obj()
+	mkAC := utiltestingapi.MakeAdmissionCheck(mkACName).
+		ControllerName(kueue.MultiKueueControllerName).
+		Active(metav1.ConditionTrue).
+		Obj()
+
+	victim := utiltestingapi.MakeWorkload(victimName, testNamespace).
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(testCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, testFlavor, "4").
+				DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+				Obj()).
+			Obj(), now).
+		Obj()
+
+	cases := map[string]struct {
+		ac                  *kueue.AdmissionCheck
+		flavorQuotas        []kueue.FlavorQuotas
+		acFlavors           []kueue.ResourceFlavorReference
+		nodes               []*corev1.Node
+		admittedWorkloads   []*kueue.Workload
+		incoming            *kueue.Workload
+		simulationSteps     []simulationStep
+		wantMode            flavorassigner.FlavorAssignmentMode
+		wantPreemptTargets  []workload.Reference
+		wantScheduledPodSet []kueue.PodSetReference
+		wantNodeSelector    map[string]string
+		wantAddedPGs        int
+		wantDelayed         map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState
+		wantTopology        map[kueue.PodSetReference]*tas.TopologyAssignment
+	}{
+		"ProvReq pass 1 fit with zero nodes": {
+			ac:           provAC,
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "8")},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				Obj(),
+			wantMode: flavorassigner.Fit,
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				kueue.DefaultPodSetName: new(kueue.DelayedTopologyRequestStatePending),
+			},
+		},
+		"ProvReq pass 1 quota preemption with zero nodes": {
+			ac:                provAC,
+			flavorQuotas:      []kueue.FlavorQuotas{cpuQuota(testFlavor, "4")},
+			admittedWorkloads: []*kueue.Workload{victim},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "4").
+					Obj()).
+				Obj(),
+			wantMode:           flavorassigner.Preempt,
+			wantPreemptTargets: []workload.Reference{workload.Key(victim)},
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				kueue.DefaultPodSetName: new(kueue.DelayedTopologyRequestStatePending),
+			},
+		},
+		"MultiKueue pass 1 fit with zero nodes": {
+			ac:           mkAC,
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "8")},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				Obj(),
+			wantMode: flavorassigner.Fit,
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				kueue.DefaultPodSetName: new(kueue.DelayedTopologyRequestStatePending),
+			},
+		},
+		"ProvReq pass 2 schedules with PodSetUpdates": {
+			ac:           provAC,
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "8")},
+			nodes:        []*corev1.Node{makeNode(testNode1, testFlavor, map[string]string{"dedicated": "prov-node"})},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(testCQ).
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, testFlavor, "2").
+						DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+						Obj()).
+					Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  provACName,
+					State: kueue.CheckStateReady,
+					PodSetUpdates: []kueue.PodSetUpdate{{
+						Name:         kueue.DefaultPodSetName,
+						NodeSelector: map[string]string{"dedicated": "prov-node"},
+					}},
+				}).
+				Obj(),
+			simulationSteps: []simulationStep{{
+				podPlacements: simulator.PodPlacements{podKey(kueue.DefaultPodSetName, 0): {Node: testNode1}},
+			}},
+			wantMode:            flavorassigner.Fit,
+			wantScheduledPodSet: []kueue.PodSetReference{kueue.DefaultPodSetName},
+			wantNodeSelector:    map[string]string{"tas": testFlavor, "dedicated": "prov-node"},
+			wantAddedPGs:        1,
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				kueue.DefaultPodSetName: new(kueue.DelayedTopologyRequestStateReady),
+			},
+			wantTopology: map[kueue.PodSetReference]*tas.TopologyAssignment{
+				kueue.DefaultPodSetName: onNodes(domain(testNode1, 1)),
+			},
+		},
+		"mixed per-flavor ProvReq pass 1 simulates only immediate podset": {
+			ac:           provAC,
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "8"), cpuQuota(provFlavor, "8")},
+			acFlavors:    []kueue.ResourceFlavorReference{provFlavor},
+			nodes:        []*corev1.Node{makeNode(testNode1, testFlavor, nil)},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(
+					*utiltestingapi.MakePodSet("immediate", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						NodeSelector(map[string]string{"tas": testFlavor}).
+						Request(corev1.ResourceCPU, "2").
+						Obj(),
+					*utiltestingapi.MakePodSet("delayed", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						NodeSelector(map[string]string{"tas": provFlavor}).
+						Request(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				Obj(),
+			simulationSteps: []simulationStep{{
+				podPlacements: simulator.PodPlacements{podKey("immediate", 0): {Node: testNode1}},
+			}},
+			wantMode:            flavorassigner.Fit,
+			wantScheduledPodSet: []kueue.PodSetReference{"immediate"},
+			wantAddedPGs:        1,
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				"immediate": nil,
+				"delayed":   new(kueue.DelayedTopologyRequestStatePending),
+			},
+			wantTopology: map[kueue.PodSetReference]*tas.TopologyAssignment{
+				"immediate": onNodes(domain(testNode1, 1)),
+				"delayed":   nil,
+			},
+		},
+		"mixed per-flavor ProvReq pass 2 simulates only delayed podset": {
+			ac:           provAC,
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "8"), cpuQuota(provFlavor, "8")},
+			acFlavors:    []kueue.ResourceFlavorReference{provFlavor},
+			nodes:        []*corev1.Node{makeNode(testNode1, testFlavor, nil), makeNode(testNode2, provFlavor, nil)},
+			incoming: utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(
+					*utiltestingapi.MakePodSet("immediate", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						NodeSelector(map[string]string{"tas": testFlavor}).
+						Request(corev1.ResourceCPU, "2").
+						Obj(),
+					*utiltestingapi.MakePodSet("delayed", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						NodeSelector(map[string]string{"tas": provFlavor}).
+						Request(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(testCQ).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("immediate").
+							Assignment(corev1.ResourceCPU, testFlavor, "2").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(domain(testNode1, 1)).
+								Obj()).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("delayed").
+							Assignment(corev1.ResourceCPU, provFlavor, "2").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).
+					Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: provACName, State: kueue.CheckStateReady}).
+				Obj(),
+			simulationSteps: []simulationStep{{
+				podPlacements: simulator.PodPlacements{podKey("delayed", 0): {Node: testNode2}},
+			}},
+			wantMode:            flavorassigner.Fit,
+			wantScheduledPodSet: []kueue.PodSetReference{"delayed"},
+			wantAddedPGs:        1,
+			wantDelayed: map[kueue.PodSetReference]*kueue.DelayedTopologyRequestState{
+				"immediate": nil,
+				"delayed":   new(kueue.DelayedTopologyRequestStateReady),
+			},
+			wantTopology: map[kueue.PodSetReference]*tas.TopologyAssignment{
+				"immediate": onNodes(domain(testNode1, 1)),
+				"delayed":   onNodes(domain(testNode2, 1)),
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+			log := testr.New(t)
+			ctx := ctrllog.IntoContext(t.Context(), log)
+
+			simFactory, err := wascache.NewWASSimulatorFactory(ctx, nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
+			for _, fq := range tc.flavorQuotas {
+				cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(fq.Name)).
+					NodeLabel("tas", string(fq.Name)).TopologyName("topology").Obj())
+			}
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
+			for _, node := range tc.nodes {
+				cache.TASCache().SyncNode(node)
+			}
+			cache.AddOrUpdateAdmissionCheck(log, tc.ac)
+			cqObj := utiltestingapi.MakeClusterQueue(testCQ).
+				Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+				Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+				ResourceGroup(tc.flavorQuotas...).
+				AdmissionCheckStrategy(*utiltestingapi.MakeAdmissionCheckStrategyRule(kueue.AdmissionCheckReference(tc.ac.Name), tc.acFlavors...).Obj()).
+				Obj()
+			if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+			for _, w := range tc.admittedWorkloads {
+				if !cache.AddOrUpdateWorkload(ctx, log, w) {
+					t.Fatalf("adding workload %q to cache", w.Name)
+				}
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+
+			testSim := &testSimulator{
+				SchedulerSimulator: snapshot.DeepSimulator,
+				steps:              tc.simulationSteps,
+			}
+			snapshot.DeepSimulator = testSim
+
+			wl := workload.NewInfo(log, tc.incoming)
+			wl.ClusterQueue = testCQ
+
+			preemptor := preemption.New(
+				utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+				clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil,
+			)
+			assigner := flavorassigner.New(
+				wl, snapshot.ClusterQueue(testCQ), snapshot.ResourceFlavors, false,
+				preemption.NewOracle(preemptor, snapshot), nil,
+				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+			)
+			initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+			gotPlan := NewPlanner(wl, snapshot, preemptor).Plan(ctx, &initialAssignment)
+
+			if gotPlan.Error != nil {
+				t.Fatalf("Plan() unexpected error: %v", gotPlan.Error)
+			}
+			if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != tc.wantMode {
+				t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, tc.wantMode)
+			}
+			if !gotPlan.CanFit() {
+				t.Errorf("Plan() CanFit() = false, want true")
+			}
+
+			var gotTargets []workload.Reference
+			for _, target := range gotPlan.PreemptionTargets {
+				gotTargets = append(gotTargets, workload.Key(target.WorkloadInfo.Obj))
+			}
+			if diff := cmp.Diff(tc.wantPreemptTargets, gotTargets); diff != "" {
+				t.Errorf("Plan() preemption targets mismatch (-want +got):\n%s", diff)
+			}
+
+			var gotScheduledPodSets []kueue.PodSetReference
+			for _, pod := range testSim.scheduledPods {
+				gotScheduledPodSets = append(gotScheduledPodSets, utilpod.PodSetName(pod))
+				if tc.wantNodeSelector != nil {
+					if diff := cmp.Diff(tc.wantNodeSelector, pod.Spec.NodeSelector); diff != "" {
+						t.Errorf("scheduled pod %q NodeSelector mismatch (-want +got):\n%s", pod.Name, diff)
+					}
+				}
+			}
+			if diff := cmp.Diff(tc.wantScheduledPodSet, gotScheduledPodSets); diff != "" {
+				t.Errorf("Plan() scheduled PodSets mismatch (-want +got):\n%s", diff)
+			}
+			if len(testSim.addedPGs) != tc.wantAddedPGs {
+				t.Errorf("Plan() added %d PodGroups, want %d", len(testSim.addedPGs), tc.wantAddedPGs)
+			}
+
+			for psName, wantDelayed := range tc.wantDelayed {
+				psa := gotPlan.Assignment.PodSetAssignmentByName(psName)
+				if diff := cmp.Diff(wantDelayed, psa.DelayedTopologyRequest); diff != "" {
+					t.Errorf("PodSet %q DelayedTopologyRequest mismatch (-want +got):\n%s", psName, diff)
+				}
+			}
+			for psName, wantTopo := range tc.wantTopology {
+				psa := gotPlan.Assignment.PodSetAssignmentByName(psName)
+				if diff := cmp.Diff(wantTopo, psa.TopologyAssignment); diff != "" {
+					t.Errorf("PodSet %q TopologyAssignment mismatch (-want +got):\n%s", psName, diff)
+				}
 			}
 		})
 	}
