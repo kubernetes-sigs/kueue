@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -2514,9 +2515,10 @@ func TestWASLoggerName(t *testing.T) {
 
 func TestNewWASSimulatorFactory_NilFactoryOnError(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	factory, err := NewWASSimulatorFactory(ctx, &rest.Config{Host: "https://["})
-	if err == nil {
-		t.Fatal("NewWASSimulatorFactory succeeded with a malformed API server URL")
+	factory, err := NewWASSimulatorFactory(ctx, &rest.Config{Host: "["})
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("NewWASSimulatorFactory() error = %v, want *url.Error", err)
 	}
 	if factory != nil {
 		t.Fatalf("NewWASSimulatorFactory returned a non-nil factory on error: %v", factory)
