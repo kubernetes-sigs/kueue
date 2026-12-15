@@ -49,8 +49,8 @@ below for what that charges. A request for an
 name to charge quota against. The number of units charged is determined by the
 `count` field in the device request (default 1).
 
-Only the `ExactCount` allocation mode is supported. The
-`All` allocation mode is not supported, except for an
+For quota-managed requests, only the `ExactCount` allocation mode is supported.
+The `All` allocation mode is accepted only for an
 [excluded DeviceClass](#excluded-deviceclasses) or an `adminAccess` request.
 
 For setup instructions, see
@@ -505,8 +505,8 @@ The following limitations apply:
 - **ResourceClaimTemplates only**: Only `ResourceClaimTemplate` references
   are supported. Direct `ResourceClaim` references in the Pod spec are not
   supported and will result in inadmissible workloads.
-- **ExactCount allocation mode only**: the `All` allocation mode is not
-  supported, in an `exactly` request or in an alternative of a `firstAvailable`
+- **ExactCount for quota-managed requests**: the `All` allocation mode is not
+  supported in an `exactly` request or in an alternative of a `firstAvailable`
   one, except for an [excluded DeviceClass](#excluded-deviceclasses) or an
   `adminAccess` request. Kueue reads a `firstAvailable` request only when the
   `KueueDRAIntegrationPrioritizedList` feature gate is enabled, or skips it
