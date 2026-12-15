@@ -188,6 +188,28 @@
     worker cluster and was dispatched from a management cluster.
     It is added to Pods of workloads that carry the `kueue.x-k8s.io/multikueue-origin` label.
 
+- key: kueue.x-k8s.io/partial-preemption
+  type: Annotation
+  example: '`kueue.x-k8s.io/partial-preemption: "true"`'
+  used_on: |
+    Kueue-managed Jobs (`batch/Job`, `SparkApplication`, `RayCluster`, `RayJob`, `RayService`).
+    Kueue copies `"true"` to the [Workload](/docs/concepts/workload/).
+  description: |
+    The annotation opts an elastic Job in to partial preemption, where Kueue shrinks
+    a PodSet instead of evicting the entire Workload. Only `"true"` opts the Job in.
+
+    It takes effect only if the Job also has [`kueue.x-k8s.io/elastic-job: "true"`](#kueuex-k8sioelastic-job).
+    Shrinking a PodSet also requires setting
+    [`kueue.x-k8s.io/podset-partial-preemption-min-retained-count`](#kueuex-k8siopodset-partial-preemption-min-retained-count)
+    on that PodSet's PodTemplate; without it, Kueue evicts the entire Workload.
+    For `batch/Job`, the Job must also use `Indexed` completion mode, `restartPolicy: Never`,
+    and a `podFailurePolicy` rule ignoring `DisruptionTarget`.
+
+    While the `PartialPreemption` feature gate is enabled, the opt-in state cannot
+    change after the Job is created.
+
+    This annotation is alpha-level for the `PartialPreemption` feature gate.
+
 - key: kueue.x-k8s.io/pod-group-fast-admission
   type: Annotation
   example: '`kueue.x-k8s.io/pod-group-fast-admission: "true"`'
@@ -323,15 +345,22 @@
   type: Annotation
   example: '`kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "2"`'
   used_on: |
-    batch/Job, SparkApplication. Kueue copies the annotation to the Workload.
+    PodTemplates of `batch/Job`, `SparkApplication` (executors), `RayCluster`, `RayJob`,
+    and `RayService` (single-host worker groups). Kueue copies the value to
+    `partialPreemption.minRetainedCount` on the corresponding [Workload](/docs/concepts/workload/) PodSet.
   description: |
-    The annotation specifies the minimum number of pods to retain when the
-    workload is targeted for partial preemption. Must be a non-negative integer
-    smaller than the pod count of a Job, or than the maximum number of executors
-    of a SparkApplication. It has an effect only when the job also has the
-    `kueue.x-k8s.io/partial-preemption: "true"` annotation.
+    The annotation specifies the minimum number of pods to retain when the Workload
+    is targeted for partial preemption. The value must be a non-negative integer;
+    for `batch/Job` it must be smaller than the pod count, for `SparkApplication` it
+    must be smaller than the maximum number of executors, and for `RayCluster`, `RayJob`,
+    and `RayService` it is forbidden on the head group and on worker groups with `numOfHosts > 1`.
 
-    Requires the `PartialPreemption` feature gate.
+    It takes effect only when the job also has [`kueue.x-k8s.io/elastic-job: "true"`](#kueuex-k8sioelastic-job)
+    and [`kueue.x-k8s.io/partial-preemption: "true"`](#kueuex-k8siopartial-preemption).
+    Kueue reads the value when creating a Workload or scale-up slice; later annotation
+    changes apply only to subsequently created Workloads or slices.
+
+    This annotation is alpha-level for the `PartialPreemption` feature gate.
 
 - key: kueue.x-k8s.io/podset-preferred-topology
   type: Annotation
@@ -556,6 +585,22 @@
     The annotation key controls whether a Pod has opted in to FailureRecoveryPolicy.
     When the value is `"true"`, Kueue may forcefully delete the Pod as part of the
     failure recovery process.
+
+- key: kueue.x-k8s.io/scheduling-assignment-planner
+  type: Annotation
+  example: '`kueue.x-k8s.io/scheduling-assignment-planner: "KubeSchedulerDeepIntegration"`'
+  used_on: |
+    [ClusterQueue](/docs/concepts/cluster_queue/).
+  description: |
+    The annotation indicates which planner Kueue uses when simulating workload
+    placement for the ClusterQueue. Supported values are:
+    - `"KueueNative"` (default): uses Kueue's internal heuristic approach (bare Kueue logic,
+      or shallow scheduler-library integration when `SchedulerLibraryIntegration` is enabled).
+    - `"KubeSchedulerDeepIntegration"`: delegates placement planning to the scheduler library.
+
+    This annotation is alpha-level and requires both the `SchedulerLibraryDeepIntegration`
+    and `SchedulerLibraryIntegration` feature gates (`SchedulerLibraryDeepIntegration` depends
+    on `SchedulerLibraryIntegration`).
 
 - key: kueue.x-k8s.io/spark-executors-started-submission
   type: Annotation

@@ -20,14 +20,14 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestDecodeResourceTypeName(t *testing.T) {
 	testGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
-	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
-	mapper.Add(testGVK, meta.RESTScopeNamespace)
+	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
+	mapper.Add(testGVK, apimeta.RESTScopeNamespace)
 
 	testCases := map[string]struct {
 		input     string

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 
 	kftrainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	kftrainerruntime "github.com/kubeflow/trainer/v2/pkg/runtime"
@@ -45,13 +46,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
-	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
 )
 
 var (
@@ -81,6 +82,7 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 var (
 	errJobsStillActive           = errors.New("jobs are still active")
 	errKueueRuntimePatchNotFound = errors.New("error restoring info to the trainjob")
+	errGetRuntime                = errors.New("failed to get TrainingRuntime underlying JobSet")
 )
 
 var newReconciler = jobframework.NewGenericReconcilerFactory(NewJob,
@@ -89,6 +91,21 @@ var newReconciler = jobframework.NewGenericReconcilerFactory(NewJob,
 	},
 )
 
+// trainerRuntimeMu serializes kftrainerruntimecore.New against concurrent calls
+// and against kftrainerruntimecore.Runtimes, because upstream writes to
+// package-level globals (trainingRuntimeFactory and runtimes) without locking.
+// Multiple managers in one process (e.g., MultiKueue integration tests) can
+// otherwise race during setup and reconciliation.
+// TODO(https://github.com/kubeflow/trainer/issues/4637): Remove once upstream kubeflow/trainer removes global state in pkg/runtime/core.
+var trainerRuntimeMu sync.RWMutex
+
+func newRuntime(ctx context.Context, c client.Client, indexer client.FieldIndexer) error {
+	trainerRuntimeMu.Lock()
+	defer trainerRuntimeMu.Unlock()
+	_, err := kftrainerruntimecore.New(ctx, c, indexer, nil)
+	return err
+}
+
 func NewReconciler(
 	ctx context.Context,
 	c client.Client,
@@ -96,7 +113,7 @@ func NewReconciler(
 	eventRecorder events.EventRecorder,
 	opts ...jobframework.Option,
 ) (jobframework.JobReconcilerInterface, error) {
-	if _, err := kftrainerruntimecore.New(ctx, c, indexer, nil); err != nil {
+	if err := newRuntime(ctx, c, indexer); err != nil {
 		return nil, err
 	}
 	return newReconciler(ctx, c, indexer, eventRecorder, opts...)
@@ -161,8 +178,14 @@ func (t *TrainJob) PodLabelSelector() string {
 	return fmt.Sprintf("%s=%s", jobsetapi.JobSetNameKey, t.Name)
 }
 
+func getAvailableRuntimes() map[string]kftrainerruntime.Runtime {
+	trainerRuntimeMu.RLock()
+	defer trainerRuntimeMu.RUnlock()
+	return kftrainerruntimecore.Runtimes()
+}
+
 func getChildJobSet(ctx context.Context, c client.Client, t *TrainJob) (*jobsetapi.JobSet, error) {
-	availableRuntimes := kftrainerruntimecore.Runtimes()
+	availableRuntimes := getAvailableRuntimes()
 	runtimeRefGK := kftrainerruntime.RuntimeRefToRuntimeRegistryKey(t.Spec.RuntimeRef)
 	runtime, ok := availableRuntimes[runtimeRefGK]
 	if !ok {
@@ -172,7 +195,7 @@ func getChildJobSet(ctx context.Context, c client.Client, t *TrainJob) (*jobseta
 	trainJob := (*kftrainer.TrainJob)(t)
 	trSpec, err := getRuntimeSpec(ctx, c, trainJob)
 	if err != nil {
-		return nil, fmt.Errorf("runtime '%s' not found", trainJob.Spec.RuntimeRef.Name)
+		return nil, fmt.Errorf("%w: %w", errGetRuntime, err)
 	}
 	info, err := runtime.RuntimeInfo(trainJob, trSpec.Template, trSpec.MLPolicy, trSpec.PodGroupPolicy, trSpec.Scheduling)
 	if err != nil {
@@ -348,7 +371,7 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 	// Update the runtimePatches while the job is suspended, since is a requirement from the trainjob admission webhook.
 	// Use merge patch to only update the kueue-managed fields.
 	err = clientutil.Patch(ctx, c, t.Object(), func() (bool, error) {
-		kueueRuntimePatch := utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t))
+		kueueRuntimePatch := runtimepatch.KueueManaged((*kftrainer.TrainJob)(t))
 		if kueueRuntimePatch == nil {
 			return false, errors.New("kueue runtime patch not found")
 		}
@@ -370,7 +393,7 @@ func getChildJobSetWithoutKueuePatch(ctx context.Context, c client.Client, t *Tr
 	trainJob := (*kftrainer.TrainJob)(t).DeepCopy()
 	userPatches := make([]kftrainer.RuntimePatch, 0, len(trainJob.Spec.RuntimePatches))
 	for _, patch := range trainJob.Spec.RuntimePatches {
-		if patch.Manager != utiltrainjob.KueueRuntimePatchManager {
+		if patch.Manager != runtimepatch.KueueManagerName {
 			userPatches = append(userPatches, patch)
 		}
 	}
@@ -394,7 +417,7 @@ func (t *TrainJob) Stop(ctx context.Context, c client.Client, podSetsInfo []pods
 		return stoppedNow, errJobsStillActive
 	}
 
-	if utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t)) == nil {
+	if runtimepatch.KueueManaged((*kftrainer.TrainJob)(t)) == nil {
 		return stoppedNow, errKueueRuntimePatchNotFound
 	}
 	// RestorePodSetsInfo reports whether it changed anything, so clientutil.Patch
@@ -409,7 +432,7 @@ func (t *TrainJob) Stop(ctx context.Context, c client.Client, podSetsInfo []pods
 }
 
 func (t *TrainJob) RestorePodSetsInfo(_ context.Context, _ []podset.PodSetInfo) bool {
-	kueueRuntimePatch := utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t))
+	kueueRuntimePatch := runtimepatch.KueueManaged((*kftrainer.TrainJob)(t))
 	if kueueRuntimePatch == nil || kueueRuntimePatch.TrainingRuntimeSpec.Template.Spec.ReplicatedJobs == nil {
 		return false
 	}

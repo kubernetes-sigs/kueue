@@ -17,13 +17,21 @@ limitations under the License.
 package stop
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+	kubetesting "k8s.io/client-go/testing"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 	cmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
@@ -42,5 +50,137 @@ func TestWorkloadCompletionStopsAfterFirstArgument(t *testing.T) {
 	}
 	if directive != cobra.ShellCompDirectiveNoFileComp {
 		t.Errorf("Unexpected directive: %v", directive)
+	}
+}
+
+func TestWorkloadCmd(t *testing.T) {
+	testCases := map[string]struct {
+		ns              string
+		objs            []runtime.Object
+		args            []string
+		wantOut         string
+		wantOutErr      string
+		wantErr         error
+		wantWorkloads   []kueue.Workload
+		wantPatchDryRun []string
+	}{
+		"stop workload": {
+			ns: "ns1",
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(true).
+					Obj(),
+			},
+			args:    []string{"wl1"},
+			wantOut: "workload.kueue.x-k8s.io/wl1 stopped\n",
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(false).
+					Obj(),
+			},
+		},
+		"stop workload with client dry run": {
+			ns: "ns1",
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(true).
+					Obj(),
+			},
+			args:    []string{"wl1", "--dry-run=client"},
+			wantOut: "workload.kueue.x-k8s.io/wl1 stopped (client dry run)\n",
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(true).
+					Obj(),
+			},
+		},
+		"stop workload with server dry run": {
+			ns: "ns1",
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(true).
+					Obj(),
+			},
+			args:    []string{"wl1", "--dry-run=server"},
+			wantOut: "workload.kueue.x-k8s.io/wl1 stopped (server dry run)\n",
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl1", "ns1").
+					Active(true).
+					Obj(),
+			},
+			wantPatchDryRun: []string{metav1.DryRunAll},
+		},
+		"stop workload not found": {
+			ns:         "ns1",
+			args:       []string{"nonexistent"},
+			wantOutErr: "Error: workloads.kueue.x-k8s.io \"nonexistent\" not found\n",
+			wantErr:    apierrors.NewNotFound(kueue.Resource("workloads"), "nonexistent"),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			streams, _, out, outErr := genericiooptions.NewTestIOStreams()
+
+			clientset := fake.NewSimpleClientset(tc.objs...)
+			clientset.PrependReactor("patch", "workloads", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				patchAction := action.(kubetesting.PatchActionImpl)
+				if slices.Contains(patchAction.GetPatchOptions().DryRun, metav1.DryRunAll) {
+					obj, err := clientset.Tracker().Get(patchAction.GetResource(), patchAction.GetNamespace(), patchAction.GetName())
+					return true, obj, err
+				}
+				return false, nil, nil
+			})
+
+			tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(clientset)
+			if len(tc.ns) > 0 {
+				tcg.WithNamespace(tc.ns)
+			}
+
+			cmd := NewWorkloadCmd(tcg, streams)
+			flags.AddDryRunFlag(cmd)
+			cmd.SetOut(out)
+			cmd.SetErr(outErr)
+			cmd.SetArgs(tc.args)
+
+			gotErr := cmd.Execute()
+			if diff := cmp.Diff(tc.wantErr, gotErr); diff != "" {
+				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
+			}
+
+			gotOut := out.String()
+			if diff := cmp.Diff(tc.wantOut, gotOut); diff != "" {
+				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
+			}
+
+			gotOutErr := outErr.String()
+			if diff := cmp.Diff(tc.wantOutErr, gotOutErr); diff != "" {
+				t.Errorf("Unexpected error output (-want/+got)\n%s", diff)
+			}
+
+			if len(tc.wantPatchDryRun) > 0 {
+				var patchAction *kubetesting.PatchActionImpl
+				for _, action := range clientset.Actions() {
+					if pa, ok := action.(kubetesting.PatchActionImpl); ok {
+						patchAction = &pa
+						break
+					}
+				}
+				if patchAction == nil {
+					t.Fatal("Expected patch action, got none")
+				}
+				if diff := cmp.Diff(tc.wantPatchDryRun, patchAction.GetPatchOptions().DryRun); diff != "" {
+					t.Errorf("Unexpected PatchOptions.DryRun (-want/+got)\n%s", diff)
+				}
+			}
+
+			gotWorkloadList, err := clientset.KueueV1beta2().Workloads(metav1.NamespaceAll).List(t.Context(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatalf("Failed to list workloads: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantWorkloads, gotWorkloadList.Items, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+				t.Errorf("Unexpected workloads (-want/+got)\n%s", diff)
+			}
+		})
 	}
 }

@@ -3,6 +3,8 @@ package internal
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -276,8 +278,16 @@ func (suite *Suite) pushSuiteNode(node Node) error {
 }
 
 func (suite *Suite) pushCleanupNode(node Node) error {
+	// walking the stack is only worth it when the cleanup is rejected
+	errorLocation := func() types.CodeLocation {
+		if usersCodeLocation, ok := findCodeLocationOfUsersCode(); ok {
+			return usersCodeLocation
+		}
+		return node.CodeLocation
+	}
+
 	if suite.phase != PhaseRun || suite.currentNode.IsZero() {
-		return types.GinkgoErrors.PushingCleanupNodeDuringTreeConstruction(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupNodeDuringTreeConstruction(errorLocation())
 	}
 
 	switch suite.currentNode.NodeType {
@@ -286,11 +296,11 @@ func (suite *Suite) pushCleanupNode(node Node) error {
 	case types.NodeTypeBeforeAll, types.NodeTypeAfterAll:
 		node.NodeType = types.NodeTypeCleanupAfterAll
 	case types.NodeTypeReportBeforeEach, types.NodeTypeReportAfterEach, types.NodeTypeReportBeforeSuite, types.NodeTypeReportAfterSuite:
-		return types.GinkgoErrors.PushingCleanupInReportingNode(node.CodeLocation, suite.currentNode.NodeType)
+		return types.GinkgoErrors.PushingCleanupInReportingNode(errorLocation(), suite.currentNode.NodeType)
 	case types.NodeTypeCleanupInvalid, types.NodeTypeCleanupAfterEach, types.NodeTypeCleanupAfterAll, types.NodeTypeCleanupAfterSuite:
-		return types.GinkgoErrors.PushingCleanupInCleanupNode(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupInCleanupNode(errorLocation())
 	case types.NodeTypeOnFailureInvalid, types.NodeTypeOnFailureEach, types.NodeTypeOnFailureAll, types.NodeTypeOnFailureSuite:
-		return types.GinkgoErrors.PushingCleanupInOnFailureNode(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupInOnFailureNode(errorLocation())
 	default:
 		node.NodeType = types.NodeTypeCleanupAfterEach
 	}
@@ -557,6 +567,55 @@ func (suite *Suite) AddReportEntry(entry ReportEntry) error {
 	suite.selectiveLock.Unlock()
 	suite.reporter.EmitReportEntry(entry)
 	return nil
+}
+
+func (suite *Suite) InterceptSpecState(cl types.CodeLocation, f func()) (state types.SpecState, failure types.Failure, err error) {
+	if suite.phase != PhaseRun {
+		return types.SpecStatePassed, types.Failure{}, types.GinkgoErrors.InterceptSpecStateNotDuringRunPhase(cl)
+	}
+
+	priorState, priorFailure := suite.failer.Drain()
+	completed := false
+
+	defer func() {
+		// recover only works when called directly by the deferred function - do not move it into a helper
+		e := recover()
+
+		state, failure = suite.failer.Drain()
+
+		// only the panic that Skip, Fail, and AbortSuite emit is intercepted: any other panic is a genuine
+		// bug in f and must reach runNode to be reported as one.  (e == nil without completing f is a
+		// panic(nil) under GODEBUG=panicnil=1, or a runtime.Goexit)
+		if (e != nil && !IsFailurePanic(e)) || (e == nil && !completed) {
+			// whatever f recorded before the panic still counts, behind any earlier failure
+			suite.failer.Restore(state, failure)
+			suite.failer.Restore(priorState, priorFailure)
+			// recorded here so that the reported location is the panic site rather than the re-panic below
+			suite.failer.Panic(types.NewCodeLocationWithStackTrace(2), e)
+			state, failure = types.SpecStatePassed, types.Failure{}
+			if e != nil {
+				// a runtime.Goexit keeps unwinding on its own once this returns: re-panicking would turn it into a crash
+				panic(e)
+			}
+			return
+		}
+
+		// a failure recorded before the call is the spec's first failure and is never erased
+		suite.failer.Restore(priorState, priorFailure)
+
+		if state != types.SpecStatePassed {
+			entry, entryErr := NewReportEntry("InterceptSpecState", cl, types.ReportEntryVisibilityFailureOrVerbose,
+				fmt.Sprintf("Intercepted %s at %s\n%s", state, failure.Location, failure.Message))
+			if entryErr == nil {
+				entryErr = suite.AddReportEntry(entry)
+			}
+			err = entryErr
+		}
+	}()
+
+	f()
+	completed = true
+	return
 }
 
 func (suite *Suite) generateProgressReport(fullReport bool) types.ProgressReport {
@@ -1297,4 +1356,55 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// findCodeLocationOfUsersCode returns the user's call into a library that registered a cleanup through GinkgoT(), when
+// the stack shows that one did.
+// A direct DeferCleanup is the user's own call, so it keeps its code location.  The walk ends at reflect because
+// DescribeTableSubtree calls the user's body through reflect.Value.Call.
+func findCodeLocationOfUsersCode() (types.CodeLocation, bool) {
+	pc := make([]uintptr, 100)
+	n := runtime.Callers(2, pc)
+	frames := runtime.CallersFrames(pc[:n])
+	stack := []runtime.Frame{}
+	for {
+		frame, more := frames.Next()
+		stack = append(stack, frame)
+		if !more {
+			break
+		}
+	}
+
+	isGinkgoCode := func(frame runtime.Frame) bool {
+		return types.IsGinkgoFunction(frame.Function) && !isGinkgoTestCode(frame.Function)
+	}
+
+	start, viaGinkgoT := 0, false
+	for start < len(stack) && isGinkgoCode(stack[start]) {
+		viaGinkgoT = viaGinkgoT || strings.Contains(stack[start].Function, "ginkgo/v2/internal/testingtproxy.")
+		start++
+	}
+	if !viaGinkgoT {
+		return types.CodeLocation{}, false
+	}
+
+	end := start
+	for end < len(stack) && !isGinkgoCode(stack[end]) && !hasAnyPrefix(stack[end].Function, "runtime.", "testing.", "reflect.") {
+		end++
+	}
+
+	// end == start: the user's code never ran.  end == len(stack): the stack was cut off before it left the user's code.
+	if end == start || end == len(stack) {
+		return types.CodeLocation{}, false
+	}
+	return types.CodeLocation{FileName: stack[end-1].File, LineNumber: stack[end-1].Line}, true
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }

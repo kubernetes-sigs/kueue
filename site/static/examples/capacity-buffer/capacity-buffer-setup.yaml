@@ -1,0 +1,56 @@
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: "gpu-flavor"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: "cluster-queue"
+spec:
+  namespaceSelector: {} # match all.
+  resourceGroups:
+  - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+    flavors:
+    - name: "gpu-flavor"
+      resources:
+      - name: "cpu"
+        nominalQuota: 32
+      - name: "memory"
+        nominalQuota: 128Gi
+      - name: "nvidia.com/gpu"
+        nominalQuota: 8
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: "sample-capacity-buffer"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  namespace: "default"
+  name: "user-queue"
+spec:
+  clusterQueue: "cluster-queue"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: sample-capacity-buffer
+spec:
+  controllerName: kueue.x-k8s.io/capacity-buffer
+  parameters:
+    apiGroup: kueue.x-k8s.io
+    kind: CapacityBufferConfig
+    name: capacity-buffer-config
+---
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: capacity-buffer-config
+spec:
+  managedResources:
+  - nvidia.com/gpu
+  timeoutSeconds: 600
+  retryStrategy:
+    backoffBaseSeconds: 60
+    backoffMaxSeconds: 1800

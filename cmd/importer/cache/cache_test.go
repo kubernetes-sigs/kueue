@@ -143,7 +143,7 @@ func TestValidateFlavors(t *testing.T) {
 		if !errors.Is(err, ErrCQInvalid) {
 			t.Fatalf("validateFlavors() error = %v, want wrapped %v", err, ErrCQInvalid)
 		}
-		want := "\"cq\" missing flavors [on-demand reserved]: clusterqueue invalid"
+		want := `"cq" missing flavors [on-demand reserved]: clusterqueue invalid`
 		if got := err.Error(); got != want {
 			t.Fatalf("validateFlavors() error = %q, want %q", got, want)
 		}

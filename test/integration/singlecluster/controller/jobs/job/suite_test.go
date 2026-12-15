@@ -56,6 +56,8 @@ var (
 	k8sClient client.Client
 	ctx       context.Context
 	fwk       *framework.Framework
+	// managerClient reads the manager's cache, which is what the Job reconciler reads.
+	managerClient client.Client
 )
 
 func TestAPIs(t *testing.T) {
@@ -84,6 +86,7 @@ func managerSetupWithConfiguration(configuration *config.Configuration, opts ...
 			configuration = &config.Configuration{}
 		}
 		mgr.GetScheme().Default(configuration)
+		managerClient = mgr.GetClient()
 		trackPodsScheduled := waitforpodsready.PodsScheduledTrackingEnabled(configuration.WaitForPodsReady)
 		var indexerOpts []indexer.Option
 		if trackPodsScheduled {

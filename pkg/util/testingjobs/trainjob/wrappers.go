@@ -24,7 +24,7 @@ import (
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
-	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
 )
 
 type TrainJobWrapper struct{ kftrainerapi.TrainJob }
@@ -103,7 +103,7 @@ func (t *TrainJobWrapper) Label(key, value string) *TrainJobWrapper {
 
 // JobSetLabel sets a label on the child JobSet via RuntimePatches
 func (t *TrainJobWrapper) JobSetLabel(key, value string) *TrainJobWrapper {
-	if kueueRuntimePatch := utiltrainjob.KueueRuntimePatch(t.Obj()); kueueRuntimePatch != nil {
+	if kueueRuntimePatch := runtimepatch.KueueManaged(t.Obj()); kueueRuntimePatch != nil {
 		metadata := kueueRuntimePatch.TrainingRuntimeSpec.Template.Metadata
 		if metadata == nil {
 			metadata = &metav1.ObjectMeta{}
@@ -115,7 +115,7 @@ func (t *TrainJobWrapper) JobSetLabel(key, value string) *TrainJobWrapper {
 		kueueRuntimePatch.TrainingRuntimeSpec.Template.Metadata = metadata
 		return t
 	}
-	return t.RuntimePatches(append(t.Spec.RuntimePatches, MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+	return t.RuntimePatches(append(t.Spec.RuntimePatches, MakeRuntimePatch(runtimepatch.KueueManagerName).
 		Label(key, value).
 		Obj()))
 }

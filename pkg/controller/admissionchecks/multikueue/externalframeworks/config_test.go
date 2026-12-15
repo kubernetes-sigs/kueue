@@ -17,9 +17,10 @@ limitations under the License.
 package externalframeworks
 
 import (
-	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -41,20 +42,20 @@ func TestNewAdapters(t *testing.T) {
 			configs: []configapi.MultiKueueExternalFramework{
 				{Name: "invalid-format"},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"invalid-format\": invalid GVK format 'invalid-format'"),
+			wantErr: errInvalidGVKFormat,
 		},
 		"empty name": {
 			configs: []configapi.MultiKueueExternalFramework{
 				{Name: ""},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"\": name is required"),
+			wantErr: errNameRequired,
 		},
 		"duplicate GVK": {
 			configs: []configapi.MultiKueueExternalFramework{
 				{Name: "PipelineRun.v1.tekton.dev"},
 				{Name: "PipelineRun.v1.tekton.dev"},
 			},
-			wantErr: errors.New("duplicate configuration for GVK tekton.dev/v1, Kind=PipelineRun"),
+			wantErr: errDuplicateGVK,
 		},
 		"mixed valid and invalid": {
 			configs: []configapi.MultiKueueExternalFramework{
@@ -62,20 +63,15 @@ func TestNewAdapters(t *testing.T) {
 				{Name: "invalid-format"},
 				{Name: "Workflow.v1alpha1.argoproj.io"},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"invalid-format\": invalid GVK format 'invalid-format'"),
+			wantErr: errInvalidGVKFormat,
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			_, err := NewAdapters(tt.configs)
-			switch {
-			case tt.wantErr == nil && err != nil:
-				t.Fatalf("NewAdapters() unexpected error = %v", err)
-			case tt.wantErr != nil && err == nil:
-				t.Fatalf("NewAdapters() expected error %v, got nil", tt.wantErr)
-			case tt.wantErr != nil && err.Error() != tt.wantErr.Error():
-				t.Errorf("NewAdapters() error = %v, wantErr %v", err, tt.wantErr)
+			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("NewAdapters() unexpected error (-want,+got):\n%s", diff)
 			}
 		})
 	}

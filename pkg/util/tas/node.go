@@ -30,6 +30,13 @@ func NodeHostname(node *corev1.Node) string {
 	return node.Name
 }
 
+// PodNodeSelectorHostname returns the kubernetes.io/hostname value from the
+// nodeSelector of the Pod, or an empty string when there is none. TAS sets
+// this value when it assigns the Pod to a node.
+func PodNodeSelectorHostname(pod *corev1.Pod) string {
+	return pod.Spec.NodeSelector[corev1.LabelHostname]
+}
+
 // NodeMatchesFlavor checks if a node's labels match the required labels
 // and contains all required topology levels. Returns true if matches.
 // A required label matches only when the node has it, even if the required value is empty.

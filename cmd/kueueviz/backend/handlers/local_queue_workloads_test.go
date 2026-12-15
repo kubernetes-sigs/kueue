@@ -21,15 +21,17 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 type fakeWorkloadClient struct {
-	workloads []kueueapi.Workload
+	workloads []kueue.Workload
 	err       error
 }
 
@@ -41,7 +43,7 @@ func (f *fakeWorkloadClient) List(_ context.Context, list ctrlclient.ObjectList,
 	if f.err != nil {
 		return f.err
 	}
-	if wl, ok := list.(*kueueapi.WorkloadList); ok {
+	if wl, ok := list.(*kueue.WorkloadList); ok {
 		wl.Items = f.workloads
 	}
 	return nil
@@ -51,27 +53,28 @@ func (f *fakeWorkloadClient) GetInformerForKind(_ context.Context, _ schema.Grou
 	return nil, nil
 }
 
-func makeWorkload(name, namespace, queueName string) kueueapi.Workload {
-	return kueueapi.Workload{
+func makeWorkload(name, namespace, queueName string) kueue.Workload {
+	return kueue.Workload{
 		Name:      name,
 		Namespace: namespace,
-		Spec: kueueapi.WorkloadSpec{
-			QueueName: kueueapi.LocalQueueName(queueName),
+		Spec: kueue.WorkloadSpec{
+			QueueName: kueue.LocalQueueName(queueName),
 		},
 	}
 }
 
 func TestFetchLocalQueueWorkloads(t *testing.T) {
+	errList := errors.New("list failed")
 	tests := map[string]struct {
-		workloads []kueueapi.Workload
+		workloads []kueue.Workload
 		listErr   error
 		namespace string
 		queueName string
 		wantCount int
-		wantErr   bool
+		wantErr   error
 	}{
 		"returns only workloads matching the queue name": {
-			workloads: []kueueapi.Workload{
+			workloads: []kueue.Workload{
 				makeWorkload("wl-1", "ns-1", "queue-a"),
 				makeWorkload("wl-2", "ns-1", "queue-b"),
 				makeWorkload("wl-3", "ns-1", "queue-a"),
@@ -81,7 +84,7 @@ func TestFetchLocalQueueWorkloads(t *testing.T) {
 			wantCount: 2,
 		},
 		"excludes workloads from other queues in the same namespace": {
-			workloads: []kueueapi.Workload{
+			workloads: []kueue.Workload{
 				makeWorkload("wl-1", "ns-1", "queue-b"),
 				makeWorkload("wl-2", "ns-1", "queue-c"),
 			},
@@ -90,14 +93,14 @@ func TestFetchLocalQueueWorkloads(t *testing.T) {
 			wantCount: 0,
 		},
 		"returns empty when namespace has no workloads": {
-			workloads: []kueueapi.Workload{},
+			workloads: []kueue.Workload{},
 			namespace: "ns-1",
 			queueName: "queue-a",
 			wantCount: 0,
 		},
 		"propagates list error": {
-			listErr: errors.New("list failed"),
-			wantErr: true,
+			listErr: errList,
+			wantErr: errList,
 		},
 	}
 
@@ -106,14 +109,11 @@ func TestFetchLocalQueueWorkloads(t *testing.T) {
 			h := &Handlers{client: &fakeWorkloadClient{workloads: tc.workloads, err: tc.listErr}}
 
 			got, err := h.fetchLocalQueueWorkloads(t.Context(), tc.namespace, tc.queueName)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchLocalQueueWorkloads() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+				return
 			}
 
 			workloads, ok := got.([]any)

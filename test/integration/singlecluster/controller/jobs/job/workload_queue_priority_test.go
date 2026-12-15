@@ -17,14 +17,10 @@ limitations under the License.
 package job
 
 import (
-	"errors"
-	"fmt"
-
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -88,27 +84,18 @@ var _ = ginkgo.Describe("Atomic Job queue and priority updates", ginkgo.Label("j
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		var observed []kueue.WorkloadSpec
-		gomega.Eventually(func() (bool, error) {
-			select {
-			case event, open := <-stream.ResultChan():
-				if !open {
-					return false, errors.New("workload watch closed before the combined update")
-				}
-				if event.Type == watch.Error {
-					return false, apierrors.FromObject(event.Object)
-				}
-				updated, ok := event.Object.(*kueue.Workload)
-				if !ok {
-					return false, fmt.Errorf("unexpected workload watch object %T", event.Object)
-				}
-				observed = append(observed, *updated.Spec.DeepCopy())
-				return updated.Spec.QueueName == "new-queue" &&
-					updated.Spec.PriorityClassRef != nil && updated.Spec.PriorityClassRef.Name == highClass.Name &&
-					updated.Spec.Priority != nil && *updated.Spec.Priority == highClass.Value, nil
-			default:
-				return false, nil
-			}
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeTrue())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var event watch.Event
+			g.Expect(stream.ResultChan()).To(gomega.Receive(&event))
+			g.Expect(event.Type).NotTo(gomega.Equal(watch.Error), "workload watch error: %v", event.Object)
+			updated, ok := event.Object.(*kueue.Workload)
+			g.Expect(ok).To(gomega.BeTrue(), "unexpected workload watch object %T", event.Object)
+			observed = append(observed, *updated.Spec.DeepCopy())
+			g.Expect(updated.Spec.QueueName).To(gomega.Equal(kueue.LocalQueueName("new-queue")))
+			g.Expect(updated.Spec.PriorityClassRef).NotTo(gomega.BeNil())
+			g.Expect(updated.Spec.PriorityClassRef.Name).To(gomega.Equal(highClass.Name))
+			g.Expect(updated.Spec.Priority).To(gomega.HaveValue(gomega.Equal(highClass.Value)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		for i := range observed {
 			spec := &observed[i]

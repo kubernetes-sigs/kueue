@@ -60,8 +60,6 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -133,7 +131,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	if err != nil || active == nil {
 		return reconcile.Result{}, err
 	}
-	if !shouldUngate(active) || workloadevict.IsEvicted(active) {
+	if !shouldUngate(active) || workload.IsEvicted(active) {
 		return reconcile.Result{}, nil
 	}
 
@@ -176,7 +174,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		pod := pods[i]
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
-			podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+			podSetName := utilpod.PodSetName(pod)
 			update, err := admissionUpdateForPodSet(active, podSetName)
 			if err != nil {
 				return false, err
@@ -296,7 +294,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 		if utilpod.IsTerminated(p) {
 			continue
 		}
-		ps := kueue.PodSetReference(p.Labels[constants.PodSetLabel])
+		ps := utilpod.PodSetName(p)
 		if utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) {
 			update, found := admissionUpdates[ps]
 			if !found {
@@ -465,7 +463,7 @@ func (r *elasticJobUngater) Update(e event.TypedUpdateEvent[*kueue.Workload]) bo
 
 func shouldUngate(wl *kueue.Workload) bool {
 	return workloadslicing.IsElasticWorkload(wl) &&
-		!workloadfinish.IsFinished(wl) &&
+		!workload.IsFinished(wl) &&
 		workload.IsAdmitted(wl)
 }
 

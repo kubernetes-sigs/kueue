@@ -303,7 +303,6 @@ func TestExtractPodSetCountsFromWorkload(t *testing.T) {
 }
 
 func TestApplyPodSetCounts(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	now := time.Now()
 	elasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
 		Annotation(constants.ElasticJobAnnotation, "true").

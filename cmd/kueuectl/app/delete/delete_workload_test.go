@@ -23,8 +23,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	bactchv1 "k8s.io/api/batch/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	batchv1 "k8s.io/api/batch/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -79,15 +79,15 @@ func TestWorkloadCmd(t *testing.T) {
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid",
@@ -106,16 +106,16 @@ Do you want to proceed (y/n)? Deletion is canceled
 				utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid",
@@ -140,17 +140,17 @@ Do you want to proceed (y/n)? Deletion is canceled
 				utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 				*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j2", Namespace: metav1.NamespaceDefault,
@@ -171,17 +171,17 @@ Do you want to proceed (y/n)? jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).OwnerReference(jobGVK, "j2", "j2-uid").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault, UID: "j2-uid"},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault, UID: "j2-uid"},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 				*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).OwnerReference(jobGVK, "j2", "j2-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{},
+				Items: []batchv1.Job{},
 			},
 			wantOut: `This operation will also delete:
   - jobs.batch/j2 associated with the default/wl2 workload
@@ -198,17 +198,17 @@ jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "job-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "job-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "job-uid").Obj(),
 				*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j2", Namespace: metav1.NamespaceDefault,
@@ -227,8 +227,8 @@ jobs.batch/j1 deleted
 					Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault, UID: "j2-uid"},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault, UID: "j2-uid"},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
@@ -237,9 +237,9 @@ jobs.batch/j1 deleted
 					OwnerReference(jobGVK, "j2", "j2-uid").
 					Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{},
+				Items: []batchv1.Job{},
 			},
 			wantOut: "jobs.batch/j1 deleted\njobs.batch/j2 deleted\n",
 			wantDeleteUID: map[string]types.UID{
@@ -278,17 +278,17 @@ jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl3", "test").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 				*utiltestingapi.MakeWorkload("wl3", "test").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j2", Namespace: metav1.NamespaceDefault,
@@ -307,16 +307,16 @@ jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl3", "test").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
-				&bactchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j2", Namespace: metav1.NamespaceDefault},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j2", Namespace: metav1.NamespaceDefault,
@@ -333,15 +333,15 @@ jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid",
@@ -356,15 +356,15 @@ jobs.batch/j1 deleted
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
 			jobs: []runtime.Object{
-				&bactchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
+				&batchv1.Job{Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid"},
 			},
 			gvk: schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).OwnerReference(jobGVK, "j1", "j1-uid").Obj(),
 			},
-			wantJobList: &bactchv1.JobList{
+			wantJobList: &batchv1.JobList{
 				Kind: "JobList", APIVersion: "batch/v1",
-				Items: []bactchv1.Job{
+				Items: []batchv1.Job{
 					{
 						Kind: "Job", APIVersion: "batch/v1",
 						Name: "j1", Namespace: metav1.NamespaceDefault, UID: "j1-uid",
@@ -411,13 +411,13 @@ jobs.batch/j1 deleted
 			})
 
 			dynamicClient := dynamicfake.NewSimpleDynamicClient(k8sscheme.Scheme, tc.jobs...)
-			restMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+			restMapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
 			var (
-				mapping *meta.RESTMapping
+				mapping *apimeta.RESTMapping
 				err     error
 			)
 			if !tc.gvk.Empty() {
-				restMapper.Add(tc.gvk, meta.RESTScopeNamespace)
+				restMapper.Add(tc.gvk, apimeta.RESTScopeNamespace)
 				mapping, err = restMapper.RESTMapping(tc.gvk.GroupKind(), tc.gvk.Version)
 				if err != nil {
 					t.Fatal(err)

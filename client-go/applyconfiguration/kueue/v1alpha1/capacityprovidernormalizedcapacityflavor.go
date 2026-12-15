@@ -27,12 +27,10 @@ import (
 // with apply.
 type CapacityProviderNormalizedCapacityFlavorApplyConfiguration struct {
 	// name identifies the ResourceFlavor whose capacity is reported.
-	//
 	Name *kueuev1alpha1.ResourceFlavorReference `json:"name,omitempty"`
 	// resources contains total capacity by resource name.
 	// The provider orchestrates all resources of the flavor: a resource that is
 	// not listed, including when the map is empty, has zero capacity.
-	//
 	Resources *v1.ResourceList `json:"resources,omitempty"`
 }
 

@@ -37,6 +37,21 @@ func bigAmount(t *testing.T, s string) Amount {
 	return fromBig(v)
 }
 
+func TestAmountBigIntDoesNotAlias(t *testing.T) {
+	for _, s := range []string{"-7", "9223372036854775808"} {
+		t.Run(s, func(t *testing.T) {
+			v, _ := new(big.Int).SetString(s, 10)
+			a := AmountFromBigInt(v)
+			v.SetInt64(0)
+			out := a.BigInt()
+			out.SetInt64(1)
+			if got := a.String(); got != s {
+				t.Errorf("Amount = %s after mutating the big.Ints, want %s", got, s)
+			}
+		})
+	}
+}
+
 func TestAmountAdd(t *testing.T) {
 	cases := map[string]struct {
 		a, b Amount

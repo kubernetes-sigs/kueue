@@ -25,7 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/performance/scheduler/runner/recorder"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -40,20 +40,20 @@ func TestCreatePredicate(t *testing.T) {
 			want:   true,
 		},
 		"pending workload does not trigger reconcile": {
-			object: utiltesting.MakeWorkload("wl-pending", "default").Obj(),
+			object: utiltestingapi.MakeWorkload("wl-pending", "default").Obj(),
 			want:   false,
 		},
 		// Simulates a workload admitted during the informer watch gap that
 		// appears for the first time via a relist-driven Create event.
 		"admitted workload triggers reconcile (relist scenario)": {
-			object: utiltesting.MakeWorkload("wl-admitted", "default").
+			object: utiltestingapi.MakeWorkload("wl-admitted", "default").
 				Admission(&kueue.Admission{ClusterQueue: "test-cq"}).
 				AdmittedAt(true, time.Now().Add(-time.Second)).
 				Obj(),
 			want: true,
 		},
 		"admitted-and-finished workload does not trigger reconcile": {
-			object: utiltesting.MakeWorkload("wl-finished", "default").
+			object: utiltestingapi.MakeWorkload("wl-finished", "default").
 				Admission(&kueue.Admission{ClusterQueue: "test-cq"}).
 				AdmittedAt(true, time.Now().Add(-time.Second)).
 				Finished().

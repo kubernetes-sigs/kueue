@@ -510,8 +510,8 @@ Known limitations in Alpha (see the [graduation criteria](#elasticjobsviaworkloa
   [Topology Aware Scheduling Integration](#topology-aware-scheduling-integration)). When
   `ElasticJobsViaWorkloadSlicesWithTAS` is enabled, the Kueue `SparkApplication` webhook rejects required or
   preferred topology on an elastic `SparkApplication`.
-- Elastic `SparkApplications` with MultiKueue are out of scope. Kueue does not support `SparkApplication`
-  with MultiKueue yet ([#18107](https://github.com/kubernetes-sigs/kueue/issues/18107)).
+- Elastic `SparkApplications` with MultiKueue are out of scope. The Kueue `SparkApplication` webhook rejects
+  an elastic `SparkApplication` that MultiKueue manages.
 
 #### Scale Up
 

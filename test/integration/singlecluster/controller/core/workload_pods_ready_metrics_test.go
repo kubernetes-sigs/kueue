@@ -28,7 +28,6 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -140,7 +139,7 @@ var _ = ginkgo.Describe("Workload PodsReadyActiveWorkloads metrics", ginkgo.Labe
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, &createdWl)).To(gomega.Succeed())
 				g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, &createdWl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-					return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
+					return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
 				})).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wl)

@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useEffect, useState } from 'react';
-import { buildWebSocketUrl } from './utils/urlHelper';
-import { useAuth } from './AuthContext';
+import { useEffect, useState } from "react";
+import { buildWebSocketUrl } from "./utils/urlHelper";
+import { useAuth } from "./AuthContext";
 
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;
@@ -28,12 +28,12 @@ const WS_CLOSE_UNAUTHORIZED = 4001;
 const WS_CLOSE_SERVICE_UNAVAILABLE = 4002;
 const WS_CLOSE_FORBIDDEN = 4003;
 
-const WS_BASE_PROTOCOL = 'kueueviz.v1';
-const WS_TOKEN_PROTOCOL_PREFIX = 'kueueviz.auth.';
+const WS_BASE_PROTOCOL = "kueueviz.v1";
+const WS_TOKEN_PROTOCOL_PREFIX = "kueueviz.auth.";
 
 // WebSocket subprotocol values must be valid RFC 6455 tokens.
 const encodeTokenForProtocol = (token) =>
-  btoa(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  btoa(token).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 
 /**
  * Parses a raw WebSocket message string as JSON.
@@ -41,12 +41,12 @@ const encodeTokenForProtocol = (token) =>
  */
 export const parseWebSocketMessage = (raw) => {
   try {
-    if (typeof raw !== 'string') {
-      throw new TypeError('expected string');
+    if (typeof raw !== "string") {
+      throw new TypeError("expected string");
     }
     return { data: JSON.parse(raw), error: null };
   } catch {
-    return { data: null, error: 'Received malformed data from the server.' };
+    return { data: null, error: "Received malformed data from the server." };
   }
 };
 
@@ -78,12 +78,12 @@ const useWebSocket = (url) => {
       }
     };
 
-    ws.onerror = (err) => {
+    ws.onerror = () => {
       handledErrorEvent = true;
       if (ws.readyState === WebSocket.CONNECTING) {
-        setError('Failed to connect to WebSocket.');
+        setError("Failed to connect to WebSocket.");
       } else {
-        setError('WebSocket connection failed.');
+        setError("WebSocket connection failed.");
       }
       ws.close(WS_CLOSE_NORMAL);
     };
@@ -98,22 +98,24 @@ const useWebSocket = (url) => {
           // Normal closures, no error needed.
           break;
         case WS_CLOSE_POLICY_VIOLATION:
-          setError('WebSocket connection closed: Token expired or revoked. Please log in again.');
+          setError("WebSocket connection closed: Token expired or revoked. Please log in again.");
           break;
         case WS_CLOSE_BAD_REQUEST:
-          setError(event.reason || 'WebSocket connection closed: Bad Request.');
+          setError(event.reason || "WebSocket connection closed: Bad Request.");
           break;
         case WS_CLOSE_UNAUTHORIZED:
-          setError(event.reason || 'WebSocket connection closed: Unauthorized.');
+          setError(event.reason || "WebSocket connection closed: Unauthorized.");
           break;
         case WS_CLOSE_SERVICE_UNAVAILABLE:
-          setError(event.reason || 'WebSocket connection closed: Service Unavailable.');
+          setError(event.reason || "WebSocket connection closed: Service Unavailable.");
           break;
         case WS_CLOSE_FORBIDDEN:
-          setError(event.reason || 'WebSocket connection closed: Forbidden.');
+          setError(event.reason || "WebSocket connection closed: Forbidden.");
           break;
         default:
-          setError(`WebSocket connection closed unexpectedly (code: ${event.code}). Please refresh the page.`);
+          setError(
+            `WebSocket connection closed unexpectedly (code: ${event.code}). Please refresh the page.`
+          );
           break;
       }
     };

@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/utils/ptr"
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -103,7 +104,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"invalid partial admission annotation (badValue)": {
@@ -123,7 +124,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "2147483648").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "2147483648", "strconv.ParseInt: parsing \"2147483648\": value out of range"),
+				field.Invalid(minPodsCountAnnotationsPath, "2147483648", `strconv.ParseInt: parsing "2147483648": value out of range`),
 			},
 		},
 		"valid partial admission annotation": {
@@ -142,7 +143,7 @@ func TestValidateCreate(t *testing.T) {
 				Indexed(true).
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(syncCompletionAnnotationsPath, "-", "strconv.ParseBool: parsing \"-\": invalid syntax"),
+				field.Invalid(syncCompletionAnnotationsPath, "-", `strconv.ParseBool: parsing "-": invalid syntax`),
 			},
 		},
 		"valid sync completions annotation, wrong completions count": {
@@ -220,7 +221,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(prebuiltWorkloadAnnotationPath, "workload name", utiltesting.InvalidRFC1123Message),
 			},
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"valid prebuilt workload annotation, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
@@ -229,14 +229,12 @@ func TestValidateCreate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Indexed(true).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"different prebuilt workload label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
 				PrebuiltWorkloadLabel("workload-label").
 				PrebuiltWorkloadAnnotation("workload-annotation").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"invalid maximum execution time": {
 			job: testingutil.MakeJob("job", "default").
@@ -502,7 +500,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "this is an invalid value").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
+				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", `must be a domain-prefixed path (such as "acme.io/foo")`),
 			},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
@@ -1005,7 +1003,6 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "new-workload").
 				Obj(),
 			wantValidationErrs: apivalidation.ValidateImmutableField("new-workload", "old-workload", prebuiltWorkloadAnnotationPath),
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"migrate from label to annotation, WorkloadIdentifierAnnotations enabled": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1017,7 +1014,6 @@ func TestValidateUpdate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"immutable queue name not suspend": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1066,7 +1062,7 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"immutable max exec time while unsuspended": {
@@ -1546,6 +1542,31 @@ func TestDefault(t *testing.T) {
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
 		},
+		"managed by is defaulted: local queue is held": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("local-queue").
+				Suspend(false).
+				Obj(),
+			queues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("local-queue", "default").
+					ClusterQueue("cluster-queue").
+					StopPolicy(kueue.Hold).
+					Obj(),
+			},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("cluster-queue").
+					AdmissionChecks("admission-check").
+					Obj(),
+			},
+			admissionCheck: utiltestingapi.MakeAdmissionCheck("admission-check").
+				ControllerName(kueue.MultiKueueControllerName).
+				Active(metav1.ConditionTrue).
+				Obj(),
+			want: testingutil.MakeJob("job", "default").
+				Queue("local-queue").
+				ManagedBy(kueue.MultiKueueControllerName).
+				Obj(),
+		},
 		"managed by is defaulted in a managed namespace": {
 			job: testingutil.MakeJob("job", "managed").
 				Queue("local-queue").
@@ -1697,6 +1718,10 @@ func TestDefault(t *testing.T) {
 			}
 
 			for _, q := range tc.queues {
+				// Like the LocalQueue controller, keep held LocalQueues out of the queue manager.
+				if ptr.Deref(q.Spec.StopPolicy, kueue.None) != kueue.None {
+					continue
+				}
 				if err := queueManager.AddLocalQueue(ctx, &q); err != nil {
 					t.Fatalf("Inserting queue %s/%s in manager: %v", q.Namespace, q.Name, err)
 				}
@@ -1710,6 +1735,11 @@ func TestDefault(t *testing.T) {
 					if err := queueManager.AddClusterQueue(ctx, &cq); err != nil {
 						t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
 					}
+				}
+			}
+			for _, q := range tc.queues {
+				if err := cqCache.AddLocalQueue(&q); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", q.Namespace, q.Name, err)
 				}
 			}
 			integrationManager := newTestIntegrationManager(t)

@@ -71,10 +71,9 @@ func GetPriorityFromPriorityClass(ctx context.Context, client client.Client, pri
 	return kueue.NewPodPriorityClassRef(pc.Name), pc.Value, nil
 }
 
-// GetPriorityFromWorkloadPriorityClass returns the priority populated from
-// workload priority class. If not specified, returns 0.
-// DefaultPriority is not called within this function
-// because k8s priority class should be checked next.
+// GetPriorityFromWorkloadPriorityClass returns the priority of the named
+// WorkloadPriorityClass. It returns the error from getting the class, such as
+// NotFound, without falling back to a default priority.
 func GetPriorityFromWorkloadPriorityClass(ctx context.Context, client client.Client, workloadPriorityClass string) (*kueue.PriorityClassRef, int32, error) {
 	wpc := &kueue.WorkloadPriorityClass{}
 	if err := client.Get(ctx, types.NamespacedName{Name: workloadPriorityClass}, wpc); err != nil {

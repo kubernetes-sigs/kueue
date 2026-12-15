@@ -19,7 +19,6 @@ package limits
 import (
 	"cmp"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"testing"
@@ -36,6 +35,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -110,14 +110,18 @@ func TestNewPreemptionLimiter(t *testing.T) {
 				// initialized before additional preemptions are recorded in the snapshot.
 				snapshot.record("unknown", policy.GlobalAggregationKey, 1, time.Now())
 			}
-			limiter, err := NewPreemptionLimiter(logr.Discard(), snapshot, config, preemptexpectations.New())
-			if diff := diffSelectorError(tc.wantErr, err); diff != "" {
-				t.Fatalf("NewPreemptionLimiter() unexpected error (-want,+got):\n%s", diff)
+			_, logger := utiltesting.ContextWithLog(t)
+			limiter, err := NewPreemptionLimiter(logger, snapshot, config, preemptexpectations.New())
+			var gotErr *selectorError
+			if err != nil && !errors.As(err, &gotErr) {
+				t.Errorf("unexpected error type: %v", err)
+			} else if diff := gocmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(selectorError{}, "Err")); diff != "" {
+				t.Errorf("NewPreemptionLimiter() unexpected error (-want,+got):\n%s", diff)
 			}
-			if err != nil {
-				return
+			var got []policy.PreemptionLimitReference
+			if limiter != nil {
+				got = slices.Sorted(maps.Keys(limiter.limits))
 			}
-			got := slices.Sorted(maps.Keys(limiter.limits))
 			if diff := gocmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected limits (-want,+got):\n%s", diff)
 			}
@@ -207,13 +211,4 @@ func TestPreemptionLimiterConsumedLimits(t *testing.T) {
 			}
 		})
 	}
-}
-
-// diffSelectorError compares err with want, ignoring the wrapped error.
-func diffSelectorError(want *selectorError, err error) string {
-	var got *selectorError
-	if err != nil && !errors.As(err, &got) {
-		return fmt.Sprintf("unexpected error type: %v", err)
-	}
-	return gocmp.Diff(want, got, cmpopts.IgnoreFields(selectorError{}, "Err"))
 }

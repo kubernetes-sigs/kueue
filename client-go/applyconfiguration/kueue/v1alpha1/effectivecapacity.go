@@ -28,7 +28,6 @@ type EffectiveCapacityApplyConfiguration struct {
 	// EffectiveCapacityComputed=False with reason AggregationFailed and
 	// clears status.effectiveCapacity.
 	// An empty resources map means zero capacity for all resources of the flavor.
-	//
 	Flavors []EffectiveCapacityFlavorApplyConfiguration `json:"flavors,omitempty"`
 }
 

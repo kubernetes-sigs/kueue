@@ -195,7 +195,7 @@ func TestIncompleteRedistributionCondition(t *testing.T) {
 					t.Fatalf("effective quotas missing for %s", check.name)
 				}
 				got := persisted.Status.EffectiveQuotas.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota
-				if got.Cmp(check.want) != 0 {
+				if !got.Equal(check.want) {
 					t.Errorf("%s quota after interrupted update = %s, want %s", check.name, got.String(), check.want.String())
 				}
 			}

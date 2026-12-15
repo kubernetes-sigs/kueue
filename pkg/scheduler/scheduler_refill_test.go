@@ -27,7 +27,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -1451,7 +1451,7 @@ func TestRefillDeferralClearsFlavorScanProgress(t *testing.T) {
 	if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "victim-f1"}, &victim); err != nil {
 		t.Fatalf("Getting workload victim-f1: %v", err)
 	}
-	if meta.IsStatusConditionTrue(victim.Status.Conditions, kueue.WorkloadEvicted) {
+	if apimeta.IsStatusConditionTrue(victim.Status.Conditions, kueue.WorkloadEvicted) {
 		t.Fatal("The refilled workload preempted the victim in the first cycle")
 	}
 
@@ -1464,7 +1464,7 @@ func TestRefillDeferralClearsFlavorScanProgress(t *testing.T) {
 	if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: "victim-f1"}, &victim); err != nil {
 		t.Fatalf("Getting workload victim-f1: %v", err)
 	}
-	if !meta.IsStatusConditionTrue(victim.Status.Conditions, kueue.WorkloadEvicted) {
+	if !apimeta.IsStatusConditionTrue(victim.Status.Conditions, kueue.WorkloadEvicted) {
 		t.Error("The deferred workload did not preempt on f1 in the second cycle; its flavor scan did not restart")
 	}
 }

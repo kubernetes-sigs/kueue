@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // NewPlanner returns a native implementation of assignment.Planner
@@ -121,12 +120,12 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 		}
 		victims := make([]*workload.Info, 0, len(targets))
 		for _, target := range targets {
-			if !workloadevict.IsEvicted(target.WorkloadInfo.Obj) {
+			if !workload.IsEvicted(target.WorkloadInfo.Obj) {
 				return false
 			}
 			victims = append(victims, target.WorkloadInfo)
 		}
-		restore := p.snapshot.SimulateRemovals(ctx, log, victims)
+		restore := p.snapshot.SimulateRemovals(ctx, log, cq, victims)
 		defer restore()
 		// The fit also waits for these victims, not only for devices being deallocated.
 		onlyDevices = false
@@ -170,7 +169,7 @@ func (p *nativePlanner) updateAssignmentForTAS(
 			for _, target := range targets {
 				targetWorkloads = append(targetWorkloads, target.WorkloadInfo)
 			}
-			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, targetWorkloads)
+			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, cq, targetWorkloads)
 			tasResult = asgn.FindTopologyAssignments(
 				ctx,
 				cq,

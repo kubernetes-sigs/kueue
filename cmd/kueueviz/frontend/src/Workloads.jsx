@@ -14,27 +14,50 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Alert, CircularProgress, FormControl, InputLabel, MenuItem, Paper, Select, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, Box } from '@mui/material';
-import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import 'react-toastify/dist/ReactToastify.css';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
-import { getWorkloadStatus, podCount } from './utils/workloadStatus';
+import {
+  Alert,
+  CircularProgress,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Paper,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Tooltip,
+  Typography,
+  Box,
+} from "@mui/material";
+import React, { useState } from "react";
+import { Link } from "react-router-dom";
+import "react-toastify/dist/ReactToastify.css";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
+import {
+  getPreemptionReason,
+  getWorkloadStatus,
+  hasTrueCondition,
+  podCount,
+} from "./utils/workloadStatus";
 
 const Workloads = () => {
-  const [selectedNamespace, setSelectedNamespace] = useState('');
-  
+  const [selectedNamespace, setSelectedNamespace] = useState("");
+
   // Fetch namespaces from our new endpoint
-  const { data: namespacesData, error: namespacesError } = useWebSocket('/ws/namespaces');
+  const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
   const namespaces = React.useMemo(() => {
     return namespacesData?.namespaces || [];
   }, [namespacesData]);
 
   // Fetch workloads with namespace filter
-  const workloadsUrl = selectedNamespace === '' ? '/ws/workloads' : `/ws/workloads?namespace=${selectedNamespace}`;
+  const workloadsUrl =
+    selectedNamespace === "" ? "/ws/workloads" : `/ws/workloads?namespace=${selectedNamespace}`;
   const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
 
   const workloads = React.useMemo(() => {
@@ -56,10 +79,12 @@ const Workloads = () => {
   return (
     <Paper className="parentContainer">
       {/* Display a table with workload details */}
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>Workloads</Typography>
-      
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Workloads
+      </Typography>
+
       {/* Namespace filter dropdown */}
-      <FormControl variant="outlined" style={{ minWidth: 200, marginBottom: '20px' }}>
+      <FormControl variant="outlined" style={{ minWidth: 200, marginBottom: "20px" }}>
         <InputLabel id="namespace-select-label">Filter by Namespace</InputLabel>
         <Select
           labelId="namespace-select-label"
@@ -75,7 +100,7 @@ const Workloads = () => {
           ))}
         </Select>
       </FormControl>
-      
+
       {error ? (
         <ErrorMessage error={error} />
       ) : workloadsData === null ? (
@@ -84,10 +109,9 @@ const Workloads = () => {
         </Box>
       ) : workloads.length === 0 ? (
         <Alert severity="info">
-          {selectedNamespace === '' 
-            ? 'No workloads found in any namespace.' 
-            : `No workloads found in namespace "${selectedNamespace}". Ready to monitor when workloads are submitted!`
-          }
+          {selectedNamespace === ""
+            ? "No workloads found in any namespace."
+            : `No workloads found in namespace "${selectedNamespace}". Ready to monitor when workloads are submitted!`}
         </Alert>
       ) : (
         <TableContainer component={Paper} className="tableContainerWithBorder">
@@ -106,44 +130,71 @@ const Workloads = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {Object.entries(workloadsByNamespace).flatMap(([namespace, workloads]) => (
+              {Object.entries(workloadsByNamespace).flatMap(([namespace, workloads]) =>
                 workloads.map((workload, index) => (
                   <TableRow key={`${namespace}/${workload.metadata.name}`}>
-                    {index === 0 && (
-                      <TableCell rowSpan={workloads.length}>
-                        {namespace}
-                      </TableCell>
-                    )}
+                    {index === 0 && <TableCell rowSpan={workloads.length}>{namespace}</TableCell>}
                     <TableCell>
                       <Tooltip
                         title={
                           <div>
-                            <div><strong>Pod Sets Count:</strong> {workload.spec?.podSets?.length ?? 'N/A'}</div>
-                            <div><strong>Pod Count:</strong> {podCount(workload) ?? 'N/A'}</div>
-                            <div><strong>Owner Reference: {workload.metadata?.ownerReferences?.[0]?.uid || 'N/A'}</strong></div>
-                            <div>API Version: {workload.metadata?.ownerReferences?.[0]?.apiVersion || 'N/A'}</div>
-                            <div>Kind: {workload.metadata?.ownerReferences?.[0]?.kind || 'N/A'}</div>
-                            <div>Name: {workload.metadata?.ownerReferences?.[0]?.name || 'N/A'}</div>
+                            <div>
+                              <strong>Pod Sets Count:</strong>{" "}
+                              {workload.spec?.podSets?.length ?? "N/A"}
+                            </div>
+                            <div>
+                              <strong>Pod Count:</strong> {podCount(workload) ?? "N/A"}
+                            </div>
+                            <div>
+                              <strong>
+                                Owner Reference:{" "}
+                                {workload.metadata?.ownerReferences?.[0]?.uid || "N/A"}
+                              </strong>
+                            </div>
+                            <div>
+                              API Version:{" "}
+                              {workload.metadata?.ownerReferences?.[0]?.apiVersion || "N/A"}
+                            </div>
+                            <div>
+                              Kind: {workload.metadata?.ownerReferences?.[0]?.kind || "N/A"}
+                            </div>
+                            <div>
+                              Name: {workload.metadata?.ownerReferences?.[0]?.name || "N/A"}
+                            </div>
                           </div>
                         }
                         arrow
                       >
-                        <Link to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}>
-                          <span style={{ cursor: 'pointer', textDecoration: 'underline', color: 'blue' }}>
+                        <Link
+                          to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}
+                        >
+                          <span
+                            style={{
+                              cursor: "pointer",
+                              textDecoration: "underline",
+                              color: "blue",
+                            }}
+                          >
                             {workload.metadata.name}
                           </span>
                         </Link>
                       </Tooltip>
                     </TableCell>
-                    <TableCell><Link to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}>{workload.spec.queueName}</Link></TableCell>
+                    <TableCell>
+                      <Link
+                        to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}
+                      >
+                        {workload.spec.queueName}
+                      </Link>
+                    </TableCell>
                     <TableCell>{getWorkloadStatus(workload)}</TableCell>
-                    <TableCell>{workload.preemption?.preempted ? "Yes" : "No"}</TableCell>
-                    <TableCell>{workload.preemption?.reason || "N/A"}</TableCell>
+                    <TableCell>{hasTrueCondition(workload, "Preempted") ? "Yes" : "No"}</TableCell>
+                    <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
                     <TableCell>{workload.spec.priority}</TableCell>
                     <TableCell>{workload.spec.priorityClassName}</TableCell>
                     <TableCell align="right">
                       <Box display="flex" justifyContent="flex-end">
-                        <ViewYamlButton 
+                        <ViewYamlButton
                           resourceType="workload"
                           resourceName={workload.metadata.name}
                           namespace={workload.metadata.namespace}
@@ -152,7 +203,7 @@ const Workloads = () => {
                     </TableCell>
                   </TableRow>
                 ))
-              ))}
+              )}
             </TableBody>
           </Table>
         </TableContainer>

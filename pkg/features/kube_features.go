@@ -18,10 +18,12 @@ package features
 
 import (
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/util/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
@@ -1095,11 +1097,37 @@ const (
 	// controller does not build a Workload for it. Disable this gate to update
 	// existing Pods that carry such a count.
 	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
+
+	// owner: @unaimeds
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/19041
+	//
+	// Rejects an update to the pod template of a job managed by Kueue when the
+	// update changes the quota that Kueue computes for the pods, which would
+	// make the quota of the Workload stale. Besides changes to the requests,
+	// Kueue rejects changes to a container or pod-level limit without a matching
+	// request, or turning an init container into a sidecar, when they change
+	// this quota.
+	// When disabled, the webhooks validate the pod template as before.
+	//
+	// Supported integrations:
+	// - StatefulSet
+	// - LeaderWorkerSet
+	// - DisaggregatedSet
+	ValidateEffectiveRequestsOnPodTemplateUpdate featuregate.Feature = "ValidateEffectiveRequestsOnPodTemplateUpdate"
+
+	// owner: @thc1006
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/13779
+	//
+	// Makes each job controller watch WorkloadPriorityClasses and, when a class is
+	// created, reconcile the objects whose kueue.x-k8s.io/priority-class label
+	// names it. Disable this gate to leave such objects to the reconcile retry,
+	// which can take up to about 17 minutes.
+	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
 )
 
 func init() {
-	runtime.Must(utilfeature.DefaultMutableFeatureGate.AddVersioned(defaultVersionedFeatureGates))
-	runtime.Must(utilfeature.DefaultMutableFeatureGate.AddDependencies(defaultFeatureGateDependencies))
+	utilruntime.Must(utilfeature.DefaultMutableFeatureGate.AddVersioned(defaultVersionedFeatureGates))
+	utilruntime.Must(utilfeature.DefaultMutableFeatureGate.AddDependencies(defaultFeatureGateDependencies))
 }
 
 // defaultFeatureGateDependencies defines feature gate dependencies.
@@ -1133,7 +1161,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
-	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices, SkipChildJobSuspension},
+	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices},
 	KueueDRAIntegrationExtendedResource:                 {KueueDRAIntegration},
 	KueueDRAIntegrationPartitionableDevices:             {KueueDRAIntegration},
 	KueueDRAIntegrationConsumableCapacity:               {KueueDRAIntegration},
@@ -1697,6 +1725,38 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	PodGroupValidateTotalCountAnnotation: {
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
 	},
+
+	ValidateEffectiveRequestsOnPodTemplateUpdate: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	JobsWatchWorkloadPriorityClasses: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+}
+
+var featureGatesPath = field.NewPath("featureGates")
+
+// LoadAndValidateFeatureGates applies gates from either the CLI flag or configuration map to the process-wide registry.
+// Tests should use LoadAndValidateFeatureGatesDuringTest.
+func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
+	var allErrs field.ErrorList
+	if featureGateCLI != "" && featureGateMap != nil {
+		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
+		return allErrs
+	}
+
+	if featureGateCLI != "" {
+		if err := utilfeature.DefaultMutableFeatureGate.Set(featureGateCLI); err != nil {
+			return field.ErrorList{field.Invalid(featureGatesPath, featureGateCLI, err.Error())}
+		}
+	} else {
+		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(featureGateMap); err != nil {
+			return field.ErrorList{field.Invalid(featureGatesPath, featureGateMap, err.Error())}
+		}
+	}
+
+	return allErrs
 }
 
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {
@@ -1704,16 +1764,13 @@ func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) 
 	SetFeatureGatesDuringTest(tb, map[featuregate.Feature]bool{f: value})
 }
 
+// SetFeatureGatesDuringTest sets the given feature gates, with their dependencies,
+// and restores them at test cleanup. Nil or empty overrides do nothing; tests that
+// change the registry directly should call RestoreFeatureGatesAfterTest.
 func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Feature]bool) {
 	tb.Helper()
-	if utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllAlpha") || utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllBeta") {
-		// ResetFeatureValueToDefault also drops values inherited from aggregate
-		// gates. Recompute those values after the per-feature cleanup below.
-		tb.Cleanup(func() {
-			if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(nil); err != nil {
-				tb.Errorf("error restoring inherited feature values: %v", err)
-			}
-		})
+	if len(featureGates) == 0 {
+		return
 	}
 	overrides := make(map[featuregate.Feature]bool)
 	var enableWithDependencies func(fg featuregate.Feature)
@@ -1750,20 +1807,49 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 	// Re-apply explicit caller choices so caller intent is never silently overwritten
 	maps.Copy(overrides, featureGates)
 
-	// Snapshot only overridden gates for ordinary updates. Empty overrides guard
-	// direct registry changes, and aggregate overrides can affect every unset
-	// alpha/beta feature, so both require a complete snapshot.
-	var restoreGates []featuregate.Feature
+	// Aggregate overrides can affect every unset alpha/beta feature, so they
+	// require a complete snapshot.
 	_, allAlpha := overrides["AllAlpha"]
 	_, allBeta := overrides["AllBeta"]
-	if len(overrides) == 0 || allAlpha || allBeta {
-		for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
-			restoreGates = append(restoreGates, fg)
-		}
+	if allAlpha || allBeta {
+		RestoreFeatureGatesAfterTest(tb)
 	} else {
-		for fg := range overrides {
-			restoreGates = append(restoreGates, fg)
-		}
+		restoreFeatureGatesOnCleanup(tb, slices.Collect(maps.Keys(overrides)))
+	}
+	stringValues := make(map[string]bool, len(overrides))
+	for fg, enabled := range overrides {
+		stringValues[string(fg)] = enabled
+	}
+	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(stringValues); err != nil {
+		tb.Fatalf("Failed to set feature gates: %v", err)
+	}
+}
+
+// RestoreFeatureGatesAfterTest snapshots all registered feature gates and restores them at test cleanup.
+// Call it before the test changes the registry directly.
+func RestoreFeatureGatesAfterTest(tb testing.TB) {
+	tb.Helper()
+	restoreFeatureGatesOnCleanup(tb, slices.Collect(maps.Keys(utilfeature.DefaultMutableFeatureGate.GetAll())))
+}
+
+// LoadAndValidateFeatureGatesDuringTest loads feature gates and restores them at test cleanup,
+// including when loading returns errors. An unknown gate name stays in the registry and makes the restore fail.
+func LoadAndValidateFeatureGatesDuringTest(tb testing.TB, featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
+	tb.Helper()
+	RestoreFeatureGatesAfterTest(tb)
+	return LoadAndValidateFeatureGates(featureGateCLI, featureGateMap)
+}
+
+func restoreFeatureGatesOnCleanup(tb testing.TB, restoreGates []featuregate.Feature) {
+	tb.Helper()
+	if utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllAlpha") || utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllBeta") {
+		// ResetFeatureValueToDefault also drops values inherited from aggregate
+		// gates. Recompute those values after the per-feature cleanup below.
+		tb.Cleanup(func() {
+			if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(nil); err != nil {
+				tb.Errorf("error restoring inherited feature values: %v", err)
+			}
+		})
 	}
 	originalValues := make(map[string]bool, len(restoreGates))
 	var originalUnset []featuregate.Feature
@@ -1785,16 +1871,6 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 			}
 		}
 	})
-	if len(overrides) == 0 {
-		return
-	}
-	stringValues := make(map[string]bool, len(overrides))
-	for fg, enabled := range overrides {
-		stringValues[string(fg)] = enabled
-	}
-	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(stringValues); err != nil {
-		tb.Fatalf("Failed to set feature gates: %v", err)
-	}
 }
 
 // Enabled is helper for `utilfeature.DefaultFeatureGate.Enabled()`

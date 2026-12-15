@@ -28,7 +28,7 @@ matchExpressions:
   operator: NotIn
   values: [ kube-system, kueue-system ]
 ```
-This dafault value exempts the `kube-system` and `kueue-system` namespaces from management; all other
+This default value exempts the `kube-system` and `kueue-system` namespaces from management; all other
 namespaces will be managed by Kueue when `manageJobsWithoutQueueName` is true.
 
 Alternatively, the _batch administrator_ can label namespaces that are intended for _batch users_

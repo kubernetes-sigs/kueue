@@ -29,7 +29,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -126,15 +125,24 @@ var _ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up LeaderWorkerSet reconciler")
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&leaderworkersetv1.LeaderWorkerSet{}, builder.WithPredicates(r)).
 		Named(controllerName).
 		Watches(&kueue.Workload{}, &lwsWorkloadHandler{}).
 		Watches(&corev1.Pod{}, &lwsPodHandler{}).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "leaderworkerset-reconciler"),
-		}).
-		Complete(r)
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, r.managedRequests).Complete(r)
+}
+
+// managedRequests skips the LeaderWorkerSets Kueue does not manage, as the event
+// predicate does: Reconcile would create Workloads for them.
+func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !r.isManaged(ctx, obj) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 }
 
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
@@ -341,22 +349,11 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 		return fmt.Errorf("preparing priority of Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 
-	err = r.client.Create(ctx, createdWorkload)
-	if apierrors.IsAlreadyExists(err) {
-		log.V(5).Info("Workload already exists but is not in the cache yet")
-		return nil
-	}
+	_, err = workload.Create(ctx, r.client, r.record, lws, lws.GroupVersionKind().Kind, createdWorkload, jobframework.RecordLocalQueueMetrics(r.queues, createdWorkload), r.customLabels, r.roleTracker)
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
-	r.record.Eventf(
-		lws, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
-
-	jobframework.RecordWorkloadCreationLatency(ctx, lws, lws.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
 	return nil
 }
@@ -709,13 +706,17 @@ func (r *Reconciler) Delete(event.DeleteEvent) bool {
 }
 
 func (r *Reconciler) handle(obj client.Object) bool {
+	return r.isManaged(context.Background(), obj)
+}
+
+func (r *Reconciler) isManaged(ctx context.Context, obj client.Object) bool {
 	lws, isLws := obj.(*leaderworkersetv1.LeaderWorkerSet)
 	if !isLws {
 		return false
 	}
 
 	log := r.logger().WithValues("leaderWorkerSet", klog.KObj(lws))
-	ctx := ctrl.LoggerInto(context.Background(), log)
+	ctx = ctrl.LoggerInto(ctx, log)
 
 	// Handle only leaderworkerset managed by kueue.
 	suspend, err := r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)

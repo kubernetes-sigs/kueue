@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // fakeReaderClient adapts a controller-runtime fake client to the Client
@@ -53,7 +53,7 @@ func newFakeClient(t *testing.T, funcs *interceptor.Funcs, objs ...ctrlclient.Ob
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		t.Fatalf("adding client-go scheme: %v", err)
 	}
-	if err := kueueapi.AddToScheme(scheme); err != nil {
+	if err := kueue.AddToScheme(scheme); err != nil {
 		t.Fatalf("adding kueue scheme: %v", err)
 	}
 

@@ -27,7 +27,8 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/experimental/kueue-populator/pkg/constants"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -62,7 +63,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should create a LocalQueue when a ClusterQueue with defaultLocalQueue is created", func() {
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				GeneratedName("cq-").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
@@ -81,7 +82,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should create a LocalQueue when a new matching namespace is created", func() {
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: map[string]string{
 						"eng": "dev",
@@ -115,7 +116,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 			labels := map[string]string{
 				"eng": "dev-update",
 			}
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: labels,
 				}).
@@ -147,7 +148,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should not create a LocalQueue if one with the same name already exists", func() {
-			existingLQ := utiltesting.MakeLocalQueue("default-lq", ns.Name).
+			existingLQ := utiltestingapi.MakeLocalQueue("default-lq", ns.Name).
 				ClusterQueue("some-other-cq").
 				GeneratedName("cq-").
 				Obj()
@@ -156,7 +157,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 				gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, existingLQ)).To(gomega.Succeed())
 			}()
 
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
 				}).
@@ -173,7 +174,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 
 		ginkgo.It("should create a LocalQueue when a ClusterQueue is updated", func() {
 			ginkgo.By("Creating new ClusterQueue")
-			cq = utiltesting.MakeClusterQueue("new-cq").
+			cq = utiltestingapi.MakeClusterQueue("new-cq").
 				GeneratedName("cq-").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: map[string]string{"non-matching-label": "true"},
@@ -205,7 +206,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should not delete the LocalQueue when namespace labels are updated to not match", func() {
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
 				}).
@@ -227,8 +228,49 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("should handle ClusterQueue with nil NamespaceSelector", func() {
-			cq = utiltesting.MakeClusterQueue("cq-nil-selector").
+		ginkgo.It("should not create a LocalQueue for a ClusterQueue with a nil NamespaceSelector", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-nil-selector").
+				NamespaceSelector(nil).
+				GeneratedName("cq-").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
+
+			// A probe ClusterQueue created after the nil-selector one populates
+			// its own namespace. Once its LocalQueue exists, the controller has
+			// processed the earlier ClusterQueue event too.
+			probeNs := &corev1.Namespace{
+				GenerateName: "ns-probe-",
+				Labels:       map[string]string{"populator-probe": "nil-selector"},
+			}
+			gomega.Expect(k8sClient.Create(ctx, probeNs)).To(gomega.Succeed())
+			defer func() {
+				gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, probeNs)).To(gomega.Succeed())
+			}()
+			probeCQ := utiltestingapi.MakeClusterQueue("cq-probe").
+				NamespaceSelector(&metav1.LabelSelector{
+					MatchLabels: probeNs.Labels,
+				}).
+				GeneratedName("cq-probe-").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, probeCQ)).To(gomega.Succeed())
+			defer func() {
+				gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, probeCQ)).To(gomega.Succeed())
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, probeCQ, true)
+			}()
+
+			probeLQKey := types.NamespacedName{Name: "default-lq", Namespace: probeNs.Name}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, probeLQKey, &kueue.LocalQueue{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			createdLQKey := types.NamespacedName{Name: "default-lq", Namespace: ns.Name}
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, createdLQKey, &kueue.LocalQueue{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should handle ClusterQueue with an empty NamespaceSelector", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-empty-selector").
 				GeneratedName("cq-").
 				Obj()
 			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
@@ -243,7 +285,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should not create a LocalQueue in a namespace that doesn't match the selector", func() {
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
 				}).
@@ -267,7 +309,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 		})
 
 		ginkgo.It("should not delete LocalQueue when ClusterQueue is deleted", func() {
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
 				}).
@@ -299,7 +341,7 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 			fwk.StopManager(ctx)
 			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
 
-			cq = utiltesting.MakeClusterQueue("cq").
+			cq = utiltestingapi.MakeClusterQueue("cq").
 				NamespaceSelector(&metav1.LabelSelector{
 					MatchLabels: ns.Labels,
 				}).

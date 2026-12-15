@@ -15,12 +15,17 @@
 package queue
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 )
+
+// ErrInvalidLocalQueueReference is returned when a LocalQueueReference is not
+// of the form <namespace>/<name>.
+var ErrInvalidLocalQueueReference = errors.New("invalid LocalQueueReference")
 
 // LocalQueueReference is the full reference to LocalQueue formed as <namespace>/< kueue.LocalQueueName >.
 type LocalQueueReference string
@@ -32,7 +37,7 @@ func NewLocalQueueReference(namespace string, name kueue.LocalQueueName) LocalQu
 func ParseLocalQueueReference(ref LocalQueueReference) (string, kueue.LocalQueueName, error) {
 	parts := strings.Split(string(ref), "/")
 	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid LocalQueueReference %s", ref)
+		return "", "", fmt.Errorf("%w %s", ErrInvalidLocalQueueReference, ref)
 	}
 	return parts[0], kueue.LocalQueueName(parts[1]), nil
 }

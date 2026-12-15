@@ -47,7 +47,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 var (
@@ -253,7 +252,7 @@ func (m *Manager) AddFinishedWorkload(wl *kueue.Workload) {
 func (m *Manager) addFinishedWorkloadWithoutLock(wl *kueue.Workload) {
 	wlKey := workload.Key(wl)
 
-	if !workloadfinish.IsFinished(wl) {
+	if !workload.IsFinished(wl) {
 		return
 	}
 
@@ -320,10 +319,30 @@ func (m *Manager) AddOrUpdateCohort(ctx context.Context, cohort *kueue.Cohort) {
 	}
 }
 
+// DeleteCohort removes the explicit Cohort and requeues inadmissible workloads
+// in the tree it left and in its implicit replacement, if they still exist.
 func (m *Manager) DeleteCohort(cohortName kueue.CohortReference) {
 	m.Lock()
 	defer m.Unlock()
+
+	c := m.hm.Cohort(cohortName)
+	if c == nil || !c.IsExplicit() {
+		return
+	}
+	var parentName kueue.CohortReference
+	if parent := c.Parent(); parent != nil {
+		parentName = parent.GetName()
+	}
+
 	m.hm.DeleteCohort(cohortName)
+
+	parentRoot, hasParentRoot := hierarchy.RootCohortName(m.hm.Cohort(parentName))
+	if hasParentRoot {
+		m.requeuer.notifyCohort(parentRoot)
+	}
+	if replacementRoot, ok := hierarchy.RootCohortName(m.hm.Cohort(cohortName)); ok && (!hasParentRoot || replacementRoot != parentRoot) {
+		m.requeuer.notifyCohort(replacementRoot)
+	}
 }
 
 func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) error {
@@ -464,15 +483,29 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 	return nil
 }
 
-func (m *Manager) RebuildClusterQueue(log logr.Logger, cq *kueue.ClusterQueue, lqName string) error {
+// UpdateLocalQueueAfsUsage commits a sample and restores heap order for a
+// registered LocalQueue before scheduling can pop another Workload.
+// update must only compute the new ledger entry.
+func (m *Manager) UpdateLocalQueueAfsUsage(
+	log logr.Logger,
+	lqKey queue.LocalQueueReference,
+	update func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry,
+) (queueafs.UsageLedgerEntry, error) {
 	m.Lock()
 	defer m.Unlock()
-	cqImpl := m.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name))
-	if cqImpl == nil {
-		return ErrClusterQueueDoesNotExist
+
+	entry := m.AfsUsageLedger.Update(lqKey, update)
+	lq := m.localQueues[lqKey]
+	if lq == nil {
+		return entry, nil
 	}
-	cqImpl.RebuildHeap(log, lqName)
-	return nil
+
+	cq := m.hm.ClusterQueue(lq.ClusterQueue)
+	if cq == nil {
+		return entry, ErrClusterQueueDoesNotExist
+	}
+	cq.RebuildHeap(log, string(lqKey))
+	return entry, nil
 }
 
 func (m *Manager) DeleteClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) {
@@ -538,7 +571,7 @@ func (m *Manager) addLocalQueueLocked(ctx context.Context, q *kueue.LocalQueue) 
 			m.updateUnadmittedWorkloadWithoutLock(ctrl.LoggerFrom(ctx), &w)
 		}
 
-		if workloadfinish.IsFinished(&w) {
+		if workload.IsFinished(&w) {
 			m.addFinishedWorkloadWithoutLock(&w)
 		}
 
@@ -1058,6 +1091,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
 }
 
 // heads returns the heads of the queues and ready second-pass workloads.
+// Keep the ready-work sources in sync with HasReadyHeadsForTest.
 func (m *Manager) heads() []Head {
 	var heads []Head
 	for _, wInfo := range m.secondPassQueue.takeAllReady() {

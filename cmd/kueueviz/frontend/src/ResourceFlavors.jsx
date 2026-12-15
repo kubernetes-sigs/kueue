@@ -14,26 +14,39 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
+import React from "react";
+import { Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
 
 const ResourceFlavors = () => {
-  const { data: flavors, error } = useWebSocket('/ws/resource-flavors');
+  const { data: flavors, error } = useWebSocket("/ws/resource-flavors");
   const resourceFlavors = React.useMemo(() => {
     if (!flavors || !Array.isArray(flavors)) return [];
-    return [...flavors].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return [...flavors].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [flavors]);
 
   if (error) return <ErrorMessage error={error} />;
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Resource Flavors</Typography>
+      <Typography variant="h4" gutterBottom>
+        Resource Flavors
+      </Typography>
       {flavors === null ? (
         <Box display="flex" justifyContent="center" my={4}>
           <CircularProgress />
@@ -59,10 +72,7 @@ const ResourceFlavors = () => {
                   <TableCell>{JSON.stringify(flavor.details)}</TableCell>
                   <TableCell align="right">
                     <Box display="flex" justifyContent="flex-end">
-                      <ViewYamlButton
-                        resourceType="resourceflavor"
-                        resourceName={flavor.name}
-                      />
+                      <ViewYamlButton resourceType="resourceflavor" resourceName={flavor.name} />
                     </Box>
                   </TableCell>
                 </TableRow>

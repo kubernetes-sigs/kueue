@@ -25,7 +25,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -154,7 +153,7 @@ func (m *IntegrationManager) ApplyDefaultWorkloadPriorityClass(
 // ClusterQueue to the MultiKueue controller. A job in a namespace that
 // managedJobsNamespaceSelector doesn't match is left alone: Kueue doesn't
 // reconcile it, so nothing would run it.
-func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, queues *qcache.Manager, cache *schdcache.Cache,
+func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, cache *schdcache.Cache,
 	k8sClient client.Client, managedJobsNamespaceSelector labels.Selector, log logr.Logger) error {
 	managedJob, ok := job.(JobWithManagedBy)
 	if !ok || !managedJob.CanDefaultManagedBy() {
@@ -164,7 +163,9 @@ func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, queues *qcach
 	if !found {
 		return nil
 	}
-	clusterQueueName, ok := queues.ClusterQueueFromLocalQueue(utilqueue.NewLocalQueueReference(job.Object().GetNamespace(), kueue.LocalQueueName(localQueueName)))
+	// Use the cache: the queue manager drops held LocalQueues, and the job
+	// would otherwise miss managedBy, which is immutable after creation.
+	clusterQueueName, ok := cache.ClusterQueueForLocalQueue(utilqueue.NewLocalQueueReference(job.Object().GetNamespace(), kueue.LocalQueueName(localQueueName)))
 	if !ok {
 		log.V(5).Info("Cluster queue for local queue not found", "localQueue", klog.KRef(job.Object().GetNamespace(), localQueueName))
 		return nil

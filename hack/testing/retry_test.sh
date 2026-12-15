@@ -64,5 +64,27 @@ expect_retries "success stops retrying" 3 0 "ok" 3 "2 4 "
 expect_retries "attempts and delay overrides keep the backoff" "$never" 1 "" 3 "5 10 " --attempts 3 --delay 5
 expect_retries "no-exponential keeps the delay constant" "$never" 1 "" 4 "3 3 3 " --attempts 4 --delay 3 --no-exponential
 expect_retries "fractional delay keeps the backoff" "$never" 1 "" 4 "0.5 1 2 " --attempts 4 --delay 0.5
+expect_retries "max-delay caps exponential backoff" "$never" 1 "" 8 "2 4 8 16 32 60 60 " --attempts 8 --delay 2 --max-delay 60
+
+# Verify --jitter stays within [delay, next_delay) and respects --max-delay.
+: > "$TEST_DIR/calls"
+: > "$TEST_DIR/delays"
+jitter_status=0
+OK_ON=$never PATH="$TEST_DIR:$PATH" "$PROJECT_DIR/hack/testing/retry.sh" --attempts 5 --delay 2 --max-delay 10 --jitter -- flaky 2>/dev/null || jitter_status=$?
+if [[ "$jitter_status" != 1 ]]; then
+  echo "jitter: want status=1; got $jitter_status" >&2
+  exit 1
+fi
+read -r -a jitter_delays <<< "$(cat "$TEST_DIR/delays")"
+if [[ "${#jitter_delays[@]}" -ne 4 ]]; then
+  echo "jitter: want 4 delays; got ${#jitter_delays[@]} (${jitter_delays[*]})" >&2
+  exit 1
+fi
+awk -v d0="${jitter_delays[0]}" -v d1="${jitter_delays[1]}" -v d2="${jitter_delays[2]}" -v d3="${jitter_delays[3]}" 'BEGIN {
+  if (!(d0 >= 2 && d0 < 4))   { printf "jitter[0]=%s not in [2, 4)\n", d0 > "/dev/stderr"; exit 1 }
+  if (!(d1 >= 4 && d1 < 8))   { printf "jitter[1]=%s not in [4, 8)\n", d1 > "/dev/stderr"; exit 1 }
+  if (!(d2 >= 8 && d2 < 10))  { printf "jitter[2]=%s not in [8, 10)\n", d2 > "/dev/stderr"; exit 1 }
+  if (!(d3 == 10))            { printf "jitter[3]=%s want 10\n", d3 > "/dev/stderr"; exit 1 }
+}'
 
 echo "retry.sh tests passed"

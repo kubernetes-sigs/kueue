@@ -1397,12 +1397,26 @@ func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 				*unitWl.Clone().Name("a1").Creation(now.Add(-20*time.Second)).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
-		"workload failing several time filters records the latest retryAt": {
+		"workload failing several time filters records the latest retryAt (sinceCreation later)": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
 				Rule("rule", kueuealpha.Always,
 					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
 						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
 						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						Obj(),
+				).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Creation(now).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+		},
+		"workload failing several time filters records the latest retryAt (execution later)": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
 						Obj(),
 				).
 				Obj(),

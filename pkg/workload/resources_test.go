@@ -763,3 +763,101 @@ func TestValidateLimitRange(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveRequestsChanges(t *testing.T) {
+	limitRanges := limitrange.Summarize(*utiltesting.MakeLimitRange("limits", "ns").
+		WithValue("DefaultRequest", corev1.ResourceCPU, "2").
+		Obj())
+	main := utiltesting.MakeContainer().Name("main").WithResourceReq(corev1.ResourceCPU, "1")
+	init := utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "2")
+	initWithoutRequests := utiltesting.MakeContainer().Name("init")
+
+	cases := map[string]struct {
+		oldPodSpec  corev1.PodSpec
+		newPodSpec  corev1.PodSpec
+		in          AdjustmentInputs
+		wantChanges []string
+	}{
+		"unchanged requests": {
+			oldPodSpec: corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+			newPodSpec: corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+		},
+		"adding a zero request": {
+			oldPodSpec: corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+			newPodSpec: corev1.PodSpec{Containers: []corev1.Container{
+				*main.Clone().WithResourceReq(corev1.ResourceMemory, "0").Obj(),
+			}},
+		},
+		"adding a limit without a request": {
+			oldPodSpec: corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+			newPodSpec: corev1.PodSpec{Containers: []corev1.Container{
+				*main.Clone().WithResourceLimit(corev1.ResourceMemory, "1Gi").Obj(),
+			}},
+			wantChanges: []string{"memory: 0 -> 1Gi"},
+		},
+		"removing a limit without a request": {
+			oldPodSpec: corev1.PodSpec{Containers: []corev1.Container{
+				*main.Clone().WithResourceLimit(corev1.ResourceMemory, "1Gi").Obj(),
+			}},
+			newPodSpec:  corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+			wantChanges: []string{"memory: 1Gi -> 0"},
+		},
+		"raising a pod-level limit without a pod-level request": {
+			oldPodSpec: corev1.PodSpec{
+				Containers: []corev1.Container{*main.Obj()},
+				Resources: &corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+				}},
+			},
+			newPodSpec: corev1.PodSpec{
+				Containers: []corev1.Container{*main.Obj()},
+				Resources: &corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("6"),
+				}},
+			},
+			wantChanges: []string{"cpu: 4 -> 6"},
+		},
+		"turning an init container into a sidecar": {
+			oldPodSpec: corev1.PodSpec{
+				InitContainers: []corev1.Container{*init.Obj()},
+				Containers:     []corev1.Container{*main.Obj()},
+			},
+			newPodSpec: corev1.PodSpec{
+				InitContainers: []corev1.Container{*init.Clone().AsSidecar().Obj()},
+				Containers:     []corev1.Container{*main.Obj()},
+			},
+			wantChanges: []string{"cpu: 2 -> 3"},
+		},
+		"turning an init container without requests into a sidecar with a LimitRange default request": {
+			oldPodSpec: corev1.PodSpec{
+				InitContainers: []corev1.Container{*initWithoutRequests.Obj()},
+				Containers:     []corev1.Container{*main.Obj()},
+			},
+			newPodSpec: corev1.PodSpec{
+				InitContainers: []corev1.Container{*initWithoutRequests.Clone().AsSidecar().Obj()},
+				Containers:     []corev1.Container{*main.Obj()},
+			},
+			in:          AdjustmentInputs{LimitRangeSummary: limitRanges},
+			wantChanges: []string{"cpu: 2 -> 3"},
+		},
+		"changing several resources lists them by resource name": {
+			oldPodSpec: corev1.PodSpec{Containers: []corev1.Container{*main.Obj()}},
+			newPodSpec: corev1.PodSpec{Containers: []corev1.Container{
+				*utiltesting.MakeContainer().Name("main").
+					WithResourceReq(corev1.ResourceMemory, "1Gi").
+					WithResourceReq(corev1.ResourceCPU, "2").
+					Obj(),
+			}},
+			wantChanges: []string{"cpu: 1 -> 2", "memory: 0 -> 1Gi"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := EffectiveRequestsChanges(&tc.newPodSpec, &tc.oldPodSpec, tc.in)
+			if diff := cmp.Diff(tc.wantChanges, got); diff != "" {
+				t.Errorf("Unexpected changes (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}

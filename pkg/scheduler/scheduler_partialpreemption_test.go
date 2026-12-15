@@ -138,7 +138,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InClusterQueueReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 2 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
@@ -333,7 +333,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InCohortFairSharingReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 2 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
@@ -388,7 +388,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InCohortFairSharingReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 3 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 3 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
@@ -465,7 +465,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InCohortFairSharingReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 3 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 3 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -723,7 +723,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InCohortFairSharingReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 2 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
@@ -746,7 +746,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
 						Reason:             kueue.InCohortFairSharingReason,
-						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
+						Message:            `Requested scale-down of PodSet "main" to 2 to accommodate workload default/in`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
