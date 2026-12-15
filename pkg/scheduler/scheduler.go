@@ -30,9 +30,12 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -85,6 +88,7 @@ type Scheduler struct {
 	queues                              *qcache.Manager
 	cache                               *schdcache.Cache
 	client                              client.Client
+	apiReader                           client.Reader
 	recorder                            events.EventRecorder
 	admissionRoutineWrapper             routine.Wrapper
 	preemptor                           *preemption.Preemptor
@@ -105,6 +109,7 @@ type Scheduler struct {
 }
 
 type options struct {
+	apiReader                           client.Reader
 	podsReadyRequeuingTimestamp         config.RequeuingTimestamp
 	fairSharing                         *config.FairSharing
 	admissionFairSharing                *config.AdmissionFairSharing
@@ -216,8 +221,16 @@ func WithFailedTASReplacementRecoveryTimeout(timeout *time.Duration) Option {
 	}
 }
 
+// WithAPIReader sets the uncached reader for retrying conflicting status writes.
+func WithAPIReader(reader client.Reader) Option {
+	return func(o *options) {
+		o.apiReader = reader
+	}
+}
+
 func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recorder events.EventRecorder, opts ...Option) *Scheduler {
 	options := defaultOptions
+	options.apiReader = cl
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -232,6 +245,7 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		queues:      queues,
 		cache:       cache,
 		client:      cl,
+		apiReader:   options.apiReader,
 		recorder:    recorder,
 		preemptor: preemption.New(
 			cl,
@@ -1559,7 +1573,9 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 		return
 	}
 
-	// RequeueWorkload resets e.ClusterQueue for non-admitted workloads.
+	// RequeueWorkload can replace e.Obj with a newer cached Workload and reset
+	// e.ClusterQueue. Keep the identity used for this scheduling decision.
+	scheduledUID, scheduledGeneration := e.Obj.UID, e.Obj.Generation
 	cqName := e.ClusterQueue
 	added := s.queues.RequeueWorkload(ctx, &e.Info, e.requeueReason, qcache.QuotaReservedReason(e.quotaReservedReason))
 	if added && e.mayNeedDelayedInadmissibleNotify() && e.retryAt != nil {
@@ -1574,23 +1590,50 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 		}
 		wl := e.Obj.DeepCopy()
 		condReason := workload.UnadmittedWorkloadReasonWithFallback(e.quotaReservedReason, "Pending")
-		if err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
-			updated := workload.UnsetQuotaReservationWithCondition(wl, condReason, e.inadmissibleMsg, s.clock.Now())
-			if workload.PropagateResourceRequests(wl, &e.Info, s.resourceFormatter) {
-				updated = true
+		condMessage := api.TruncateConditionMessage(e.inadmissibleMsg)
+		pendingChanged := false
+		refresh := false
+		key := client.ObjectKeyFromObject(wl)
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			pendingChanged = false
+			if refresh {
+				// The cached client can still return the version that just conflicted.
+				var current kueue.Workload
+				if err := s.apiReader.Get(ctx, key, &current); err != nil {
+					return err
+				}
+				wl = &current
 			}
-			if e.status == preemptionGated && workload.SetBlockedOnPreemptionGatesCondition(wl, s.clock.Now(), kueue.PreemptionGated, e.inadmissibleMsg) {
-				updated = true
+			// The initial requeue and a conflict retry can both refresh the Workload.
+			if wl.UID != scheduledUID || wl.Generation != scheduledGeneration || workload.HasQuotaReservation(wl) {
+				return nil
 			}
-			return updated, nil
-		}, workloadpatching.WithLooseOnApply(), workloadpatching.WithRetryOnConflict()); err != nil {
+			refresh = true
+			// Both patch modes must confirm the version used to decide whether to emit an event.
+			return workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
+				previous := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				pendingChanged = previous == nil || previous.Status != metav1.ConditionFalse ||
+					previous.Reason != condReason || previous.Message != condMessage
+				updated := workload.UnsetQuotaReservationWithCondition(wl, condReason, e.inadmissibleMsg, s.clock.Now())
+				if workload.PropagateResourceRequests(wl, &e.Info, s.resourceFormatter) {
+					updated = true
+				}
+				if e.status == preemptionGated && workload.SetBlockedOnPreemptionGatesCondition(wl, s.clock.Now(), kueue.PreemptionGated, e.inadmissibleMsg) {
+					updated = true
+				}
+				return updated, nil
+			})
+		}); err != nil {
 			if apierrors.IsNotFound(err) {
 				log.V(3).Info("Workload status not updated because it was deleted")
 				return
 			}
 			log.Error(err, "Could not update Workload status")
+			return
 		}
-		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, "%s", api.TruncateEventMessage(e.inadmissibleMsg))
+		if pendingChanged {
+			s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, "%s", api.TruncateEventMessage(e.inadmissibleMsg))
+		}
 	}
 }
 
