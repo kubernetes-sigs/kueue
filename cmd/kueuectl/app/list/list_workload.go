@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -498,10 +499,16 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 			var err error
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
-			if client.IgnoreNotFound(err) != nil {
-				return err
-			}
+			// Users without ClusterQueue visibility access still get the list, just with empty positions.
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					if !resources.warnedForbiddenVisibility {
+						fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
+						resources.warnedForbiddenVisibility = true
+					}
+				} else if !apierrors.IsNotFound(err) {
+					return err
+				}
 				pendingWorkloadsSummary = nil
 			}
 			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary
