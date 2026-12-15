@@ -2513,7 +2513,7 @@ func TestWASLoggerName(t *testing.T) {
 
 func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	factory, err := NewWASSimulatorFactory(ctx, nil)
+	factory, err := newWASSimulatorFactory(ctx, nil, newWASSchedulerConfig())
 	if err != nil {
 		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 	}
