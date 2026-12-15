@@ -17,6 +17,7 @@ limitations under the License.
 package plannerfactory
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/native"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/was"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -62,12 +64,13 @@ func TestNewPlanner(t *testing.T) {
 	const usingPlannerLog = "Using Planner"
 
 	cases := map[string]struct {
-		cqPlanner     kueue.AssignmentPlannerName
-		wl            *workload.Info
-		snapshot      *schedcache.Snapshot
-		wantType      reflect.Type
-		wantEvaluator simulator.NodeFeasibilityEvaluator
-		wantErrSubstr string
+		cqPlanner               kueue.AssignmentPlannerName
+		wl                      *workload.Info
+		snapshot                *schedcache.Snapshot
+		wantType                reflect.Type
+		wantEvaluator           simulator.NodeFeasibilityEvaluator
+		wantErrSubstr           string
+		wantUnsupportableReason wassim.UnsupportableReason
 	}{
 		"KueueNative returns native planner with NativeNodeEvaluator": {
 			cqPlanner:     kueue.KueueNative,
@@ -111,7 +114,9 @@ func TestNewPlanner(t *testing.T) {
 				DeepSimulator:       deepSim,
 				DRAChecker:          draChecker,
 			},
-			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " + kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
+			wantUnsupportableReason: wassim.ReasonDRADevicesNotSupported,
+			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " +
+				kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
 		},
 		"KubeSchedulerDeepIntegration returns was planner for non-DRA workload when DRAChecker is set": {
 			cqPlanner: kueue.KubeSchedulerDeepIntegration,
@@ -165,12 +170,23 @@ func TestNewPlanner(t *testing.T) {
 
 			plannerLog := ktesting.NewLogger(t, ktesting.NewConfig(ktesting.BufferLogs(true), ktesting.Verbosity(3)))
 			got, err := NewPlanner(plannerLog, wl, cq, tc.snapshot, nil, nil)
-			if tc.wantErrSubstr != "" {
+			if tc.wantErrSubstr != "" || tc.wantUnsupportableReason != "" {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.wantErrSubstr)
 				}
 				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 					t.Errorf("unexpected error %q, want substring %q", err.Error(), tc.wantErrSubstr)
+				}
+				unsupported, ok := errors.AsType[*wassim.ErrUnsupportableWorkload](err)
+				if tc.wantUnsupportableReason != "" {
+					if !ok {
+						t.Fatalf("expected *wassim.ErrUnsupportableWorkload, got %T: %v", err, err)
+					}
+					if diff := cmp.Diff(tc.wantUnsupportableReason, unsupported.Reason); diff != "" {
+						t.Errorf("unexpected unsupportable reason (-want,+got):\n%s", diff)
+					}
+				} else if ok {
+					t.Errorf("unexpected unsupportable workload error: %v", err)
 				}
 				if gotLogs := plannerLog.GetSink().(ktesting.Underlier).GetBuffer().Data(); len(gotLogs) != 0 {
 					t.Errorf("expected no logs on error, got %v", gotLogs)

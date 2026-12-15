@@ -33,7 +33,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -885,6 +888,45 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			ginkgo.Entry("KubeSchedulerShallowIntegration -> KubeSchedulerDeepIntegration", kueue.KubeSchedulerShallowIntegration, kueue.KubeSchedulerDeepIntegration),
 			ginkgo.Entry("KubeSchedulerDeepIntegration -> KubeSchedulerShallowIntegration", kueue.KubeSchedulerDeepIntegration, kueue.KubeSchedulerShallowIntegration),
 		)
+
+		ginkgo.It("Should preserve the unsupported planner reason and clear its metric when the native planner admits the workload", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsExplicitStatus, true)
+			setupCQ(kueue.KubeSchedulerDeepIntegration)
+			wl := utiltestingapi.MakeWorkload("wl-preferred", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).
+					PreferredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			unsupported := func() []testingmetrics.MetricDataPoint {
+				return testingmetrics.CollectFilteredGaugeVec(metrics.UnadmittedWorkloads, map[string]string{
+					"cluster_queue":    cq.Name,
+					"reason":           kueue.WorkloadAdmittedReasonNoReservation,
+					"underlying_cause": kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner,
+				})
+			}
+			checkReason := func(g gomega.Gomega) {
+				var current kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &current)).To(gomega.Succeed())
+				cond := apimeta.FindStatusCondition(current.Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner))
+			}
+
+			ginkgo.By("Waiting for the scheduler diagnostic to reach both the workload and the queue metrics")
+			gomega.Eventually(checkReason, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(unsupported, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(gomega.HaveField("Value", float64(1))))
+			gomega.Consistently(checkReason, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Switching the same queue to a planner that supports preferred topology")
+			switchCQPlanner(kueue.KueueNative)
+			expectWorkloadAdmittedOnNode(wl, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
+			gomega.Eventually(unsupported, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+		})
 
 		ginkgo.DescribeTable("Should automatically requeue inadmissible workloads onto the new planner after switching",
 			func(p1, p2 kueue.AssignmentPlannerName) {
