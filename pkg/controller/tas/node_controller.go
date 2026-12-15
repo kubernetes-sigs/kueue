@@ -527,11 +527,10 @@ type podIndex struct {
 // TopologyAssignment places on the node has completed, so no pod of the
 // workload needs to run on the node again.
 //
-// Only the job integration or the user knows whether a succeeded Pod is run
-// again, so the Pods must also be annotated with
-// PodSetFailedNodeWithSucceededPodsAnnotation set to Keep, and the workload's
-// reclaimablePods must cover the completed indexes on the node. Other workloads
-// keep the node unhealthy.
+// Only the job integration or the user knows whether a Pod can still run in the
+// place of a succeeded one, so the Pods must also be annotated with
+// PodSetFailedNodeWithSucceededPodsAnnotation set to Keep. Other workloads keep
+// the node unhealthy.
 //
 // Completion is tracked per pod index rather than per Pod object: an index can
 // have several Pods (for example, a failed Pod and its successful retry, or two
@@ -541,7 +540,7 @@ type podIndex struct {
 // hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment,
 // and pods are the workload's Pods whose nodeSelector assigns them to that hostname.
 func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev1.Pod) bool {
-	if !features.Enabled(features.ReclaimablePods) || wl.Status.Admission == nil {
+	if wl.Status.Admission == nil {
 		return false
 	}
 	succeeded := make(map[podIndex]bool)
@@ -569,17 +568,10 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		}
 		completedCount[key.podSet]++
 	}
-	reclaimable := workload.ReclaimableCounts(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
 		psa := &wl.Status.Admission.PodSetAssignments[i]
 		// Indexes whose Pods are not created yet still need the node.
 		if completedCount[psa.Name] < utiltas.PodCountOnNodeInPodSetAssignment(psa, hostname) {
-			return false
-		}
-		// Keep alone is not enough: a Job with more completions than parallelism
-		// runs its next index in the slot that the succeeded Pod freed, and only
-		// reclaimablePods tells that no index is left to run.
-		if completedCount[psa.Name] > reclaimable[psa.Name] {
 			return false
 		}
 	}

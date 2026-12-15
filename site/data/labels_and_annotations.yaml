@@ -338,14 +338,14 @@
     The annotation tells Kueue what to do with a failed node when all Pods of the
     PodSet that are assigned to that node have succeeded.
     With `Replace`, the default, Kueue replaces the node, because the job may run
-    a succeeded Pod again. With `Keep`, Kueue keeps the node, because the job never
-    runs a succeeded Pod again; Kueue also requires the Workload to report these
-    Pods in `reclaimablePods`.
+    another Pod in the place of a succeeded one. With `Keep`, Kueue keeps the node,
+    because the job never does that.
 
     When Kueue starts a batch/v1 Job, or a JobSet or TrainJob that cannot restart, it
-    sets `Keep` on the Pod templates, unless you already set the annotation there.
-    Do not set `Keep` on a job that replaces its succeeded Pods, for example a
-    StatefulSet: its new Pods can be sent back to the failed node. See
+    sets `Keep` on the Pod templates of Jobs whose `completions` don't exceed their
+    `parallelism`, unless you already set the annotation there. Do not set `Keep` on a
+    job that runs new Pods in the place of succeeded ones, for example a StatefulSet:
+    the new Pods can be sent back to the failed node. See
     [Replace Node on Pod termination](/docs/concepts/topology_aware_scheduling/#replace-node-on-pod-termination).
 
     Used with [Topology Aware Scheduling](/docs/concepts/topology_aware_scheduling/).

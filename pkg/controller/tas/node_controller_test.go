@@ -1116,7 +1116,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
-		"Node has untolerated NoSchedule taint, all assigned pods succeeded and reclaimable, Pod not annotated with Keep -> Unhealthy": {
+		"Node has untolerated NoSchedule taint, all assigned pods succeeded, Pod not annotated with Keep -> Unhealthy": {
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
 					Type:               corev1.NodeReady,
@@ -1124,8 +1124,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				baseWorkload.DeepCopy(),
 				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1139,7 +1138,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 				features.TASKeepNodeWithSucceededPods:   true,
 			},
 		},
-		"Node has untolerated NoSchedule taint, all assigned pods succeeded and reclaimable, Pod annotated with Replace -> Unhealthy": {
+		"Node has untolerated NoSchedule taint, all assigned pods succeeded, Pod annotated with Replace -> Unhealthy": {
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
 					Type:               corev1.NodeReady,
@@ -1147,8 +1146,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				baseWorkload.DeepCopy(),
 				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1171,8 +1169,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				baseWorkload.DeepCopy(),
 				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1195,54 +1192,12 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
-				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
-				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
-			},
-			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
-			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-				features.TASKeepNodeWithSucceededPods:   true,
-			},
-		},
-		"Node has untolerated NoSchedule taint, both assigned indexes succeeded but no Pods are reclaimable -> Unhealthy": {
-			initObjs: []client.Object{
-				baseNode.Clone().StatusConditions(corev1.NodeCondition{
-					Type:               corev1.NodeReady,
-					Status:             corev1.ConditionTrue,
-					LastTransitionTime: now}).
-					Label(corev1.LabelHostname, nodeName).
-					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
 				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
-			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-				features.TASKeepNodeWithSucceededPods:   true,
-			},
-		},
-		"Node has untolerated NoSchedule taint, both assigned indexes succeeded but only one Pod is reclaimable -> Unhealthy": {
-			initObjs: []client.Object{
-				baseNode.Clone().StatusConditions(corev1.NodeCondition{
-					Type:               corev1.NodeReady,
-					Status:             corev1.ConditionTrue,
-					LastTransitionTime: now}).
-					Label(corev1.LabelHostname, nodeName).
-					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
-				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
-				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
-			},
-			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
-			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
 			featureGates: map[featuregate.Feature]bool{
 				features.TASReplaceNodeOnNodeTaints:     true,
 				features.TASReplaceNodeOnPodTermination: true,
@@ -1257,8 +1212,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
@@ -1278,8 +1232,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
@@ -1298,8 +1251,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0-a", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-0-b", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
@@ -1319,8 +1271,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0-a", "0", corev1.PodFailed).NodeName(nodeName).Obj(),
 				indexedPod("pod-0-b", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
@@ -1341,8 +1292,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodPending).Obj(),
 			},
@@ -1362,8 +1312,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0-a", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-0-b", "0", corev1.PodPending).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
@@ -1385,8 +1334,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				terminatingIndexedPod.DeepCopy(),
 				indexedPod("pod-0-b", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
@@ -1407,8 +1355,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				terminatingIndexedPod.DeepCopy(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
@@ -1428,8 +1375,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithParallelismOne.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				workloadWithParallelismOne.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodFailed).NodeName(nodeName).Obj(),
 			},
@@ -1449,8 +1395,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithParallelismOne.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				workloadWithParallelismOne.DeepCopy(),
 				indexedPod("pod-0-a", "0", corev1.PodFailed).NodeName(nodeName).Obj(),
 				indexedPod("pod-0-b", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
@@ -1470,8 +1415,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithParallelismOne.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				workloadWithParallelismOne.DeepCopy(),
 				testingpod.MakePod("pod-a", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1499,8 +1443,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodFailed).NodeName(nodeName).Obj(),
 			},
@@ -1518,8 +1461,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					Type:               corev1.NodeReady,
 					Status:             corev1.ConditionFalse,
 					LastTransitionTime: now}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				baseWorkload.DeepCopy(),
 				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1539,8 +1481,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					Type:               corev1.NodeReady,
 					Status:             corev1.ConditionFalse,
 					LastTransitionTime: now}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).Obj(),
+				baseWorkload.DeepCopy(),
 				testingpod.MakePod("succeeded-pod", nsName).Annotation(kueue.WorkloadAnnotation, wlName).
 					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
 					Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -1563,8 +1504,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 					LastTransitionTime: now}).
 					Label(corev1.LabelHostname, nodeName).
 					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).
 					Annotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj(),
@@ -1579,8 +1519,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		},
 		"Node deleted, all assigned indexes succeeded -> Healthy": {
 			initObjs: []client.Object{
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 				indexedPod("pod-1", "1", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
@@ -1593,8 +1532,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		},
 		"Node deleted, 1 of 2 assigned indexes succeeded -> Unhealthy": {
 			initObjs: []client.Object{
-				(&utiltestingapi.WorkloadWrapper{Workload: *workloadWithTwoExpectedPods.DeepCopy()}).
-					ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 2}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
 				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).Obj(),
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},

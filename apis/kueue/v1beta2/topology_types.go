@@ -117,11 +117,13 @@ const (
 	// Workload's TopologyAssignment places there has succeeded.
 	// Possible values are:
 	// - Replace (default, also when the annotation is absent): replace the node,
-	//   because the job may run a succeeded Pod again.
-	// - Keep: keep the node, because the job never runs a succeeded Pod again.
+	//   because the job may run another Pod in the place of a succeeded one.
+	// - Keep: keep the node, because the job never runs another Pod in the place
+	//   of a succeeded one.
 	// Kueue reads the annotation from the Pods. When it starts a batch/v1 Job, or
-	// a JobSet or TrainJob that never restarts, it sets Keep on the Pod templates,
-	// unless the user already set the annotation there.
+	// a JobSet or TrainJob that never restarts, it sets Keep on the Pod templates
+	// of Jobs whose completions don't exceed their parallelism, unless the user
+	// already set the annotation there.
 	// This annotation is alpha-level for the TASKeepNodeWithSucceededPods feature gate.
 	PodSetFailedNodeWithSucceededPodsAnnotation = "kueue.x-k8s.io/podset-failed-node-with-succeeded-pods"
 
@@ -131,7 +133,7 @@ const (
 
 	// PodSetFailedNodeWithSucceededPodsKeep is the value of
 	// PodSetFailedNodeWithSucceededPodsAnnotation for a PodSet whose succeeded
-	// Pods are never run again.
+	// Pods are never replaced.
 	PodSetFailedNodeWithSucceededPodsKeep = "Keep"
 
 	// WorkloadSliceNameAnnotation identifies the original workload name in a slice chain.

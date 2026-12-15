@@ -318,7 +318,6 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 
 	// Keep the admission-to-replicated-job mapping one-to-one.
 	seenPodSets := make(map[string]struct{}, len(podSetsInfo))
-	neverRestarts := (*workloadjobset.JobSet)(jobset).NeverRestarts()
 	var replicatedJobPatches []kftrainer.ReplicatedJobPatch
 	for _, info := range podSetsInfo {
 		name := string(info.Name)
@@ -347,9 +346,9 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 			annotations = map[string]string{kueue.PodIndexOffsetAnnotation: "0"}
 			maps.Copy(annotations, info.Annotations)
 		}
-		// A TrainJob runs as the resolved JobSet, so its restart policy decides
-		// whether a succeeded Pod runs again.
-		if jobframeworktas.NeedsDefaultFailedNodeWithSucceededPods(&replicatedJob.Template.Spec.Template.ObjectMeta, neverRestarts) {
+		// A TrainJob runs as the resolved JobSet, so the JobSet decides whether a
+		// Pod can run in the place of a succeeded one.
+		if jobframeworktas.NeedsDefaultFailedNodeWithSucceededPods(&replicatedJob.Template.Spec.Template.ObjectMeta, (*workloadjobset.JobSet)(jobset).NeverReplacesSucceededPods(replicatedJob)) {
 			keep := map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep}
 			maps.Copy(keep, annotations)
 			annotations = keep

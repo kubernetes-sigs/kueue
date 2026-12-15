@@ -5630,13 +5630,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 					})
 
-					ginkgo.By("reporting the pod as reclaimable", func() {
-						gomega.Eventually(func(g gomega.Gomega) {
-							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
-							g.Expect(workload.UpdateReclaimablePods(ctx, k8sClient, wl1, []kueue.ReclaimablePod{{Name: "worker", Count: 1}})).To(gomega.Succeed())
-						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-					})
-
 					ginkgo.By("marking the pod as succeeded", func() {
 						gomega.Eventually(func(g gomega.Gomega) {
 							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())

@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"strconv"
 
+	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -146,8 +148,8 @@ func DefaultPodIndexOffsetForPodSetGroup(meta *metav1.ObjectMeta) {
 }
 
 // DefaultFailedNodeWithSucceededPods sets PodSetFailedNodeWithSucceededPodsAnnotation
-// to Keep on a job's Pod template when the job never runs a succeeded Pod again,
-// unless the user already set the annotation.
+// to Keep on a job's Pod template when the job never runs a Pod in the place of a
+// succeeded one, unless the user already set the annotation.
 // Integrations call it when they start an admitted job, so the value follows the
 // job's spec at each admission. Stopping the job restores the original template.
 func DefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
@@ -158,6 +160,14 @@ func DefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
 		meta.Annotations = make(map[string]string, 1)
 	}
 	meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] = kueue.PodSetFailedNodeWithSucceededPodsKeep
+}
+
+// RunsAllCompletionsAtOnce reports whether the Job starts a Pod for each of its
+// completions at once. Otherwise, when a Pod succeeds, the Job runs its next
+// completion in the slot that the Pod freed.
+func RunsAllCompletionsAtOnce(spec *batchv1.JobSpec) bool {
+	parallelism := ptr.Deref(spec.Parallelism, 1)
+	return ptr.Deref(spec.Completions, parallelism) <= parallelism
 }
 
 // NeedsDefaultFailedNodeWithSucceededPods reports whether
