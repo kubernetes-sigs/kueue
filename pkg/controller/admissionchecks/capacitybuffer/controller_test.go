@@ -48,6 +48,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -122,6 +123,16 @@ func provisioningCondition(status metav1.ConditionStatus, reason string) metav1.
 }
 
 func TestReconcile(t *testing.T) {
+	for _, useMergePatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("WorkloadRequestUseMergePatch=%t", useMergePatch), func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+			testReconcile(t, useMergePatch)
+		})
+	}
+}
+
+func testReconcile(t *testing.T, useMergePatch bool) {
+	t.Helper()
 	now := time.Now().Truncate(time.Second)
 	earlier := metav1.NewTime(now.Add(-time.Hour))
 
@@ -222,6 +233,11 @@ func TestReconcile(t *testing.T) {
 		Name:        "trainer",
 		Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
 	}}
+	// The fake SSA interceptor uses strategic merge and retains omitted updates.
+	var retainedPodSetUpdates []kueue.PodSetUpdate
+	if !useMergePatch {
+		retainedPodSetUpdates = gatedTrainer
+	}
 	readyCheck := kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, LastTransitionTime: earlier, PodSetUpdates: gatedTrainer}
 	// readySince returns readyCheck with the check Ready for the given duration.
 	readySince := func(d time.Duration) kueue.AdmissionCheckState {
@@ -489,7 +505,7 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: retainedPodSetUpdates},
 			wantTransitioned: true,
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
@@ -535,9 +551,7 @@ func TestReconcile(t *testing.T) {
 				State:               kueue.CheckStateRetry,
 				Message:             "the topology was not assigned within 60s after the check became Ready",
 				RequeueAfterSeconds: new(int32(60)),
-				// The controller clears the updates, but the fake client merges the
-				// apply patch, so the updates of the Ready state stay.
-				PodSetUpdates: gatedTrainer,
+				PodSetUpdates:       retainedPodSetUpdates,
 			},
 			wantTransitioned: true,
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
