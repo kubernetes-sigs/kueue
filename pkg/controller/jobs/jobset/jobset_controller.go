@@ -135,10 +135,16 @@ func (j *JobSet) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, 
 	return podSets, nil
 }
 
-// NeverRestarts reports whether the JobSet controller never recreates a Job of
+// NeverReplacesSucceededPods reports whether no Pod of the replicated job runs in
+// the place of a succeeded one.
+func (j *JobSet) NeverReplacesSucceededPods(replicatedJob *jobsetapi.ReplicatedJob) bool {
+	return j.neverRestarts() && jobframeworktas.RunsAllCompletionsAtOnce(&replicatedJob.Template.Spec)
+}
+
+// neverRestarts reports whether the JobSet controller never recreates a Job of
 // the JobSet, so it never runs a succeeded Pod again. A restart action that
 // counts toward maxRestarts fails the JobSet instead when maxRestarts is 0.
-func (j *JobSet) NeverRestarts() bool {
+func (j *JobSet) neverRestarts() bool {
 	policy := j.Spec.FailurePolicy
 	if policy == nil {
 		return true
@@ -170,7 +176,7 @@ func (j *JobSet) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSet
 			return err
 		}
 		jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&template.ObjectMeta)
-		jobframeworktas.DefaultFailedNodeWithSucceededPods(&template.ObjectMeta, j.NeverRestarts())
+		jobframeworktas.DefaultFailedNodeWithSucceededPods(&template.ObjectMeta, j.NeverReplacesSucceededPods(&j.Spec.ReplicatedJobs[index]))
 	}
 	return nil
 }

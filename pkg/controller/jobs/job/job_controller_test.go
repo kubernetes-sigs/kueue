@@ -476,6 +476,26 @@ func TestPodSetsInfo(t *testing.T) {
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).Suspend(false).Obj(),
 			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
 		},
+		"does not set Keep when completions exceed parallelism": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Completions(2).Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Completions(2).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when partial admission lowers parallelism below completions": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 2}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(2).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
 		"preserves the user value for a failed node with succeeded Pods": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: true,

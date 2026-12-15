@@ -369,6 +369,7 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 	testCases := map[string]struct {
 		gateDisabled       bool
 		maxRestarts        int32
+		completions        int32
 		templateAnnotation map[string]string
 		wantAnnotations    map[string]string
 	}{
@@ -377,6 +378,9 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 		},
 		"does not set Keep when the JobSet can restart": {
 			maxRestarts: 1,
+		},
+		"does not set Keep when completions exceed parallelism": {
+			completions: 2,
 		},
 		"preserves Replace set by the user": {
 			templateAnnotation: replace,
@@ -397,7 +401,7 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
 				testingjobset.ReplicatedJobRequirements{
-					Name: "job1", Replicas: 1, Parallelism: 1, Completions: 1,
+					Name: "job1", Replicas: 1, Parallelism: 1, Completions: max(tc.completions, 1),
 					PodAnnotations: maps.Clone(tc.templateAnnotation),
 				},
 			).Obj()
@@ -474,8 +478,8 @@ func TestNeverRestarts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			js := testingjobset.MakeJobSet("jobset", "ns").Obj()
 			js.Spec.FailurePolicy = tc.failurePolicy
-			if got := (*JobSet)(js).NeverRestarts(); got != tc.want {
-				t.Errorf("NeverRestarts() = %v, want %v", got, tc.want)
+			if got := (*JobSet)(js).neverRestarts(); got != tc.want {
+				t.Errorf("neverRestarts() = %v, want %v", got, tc.want)
 			}
 		})
 	}
