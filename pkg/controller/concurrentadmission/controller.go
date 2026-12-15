@@ -244,7 +244,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
-	if parentAvailable, err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil || !parentAvailable {
+	if proceed, err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil || !proceed {
 		return ctrl.Result{}, err
 	}
 	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder)
@@ -377,30 +377,31 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 	return cq, nil
 }
 
-// createVariants reports whether reconciliation can continue for the parent.
+// createVariants reports whether reconciliation can proceed for the parent.
 func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) (bool, error) {
+	var missingFlavors []kueue.ResourceFlavorReference
+	for _, flavor := range resourceFlavors {
+		if !r.hasVariantWithFlavor(ctx, variants, flavor.Name) {
+			missingFlavors = append(missingFlavors, flavor.Name)
+		}
+	}
+	if len(missingFlavors) == 0 {
+		return true, nil
+	}
+
+	// A reconcile can outlive the parent or its owner. Check once before creating variants.
+	available, err := r.parentAvailableForVariant(ctx, parent)
+	if err != nil {
+		return false, fmt.Errorf("checking parent for variant creation: %w", err)
+	}
 	log := ctrl.LoggerFrom(ctx)
-	parentChecked := false
-	for _, flavorQuota := range resourceFlavors {
-		if r.hasVariantWithFlavor(ctx, variants, flavorQuota.Name) {
-			continue
-		}
+	if !available {
+		log.V(3).Info("Skipping variant creation because the parent or its owner is unavailable")
+		return false, nil
+	}
 
-		if !parentChecked {
-			// A reconcile can outlive the parent or its owner. Check before
-			// the first missing variant to bound API reads per reconcile.
-			available, err := r.parentAvailableForVariant(ctx, parent)
-			if err != nil {
-				return false, fmt.Errorf("checking parent for variant creation: %w", err)
-			}
-			if !available {
-				log.V(3).Info("Skipping variant creation because the parent or its owner is unavailable")
-				return false, nil
-			}
-			parentChecked = true
-		}
-
-		variant := generateVariant(parent, flavorQuota.Name)
+	for _, flavor := range missingFlavors {
+		variant := generateVariant(parent, flavor)
 
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {
@@ -415,7 +416,7 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 			err = fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
 			return false, utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
-		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavorQuota.Name)
+		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavor)
 		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonCreatedVariant, ReasonCreatedVariant, "Variant Workload %q created", klog.KObj(variant))
 	}
 	return true, nil

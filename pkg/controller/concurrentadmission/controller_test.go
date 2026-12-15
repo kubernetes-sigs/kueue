@@ -45,6 +45,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -3537,19 +3538,16 @@ func TestCreateVariantsAlreadyExists(t *testing.T) {
 func TestReconcileVariantCreation(t *testing.T) {
 	parent := utiltestingapi.MakeWorkload("parent", "default").
 		UID("parent-uid").Queue("lq").Request(corev1.ResourceCPU, "1").ParentVariant()
-	job := testingjob.MakeJob("job", parent.Namespace).UID("job-uid").Obj()
+	job := testingjob.MakeJob("job", parent.Namespace).UID("job-uid")
 	jobSet := testingjobset.MakeJobSet("jobset", parent.Namespace).UID("jobset-uid").Obj()
-	jobParent := parent.Clone().ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), job.Name, string(job.UID)).Obj()
+	jobParent := parent.Clone().ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), job.Name, string(job.GetUID())).Obj()
 	jobSetGVK := jobsetapi.SchemeGroupVersion.WithKind("JobSet")
 	jobSetParent := parent.Clone().ControllerReference(jobSetGVK, jobSet.Name, string(jobSet.UID)).Obj()
-	deletingParent := parent.Clone().DeletionTimestamp(time.Now()).Obj()
-	deletingParent.Finalizers = []string{"example.com/finalizer"}
-	replacementJob := job.DeepCopy()
-	replacementJob.UID = "replacement-job"
-	deletingJob := job.DeepCopy()
-	deletingJob.DeletionTimestamp = new(metav1.Now())
-	deletingJob.Finalizers = []string{"example.com/finalizer"}
-	orphan := parent.Clone().Label(constants.JobUIDLabel, string(job.UID)).Obj()
+	deletedAt := time.Unix(1700000000, 0)
+	deletingParent := parent.Clone().DeletionTimestamp(deletedAt).Finalizers("example.com/finalizer").Obj()
+	deletingJob := job.Clone().DeletionTimestamp(deletedAt).Finalizers("example.com/finalizer").Obj()
+	replacementJob := job.Clone().UID("replacement-job").Obj()
+	orphan := parent.Clone().Label(constants.JobUIDLabel, string(job.GetUID())).Obj()
 	lookupError := apierrors.NewServiceUnavailable("API unavailable")
 
 	cq := utiltestingapi.MakeClusterQueue("cq").
@@ -3559,131 +3557,164 @@ func TestReconcileVariantCreation(t *testing.T) {
 		Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", parent.Namespace).ClusterQueue(cq.Name).Obj()
 
-	cases := map[string]struct {
-		parentSnapshot            *kueue.Workload
-		liveObjects               []client.Object
-		parentReadError           error
-		ownerReadError            error
-		wantError                 error
-		wantOwnerRead             bool
-		wantVariants              bool
-		variantsAlreadyExist      bool
-		disableOrphanFinalization bool
+	variant := func(flavor kueue.ResourceFlavorReference) kueue.Workload {
+		name := jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), string(flavor))
+		return *utiltestingapi.MakeWorkload(name, parent.Namespace).
+			Queue("lq").Request(corev1.ResourceCPU, "1").AllowedFlavors(flavor).PreemptionGates(caGate()).
+			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.GetName(), string(parent.GetUID())).
+			Obj()
+	}
+	bothVariants := []kueue.Workload{variant("on-demand"), variant("spot")}
+
+	// Use a separate reader to simulate changes since the cached snapshot and count live reads.
+	testCases := map[string]struct {
+		parentSnapshot       *kueue.Workload
+		existingVariants     []kueue.Workload
+		liveObjects          []client.Object
+		parentReadError      error
+		ownerReadError       error
+		featureGates         map[featuregate.Feature]bool
+		wantError            error
+		wantParentReads      int
+		wantOwnerReads       int
+		wantVariantWorkloads []kueue.Workload
 	}{
 		"standalone parent": {
-			parentSnapshot: parent.Obj(),
-			liveObjects:    []client.Object{parent.Obj()},
-			wantVariants:   true,
+			parentSnapshot:       parent.Obj(),
+			liveObjects:          []client.Object{parent.Obj()},
+			wantParentReads:      1,
+			wantVariantWorkloads: bothVariants,
 		},
 		"parent removed after it was read": {
-			parentSnapshot: parent.Obj(),
+			parentSnapshot:  parent.Obj(),
+			wantParentReads: 1,
 		},
 		"parent replaced under the same name": {
-			parentSnapshot: parent.Obj(),
-			liveObjects:    []client.Object{parent.Clone().UID("replacement-parent").Obj()},
+			parentSnapshot:  parent.Obj(),
+			liveObjects:     []client.Object{parent.Clone().UID("replacement-parent").Obj()},
+			wantParentReads: 1,
 		},
 		"parent lost its parent label": {
-			parentSnapshot: parent.Obj(),
-			liveObjects:    []client.Object{parent.Clone().Label(constants.ConcurrentAdmissionParentLabelKey, "").Obj()},
+			parentSnapshot:  parent.Obj(),
+			liveObjects:     []client.Object{parent.Clone().Label(constants.ConcurrentAdmissionParentLabelKey, "").Obj()},
+			wantParentReads: 1,
 		},
 		"parent is being deleted": {
-			parentSnapshot: parent.Obj(),
-			liveObjects:    []client.Object{deletingParent},
+			parentSnapshot:  parent.Obj(),
+			liveObjects:     []client.Object{deletingParent},
+			wantParentReads: 1,
 		},
 		"parent finished": {
-			parentSnapshot: parent.Obj(),
-			liveObjects:    []client.Object{parent.Clone().Finished().Obj()},
+			parentSnapshot:  parent.Obj(),
+			liveObjects:     []client.Object{parent.Clone().Finished().Obj()},
+			wantParentReads: 1,
 		},
 		"owning Job exists": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{jobParent, job},
-			wantOwnerRead:  true,
-			wantVariants:   true,
+			parentSnapshot:       jobParent,
+			liveObjects:          []client.Object{jobParent, job.Obj()},
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: bothVariants,
+		},
+		"one variant already exists": {
+			parentSnapshot:       jobParent,
+			existingVariants:     []kueue.Workload{variant("on-demand")},
+			liveObjects:          []client.Object{jobParent, job.Obj()},
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: bothVariants,
 		},
 		"all variants already exist": {
 			parentSnapshot:       jobParent,
-			liveObjects:          []client.Object{jobParent, job},
-			wantVariants:         true,
-			variantsAlreadyExist: true,
+			existingVariants:     bothVariants,
+			liveObjects:          []client.Object{jobParent, job.Obj()},
+			wantParentReads:      0,
+			wantOwnerReads:       0,
+			wantVariantWorkloads: bothVariants,
 		},
 		"owning Job removed before the parent": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{jobParent},
-			wantOwnerRead:  true,
+			parentSnapshot:  jobParent,
+			liveObjects:     []client.Object{jobParent},
+			wantParentReads: 1,
+			wantOwnerReads:  1,
 		},
 		"owning Job is being deleted": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{jobParent, deletingJob},
-			wantOwnerRead:  true,
+			parentSnapshot:  jobParent,
+			liveObjects:     []client.Object{jobParent, deletingJob},
+			wantParentReads: 1,
+			wantOwnerReads:  1,
 		},
 		"owning Job replaced under the same name": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{jobParent, replacementJob},
-			wantOwnerRead:  true,
+			parentSnapshot:  jobParent,
+			liveObjects:     []client.Object{jobParent, replacementJob},
+			wantParentReads: 1,
+			wantOwnerReads:  1,
 		},
 		"owning JobSet exists": {
-			parentSnapshot: jobSetParent,
-			liveObjects:    []client.Object{jobSetParent, jobSet},
-			wantOwnerRead:  true,
-			wantVariants:   true,
+			parentSnapshot:       jobSetParent,
+			liveObjects:          []client.Object{jobSetParent, jobSet},
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: bothVariants,
 		},
 		"owning JobSet removed before the parent": {
-			parentSnapshot: jobSetParent,
-			liveObjects:    []client.Object{jobSetParent},
-			wantOwnerRead:  true,
+			parentSnapshot:  jobSetParent,
+			liveObjects:     []client.Object{jobSetParent},
+			wantParentReads: 1,
+			wantOwnerReads:  1,
 		},
 		"owner read forbidden": {
-			parentSnapshot: jobSetParent,
-			liveObjects:    []client.Object{jobSetParent, jobSet},
-			ownerReadError: apierrors.NewForbidden(schema.GroupResource{Group: jobSetGVK.Group, Resource: "jobsets"}, jobSet.Name, errors.New("owner access denied")),
-			wantOwnerRead:  true,
-			wantVariants:   true,
+			parentSnapshot:       jobSetParent,
+			liveObjects:          []client.Object{jobSetParent, jobSet},
+			ownerReadError:       apierrors.NewForbidden(schema.GroupResource{Group: jobSetGVK.Group, Resource: "jobsets"}, jobSet.Name, errors.New("owner access denied")),
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: bothVariants,
 		},
 		"owner kind cannot be resolved": {
-			parentSnapshot: jobSetParent,
-			liveObjects:    []client.Object{jobSetParent},
-			ownerReadError: &apimeta.NoKindMatchError{GroupKind: jobSetGVK.GroupKind(), SearchedVersions: []string{jobSetGVK.Version}},
-			wantOwnerRead:  true,
-			wantVariants:   true,
+			parentSnapshot:       jobSetParent,
+			liveObjects:          []client.Object{jobSetParent},
+			ownerReadError:       &apimeta.NoKindMatchError{GroupKind: jobSetGVK.GroupKind(), SearchedVersions: []string{jobSetGVK.Version}},
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: bothVariants,
 		},
 		"parent read error": {
 			parentSnapshot:  jobParent,
-			liveObjects:     []client.Object{jobParent, job},
+			liveObjects:     []client.Object{jobParent, job.Obj()},
 			parentReadError: lookupError,
 			wantError:       lookupError,
+			wantParentReads: 1,
 		},
 		"owner read error": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{jobParent, job},
-			ownerReadError: lookupError,
-			wantError:      lookupError,
-			wantOwnerRead:  true,
+			parentSnapshot:  jobParent,
+			liveObjects:     []client.Object{jobParent, job.Obj()},
+			ownerReadError:  lookupError,
+			wantError:       lookupError,
+			wantParentReads: 1,
+			wantOwnerReads:  1,
 		},
 		"parent lost its Job owner reference": {
-			parentSnapshot: jobParent,
-			liveObjects:    []client.Object{orphan},
+			parentSnapshot:  jobParent,
+			liveObjects:     []client.Object{orphan},
+			featureGates:    map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
+			wantParentReads: 1,
 		},
 		"parent lost its Job owner reference with orphan finalization disabled": {
-			parentSnapshot:            jobParent,
-			liveObjects:               []client.Object{orphan},
-			wantVariants:              true,
-			disableOrphanFinalization: true,
+			parentSnapshot:       jobParent,
+			liveObjects:          []client.Object{orphan},
+			featureGates:         map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: false},
+			wantParentReads:      1,
+			wantVariantWorkloads: bothVariants,
 		},
 	}
-	for name, tc := range cases {
+	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-			features.SetFeatureGateDuringTest(t, features.FinishOrphanedWorkloads, !tc.disableOrphanFinalization)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			objects := []client.Object{tc.parentSnapshot, cq, lq}
-			flavors := cq.Spec.ResourceGroups[0].Flavors
-			if tc.variantsAlreadyExist {
-				for _, flavor := range flavors {
-					variant := generateVariant(tc.parentSnapshot, flavor.Name)
-					variant.OwnerReferences = []metav1.OwnerReference{
-						*metav1.NewControllerRef(tc.parentSnapshot, kueue.SchemeGroupVersion.WithKind("Workload")),
-					}
-					objects = append(objects, variant)
-				}
+			for i := range tc.existingVariants {
+				objects = append(objects, tc.existingVariants[i].DeepCopy())
 			}
 			cachedClient := utiltesting.NewClientBuilder().WithObjects(objects...).WithStatusSubresource(objects...).Build()
 			queues := qcache.NewManagerForUnitTests(cachedClient, nil)
@@ -3718,30 +3749,25 @@ func TestReconcileVariantCreation(t *testing.T) {
 				}).Build()
 			r := newVariantReconciler(cachedClient, apiReader, queues, &utiltesting.EventRecorder{}, nil)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.parentSnapshot)})
-			if !errors.Is(err, tc.wantError) {
-				t.Errorf("Reconcile() error = %v, want %v", err, tc.wantError)
+			if diff := cmp.Diff(tc.wantError, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Reconcile() unexpected error (-want +got): %s", diff)
+			}
+			if parentReads != tc.wantParentReads || ownerReads != tc.wantOwnerReads {
+				t.Errorf("live lookups = %d Workload and %d owner, want %d and %d", parentReads, ownerReads, tc.wantParentReads, tc.wantOwnerReads)
 			}
 
-			wantParentReads, wantOwnerReads := 1, 0
-			if tc.variantsAlreadyExist {
-				wantParentReads = 0
+			var workloads kueue.WorkloadList
+			if err := cachedClient.List(t.Context(), &workloads, client.InNamespace(parent.Namespace)); err != nil {
+				t.Fatal(err)
 			}
-			if tc.wantOwnerRead {
-				wantOwnerReads = 1
-			}
-			if parentReads != wantParentReads || ownerReads != wantOwnerReads {
-				t.Errorf("live lookups = %d Workload and %d owner, want %d and %d", parentReads, ownerReads, wantParentReads, wantOwnerReads)
-			}
-
-			for _, flavor := range flavors {
-				key := client.ObjectKeyFromObject(generateVariant(tc.parentSnapshot, flavor.Name))
-				err := cachedClient.Get(t.Context(), key, &kueue.Workload{})
-				if tc.wantVariants && err != nil {
-					t.Errorf("getting expected Variant %s: %v", key, err)
+			var gotVariants []kueue.Workload
+			for _, wl := range workloads.Items {
+				if concurrentadmission.IsVariant(&wl) {
+					gotVariants = append(gotVariants, wl)
 				}
-				if !tc.wantVariants && !apierrors.IsNotFound(err) {
-					t.Errorf("expected no Variant %s, got error: %v", key, err)
-				}
+			}
+			if diff := cmp.Diff(tc.wantVariantWorkloads, gotVariants, workloadCmpOpts); diff != "" {
+				t.Errorf("Unexpected variant workloads (-want +got):\n%s", diff)
 			}
 		})
 	}
