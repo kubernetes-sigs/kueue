@@ -306,13 +306,14 @@ func (r *WorkloadReconciler) markDRAInadmissible(ctx context.Context, wl *kueue.
 }
 
 type waitForPodsReadyConfig struct {
-	timeout                     time.Duration
-	recoveryTimeout             *time.Duration
-	unscheduledTimeout          *time.Duration
-	requeuingBackoffLimitCount  *int32
-	requeuingBackoffBaseSeconds int32
-	requeuingBackoffMaxDuration time.Duration
-	requeuingBackoffJitter      float64
+	timeout                        time.Duration
+	recoveryTimeout                *time.Duration
+	nodeFailureRecoveryGracePeriod time.Duration
+	unscheduledTimeout             *time.Duration
+	requeuingBackoffLimitCount     *int32
+	requeuingBackoffBaseSeconds    int32
+	requeuingBackoffMaxDuration    time.Duration
+	requeuingBackoffJitter         float64
 }
 
 type workloadRetentionConfig struct {
@@ -415,6 +416,7 @@ type WorkloadReconciler struct {
 	queues                    *qcache.Manager
 	cache                     *schdcache.Cache
 	client                    client.Client
+	apiReader                 client.Reader
 	watchers                  []WorkloadUpdateWatcher
 	waitForPodsReady          *waitForPodsReadyConfig
 	recorder                  events.EventRecorder
@@ -1582,6 +1584,11 @@ func (r *WorkloadReconciler) reconcileNotReadyTimeout(ctx context.Context, req c
 		return 0, nil
 	}
 	if recheckAfter > 0 {
+		if underlyingCause == kueue.WorkloadWaitForRecovery {
+			if handled, after, err := r.reconcileNodeFailureRecovery(ctx, wl, recheckAfter); handled || err != nil {
+				return after, err
+			}
+		}
 		log.V(4).Info("Workload not yet ready and did not exceed its timeout", "recheckAfter", recheckAfter)
 		return recheckAfter, nil
 	}
@@ -2170,6 +2177,7 @@ func (h *workloadEventHandler) Generic(_ context.Context, e event.TypedGenericEv
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Configuration) error {
+	r.apiReader = mgr.GetAPIReader()
 	ruh := &resourceUpdatesHandler{r: r}
 	wqh := &workloadQueueHandler{r: r}
 	deh := &draEventHandler{}

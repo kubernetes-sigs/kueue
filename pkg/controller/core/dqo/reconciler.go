@@ -257,7 +257,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	oldStatus := orchestrator.Status.DeepCopy()
 
 	// Phase 1: Capacity Discovery
-	if discoveryErr := r.reconcileDiscovery(ctx, &orchestrator); discoveryErr != nil {
+	observation, discoveryErr := r.reconcileDiscovery(ctx, &orchestrator)
+	if discoveryErr != nil {
 		err := r.updateStatus(ctx, &orchestrator, oldStatus)
 		return ctrl.Result{}, errors.Join(discoveryErr, err)
 	}
@@ -278,7 +279,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		})
 	default:
 		var err error
-		if renewAt, err = r.reconcileDistribution(ctx, &orchestrator, orchestrator.Status.EffectiveCapacity); err != nil {
+		if renewAt, err = r.reconcileDistribution(ctx, &orchestrator, orchestrator.Status.EffectiveCapacity, observation); err != nil {
 			distributionErr = fmt.Errorf("distributing quotas: %w", err)
 		}
 	}

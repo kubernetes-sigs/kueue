@@ -680,6 +680,29 @@ spec:
                       When omitted, the effective quota does not expire.
                     format: date-time
                     type: string
+                  localCapacityObservation:
+                    description: |-
+                      localCapacityObservation identifies the Node snapshot used to compute
+                      these quotas from a single local capacity provider. When unset, this
+                      quota does not confirm a Node snapshot for early failure recovery.
+                    properties:
+                      nodeListResourceVersion:
+                        description: |-
+                          nodeListResourceVersion is the opaque resource version of the Node list
+                          used to compute effective quota.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      providerUID:
+                        description: providerUID identifies the local CapacityProvider
+                          instance.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                    required:
+                    - nodeListResourceVersion
+                    - providerUID
+                    type: object
                   orchestratorRef:
                     description: orchestratorRef identifies the component managing
                       this value.

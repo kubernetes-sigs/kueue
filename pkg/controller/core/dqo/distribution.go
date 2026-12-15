@@ -44,7 +44,12 @@ import (
 
 // reconcileDistribution performs Phase 2 reconciliation: validates subtree conflicts, resolves the target hierarchy, and distributes effective quotas.
 // After a successful distribution it returns when the earliest expirationTime in the subtree needs renewal.
-func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *kueuealpha.DynamicQuotaOrchestrator, effectiveCapacity *kueuealpha.EffectiveCapacity) (time.Time, error) {
+func (r *Reconciler) reconcileDistribution(
+	ctx context.Context,
+	orchestrator *kueuealpha.DynamicQuotaOrchestrator,
+	effectiveCapacity *kueuealpha.EffectiveCapacity,
+	observation *kueue.LocalCapacityObservation,
+) (time.Time, error) {
 	rootRef := orchestrator.Spec.CapacityDistribution.SubtreeRootQuotaRef
 	if rootRef.Kind != kueuealpha.CohortSubtreeRootRefKind && rootRef.Kind != kueuealpha.ClusterQueueSubtreeRootRefKind {
 		r.setDistributionCondition(orchestrator, metav1.ConditionFalse, kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured, fmt.Sprintf("unsupported subtree root kind %q", rootRef.Kind))
@@ -84,7 +89,7 @@ func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *ku
 	}
 
 	allocatedQuantities := calculateAllocations(effectiveCapacity, targetCohorts, targetClusterQueues)
-	renewAt, err := r.applyEffectiveQuotas(ctx, orchestrator.Name, utildqo.EffectiveQuotasTTL(orchestrator), targetClusterQueues, targetCohorts, allocatedQuantities)
+	renewAt, err := r.applyEffectiveQuotas(ctx, orchestrator.Name, utildqo.EffectiveQuotasTTL(orchestrator), targetClusterQueues, targetCohorts, allocatedQuantities, observation)
 	if err != nil {
 		// Earlier participants may already have received new quotas.
 		r.setDistributionCondition(orchestrator, metav1.ConditionUnknown,
@@ -303,6 +308,7 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetClusterQueues []kueue.ClusterQueue,
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
+	observation *kueue.LocalCapacityObservation,
 ) (time.Time, error) {
 	var errs []error
 	var earliest time.Time
@@ -321,13 +327,18 @@ func (r *Reconciler) applyEffectiveQuotas(
 	// Step 1: Apply calculated effective quotas to all target ClusterQueues in the subtree.
 	for i := range targetClusterQueues {
 		clusterQueue := &targetClusterQueues[i]
+		participantID := getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name)
 		newEffectiveQuotas := buildEffectiveQuotas(
 			orchestratorName,
 			kueuealpha.ClusterQueueSubtreeRootRefKind,
 			clusterQueue.Spec.ResourceGroups,
 			allocatedQuantities,
-			getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name),
+			participantID,
 		)
+		if observation != nil && clusterQueue.Spec.CohortName == "" &&
+			allQuotasAllocated(clusterQueue.Spec.ResourceGroups, allocatedQuantities, participantID) {
+			newEffectiveQuotas.LocalCapacityObservation = observation
+		}
 		setExpirationTime(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas)
 		if !equality.Semantic.DeepEqual(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas) {
 			clusterQueue.Status.EffectiveQuotas = newEffectiveQuotas
@@ -360,6 +371,20 @@ func (r *Reconciler) applyEffectiveQuotas(
 		return time.Time{}, errors.Join(errs...)
 	}
 	return earliest.Add(-ttl / 2), nil
+}
+
+func allQuotasAllocated(groups []kueue.ResourceGroup, allocations map[quotaKey]map[string]resource.Quantity, participantID string) bool {
+	for _, group := range groups {
+		for _, flavor := range group.Flavors {
+			for _, quota := range flavor.Resources {
+				key := quotaKey{flavor: kueuealpha.ResourceFlavorReference(flavor.Name), resource: quota.Name}
+				if _, assigned := allocations[key][participantID]; !assigned {
+					return false
+				}
+			}
+		}
+	}
+	return len(groups) > 0
 }
 
 // nextExpirationTime keeps the current expirationTime while the quota is unchanged and

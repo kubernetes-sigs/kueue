@@ -58,6 +58,7 @@ const (
 
 type Reconciler struct {
 	client      client.Client
+	apiReader   client.Reader
 	roleTracker *roletracker.RoleTracker
 }
 
@@ -91,6 +92,7 @@ func (r *Reconciler) logger() logr.Logger {
 
 // SetupWithManager registers the controller and its watches with the manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(reconcilerName).
 		For(&kueuealpha.CapacityProvider{}, builder.WithPredicates(
@@ -307,6 +309,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if res.misconfigured != "" {
 		setSynchronizedCondition(&provider, metav1.ConditionFalse, kueuealpha.CapacityProviderReasonMisconfigured, res.misconfigured)
 	} else {
+		if in.nodeListResourceVersion != "" {
+			res.capacity.NodeListResourceVersion = new(in.nodeListResourceVersion)
+		}
 		provider.Status.Capacity = res.capacity
 		setSynchronizedCondition(&provider, metav1.ConditionTrue, kueuealpha.CapacityProviderReasonSynchronized, res.summary)
 	}
@@ -328,7 +333,13 @@ func (r *Reconciler) snapshot(ctx context.Context) (*inputs, error) {
 		return nil, err
 	}
 	var nodes corev1.NodeList
-	if err := r.client.List(ctx, &nodes); err != nil {
+	nodeReader := client.Reader(r.client)
+	publishObservation := features.Enabled(features.NonTASNodeFailureRecovery) && r.apiReader != nil
+	if publishObservation {
+		// A cached List does not provide an API resource version for its items.
+		nodeReader = r.apiReader
+	}
+	if err := nodeReader.List(ctx, &nodes); err != nil {
 		return nil, err
 	}
 	in := &inputs{
@@ -336,6 +347,9 @@ func (r *Reconciler) snapshot(ctx context.Context) (*inputs, error) {
 		flavors:        make(map[kueuealpha.ResourceFlavorReference]*kueue.ResourceFlavor, len(flavors.Items)),
 		topologyLevels: make(map[kueue.TopologyReference][]string, len(topologies.Items)),
 		nodes:          nodes.Items,
+	}
+	if publishObservation {
+		in.nodeListResourceVersion = nodes.ResourceVersion
 	}
 	for i := range flavors.Items {
 		in.flavors[kueuealpha.ResourceFlavorReference(flavors.Items[i].Name)] = &flavors.Items[i]

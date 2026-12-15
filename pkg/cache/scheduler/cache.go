@@ -452,6 +452,16 @@ func (c *Cache) ClusterQueueActive(name kueue.ClusterQueueReference) bool {
 	return c.clusterQueueInStatus(name, active)
 }
 
+// LocalCapacityObservation returns the observation applied to the queue's quota.
+func (c *Cache) LocalCapacityObservation(name kueue.ClusterQueueReference) *kueue.LocalCapacityObservation {
+	c.RLock()
+	defer c.RUnlock()
+	if cq := c.hm.ClusterQueue(name); cq != nil {
+		return cq.localCapacityObservation.DeepCopy()
+	}
+	return nil
+}
+
 func (c *Cache) ClusterQueueTerminating(name kueue.ClusterQueueReference) bool {
 	return c.clusterQueueInStatus(name, terminating)
 }

@@ -85,6 +85,7 @@ type Scheduler struct {
 	queues                              *qcache.Manager
 	cache                               *schdcache.Cache
 	client                              client.Client
+	nodeFailureRecoveryAPIReader        client.Reader
 	recorder                            events.EventRecorder
 	admissionRoutineWrapper             routine.Wrapper
 	preemptor                           *preemption.Preemptor
@@ -117,6 +118,7 @@ type options struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	nodeFailureRecoveryAPIReader        client.Reader
 }
 
 // Option configures the reconciler.
@@ -153,6 +155,13 @@ func WithAdmissionFairSharing(afs *config.AdmissionFairSharing) Option {
 func WithClock(_ testing.TB, c clock.Clock) Option {
 	return func(o *options) {
 		o.clock = c
+	}
+}
+
+// WithNodeFailureRecoveryAPIReader configures exact reads of Node snapshots.
+func WithNodeFailureRecoveryAPIReader(reader client.Reader) Option {
+	return func(o *options) {
+		o.nodeFailureRecoveryAPIReader = reader
 	}
 }
 
@@ -228,11 +237,12 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		PodsReadyRequeuingTimestamp: options.podsReadyRequeuingTimestamp,
 	}
 	s := &Scheduler{
-		fairSharing: options.fairSharing,
-		queues:      queues,
-		cache:       cache,
-		client:      cl,
-		recorder:    recorder,
+		nodeFailureRecoveryAPIReader: options.nodeFailureRecoveryAPIReader,
+		fairSharing:                  options.fairSharing,
+		queues:                       queues,
+		cache:                        cache,
+		client:                       cl,
+		recorder:                     recorder,
 		preemptor: preemption.New(
 			cl,
 			wo,
@@ -1076,6 +1086,8 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 	} else if e.clusterQueueSnapshot == nil {
 		e.inadmissibleMsg = fmt.Sprintf("ClusterQueue %s not found", h.ClusterQueue)
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonMisconfigured
+	} else if s.waitForNodeFailureQuota(ctx, log, &e) {
+		return e, false
 	} else if err := workload.ValidateAdmissibility(ctx, s.client, &h.Info, e.clusterQueueSnapshot.NamespaceSelector); err != nil {
 		e.inadmissibleMsg = err.Error()
 		if errors.Is(err, workload.ErrInternal) {
@@ -1416,6 +1428,7 @@ func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload
 
 func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) {
 	workload.SetQuotaReservation(wl, admission, s.clock)
+	wl.Status.NodeFailureRecovery = nil
 	if workload.HasAllRequiredChecks(log, wl, cq.AdmissionChecks) {
 		// sync Admitted, ignore the result since an API update is always done.
 		_ = workload.SyncAdmittedCondition(wl, s.clock.Now())

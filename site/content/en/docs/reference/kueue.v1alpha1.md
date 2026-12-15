@@ -468,6 +468,15 @@ quota, so during an outage an existing expirationTime stays as it is.</p>
 <tbody>
     
   
+<tr><td><code>nodeListResourceVersion</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>nodeListResourceVersion is the opaque resource version of the Node list
+used by the built-in local capacity provider to compute these flavors.
+An unset value means this capacity has no verifiable Node snapshot.</p>
+</td>
+</tr>
 <tr><td><code>flavors</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityProviderNormalizedCapacityFlavor"><code>[]CapacityProviderNormalizedCapacityFlavor</code></a>
 </td>

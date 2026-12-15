@@ -1,0 +1,29 @@
+title: Recover non-TAS Jobs after node failure
+kep-number: 12701
+authors:
+  - "@Joey0v0"
+status: provisional
+creation-date: 2026-12-15
+reviewers:
+  - "@mimowo"
+  - "@j-skiba"
+approvers:
+  - "@mimowo"
+  - "@sohankunkerkar"
+  - "@tenzen-y"
+
+see-also:
+  - "/keps/10270-dqo-local-capacity-provider"
+  - "/keps/12382-dynamic-quota-orchestration"
+
+stage: alpha
+latest-milestone: "TBD"
+milestone:
+  alpha: "TBD"
+  beta: "TBD"
+  stable: "TBD"
+
+feature-gates:
+  - name: NonTASNodeFailureRecovery
+    components: kueue-controller-manager
+disable-supported: true

@@ -761,6 +761,44 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
+		"node failure recovery grace period shorter than the recovery timeout": {
+			featureGates: map[featuregate.Feature]bool{features.NonTASNodeFailureRecovery: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: 15 * time.Second},
+				},
+			},
+		},
+		"node failure recovery grace period requires its feature gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: 15 * time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
+			},
+		},
+		"node failure recovery grace period cannot equal the recovery timeout": {
+			featureGates: map[featuregate.Feature]bool{features.NonTASNodeFailureRecovery: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: time.Minute},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
+			},
+		},
 		"negative waitForPodsReady.unscheduledTimeout": {
 			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			cfg: &configapi.Configuration{

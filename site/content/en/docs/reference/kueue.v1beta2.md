@@ -1481,6 +1481,15 @@ managing the effective quota extends it while it keeps managing it.
 When omitted, the effective quota does not expire.</p>
 </td>
 </tr>
+<tr><td><code>localCapacityObservation</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-LocalCapacityObservation"><code>LocalCapacityObservation</code></a>
+</td>
+<td>
+   <p>localCapacityObservation identifies the Node snapshot used to compute
+these quotas from a single local capacity provider. When unset, this
+quota does not confirm a Node snapshot for early failure recovery.</p>
+</td>
+</tr>
 </tbody>
 </table>
 
@@ -1795,6 +1804,40 @@ which the kueue controller manager is running. The config should be stored in th
 </td>
 <td>
    <p>locationType of the KubeConfig.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `LocalCapacityObservation`     {#kueue-x-k8s-io-v1beta2-LocalCapacityObservation}
+    
+
+**Appears in:**
+
+- [EffectiveQuotaStatus](#kueue-x-k8s-io-v1beta2-EffectiveQuotaStatus)
+
+
+<p>LocalCapacityObservation identifies the provider and its capacity input.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>providerUID</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>providerUID identifies the local CapacityProvider instance.</p>
+</td>
+</tr>
+<tr><td><code>nodeListResourceVersion</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>nodeListResourceVersion is the opaque resource version of the Node list
+used to compute effective quota.</p>
 </td>
 </tr>
 </tbody>
@@ -2187,6 +2230,54 @@ To sum the quotas of the worker ClusterQueues into the manager ClusterQueue,
 use a CapacityProvider with a MultiKueueCapacityProviderConfig.
 The field is removed in the next API version.</p>
 <p>Deprecated: Kueue ignores this field.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `NodeFailureRecoveryStatus`     {#kueue-x-k8s-io-v1beta2-NodeFailureRecoveryStatus}
+    
+
+**Appears in:**
+
+- [WorkloadStatus](#kueue-x-k8s-io-v1beta2-WorkloadStatus)
+
+
+<p>NodeFailureRecoveryStatus carries the failed node across early eviction and readmission.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>nodeName</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>nodeName identifies the failed node.</p>
+</td>
+</tr>
+<tr><td><code>nodeUID</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>nodeUID identifies the failed node instance.</p>
+</td>
+</tr>
+<tr><td><code>failedSince</code> <B>[Required]</B><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>failedSince identifies the Ready transition for this failure.</p>
+</td>
+</tr>
+<tr><td><code>recoveryDeadline</code> <B>[Required]</B><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>recoveryDeadline is the deadline at which the ordinary recovery
+timeout would have allowed the workload to requeue.</p>
 </td>
 </tr>
 </tbody>
@@ -3256,6 +3347,8 @@ re-queuing an evicted workload.</p>
 - [WorkloadStatus](#kueue-x-k8s-io-v1beta2-WorkloadStatus)
 
 
+<p>RequeueState records the delay and retry count after an eviction.</p>
+
 
 <table class="table">
 <thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
@@ -4088,6 +4181,14 @@ changed once set.</p>
 <td>
    <p>requeueState holds the re-queue state
 when a workload meets Eviction with PodsReadyTimeout reason.</p>
+</td>
+</tr>
+<tr><td><code>nodeFailureRecovery</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-NodeFailureRecoveryStatus"><code>NodeFailureRecoveryStatus</code></a>
+</td>
+<td>
+   <p>nodeFailureRecovery records the node that caused an early eviction
+until the scheduler reserves quota for the workload again.</p>
 </td>
 </tr>
 <tr><td><code>reclaimablePods</code><br/>

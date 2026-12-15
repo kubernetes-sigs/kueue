@@ -22,11 +22,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/core/localcapacity"
+	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -385,6 +387,114 @@ var _ = ginkgo.Describe("Local-capacity CapacityProvider controller", ginkgo.Lab
 			behavioral.ExpectCohortSubtreeQuotaGaugeMetricCleaned(cohort.Name, flavor.Name, gpu.String())
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, makeWorkload("wl-nodes-left"))
 		})
+	})
+
+	ginkgo.It("Should publish the Node snapshot used by a standalone ClusterQueue's effective quota", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.NonTASNodeFailureRecovery, true)
+		cq := utiltestingapi.MakeClusterQueue("standalone").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("h100").Resource(gpu, "1").Obj()).Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		})
+		standaloneDQO := utiltestingalpha.MakeDynamicQuotaOrchestrator("standalone").
+			DiscoveryProvider(provider.Name, nil).
+			SubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, cq.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, standaloneDQO)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, standaloneDQO, true)
+		})
+
+		createNodes("h100-1", "h100-2")
+		var beforeFailure string
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(effectiveGPUQuota(g, cq)).To(gomega.Equal("16"))
+			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
+			g.Expect(observation).NotTo(gomega.BeNil())
+			g.Expect(observation.ProviderUID).To(gomega.Equal(string(provider.UID)))
+			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.BeEmpty())
+			beforeFailure = observation.NodeListResourceVersion
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		behavioral.SetNodeCondition(ctx, k8sClient, nodes[1], &corev1.NodeCondition{
+			Type:   corev1.NodeReady,
+			Status: corev1.ConditionUnknown,
+			Reason: "NodeStatusUnknown",
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(effectiveGPUQuota(g, cq)).To(gomega.Equal("8"))
+			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
+			g.Expect(observation).NotTo(gomega.BeNil())
+			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.Equal(beforeFailure))
+			var snapshot corev1.NodeList
+			g.Expect(k8sClient.List(ctx, &snapshot, client.MatchingFields{"metadata.name": nodes[1].Name},
+				&client.ListOptions{Raw: &metav1.ListOptions{
+					ResourceVersion:      observation.NodeListResourceVersion,
+					ResourceVersionMatch: metav1.ResourceVersionMatchExact,
+				}},
+			)).To(gomega.Succeed())
+			g.Expect(snapshot.Items).To(gomega.HaveLen(1))
+			g.Expect(snapshot.Items[0].Status.Conditions).To(gomega.ContainElement(
+				gomega.And(
+					gomega.HaveField("Type", corev1.NodeReady),
+					gomega.HaveField("Status", corev1.ConditionUnknown),
+				),
+			))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should preempt a lower-priority workload when an unreachable node reduces GPU quota", func() {
+		createNodes("h100-1", "h100-2")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(teamCQ), teamCQ)).To(gomega.Succeed())
+			teamCQ.Spec.Preemption = &kueue.ClusterQueuePreemption{
+				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+			}
+			g.Expect(k8sClient.Update(ctx, teamCQ)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "local-capacity-")
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		})
+		lq := utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(teamCQ.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, lq)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+		})
+
+		low := utiltestingapi.MakeWorkload("low", ns.Name).
+			Queue(kueue.LocalQueueName(lq.Name)).Priority(100).Request(gpu, "8").Obj()
+		behavioral.MustCreate(ctx, k8sClient, low)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, low, true)
+		})
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, low)
+
+		behavioral.SetNodeCondition(ctx, k8sClient, nodes[1], &corev1.NodeCondition{
+			Type:   corev1.NodeReady,
+			Status: corev1.ConditionUnknown,
+			Reason: "NodeStatusUnknown",
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(effectiveGPUQuota(g, cohort)).To(gomega.Equal("8"))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectCohortSubtreeQuotaGaugeMetric(cohort.Name, flavor.Name, gpu.String(), 8)
+
+		high := utiltestingapi.MakeWorkload("high", ns.Name).
+			Queue(kueue.LocalQueueName(lq.Name)).Priority(1000).Request(gpu, "8").Obj()
+		behavioral.MustCreate(ctx, k8sClient, high)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, high, true)
+		})
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(low), low)).To(gomega.Succeed())
+			g.Expect(low.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason(
+				kueue.WorkloadEvicted, kueue.WorkloadEvictedByPreemption))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.FinishEvictionForWorkloads(ctx, k8sClient, low)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, high)
 	})
 
 	ginkgo.It("Should not treat an unorchestrated flavor with the same nodeLabels as an overlap", func() {

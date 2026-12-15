@@ -42,8 +42,9 @@ type inputs struct {
 	providers []kueuealpha.CapacityProvider
 	flavors   map[kueuealpha.ResourceFlavorReference]*kueue.ResourceFlavor
 	// topologyLevels are the node labels of each Topology's levels.
-	topologyLevels map[kueue.TopologyReference][]string
-	nodes          []corev1.Node
+	topologyLevels          map[kueue.TopologyReference][]string
+	nodes                   []corev1.Node
+	nodeListResourceVersion string
 }
 
 type result struct {

@@ -46,6 +46,10 @@ type EffectiveQuotaStatusApplyConfiguration struct {
 	// managing the effective quota extends it while it keeps managing it.
 	// When omitted, the effective quota does not expire.
 	ExpirationTime *v1.Time `json:"expirationTime,omitempty"`
+	// localCapacityObservation identifies the Node snapshot used to compute
+	// these quotas from a single local capacity provider. When unset, this
+	// quota does not confirm a Node snapshot for early failure recovery.
+	LocalCapacityObservation *LocalCapacityObservationApplyConfiguration `json:"localCapacityObservation,omitempty"`
 }
 
 // EffectiveQuotaStatusApplyConfiguration constructs a declarative configuration of the EffectiveQuotaStatus type for use with
@@ -80,5 +84,13 @@ func (b *EffectiveQuotaStatusApplyConfiguration) WithResourceGroups(values ...*R
 // If called multiple times, the ExpirationTime field is set to the value of the last call.
 func (b *EffectiveQuotaStatusApplyConfiguration) WithExpirationTime(value v1.Time) *EffectiveQuotaStatusApplyConfiguration {
 	b.ExpirationTime = &value
+	return b
+}
+
+// WithLocalCapacityObservation sets the LocalCapacityObservation field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LocalCapacityObservation field is set to the value of the last call.
+func (b *EffectiveQuotaStatusApplyConfiguration) WithLocalCapacityObservation(value *LocalCapacityObservationApplyConfiguration) *EffectiveQuotaStatusApplyConfiguration {
+	b.LocalCapacityObservation = value
 	return b
 }

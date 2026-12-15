@@ -837,6 +837,12 @@ const (
 	// per ResourceFlavor for Dynamic Quota Orchestration. Requires DynamicQuotaOrchestration.
 	DQOLocalCapacityProvider featuregate.Feature = "DQOLocalCapacityProvider"
 
+	// owner: @Joey0v0
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/12701
+	//
+	// Enables node failure recovery for eligible non-TAS Jobs using local dynamic quota.
+	NonTASNodeFailureRecovery featuregate.Feature = "NonTASNodeFailureRecovery"
+
 	// owner: @alien1403
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/14973
 	//
@@ -1145,6 +1151,7 @@ func init() {
 var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
 	TASResidualPodAccounting:                            {TopologyAwareScheduling},
 	DQOLocalCapacityProvider:                            {DynamicQuotaOrchestration},
+	NonTASNodeFailureRecovery:                           {DQOLocalCapacityProvider},
 	TASFailedNodeReplacement:                            {TopologyAwareScheduling},
 	TASFailedNodeReplacementFailFast:                    {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASReplaceNodeOnPodTermination:                      {TopologyAwareScheduling, TASFailedNodeReplacement},
@@ -1595,6 +1602,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	DQOLocalCapacityProvider: {
 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	NonTASNodeFailureRecovery: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	MultiKueueReuseClientConnectionConfigForWorkers: {
