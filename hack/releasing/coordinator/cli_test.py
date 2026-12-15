@@ -56,23 +56,45 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cli.parse_wait_command("bogus cmd").kind, "unknown")
         self.assertEqual(cli.parse_wait_command('step "unterminated').kind, "unknown")
 
-    def test_mock_api_url_blocks_live_local_scripts_by_default(self) -> None:
-        cli_blocked = cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True)
-        with self.assertRaisesRegex(RuntimeError, "Refusing to run live local release script"):
-            cli_blocked.run_local_script(["./hack/releasing/prepare_pull.sh", "v0.20.8"], {})
-
-        cli_mock = cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True, mock_local_scripts=True)
-        with redirect_stdout(io.StringIO()):
+    def test_mock_api_disallows_local_scripts_and_live_subprocess_hardening(self) -> None:
+        cli_mock = cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
             res = cli_mock.run_local_script(["./hack/releasing/prepare_pull.sh", "v0.20.8"], {})
-        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res, cli.LocalScriptResult(returncode=1, stdout="", disallowed=True))
+        self.assertIn("not allowed", buf.getvalue())
 
-        cli_allow = cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True, allow_live_scripts=True)
+        # Legacy mock/live override kwargs are removed.
+        with self.assertRaises(TypeError):
+            cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True, mock_local_scripts=True)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=True, allow_live_scripts=True)  # type: ignore[call-arg]
+
+        # Live mode decodes non-UTF-8 bytes via errors="replace" and wraps launch OSError in RuntimeError.
+        cli_live = cli.TerminalCLIHandler(REPO_ROOT, is_mock_api=False)
         with redirect_stdout(io.StringIO()):
-            res_allow = cli_allow.run_local_script(
-                [sys.executable, "-c", "print('https://github.com/o/r/pull/77')"], {}
+            res_ok = cli_live.run_local_script(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok \\xff https://github.com/o/r/pull/77\\n')"],
+                {},
             )
-        self.assertEqual(res_allow.returncode, 0)
-        self.assertIn("https://github.com/o/r/pull/77", res_allow.stdout)
+        self.assertEqual(res_ok.returncode, 0)
+        self.assertFalse(res_ok.disallowed)
+        self.assertIn("https://github.com/o/r/pull/77", res_ok.stdout)
+        self.assertIn("\ufffd", res_ok.stdout)
+
+        with self.assertRaisesRegex(RuntimeError, "Failed to launch local script"):
+            cli_live.run_local_script(["/nonexistent-kueue-release-script-binary"], {})
+
+        # BaseException during stdout iteration terminates the child process before propagating.
+        fake_proc = mock.MagicMock()
+        fake_proc.__enter__.return_value = fake_proc
+        fake_proc.stdout = mock.MagicMock()
+        fake_proc.stdout.__iter__.side_effect = KeyboardInterrupt()
+        with mock.patch("cli.subprocess.Popen", return_value=fake_proc):
+            with self.assertRaises(KeyboardInterrupt):
+                cli_live.run_local_script(["echo", "hi"], {})
+        fake_proc.terminate.assert_called_once()
+        fake_proc.wait.assert_called_once_with(timeout=5)
 
     def test_terminal_cli_prompts_and_confirmations(self) -> None:
         answers = iter(["invalid", "y", "n", "s", "r", "bad-pr", "#1234", "q"])
