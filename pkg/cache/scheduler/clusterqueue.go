@@ -757,9 +757,7 @@ func (c *clusterQueue) resyncAdmittedActiveWorkloads() {
 	metrics.ClearClusterQueueAdmittedActiveWorkloadsSeries(c.Name)
 	metrics.ClearClusterQueuePodsReadyActiveWorkloadsSeries(c.Name)
 	for wlRef, wl := range c.Workloads {
-		if reservingByWorkload {
-			c.reportReservingActiveWorkload(wlRef, 1)
-		}
+		c.reportReservingActiveWorkload(wlRef, 1)
 		if workload.IsActive(wl.Obj) && workload.IsAdmitted(wl.Obj) {
 			cqLabels := c.getLabelValuesFor(wlRef)
 			metrics.ReportAdmittedActiveWorkloads(c.Name, 1, cqLabels, c.roleTracker)

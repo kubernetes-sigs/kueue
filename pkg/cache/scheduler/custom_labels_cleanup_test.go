@@ -215,47 +215,127 @@ func TestReservingActiveWorkloadsWithWorkloadLabels(t *testing.T) {
 		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending})
 	cache.AddOrUpdateWorkload(ctx, log, waiting.Obj())
 
-	point := func(kind string, value float64) testingmetrics.MetricDataPoint {
-		return testingmetrics.MetricDataPoint{
-			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": kind},
-			Value:  value,
-		}
-	}
 	sortPoints := cmpopts.SortSlices(func(a, b testingmetrics.MetricDataPoint) bool { return a.Less(&b) })
 	cqSeries := map[string]string{"cluster_queue": "cq"}
 	// The waiting workload reserves quota but is not admitted, so it never counts in admitted.
-	wantAdmitted := []testingmetrics.MetricDataPoint{point("training", 1), point("inference", 1)}
-	expectSeries := func(step string, wantReserving []testingmetrics.MetricDataPoint) {
-		t.Helper()
-		if diff := cmp.Diff(wantReserving, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
-			t.Errorf("Unexpected reserving active workloads %s (-want,+got):\n%s", step, diff)
-		}
-		if diff := cmp.Diff(wantAdmitted, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
-			t.Errorf("Unexpected admitted active workloads %s (-want,+got):\n%s", step, diff)
-		}
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  2,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected reserving active workloads after adding the workloads (-want,+got):\n%s", diff)
 	}
-	expectSeries("after adding the workloads", []testingmetrics.MetricDataPoint{
-		point("training", 2), point("inference", 1),
-	})
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected admitted active workloads after adding the workloads (-want,+got):\n%s", diff)
+	}
 
 	cache.AddOrUpdateWorkload(ctx, log, waiting.Clone().Label("kind", "other").Obj())
-	expectSeries("after relabeling the waiting workload", []testingmetrics.MetricDataPoint{
-		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 1),
-	})
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": configapi.UntrackedCustomLabelValue},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected reserving active workloads after relabeling the waiting workload (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected admitted active workloads after relabeling the waiting workload (-want,+got):\n%s", diff)
+	}
 
 	// A resync after a leader change runs without clearing the metrics first,
 	// so the rebuild must not add on top of the existing series.
 	cache.ResyncClusterQueueGaugeMetrics("cq")
-	expectSeries("after resync", []testingmetrics.MetricDataPoint{
-		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 1),
-	})
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": configapi.UntrackedCustomLabelValue},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected reserving active workloads after resync (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected admitted active workloads after resync (-want,+got):\n%s", diff)
+	}
 
 	if err := cache.DeleteWorkload(log, workload.Key(waiting.Obj())); err != nil {
 		t.Fatalf("Failed to delete workload: %v", err)
 	}
-	expectSeries("after deleting the waiting workload", []testingmetrics.MetricDataPoint{
-		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 0),
-	})
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": configapi.UntrackedCustomLabelValue},
+			Value:  0,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected reserving active workloads after deleting the waiting workload (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]testingmetrics.MetricDataPoint{
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "training"},
+			Value:  1,
+		},
+		{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": "inference"},
+			Value:  1,
+		},
+	}, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
+		t.Errorf("Unexpected admitted active workloads after deleting the waiting workload (-want,+got):\n%s", diff)
+	}
 }
 
 func TestReservingActiveWorkloadsWithCustomMetricLabelsDisabled(t *testing.T) {
