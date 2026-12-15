@@ -2,3 +2,5 @@
 
 approvers:
 - job-integration-approvers
+reviewers:
+- job-integration-reviewers

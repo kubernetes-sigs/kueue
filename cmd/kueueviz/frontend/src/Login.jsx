@@ -14,19 +14,28 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Box, Button, Container, IconButton, Paper, TextField, Tooltip, Typography } from '@mui/material';
-import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import { useAuth } from './AuthContext';
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  Box,
+  Button,
+  Container,
+  IconButton,
+  Paper,
+  TextField,
+  Tooltip,
+  Typography,
+} from "@mui/material";
+import ContentCopyIcon from "@mui/icons-material/ContentCopy";
+import { useAuth } from "./AuthContext";
 
 const Login = () => {
-  const [tokenInput, setTokenInput] = useState('');
+  const [tokenInput, setTokenInput] = useState("");
   const [copied, setCopied] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
 
-  const tokenCommand = 'kubectl create token <service-account> -n default --duration=168h';
+  const tokenCommand = "kubectl create token <service-account> -n default --duration=168h";
 
   const handleCopy = () => {
     navigator.clipboard.writeText(tokenCommand);
@@ -41,7 +50,7 @@ const Login = () => {
       return;
     }
     login(trimmed);
-    navigate('/');
+    navigate("/");
   };
 
   return (
@@ -53,11 +62,23 @@ const Login = () => {
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           Enter a Kubernetes bearer token to access the dashboard.
         </Typography>
-        <Box sx={{ mb: 3, display: 'flex', alignItems: 'center', bgcolor: 'grey.100', borderRadius: 1, p: 1 }}>
-          <Typography variant="body2" sx={{ fontFamily: 'monospace', flexGrow: 1, textAlign: 'left' }}>
+        <Box
+          sx={{
+            mb: 3,
+            display: "flex",
+            alignItems: "center",
+            bgcolor: "grey.100",
+            borderRadius: 1,
+            p: 1,
+          }}
+        >
+          <Typography
+            variant="body2"
+            sx={{ fontFamily: "monospace", flexGrow: 1, textAlign: "left" }}
+          >
             {tokenCommand}
           </Typography>
-          <Tooltip title={copied ? 'Copied!' : 'Copy command'}>
+          <Tooltip title={copied ? "Copied!" : "Copy command"}>
             <IconButton size="small" onClick={handleCopy}>
               <ContentCopyIcon fontSize="small" />
             </IconButton>

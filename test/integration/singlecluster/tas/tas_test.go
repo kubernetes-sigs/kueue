@@ -3101,7 +3101,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should keep the TopologyAssignment of a single-Pod-owned workload when the node is marked via TASReplaceNodeOnPodTermination", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 					originalAssignment := utiltas.V1Beta2From(&utiltas.TopologyAssignment{
@@ -4181,7 +4180,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("counts a terminating Pod on a recovered node after its reservation moves", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASResidualPodAccounting, true)
 					original := utiltestingapi.MakeWorkload("original", ns.Name).
 						Queue(kueue.LocalQueueName(localQueue.Name)).
 						PodSets(*utiltestingapi.MakePodSet("worker", 1).RequiredTopologyRequest(corev1.LabelHostname).
@@ -4859,7 +4857,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 				ginkgo.It("should defer the fail-fast eviction of a Workload while an in-flight eviction can free a replacement node", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions, true)
 					makeRackWorkload := func(name string, count int) *kueue.Workload {
 						return utiltestingapi.MakeWorkload(name, ns.Name).
 							Queue(kueue.LocalQueueName(localQueue.Name)).
@@ -5012,8 +5009,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should not evict workload when node has NoSchedule taint, one pod is Running and another is Terminated", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnNodeTaints, true)
-
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
@@ -5073,8 +5068,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 				ginkgo.It("should NOT update workload UnhealthyNodes immediately when node has NoExecute taint and TASReplaceNodeOnPodTermination is enabled", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
-
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
@@ -5296,8 +5289,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should catch and terminate a late pod assigned to a replaced node", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnNodeTaints, true)
-
 					var wl1 *kueue.Workload
 					nodeName := "x3"
 					taint := corev1.Taint{Key: "example.com/failure", Value: "true", Effect: corev1.TaintEffectNoExecute}
@@ -5486,7 +5477,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should evict workload when node has NoSchedule taint and no pods are present", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnNodeTaints, true)
 					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, false)
 
 					var wl1 *kueue.Workload
@@ -5525,9 +5515,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should NOT update UnhealthyNodes immediately when node has NoSchedule taint and a pod is running", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnNodeTaints, true)
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
-
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
@@ -6348,10 +6335,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.When("TASPartialSlices feature gate is enabled", func() {
-					ginkgo.BeforeEach(func() {
-						features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASPartialSlices, true)
-					})
-
 					ginkgo.It("scheduler covers all pods including the partial slice", func() {
 						var wl *kueue.Workload
 

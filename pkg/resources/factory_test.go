@@ -223,7 +223,6 @@ func TestNewRequestsFromMapDoesNotShareTheInput(t *testing.T) {
 
 // Building the slice from the input map skips the MapRequests allocation.
 func TestNewRequestsFromMapVectorizedAllocatesLessThanTheMapPath(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, true)
 	in := map[corev1.ResourceName]int64{
 		corev1.ResourceCPU:    1000,
 		corev1.ResourceMemory: 2048,

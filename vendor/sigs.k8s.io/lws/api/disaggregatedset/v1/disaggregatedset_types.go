@@ -77,6 +77,11 @@ const (
 	// InitialSubRoleReplicasAnnotationKey records the revision's intended
 	// sub-role counts as a JSON object, frozen while the revision is old.
 	InitialSubRoleReplicasAnnotationKey string = "disaggregatedset.x-k8s.io/initial-subrole-replicas"
+
+	// AutoComputeDomainAnnotationKey opts a DisaggregatedSet into per-(slice, revision)
+	// NVIDIA DRA ComputeDomain management when set to "enabled", and allows
+	// individual roles to opt out when set to "disabled" on role metadata.
+	AutoComputeDomainAnnotationKey string = "disaggregatedset.x-k8s.io/auto-compute-domain"
 )
 
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
@@ -106,45 +111,82 @@ type RoleScaling struct {
 	Mode RoleScalingMode `json:"mode,omitempty"`
 }
 
-// RolloutScaleDownPolicy controls when demand-driven target replica reductions are
-// considered during an active rolling update. Both policies allow scale-up and
-// old-revision retirement within the rollout's availability and surge bounds.
-// For roles still present, reductions preserve effective desired - maxUnavailable
-// Ready replicas, or avoid worsening a shortfall if fewer are currently Ready.
-// Deferred External roles use at least the target's current Spec as effective
-// desired while old replicas of that role remain.
+// RolloutScalingPolicy controls when a replica target change is applied during
+// a rolling update. The scale-up and scale-down fields select it independently.
 // +kubebuilder:validation:Enum=Deferred;Immediate
-type RolloutScaleDownPolicy string
+type RolloutScalingPolicy string
 
 const (
-	// RolloutScaleDownDeferred preserves the existing rollout behavior. Scale-up
-	// proceeds within rollout bounds; demand-driven target reductions wait until
-	// old revisions finish draining. Old replicas may still drain during the
-	// rollout. Renamed-role surplus recovery uses the same target availability
-	// and scheduled-startup protection as other target reductions.
-	// The surge ceiling is max(initial old replicas, effective desired) + maxSurge.
-	// External roles retain their target Spec clamp while old replicas overlap.
-	RolloutScaleDownDeferred RolloutScaleDownPolicy = "Deferred"
+	// RolloutScalingDeferred keeps scaling paced by the rolling update.
+	RolloutScalingDeferred RolloutScalingPolicy = "Deferred"
 
-	// RolloutScaleDownImmediate considers scale-down during the rollout with a
-	// surge ceiling of desired + maxSurge. For roles still present in the target,
-	// old and target reductions use max(0, desired - maxUnavailable) as their
-	// availability floor. Safe old-revision drains are preferred; target
-	// replicas may shrink when old revisions must remain. Availability and
-	// startup protection can delay reductions: Immediate does not mean instant.
-	RolloutScaleDownImmediate RolloutScaleDownPolicy = "Immediate"
+	// RolloutScalingImmediate considers the replica target change immediately,
+	// subject to the direction's availability and startup safeguards.
+	RolloutScalingImmediate RolloutScalingPolicy = "Immediate"
+)
+
+// RolloutScaleDownPolicy is an alias for RolloutScalingPolicy.
+//
+// Deprecated: Use RolloutScalingPolicy.
+type RolloutScaleDownPolicy = RolloutScalingPolicy
+
+const (
+	// RolloutScaleDownDeferred is an alias for RolloutScalingDeferred.
+	//
+	// Deprecated: Use RolloutScalingDeferred.
+	RolloutScaleDownDeferred = RolloutScalingDeferred
+
+	// RolloutScaleDownImmediate is an alias for RolloutScalingImmediate.
+	//
+	// Deprecated: Use RolloutScalingImmediate.
+	RolloutScaleDownImmediate = RolloutScalingImmediate
 )
 
 // DisaggregatedSetScalingPolicy configures how replica target changes interact
 // with DisaggregatedSet reconciliation.
 type DisaggregatedSetScalingPolicy struct {
+	// ScaleUpDuringRollout controls target growth while old revisions remain.
+	// Deferred preserves readiness-paced growth, without waiting for the entire
+	// rollout to finish. Immediate also tops up target replicas to desired minus
+	// replicas requested from all old revisions of the same role. Loading groups
+	// count, so readiness loss alone does not trigger extra growth.
+	// Old-revision retirement checks are unchanged.
+	// Renamed-role replacement limits still apply.
+	// During a partial canary, Deferred instead queues demand increases until
+	// finalization or a switch to Immediate. Percentage promotion still proceeds.
+	// +optional
+	// +kubebuilder:default=Deferred
+	ScaleUpDuringRollout RolloutScalingPolicy `json:"scaleUpDuringRollout,omitempty"`
+
 	// ScaleDownDuringRollout controls demand-driven target replica reductions.
 	// Deferred waits until old revisions finish draining. Immediate considers
 	// reductions during the rollout, preferring safe old-revision drains.
 	// Both policies allow scale-up and old-revision drains within rollout bounds.
+	// Deferred uses max(initial old replicas, effective desired) + maxSurge as
+	// the surge ceiling. External roles retain at least the target's current Spec
+	// as effective desired while old replicas of that role remain.
+	// Immediate uses desired + maxSurge as the surge ceiling and may shrink
+	// target replicas when old revisions must remain. Under both policies,
+	// reductions of roles still present preserve max(0, effective desired -
+	// maxUnavailable) Ready replicas, or avoid worsening an existing shortfall.
+	// Renamed-role surplus recovery uses the same availability and scheduled-startup
+	// protection as other target reductions. These safeguards may delay
+	// reductions: Immediate does not mean instant deletion.
+	// During a partial canary, Deferred queues demand decreases (including zero)
+	// until finalization or a switch to Immediate. The latest request wins.
 	// +optional
 	// +kubebuilder:default=Deferred
-	ScaleDownDuringRollout RolloutScaleDownPolicy `json:"scaleDownDuringRollout,omitempty"`
+	ScaleDownDuringRollout RolloutScalingPolicy `json:"scaleDownDuringRollout,omitempty"`
+
+	// SubRoleScaleDelaySeconds batches scale updates within a fixed window for LWS
+	// pools with multiple sub-roles and at least one External scaler. Defaults to 2
+	// seconds (range 0 to 60); zero disables it. Scaling from zero and rollouts bypass
+	// the delay. Controller restarts reset the window.
+	// +optional
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=60
+	SubRoleScaleDelaySeconds *int32 `json:"subRoleScaleDelaySeconds,omitempty"`
 }
 
 // DisaggregatedSubRoleSpec defines a scaling and routing pool sharing its parent's templates.
@@ -241,10 +283,16 @@ type DisaggregatedSetSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	Slices *int32 `json:"slices,omitempty"`
 
-	// ScalingPolicy controls scale-down during rolling updates. Omit it to
-	// preserve the default Deferred behavior.
+	// ScalingPolicy controls scale-up and scale-down during rolling updates.
+	// Omit it to use Deferred for both directions: readiness-paced growth and
+	// target reductions after old revisions drain.
 	// +optional
 	ScalingPolicy *DisaggregatedSetScalingPolicy `json:"scalingPolicy,omitempty"`
+
+	// RolloutStrategy controls progressive delivery across all roles and sub-roles.
+	// Changing it does not create a new revision.
+	// +optional
+	RolloutStrategy *DisaggregatedSetRolloutStrategy `json:"rolloutStrategy,omitempty"`
 
 	// PlacementPolicy controls how a slice's roles are co-located and how the
 	// DisaggregatedSet's slices are spread across topology domains. When set, the
@@ -253,6 +301,90 @@ type DisaggregatedSetSpec struct {
 	// created, so changing it takes effect on the next rollout.
 	// +optional
 	PlacementPolicy *PlacementPolicy `json:"placementPolicy,omitempty"`
+}
+
+// CanaryDimension selects the unit used to divide a canary.
+// +kubebuilder:validation:Enum=Groups;Slices
+type CanaryDimension string
+
+const (
+	CanaryDimensionGroups CanaryDimension = "Groups"
+	CanaryDimensionSlices CanaryDimension = "Slices"
+)
+
+// DisaggregatedSetRolloutStrategy configures set-wide rollout pacing and canary holds.
+type DisaggregatedSetRolloutStrategy struct {
+	// Canary configures the new revision's requested share during a rollout.
+	// +optional
+	Canary *DisaggregatedSetCanary `json:"canary,omitempty"`
+
+	// MaxConcurrentSlices limits how many slices can roll out in parallel.
+	// Accepts an integer >= 1 or a percentage ("1%".."100%") of spec.slices,
+	// rounded down with a minimum of 1. Omitted means unlimited, rolling all
+	// slices in parallel.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	MaxConcurrentSlices *intstr.IntOrString `json:"maxConcurrentSlices,omitempty"`
+}
+
+// DisaggregatedSetCanary configures a percentage-based canary rollout.
+type DisaggregatedSetCanary struct {
+	// Percent is the new revision's requested share, using Dimension
+	// as the unit. By default, split each role/sub-role's groups independently in
+	// every slice. Omitted or 100 finishes the rollout, allows old history to be
+	// cleaned up, and accepts the new revision as the next canary's baseline.
+	// Lowering the percentage after completion does not restore retired history;
+	// use a Git revert for rollback after finalization.
+	// The oldest revision with surviving groups is recorded as the baseline;
+	// that choice survives controller restarts. A later template update replaces
+	// the canary within its share while retaining the recorded baseline's share.
+	// During a partial canary Percent may increase, but decreases are rejected.
+	// Starting a partial canary from omitted/100 requires the current generation
+	// to be observed, no pending canary cleanup, and every role's existing replicas
+	// to be on the current revision. Unready groups or single-revision scaling
+	// do not prevent starting a canary. Requesting finalization does not complete it.
+	// Start at 0 to hold the baseline before creating any canary groups.
+	// For a durable rollback, restore the stable templates in Git. If they match
+	// the surviving baseline, the rollout converges fully to it without a hold.
+	// Remove Percent in the same Git change to leave no canary hold.
+	// It does not limit initial creation when there is no old revision.
+	// For 1..99, the canary count rounds up and keeps at least one unit on each
+	// side. In groups mode, a role starting with one admitted group keeps the
+	// whole slice on the baseline. If both sides already have groups, reducing
+	// demand to one retains one group on each side instead of restarting the
+	// canary. This one extra group consumes surge allowance; with zero surge,
+	// retention is a one-group exception. Admitted zero demand or finalization
+	// ends retention.
+	// A peer resuming at one waits on the baseline without discarding existing
+	// canary groups in other roles; further canary growth waits until it can split.
+	// In slices mode the units are whole slices instead of groups.
+	// This is not a traffic percentage.
+	// While held, Immediate admits demand changes in its configured direction;
+	// Deferred keeps the last admitted count for that direction. Accepted demand
+	// resizes both shares within readiness and availability budgets. Promotion
+	// and replacement of the canary templates continue even with Deferred.
+	// Percentage changes alone never recreate retired history.
+	// The active role/sub-role layout must match the recorded baseline; an
+	// incompatible baseline blocks even if a younger revision is compatible.
+	// An ambiguous initial choice or conflicting recorded baselines also blocks.
+	// Existing roles can scale to and from zero. Scaling the whole set to zero
+	// retains the marked baseline's LWS templates; scale-up restores the split.
+	// Finalizing at 100 or by removing the field retires that baseline and its
+	// rollback history. Keeping 100 does not automatically hold the next template
+	// update below 100%; set its starting percentage with the new templates.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	Percent *int32 `json:"percent,omitempty"`
+
+	// Dimension defaults to Groups: divide each role/sub-role within each
+	// slice. Slices instead promotes whole slices in ascending slice-index order.
+	// Dimensions cannot change while Percent is below 100.
+	// Slice-count changes are not supported during a partial Slices canary;
+	// finish at 100 or remove Percent first.
+	// This field has no effect when Percent is omitted or 100.
+	// +optional
+	Dimension CanaryDimension `json:"dimension,omitempty"`
 }
 
 // PlacementType selects the DisaggregatedSet placement guarantee.
@@ -297,6 +429,13 @@ type SubRoleStatus struct {
 	// +optional
 	DesiredReplicas *int32 `json:"desiredReplicas,omitempty"`
 
+	// MinAvailableReplicas is the availability floor of this sub-role, totalled
+	// across slices: in each slice, desiredReplicas minus its resolved
+	// maxUnavailable, and never below zero. It is unset while desiredReplicas is
+	// unknown. The MinimumReplicasAvailable condition is judged against it.
+	// +optional
+	MinAvailableReplicas *int32 `json:"minAvailableReplicas,omitempty"`
+
 	// Replicas is the number of replica groups assigned to this sub-role.
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -304,6 +443,12 @@ type SubRoleStatus struct {
 	// ReadyReplicas counts Ready groups with a coherent whole-group assignment.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+	// AvailableReplicas counts the Ready groups that can serve requests: those
+	// in a revision of a slice in which every role that revision requires has
+	// at least one Ready group. It never exceeds ReadyReplicas.
+	// +optional
+	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 
 	// UpdatedReplicas counts groups belonging to the latest revision.
 	// +optional
@@ -325,6 +470,15 @@ type RoleStatus struct {
 	// +optional
 	DesiredReplicas *int32 `json:"desiredReplicas,omitempty"`
 
+	// MinAvailableReplicas is the availability floor of this role, totalled
+	// across slices: in each slice, desiredReplicas minus its resolved
+	// maxUnavailable, and never below zero. A partitioned role reports the sum
+	// of its sub-role floors. It is unset while any of those targets is unknown.
+	// The MinimumReplicasAvailable condition is judged against it. During a
+	// Deferred rollout the controller may protect more Ready replicas than this.
+	// +optional
+	MinAvailableReplicas *int32 `json:"minAvailableReplicas,omitempty"`
+
 	// Replicas is the total number of replicas for this role.
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
@@ -333,6 +487,13 @@ type RoleStatus struct {
 	// Sub-role readiness requires a coherent assignment across the whole group.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+	// AvailableReplicas counts the Ready replicas that can serve requests: those
+	// in a revision of a slice in which every role that revision requires has
+	// at least one Ready replica. A Ready Prefill cannot serve without a Ready
+	// Decode of the same revision and slice. It never exceeds ReadyReplicas.
+	// +optional
+	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 
 	// UpdatedReplicas is the number of replicas updated to the latest revision.
 	// +optional
@@ -347,6 +508,39 @@ type RoleStatus struct {
 	SubRoleStatuses []SubRoleStatus `json:"subRoleStatuses,omitempty"`
 }
 
+// DisaggregatedSetCanaryStatus describes an observed canary or its pending
+// cleanup. Replica counts remain in RoleStatuses; this section does not drive
+// rollout planning.
+type DisaggregatedSetCanaryStatus struct {
+	// Percent is the requested canary percentage observed by the controller,
+	// not a measured traffic weight or a guarantee of the current replica split.
+	// +required
+	Percent int32 `json:"percent"`
+
+	// Dimension is the unit of the requested percentage: Groups or Slices.
+	// +required
+	Dimension CanaryDimension `json:"dimension"`
+
+	// TargetRevision identifies the revision computed from the desired templates.
+	// +required
+	TargetRevision string `json:"targetRevision"`
+
+	// BaselineRevisions lists the recorded baseline revision identifiers across
+	// slices. It is empty until the baseline markers have been observed. Different
+	// slices can retain different baselines; conflicting markers do not imply a
+	// successful hold. Consult Settled and Conditions before treating it as ready.
+	// +optional
+	// +listType=set
+	BaselineRevisions []string `json:"baselineRevisions,omitempty"`
+
+	// Settled is true only when the controller reports CanaryHeld for the
+	// observed generation and replica demand. It confirms replica readiness,
+	// not application health. External scaler changes do not advance the parent
+	// generation; compare RoleStatuses.DesiredReplicas with the scaler targets.
+	// +required
+	Settled bool `json:"settled"`
+}
+
 // DisaggregatedSetStatus defines the observed state of DisaggregatedSet.
 type DisaggregatedSetStatus struct {
 	// For Kubernetes API conventions, see:
@@ -356,6 +550,19 @@ type DisaggregatedSetStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// TargetRevision identifies the revision computed from the desired templates.
+	// +optional
+	TargetRevision string `json:"targetRevision,omitempty"`
+
+	// UpdatedSlices counts slices where every current role has a live target-revision
+	// workload and no active old revision remains.
+	// +optional
+	UpdatedSlices int32 `json:"updatedSlices"`
+
+	// UpdatingSlices counts slices currently mid-rollout.
+	// +optional
+	UpdatingSlices int32 `json:"updatingSlices"`
+
 	// RoleStatuses lists current parent roles in spec order, with nested sub-role statuses.
 	// Parent counts include historical layouts and may exceed the visible child sum.
 	// Removed roles are omitted even while their groups drain.
@@ -364,12 +571,21 @@ type DisaggregatedSetStatus struct {
 	// +optional
 	RoleStatuses []RoleStatus `json:"roleStatuses,omitempty"`
 
+	// Canary describes a partial canary with surviving history, or its pending
+	// cleanup at omitted/100. Finalization clears it only after old LWS objects
+	// disappear. It is absent during initial creation without a baseline.
+	// +optional
+	Canary *DisaggregatedSetCanaryStatus `json:"canary,omitempty"`
+
 	// conditions represent the current state of the DisaggregatedSet resource.
 	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
 	//
 	// Standard condition types include:
-	// - "Available": the resource is fully functional
+	// - "Available": the rollout is complete and every desired group is Ready
 	// - "Progressing": the resource is being created or updated
+	// Available is False during a successful partial canary hold. Use
+	// MinimumReplicasAvailable for the serving-capacity floor and application
+	// health checks for service health, not Available alone.
 	//
 	// The status of each condition is one of True, False, or Unknown.
 	// +listType=map
@@ -393,6 +609,14 @@ const (
 	// desired replica count, or has replicas that are not ready or not updated to
 	// the current revision.
 	DisaggregatedSetProgressing DisaggregatedSetConditionType = "Progressing"
+
+	// DisaggregatedSetMinimumReplicasAvailable means every role and sub-role has
+	// at least minAvailableReplicas available replicas. Unlike Available, it
+	// stays True during scale-ups and rollouts that remain within each role's
+	// maxUnavailable budget. It is False while any role is below a known floor,
+	// and otherwise Unknown while any replica target is unknown.
+	DisaggregatedSetMinimumReplicasAvailable DisaggregatedSetConditionType = "MinimumReplicasAvailable"
+
 	// DisaggregatedSetSubRolesAssigned means every live group of a partitioned
 	// role has a consistent assignment on all of its observed members.
 	DisaggregatedSetSubRolesAssigned DisaggregatedSetConditionType = "SubRolesAssigned"
@@ -401,6 +625,12 @@ const (
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName={dset,disaggset}
+// +kubebuilder:printcolumn:name="Slices",type=integer,JSONPath=`.spec.slices`,description="Number of desired slices"
+// +kubebuilder:printcolumn:name="Updated",type=integer,JSONPath=`.status.updatedSlices`,description="Number of slices on the target revision"
+// +kubebuilder:printcolumn:name="Updating",type=integer,JSONPath=`.status.updatingSlices`,description="Number of slices currently mid-rollout"
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`,description="Status of the Available condition"
+// +kubebuilder:printcolumn:name="Revision",type=string,priority=1,JSONPath=`.status.targetRevision`,description="Target revision hash computed from desired templates"
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // DisaggregatedSet is the Schema for the disaggregatedsets API

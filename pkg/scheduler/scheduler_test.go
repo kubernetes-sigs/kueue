@@ -194,6 +194,12 @@ type scheduleTestConfig struct {
 	unorderedWorkloads bool
 }
 
+func (s *Scheduler) scheduleIfReady(ctx context.Context) {
+	if s.queues.HasReadyHeadsForTest() {
+		s.schedule(ctx)
+	}
+}
+
 // runScheduleTestCases runs the shared "build client → schedule → assert" procedure for
 // the core scheduling tests, including the WorkloadRequestUseMergePatch on/off double run.
 func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string]scheduleTestCase) {
@@ -374,7 +380,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 							rawSnapshots[info.Obj] = info.Obj.DeepCopy()
 						}
 					}
-					scheduler.schedule(ctx)
+					scheduler.scheduleIfReady(ctx)
 					wg.Wait()
 					for raw, original := range rawSnapshots {
 						if diff := cmp.Diff(original, raw); diff != "" {
@@ -8901,7 +8907,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"block preemptions and signal `BlockedOnPreemptionGates` when a preemption gate is present": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -8982,7 +8987,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload fits without preemption": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -9032,7 +9036,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload had nothing to preempt": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -9726,7 +9729,6 @@ func TestSchedule(t *testing.T) {
 		// The same distinct-name workloads once the name is out of the hash. They now
 		// share one class, so the siblings are bulk-moved after the head fails.
 		"equivalent workloads with distinct PodSet names are bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName enabled": {
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(

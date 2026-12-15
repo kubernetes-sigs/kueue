@@ -14,14 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { CircularProgress, Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, Switch, FormControlLabel } from '@mui/material';
-import React, { useEffect, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import FlavorTable from './FlavorTable';
-import ErrorMessage from './ErrorMessage';
-import UsageBar, { toNumber, formatResourceValue, computeEffectiveQuota } from './UsageBar';
+import {
+  CircularProgress,
+  Grid,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Tooltip,
+  Typography,
+  Switch,
+  FormControlLabel,
+} from "@mui/material";
+import React, { useState } from "react";
+import { useParams, Link } from "react-router-dom";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import UsageBar, { toNumber, formatResourceValue, computeEffectiveQuota } from "./UsageBar";
 
 const ClusterQueueDetail = () => {
   const { clusterQueueName } = useParams();
@@ -34,7 +47,7 @@ const ClusterQueueDetail = () => {
     if (!clusterQueueData) return null;
     const sorted = { ...clusterQueueData };
     if (sorted.queues) {
-      sorted.queues = [...sorted.queues].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      sorted.queues = [...sorted.queues].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
     }
     return sorted;
   }, [clusterQueueData]);
@@ -52,69 +65,111 @@ const ClusterQueueDetail = () => {
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Cluster Queue Detail: {clusterQueueName}</Typography>
+      <Typography variant="h4" gutterBottom>
+        Cluster Queue Detail: {clusterQueueName}
+      </Typography>
 
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
-          <Typography variant="body1"><strong>Name:</strong> {clusterQueue.metadata?.name}</Typography>
-          <Typography variant="body1"><strong>UID:</strong> {clusterQueue.metadata?.uid}</Typography>
-          <Typography variant="body1"><strong>Creation Timestamp:</strong> {new Date(clusterQueue.metadata?.creationTimestamp).toLocaleString()}</Typography>
-          <Typography variant="body1"><strong>Cohort:</strong>{' '}
+          <Typography variant="body1">
+            <strong>Name:</strong> {clusterQueue.metadata?.name}
+          </Typography>
+          <Typography variant="body1">
+            <strong>UID:</strong> {clusterQueue.metadata?.uid}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Creation Timestamp:</strong>{" "}
+            {new Date(clusterQueue.metadata?.creationTimestamp).toLocaleString()}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Cohort:</strong>{" "}
             {clusterQueue.spec?.cohortName ? (
-              <Link to={`/cohort/${clusterQueue.spec.cohortName}`}>{clusterQueue.spec.cohortName}</Link>
-            ) : '-'}
-          </Typography>        </Grid>
+              <Link to={`/cohort/${clusterQueue.spec.cohortName}`}>
+                {clusterQueue.spec.cohortName}
+              </Link>
+            ) : (
+              "-"
+            )}
+          </Typography>{" "}
+        </Grid>
         <Grid item xs={12} sm={6}>
-          <Typography variant="body1"><strong>Admitted Workloads:</strong> {clusterQueue.status?.admittedWorkloads ?? 'N/A'}</Typography>
-          <Typography variant="body1"><strong>Reserving Workloads:</strong> {clusterQueue.status?.reservingWorkloads ?? 'N/A'}</Typography>
-          <Typography variant="body1"><strong>Pending Workloads:</strong> {clusterQueue.status?.pendingWorkloads ?? 'N/A'}</Typography>
+          <Typography variant="body1">
+            <strong>Admitted Workloads:</strong> {clusterQueue.status?.admittedWorkloads ?? "N/A"}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Reserving Workloads:</strong> {clusterQueue.status?.reservingWorkloads ?? "N/A"}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Pending Workloads:</strong> {clusterQueue.status?.pendingWorkloads ?? "N/A"}
+          </Typography>
         </Grid>
       </Grid>
 
       {/* Flavor Fungibility Section */}
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Flavor Fungibility
       </Typography>
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
           <Tooltip title="Determines whether to try the next flavor if a workload can borrow in the current one. Possible values: MayStopSearch, TryNextFlavor, Borrow.">
-            <Typography variant="body1"><strong>When Can Borrow:</strong> {clusterQueue.spec?.flavorFungibility?.whenCanBorrow || 'Default (MayStopSearch)'}</Typography>
+            <Typography variant="body1">
+              <strong>When Can Borrow:</strong>{" "}
+              {clusterQueue.spec?.flavorFungibility?.whenCanBorrow || "Default (MayStopSearch)"}
+            </Typography>
           </Tooltip>
         </Grid>
         <Grid item xs={12} sm={6}>
           <Tooltip title="Determines whether to try the next flavor if preemption fails in the current one. Possible values: MayStopSearch, TryNextFlavor, Preempt.">
-            <Typography variant="body1"><strong>When Can Preempt:</strong> {clusterQueue.spec?.flavorFungibility?.whenCanPreempt || 'Default (TryNextFlavor)'}</Typography>
+            <Typography variant="body1">
+              <strong>When Can Preempt:</strong>{" "}
+              {clusterQueue.spec?.flavorFungibility?.whenCanPreempt || "Default (TryNextFlavor)"}
+            </Typography>
           </Tooltip>
         </Grid>
       </Grid>
       {/* Preemption Section */}
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Preemption Settings
       </Typography>
       <Grid container spacing={2}>
         <Grid item xs={12} sm={4}>
           <Tooltip title="Determines whether a workload can preempt workloads in the cohort using more than their quota. Possible values: Never, LowerPriority, Any.">
-            <Typography variant="body1"><strong>Reclaim Within Cohort:</strong> {clusterQueue.spec?.preemption?.reclaimWithinCohort || 'Not configured'}</Typography>
+            <Typography variant="body1">
+              <strong>Reclaim Within Cohort:</strong>{" "}
+              {clusterQueue.spec?.preemption?.reclaimWithinCohort || "Not configured"}
+            </Typography>
           </Tooltip>
         </Grid>
         <Grid item xs={12} sm={4}>
           <Tooltip title="Policy for borrowing within cohort. Possible values: Never, LowerPriority. Only active if reclaimWithinCohort is set.">
-            <Typography variant="body1"><strong>Borrow Within Cohort:</strong> {clusterQueue.spec?.preemption?.borrowWithinCohort?.policy || 'Not configured'}</Typography>
+            <Typography variant="body1">
+              <strong>Borrow Within Cohort:</strong>{" "}
+              {clusterQueue.spec?.preemption?.borrowWithinCohort?.policy || "Not configured"}
+            </Typography>
           </Tooltip>
         </Grid>
         <Grid item xs={12} sm={4}>
           <Tooltip title="Determines if a workload can preempt others within the same ClusterQueue. Possible values: Never, LowerPriority, LowerOrNewerEqualPriority.">
-            <Typography variant="body1"><strong>Within ClusterQueue:</strong> {clusterQueue.spec?.preemption?.withinClusterQueue || 'Not configured'}</Typography>
+            <Typography variant="body1">
+              <strong>Within ClusterQueue:</strong>{" "}
+              {clusterQueue.spec?.preemption?.withinClusterQueue || "Not configured"}
+            </Typography>
           </Tooltip>
         </Grid>
       </Grid>
 
       {/* Resource Groups — Quota vs Usage */}
       <div data-testid="resource-quotas-section">
-        <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+        <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
           Resource Quotas & Usage
           <FormControlLabel
-            control={<Switch checked={showReservation} onChange={(e) => setShowReservation(e.target.checked)} size="small" />}
+            control={
+              <Switch
+                checked={showReservation}
+                onChange={(e) => setShowReservation(e.target.checked)}
+                size="small"
+              />
+            }
             label="Show Reservation"
             sx={{ ml: 2 }}
           />
@@ -139,31 +194,57 @@ const ClusterQueueDetail = () => {
               <TableBody>
                 {clusterQueue.spec.resourceGroups.map((group, groupIndex) => (
                   <React.Fragment key={`resourceGroup-${groupIndex}`}>
-                    {group.flavors.map((flavor, flavorIndex) => (
+                    {group.flavors.map((flavor) => (
                       <React.Fragment key={`${groupIndex}-${flavor.name}`}>
                         {flavor.resources?.map((resource, resourceIndex) => {
-                          const usageFlavor = clusterQueue.status?.flavorsUsage?.find(f => f.name === flavor.name);
-                          const usageRes = usageFlavor?.resources?.find(r => r.name === resource.name);
+                          const usageFlavor = clusterQueue.status?.flavorsUsage?.find(
+                            (f) => f.name === flavor.name
+                          );
+                          const usageRes = usageFlavor?.resources?.find(
+                            (r) => r.name === resource.name
+                          );
                           const usageVal = toNumber(usageRes?.total);
                           const borrowedVal = toNumber(usageRes?.borrowed);
                           const quotaVal = toNumber(resource.nominalQuota);
                           const resName = String(resource.name);
 
-                          const reservationFlavor = clusterQueue.status?.flavorsReservation?.find(f => f.name === flavor.name);
-                          const reservationRes = reservationFlavor?.resources?.find(r => r.name === resource.name);
+                          const reservationFlavor = clusterQueue.status?.flavorsReservation?.find(
+                            (f) => f.name === flavor.name
+                          );
+                          const reservationRes = reservationFlavor?.resources?.find(
+                            (r) => r.name === resource.name
+                          );
                           const reservationVal = toNumber(reservationRes?.total);
 
                           const borrowingLimitVal = toNumber(resource.borrowingLimit);
                           const hasBorrowingLimit = resource.borrowingLimit != null;
-                          const inCohort = !!(clusterQueue.spec?.cohortName);
+                          const inCohort = !!clusterQueue.spec?.cohortName;
                           const unlimitedBorrowing = !hasBorrowingLimit && inCohort;
-                          const r = { usage: usageVal, borrowed: borrowedVal, quota: quotaVal, borrowingLimit: hasBorrowingLimit ? borrowingLimitVal : (inCohort ? null : 0), unlimitedBorrowing };
+                          const r = {
+                            usage: usageVal,
+                            borrowed: borrowedVal,
+                            quota: quotaVal,
+                            borrowingLimit: hasBorrowingLimit
+                              ? borrowingLimitVal
+                              : inCohort
+                                ? null
+                                : 0,
+                            unlimitedBorrowing,
+                          };
                           const effectiveQuota = computeEffectiveQuota(r);
 
                           const formatVal = (v) => {
-                            if (v === 0) return '0';
-                            if (resName === 'cpu') return v < 1 ? `${Math.round(v * 1000)}m` : `${parseFloat(v.toFixed(2))}`;
-                            if (resName === 'memory') { const gi = v / (1024 * 1024 * 1024); return gi >= 1 ? `${parseFloat(gi.toFixed(1))}Gi` : `${Math.round(v / (1024 * 1024))}Mi`; }
+                            if (v === 0) return "0";
+                            if (resName === "cpu")
+                              return v < 1
+                                ? `${Math.round(v * 1000)}m`
+                                : `${parseFloat(v.toFixed(2))}`;
+                            if (resName === "memory") {
+                              const gi = v / (1024 * 1024 * 1024);
+                              return gi >= 1
+                                ? `${parseFloat(gi.toFixed(1))}Gi`
+                                : `${Math.round(v / (1024 * 1024))}Mi`;
+                            }
                             return `${parseFloat(v.toFixed(2))}`;
                           };
 
@@ -177,13 +258,27 @@ const ClusterQueueDetail = () => {
                               <TableCell>{resource.name}</TableCell>
                               <TableCell>{formatVal(quotaVal)}</TableCell>
                               <TableCell>{formatVal(usageVal)}</TableCell>
-                              {showReservation && <TableCell>{formatVal(reservationVal)}</TableCell>}
+                              {showReservation && (
+                                <TableCell>{formatVal(reservationVal)}</TableCell>
+                              )}
                               <TableCell>{formatVal(borrowedVal)}</TableCell>
-                              <TableCell>{hasBorrowingLimit ? formatVal(borrowingLimitVal) : ''}</TableCell>
-                              <TableCell>{resource.lendingLimit != null ? formatVal(toNumber(resource.lendingLimit)) : ''}</TableCell>
                               <TableCell>
-                                <UsageBar usage={usageVal} borrowed={borrowedVal} quota={quotaVal}
-                                  effectiveQuota={effectiveQuota} unlimitedBorrowing={unlimitedBorrowing} label={resName} />
+                                {hasBorrowingLimit ? formatVal(borrowingLimitVal) : ""}
+                              </TableCell>
+                              <TableCell>
+                                {resource.lendingLimit != null
+                                  ? formatVal(toNumber(resource.lendingLimit))
+                                  : ""}
+                              </TableCell>
+                              <TableCell>
+                                <UsageBar
+                                  usage={usageVal}
+                                  borrowed={borrowedVal}
+                                  quota={quotaVal}
+                                  effectiveQuota={effectiveQuota}
+                                  unlimitedBorrowing={unlimitedBorrowing}
+                                  label={resName}
+                                />
                               </TableCell>
                             </TableRow>
                           );
@@ -201,7 +296,7 @@ const ClusterQueueDetail = () => {
       </div>
 
       {/* Local Queues Section */}
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Local Queues Using This Cluster Queue
       </Typography>
       <TableContainer component={Paper} className="tableContainerWithBorder">
@@ -218,8 +313,12 @@ const ClusterQueueDetail = () => {
           <TableBody>
             {clusterQueue.queues && clusterQueue.queues.length > 0 ? (
               clusterQueue.queues.map((queue) => {
-                const reservations = queue.reservation?.filter((flavor) => flavor.resources?.length) ?? [];
-                const rowSpan = reservations.reduce((total, flavor) => total + flavor.resources.length, 0);
+                const reservations =
+                  queue.reservation?.filter((flavor) => flavor.resources?.length) ?? [];
+                const rowSpan = reservations.reduce(
+                  (total, flavor) => total + flavor.resources.length,
+                  0
+                );
                 const queueName = `${queue.namespace}/${queue.name}`;
                 const queueLink = <Link to={`/local-queue/${queueName}`}>{queueName}</Link>;
 
@@ -243,18 +342,28 @@ const ClusterQueueDetail = () => {
                             {/* Display Flavor Name with rowSpan across its resources */}
                             {resResourceIndex === 0 && (
                               <TableCell rowSpan={reservation.resources.length}>
-                                <Link to={`/resource-flavor/${reservation.name}`}>{reservation.name}</Link>
+                                <Link to={`/resource-flavor/${reservation.name}`}>
+                                  {reservation.name}
+                                </Link>
                               </TableCell>
                             )}
 
                             {/* Display Resource Name, Reservation, and Usage */}
                             <TableCell>{resource.name}</TableCell>
-                            <TableCell>{formatResourceValue(toNumber(resource.total), String(resource.name))}</TableCell>
+                            <TableCell>
+                              {formatResourceValue(toNumber(resource.total), String(resource.name))}
+                            </TableCell>
                             <TableCell>
                               {(() => {
-                                const usageRes = queue.usage?.find((u) => u.name === reservation.name)
+                                const usageRes = queue.usage
+                                  ?.find((u) => u.name === reservation.name)
                                   ?.resources?.find((res) => res.name === resource.name);
-                                return usageRes ? formatResourceValue(toNumber(usageRes.total), String(resource.name)) : 'N/A';
+                                return usageRes
+                                  ? formatResourceValue(
+                                      toNumber(usageRes.total),
+                                      String(resource.name)
+                                    )
+                                  : "N/A";
                               })()}
                             </TableCell>
                           </TableRow>

@@ -369,7 +369,7 @@ func TestMergeRestore(t *testing.T) {
 		featureGates       map[featuregate.Feature]bool
 		podSet             *kueue.PodSet
 		info               PodSetInfo
-		wantError          bool
+		wantError          error
 		wantPodSet         *kueue.PodSet
 		restoreInfo        *PodSetInfo
 		wantRestoredPodSet *kueue.PodSet
@@ -483,7 +483,8 @@ func TestMergeRestore(t *testing.T) {
 					"l0": "l0v1",
 				},
 			},
-			wantError: true,
+			wantError:  ErrInvalidPodSetUpdate,
+			wantPodSet: basePodSet.DeepCopy(),
 		},
 		"conflicting annotation": {
 			podSet: basePodSet.DeepCopy(),
@@ -492,7 +493,8 @@ func TestMergeRestore(t *testing.T) {
 					"a0": "a0v1",
 				},
 			},
-			wantError: true,
+			wantError:  ErrInvalidPodSetUpdate,
+			wantPodSet: basePodSet.DeepCopy(),
 		},
 		"updated workload slice annotation": {
 			podSet: utiltestingapi.MakePodSet("", 1).
@@ -524,7 +526,12 @@ func TestMergeRestore(t *testing.T) {
 					kueue.WorkloadSliceNameAnnotation: "new-slice",
 				},
 			},
-			wantError: true,
+			wantError: ErrInvalidPodSetUpdate,
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{
+					kueue.WorkloadSliceNameAnnotation: "old-slice",
+				}).
+				Obj(),
 		},
 		"updated workload and workload slice annotations for an elastic admission": {
 			featureGates: map[featuregate.Feature]bool{
@@ -573,7 +580,13 @@ func TestMergeRestore(t *testing.T) {
 					autoscaling.ProvisioningClassPodAnnotationKey: "new-class",
 				},
 			},
-			wantError: true,
+			wantError: ErrInvalidPodSetUpdate,
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{
+					kueue.WorkloadSliceNameAnnotation:             "slice",
+					autoscaling.ProvisioningClassPodAnnotationKey: "old-class",
+				}).
+				Obj(),
 		},
 		"strips stale consume annotation from elastic template when absent in admission": {
 			featureGates: map[featuregate.Feature]bool{
@@ -619,7 +632,13 @@ func TestMergeRestore(t *testing.T) {
 					autoscaling.ProvisioningRequestPodAnnotationKey: "new-request",
 				},
 			},
-			wantError: true,
+			wantError: ErrInvalidPodSetUpdate,
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{
+					kueue.WorkloadSliceNameAnnotation:               "slice",
+					autoscaling.ProvisioningRequestPodAnnotationKey: "old-request",
+				}).
+				Obj(),
 		},
 		"updated workload annotation for a non-elastic admission": {
 			podSet: utiltestingapi.MakePodSet("", 1).
@@ -632,7 +651,12 @@ func TestMergeRestore(t *testing.T) {
 					kueue.WorkloadAnnotation: "new-workload",
 				},
 			},
-			wantError: true,
+			wantError: ErrInvalidPodSetUpdate,
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{
+					kueue.WorkloadAnnotation: "old-workload",
+				}).
+				Obj(),
 		},
 		"conflicting node selector": {
 			podSet: basePodSet.DeepCopy(),
@@ -641,7 +665,8 @@ func TestMergeRestore(t *testing.T) {
 					"ns0": "ns0v1",
 				},
 			},
-			wantError: true,
+			wantError:  ErrInvalidPodSetUpdate,
+			wantPodSet: basePodSet.DeepCopy(),
 		},
 		"podset with scheduling gate; empty info": {
 			podSet: utiltestingapi.MakePodSet("", 1).
@@ -746,15 +771,15 @@ func TestMergeRestore(t *testing.T) {
 
 			gotError := Merge(utiltesting.NewLogger(t), &tc.podSet.Template.ObjectMeta, &tc.podSet.Template.Spec, tc.info)
 
-			if tc.wantError != (gotError != nil) {
-				t.Errorf("Unexpected error status want: %v", tc.wantError)
+			if diff := cmp.Diff(tc.wantError, gotError, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected error (-want/+got):\n%s", diff)
 			}
 
-			if !tc.wantError {
-				if diff := cmp.Diff(tc.wantPodSet.Template, tc.podSet.Template, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected template (-want/+got):\n%s", diff)
-				}
+			if diff := cmp.Diff(tc.wantPodSet.Template, tc.podSet.Template); diff != "" {
+				t.Errorf("Unexpected template (-want/+got):\n%s", diff)
+			}
 
+			if tc.wantError == nil {
 				// By default, restore from the PodSet before Merge and expect it back.
 				restoreInfo := FromPodSet(orig)
 				if tc.restoreInfo != nil {
@@ -768,7 +793,7 @@ func TestMergeRestore(t *testing.T) {
 				if gotRestoreChange != tc.wantRestoreChanges {
 					t.Errorf("Unexpected restore change status want:%v", tc.wantRestoreChanges)
 				}
-				if diff := cmp.Diff(wantRestored.Template, tc.podSet.Template, cmpopts.EquateEmpty()); diff != "" {
+				if diff := cmp.Diff(wantRestored.Template, tc.podSet.Template); diff != "" {
 					t.Errorf("Unexpected template (-want/+got):\n%s", diff)
 				}
 			}

@@ -3867,10 +3867,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: spreadingWorkload.Clone().Name("other").PodSets(*utiltestingapi.MakePodSet("other", 1).
 				RequiredTopologyRequest(corev1.LabelHostname).
 				Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation}).Obj()).Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.TASTopologySpreading:                         true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		"default spreading selector before job adoption": {
 			wl1:          spreadingWorkload.Clone().JobUID("").Obj(),
@@ -4006,8 +4003,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				PodSets(*utiltestingapi.MakePodSet("f8172213", 1).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
-			wantSame:     true,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: true,
 		},
 		// Position still matters: requests are matched to PodSets by index.
 		"PodSet requests swapped between the same names when the name is ignored": {
@@ -4021,8 +4017,7 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("a", 1).Request(corev1.ResourceCPU, "2").Obj(),
 					*utiltestingapi.MakePodSet("b", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: false,
 		},
 		// The Pod group case: same two roles, distinct per-Workload names that sort
 		// into opposite positions, so the ordered descriptions differ.
@@ -4037,8 +4032,7 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("12b10b3c", 1).Request(corev1.ResourceCPU, "2").Obj(),
 					*utiltestingapi.MakePodSet("a4586327", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: false,
 		},
 	}
 	for name, tc := range cases {

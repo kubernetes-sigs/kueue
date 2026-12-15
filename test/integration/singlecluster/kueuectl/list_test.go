@@ -23,6 +23,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/duration"
 	testingclock "k8s.io/utils/clock/testing"
@@ -314,6 +315,23 @@ wl2                                             very-long-local-queue-name      
 					duration.HumanDuration(executeTime.Sub(wl1.CreationTimestamp.Time)),
 					duration.HumanDuration(executeTime.Sub(wl2.CreationTimestamp.Time)),
 				)))
+		})
+
+		ginkgo.It("Should print workloads list with the API group in JOB TYPE", func() {
+			wlOwned := utiltestingapi.MakeWorkload("wl-owned", ns.Name).
+				Queue("lq1").
+				OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "job1-uid").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOwned)
+
+			executeTime := time.Now()
+			output, errOutput := executeKueuectl(cfg, []string{"list", "workload", "--field-selector",
+				fmt.Sprintf("metadata.name=%s", wlOwned.Name), "--namespace", ns.Name}, withClock(testingclock.NewFakeClock(executeTime)))
+			gomega.Expect(errOutput.String()).Should(gomega.BeEmpty())
+			gomega.Expect(output.String()).Should(gomega.Equal(fmt.Sprintf(`NAME       JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl-owned   job.batch   job1       lq1                         PENDING                                   %s
+`,
+				duration.HumanDuration(executeTime.Sub(wlOwned.CreationTimestamp.Time)))))
 		})
 
 		ginkgo.It("Should filter workloads by status.admission.clusterQueue field selector", func() {

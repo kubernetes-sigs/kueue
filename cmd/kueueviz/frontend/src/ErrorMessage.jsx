@@ -14,11 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState } from 'react';
-import { Typography, Button, Collapse, Box, Paper } from '@mui/material';
-import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
-import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
-import './App.css';
+import { useState } from "react";
+import { Typography, Button, Collapse, Box, Paper } from "@mui/material";
+import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
+import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
+import "./App.css";
 
 /**
  * Converts an error of any type to a displayable string.
@@ -26,8 +26,8 @@ import './App.css';
  */
 export const errorToString = (error) => {
   if (error === undefined) return undefined;
-  if (typeof error === 'string') return error;
-  if (error && typeof error.message === 'string' && error.message.length > 0) return error.message;
+  if (typeof error === "string") return error;
+  if (error && typeof error.message === "string" && error.message.length > 0) return error.message;
   try {
     const stringified = JSON.stringify(error);
     return stringified !== undefined ? stringified : String(error);
@@ -38,16 +38,16 @@ export const errorToString = (error) => {
 
 const ErrorMessage = ({ error }) => {
   const [expanded, setExpanded] = useState(false);
-  
+
   if (!error) return null;
 
   // Extract the first line as the summary
-  const errorString = errorToString(error) || '';
-  const lines = errorString.split('\n');
+  const errorString = errorToString(error) || "";
+  const lines = errorString.split("\n");
   const errorSummary = lines[0];
-  
+
   // The rest is considered details
-  const errorDetails = lines.slice(1).join('\n');
+  const errorDetails = lines.slice(1).join("\n");
 
   return (
     <Paper className="error-message" elevation={2}>
@@ -57,11 +57,11 @@ const ErrorMessage = ({ error }) => {
       <Typography variant="body1" color="error.dark">
         {errorSummary}
       </Typography>
-      
+
       {errorDetails && (
         <Box className="error-details-container">
-          <Button 
-            variant="text" 
+          <Button
+            variant="text"
             color="primary"
             onClick={() => setExpanded(!expanded)}
             endIcon={expanded ? <KeyboardArrowUpIcon /> : <KeyboardArrowDownIcon />}
@@ -69,15 +69,15 @@ const ErrorMessage = ({ error }) => {
           >
             {expanded ? "Hide Details" : "Show Details"}
           </Button>
-          
+
           <Collapse in={expanded}>
             <Box className="error-details-content">
-              <Typography 
-                variant="body2" 
-                color="textSecondary" 
+              <Typography
+                variant="body2"
+                color="textSecondary"
                 component="div"
                 className="error-details-text"
-                sx={{ whiteSpace: 'pre-wrap' }}
+                sx={{ whiteSpace: "pre-wrap" }}
               >
                 {errorDetails}
               </Typography>
@@ -89,4 +89,4 @@ const ErrorMessage = ({ error }) => {
   );
 };
 
-export default ErrorMessage; 
+export default ErrorMessage;

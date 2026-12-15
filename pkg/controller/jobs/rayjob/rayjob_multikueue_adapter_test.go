@@ -268,7 +268,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync creates missing remote rayjob, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersRayJobs: []rayv1.RayJob{
 				*rayJobBuilder.DeepCopy(),
 			},
@@ -296,7 +295,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"terminal: workload reference in annotation": {
 			wantStatusPatches:   1,
-			featureGates:        map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersRayJobs:     jobs(managerJob),
 			workerRayJobs:       jobs(annotated),
 			operation:           terminalSync(oldSlice, true),

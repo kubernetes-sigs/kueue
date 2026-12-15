@@ -199,10 +199,20 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 	return latestAdmittedWl, nil
 }
 
+// PreviousAdmittedSlice returns the latest admitted, non-evicted slice in wl's
+// chain, or nil when there is none or it is wl itself. Finished (replaced)
+// slices are included because their pods remain the running capacity baseline
+// while a successor waits.
+func PreviousAdmittedSlice(ctx context.Context, c client.Client, wl *kueue.Workload) (*kueue.Workload, error) {
+	prev, err := FindLatestAdmittedWorkloadForSlice(ctx, c, wl.Namespace, SliceName(wl), WithFinishedWorkloads())
+	if err != nil || prev == nil || prev.Name == wl.Name {
+		return nil, err
+	}
+	return prev, nil
+}
+
 // PreviousAdmittedPodSetCounts returns the effective PodSet counts of the
-// latest admitted, non-evicted slice in wl's chain other than wl itself, or
-// nil when there is none. Finished (replaced) slices are included because
-// their pods remain the running capacity baseline while a successor waits.
+// slice that PreviousAdmittedSlice returns, or nil when there is none.
 // Counts are the granted counts capped by the count after reclaim, so a
 // predecessor admitted for 3 with 1 pod reclaimed is a baseline of 2, the
 // same way quota accounting sees it.
@@ -210,8 +220,8 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 // This is the baseline an incremental scale-up (e.g. a ProvisioningRequest or
 // a partial atomic scale-up) should subtract from wl's own counts.
 func PreviousAdmittedPodSetCounts(ctx context.Context, c client.Client, wl *kueue.Workload) (workload.PodSetsCounts, error) {
-	prev, err := FindLatestAdmittedWorkloadForSlice(ctx, c, wl.Namespace, SliceName(wl), WithFinishedWorkloads())
-	if err != nil || prev == nil || prev.Name == wl.Name {
+	prev, err := PreviousAdmittedSlice(ctx, c, wl)
+	if err != nil || prev == nil {
 		return nil, err
 	}
 	return workload.ExtractGrantedPodSetCountsAfterReclaim(prev), nil

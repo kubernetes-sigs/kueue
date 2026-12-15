@@ -253,3 +253,53 @@ func TestIsUnconstrainedByDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestOutermostSliceSize(t *testing.T) {
+	cases := map[string]struct {
+		tr   *kueue.PodSetTopologyRequest
+		want int32
+	}{
+		"no topology request": {
+			want: 1,
+		},
+		"no slice constraints": {
+			tr:   &kueue.PodSetTopologyRequest{Required: new("cloud.com/rack")},
+			want: 1,
+		},
+		"legacy slice fields": {
+			tr: &kueue.PodSetTopologyRequest{
+				PodSetSliceRequiredTopology: new("cloud.com/rack"),
+				PodSetSliceSize:             new(int32(4)),
+			},
+			want: 4,
+		},
+		"legacy slice topology without a size": {
+			tr:   &kueue.PodSetTopologyRequest{PodSetSliceRequiredTopology: new("cloud.com/rack")},
+			want: 0,
+		},
+		"multi-layer constraints use the first layer": {
+			tr: &kueue.PodSetTopologyRequest{
+				PodsetSliceRequiredTopologyConstraints: []kueue.PodsetSliceRequiredTopologyConstraint{
+					{Topology: "cloud.com/block", Size: 8},
+					{Topology: "cloud.com/rack", Size: 2},
+				},
+			},
+			want: 8,
+		},
+		"negative size": {
+			tr: &kueue.PodSetTopologyRequest{
+				PodsetSliceRequiredTopologyConstraints: []kueue.PodsetSliceRequiredTopologyConstraint{
+					{Topology: "cloud.com/rack", Size: -1},
+				},
+			},
+			want: 0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := OutermostSliceSize(tc.tr); got != tc.want {
+				t.Errorf("OutermostSliceSize() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

@@ -118,7 +118,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	flags.AddAllNamespacesFlagVar(cmd, &o.AllNamespaces)
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
@@ -232,8 +232,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 
 		job, ok := infos[0].Object.(*unstructured.Unstructured)
 		if !ok {
-			fmt.Fprintf(o.ErrOut, "Invalid object %+v. Unexpected type %T", job, infos[0].Object)
-			return nil
+			return fmt.Errorf("unexpected type %T", infos[0].Object)
 		}
 		o.forObject = job
 	}
@@ -389,7 +388,7 @@ func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.U
 	if len(list.Items) == 0 {
 		return
 	}
-	filteredItems := make([]kueue.Workload, 0, len(o.LocalQueueFilter))
+	filteredItems := make([]kueue.Workload, 0, len(list.Items))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
 			o.filterByOwnerReference(&wl, ownerUID) {

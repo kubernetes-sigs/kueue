@@ -93,8 +93,7 @@ func Test_GetResourceRequests(t *testing.T) {
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 			},
-			mappings:     []configapi.DeviceClassMapping{{Name: corev1.ResourceCPU, DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1"}}},
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
+			mappings: []configapi.DeviceClassMapping{{Name: corev1.ResourceCPU, DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1"}}},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {corev1.ResourceCPU: resource.MustParse("2")},
 			},
@@ -858,7 +857,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-fallback", "claim-tmpl-fa-fallback").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
@@ -885,7 +883,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-short", "claim-tmpl-fa-short").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("firstAvailable"),
@@ -913,7 +910,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-nocel", "claim-tmpl-fa-nocel").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
@@ -945,7 +941,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-release", "claim-tmpl-fa-release").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
@@ -972,7 +967,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-reserve", "claim-tmpl-fa-reserve").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1058,7 +1052,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-backtrack", "claim-tmpl-backtrack").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
@@ -1088,7 +1081,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-backtrack", "claim-tmpl-backtrack").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
@@ -1494,7 +1486,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-backtrack", "claim-tmpl-backtrack").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1670,7 +1661,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa-short-skip", "claim-tmpl-fa-short-skip").
 					Obj()).
 				Obj(),
-			featureGates:    map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			skipDeviceCheck: true,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
@@ -2061,7 +2051,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-fa", "claim-tmpl-fa-noclass").
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.NotFound(
 					field.NewPath("spec", "podSets").
@@ -2306,8 +2295,7 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-mixed", "claim-tmpl-mixed-fa").
 					Obj()).
 				Obj(),
-			excluded:     []corev1.ResourceName{"nic-a.example.com"},
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
+			excluded: []corev1.ResourceName{"nic-a.example.com"},
 			wantErr: field.ErrorList{
 				field.NotFound(
 					field.NewPath("spec", "podSets").
@@ -2388,9 +2376,8 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-nic", "claim-tmpl-nic-fa").
 					Obj()).
 				Obj(),
-			excluded:     []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			want:         map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
+			excluded: []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
+			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
 		"firstAvailable whose alternatives are all excluded skips the CEL device check": {
 			extraObjects: []runtime.Object{
@@ -2415,9 +2402,8 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-nic", "claim-tmpl-nic-fa-cel").
 					Obj()).
 				Obj(),
-			excluded:     []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			want:         map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
+			excluded: []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
+			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
 	}
 
@@ -2531,8 +2517,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 					).Obj(),
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(8)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(8)},
 		},
 		"a request whose alternatives differ in count refuses the whole claim": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2547,7 +2532,6 @@ func TestChargesForClaimSpec(t *testing.T) {
 					).Obj(),
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.Invalid(field.NewPath("devices", "requests").Index(1).Child("firstAvailable").Index(1).Child("count"), nil, ""),
 			},
@@ -2562,8 +2546,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 					).Obj(),
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(6)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(6)},
 		},
 		"a sum past the int64 range is kept exactly rather than saturated": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2572,8 +2555,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 					testingdra.MakeFirstAvailableRequest("r1", testingdra.MakeDeviceSubRequest("fast", "fast.example.com", 1).Obj()).Obj(),
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(math.MaxInt64).AddInt64(1)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(math.MaxInt64).AddInt64(1)},
 		},
 		// The claim is charged the sum of the per-request counts, so 1+4+7+6+9,
 		// whatever alternative each request ends up with.
@@ -2602,8 +2584,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 					).Obj(),
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(27)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(27)},
 		},
 		"an empty firstAvailable is reported against firstAvailable, not as a missing exactly": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2614,7 +2595,6 @@ func TestChargesForClaimSpec(t *testing.T) {
 					},
 				).
 				Build(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.Required(field.NewPath("devices", "requests").Index(0).Child("firstAvailable"), ""),
 			},

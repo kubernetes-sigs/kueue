@@ -22,10 +22,16 @@ aliases:
   kueueviz-reviewers:
     - danylott
     - mykysha
+  multikueue-approvers:
+    - mbobrovskyi
+    - olekzabl
+  multikueue-reviewers:
+    - kevin85421
   concurrent-admission-reviewers:
     - ivnovakov
   configurable-preemptions-reviewers:
     - dkaluza
+    - Nilsachy
   tas-reviewers:
     - reruno
   appwrapper-integration-approvers:
@@ -36,6 +42,8 @@ aliases:
     - vladikkuzn
   job-integration-approvers:
     - mbobrovskyi
+  job-integration-reviewers:
+    - vladikkuzn
   jobset-integration-approvers:
     - mbobrovskyi
   kubeflow-integration-approvers:
@@ -43,6 +51,7 @@ aliases:
   leaderworkerset-integration-approvers:
     - mbobrovskyi
   leaderworkerset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   mpijob-integration-approvers:
     - mbobrovskyi
@@ -52,13 +61,20 @@ aliases:
     - vladikkuzn
   ray-integration-approvers:
     - mbobrovskyi
+  ray-integration-reviewers:
+    - kevin85421
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   trainjob-integration-approvers:
     - mbobrovskyi
   jobframework-implementation-approvers:
+    - mbobrovskyi
+  jobframework-implementation-reviewers:
+    - vladikkuzn
+  webhooks-approvers:
     - mbobrovskyi
   kueue-priority-booster-reviewers:
     - vladikkuzn
@@ -67,6 +83,8 @@ aliases:
     - kannon92
   dependency-emeritus-approvers:
     - pbundyra
+  workload-approvers:
+    - mbobrovskyi
   test-approvers:
     - mbobrovskyi
     - olekzabl
@@ -83,6 +101,7 @@ aliases:
   agent-approvers:
     - amy
     - kannon92
+    - vladikkuzn
   agent-reviewers:
     - vladikkuzn
     - amy
@@ -90,6 +109,10 @@ aliases:
   agent-emeritus-approvers:
     - pbundyra
   hugo-approvers:
+    - mbobrovskyi
+  site-reviewers:
+    - vladikkuzn
+  visibility-approvers:
     - mbobrovskyi
   infra-approvers:
     - mbobrovskyi

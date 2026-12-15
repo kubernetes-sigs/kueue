@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState } from 'react';
-import { Button } from '@mui/material';
-import YamlViewer from './YamlViewer';
+import { useState } from "react";
+import { Button } from "@mui/material";
+import YamlViewer from "./YamlViewer";
 
 const ViewYamlButton = ({ resourceType, resourceName, namespace = null }) => {
   const [yamlViewerOpen, setYamlViewerOpen] = useState(false);
@@ -37,11 +37,11 @@ const ViewYamlButton = ({ resourceType, resourceName, namespace = null }) => {
         size="small"
         color="primary"
         onClick={handleViewYaml}
-        sx={{ textTransform: 'none' }}
+        sx={{ textTransform: "none" }}
       >
         View YAML
       </Button>
-      
+
       <YamlViewer
         open={yamlViewerOpen}
         onClose={handleCloseYamlViewer}

@@ -19,6 +19,7 @@ package sparkapplication
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
 	corev1 "k8s.io/api/core/v1"
@@ -70,7 +71,6 @@ func TestAddVolumes(t *testing.T) {
 	tests := map[string]struct {
 		pod             *corev1.Pod
 		app             *sparkv1beta2.SparkApplication
-		wantErr         bool
 		wantVolumes     []string
 		wantVolumeMount []string
 	}{
@@ -141,34 +141,24 @@ func TestAddVolumes(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			err := addVolumes(tc.pod, tc.app)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("addVolumes() error = %v, wantErr %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("addVolumes() error = %v", err)
 			}
 
 			var gotVolumes []string
 			for _, v := range tc.pod.Spec.Volumes {
 				gotVolumes = append(gotVolumes, v.Name)
 			}
-			if len(gotVolumes) != len(tc.wantVolumes) {
-				t.Fatalf("pod.Spec.Volumes = %v, want %v", gotVolumes, tc.wantVolumes)
-			}
-			for i, name := range tc.wantVolumes {
-				if gotVolumes[i] != name {
-					t.Errorf("pod.Spec.Volumes[%d] = %v, want %v", i, gotVolumes[i], name)
-				}
+			if diff := cmp.Diff(tc.wantVolumes, gotVolumes); diff != "" {
+				t.Errorf("Unexpected volumes (-want,+got):\n%s", diff)
 			}
 
 			var gotMounts []string
 			for _, m := range tc.pod.Spec.Containers[0].VolumeMounts {
 				gotMounts = append(gotMounts, m.Name)
 			}
-			if len(gotMounts) != len(tc.wantVolumeMount) {
-				t.Fatalf("container.VolumeMounts = %v, want %v", gotMounts, tc.wantVolumeMount)
-			}
-			for i, name := range tc.wantVolumeMount {
-				if gotMounts[i] != name {
-					t.Errorf("container.VolumeMounts[%d] = %v, want %v", i, gotMounts[i], name)
-				}
+			if diff := cmp.Diff(tc.wantVolumeMount, gotMounts); diff != "" {
+				t.Errorf("Unexpected volume mounts (-want,+got):\n%s", diff)
 			}
 		})
 	}

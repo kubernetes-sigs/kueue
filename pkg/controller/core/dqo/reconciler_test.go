@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -99,16 +100,12 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 	halfMultiplier := resource.MustParse("0.5")
 
 	cases := map[string]struct {
-		enableFeatureGate *bool
+		featureGates      map[featuregate.Feature]bool
 		dqo               *kueuealpha.DynamicQuotaOrchestrator
 		capacityProviders []*kueuealpha.CapacityProvider
-		cohorts           []*kueue.Cohort
 		clusterQueues     []*kueue.ClusterQueue
-		otherDQOs         []*kueuealpha.DynamicQuotaOrchestrator
 		wantDQO           *kueuealpha.DynamicQuotaOrchestrator
-		wantCohorts       []*kueue.Cohort
 		wantClusterQueues []*kueue.ClusterQueue
-		wantErr           bool
 	}{
 		"discovery-only: provider not found": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -123,7 +120,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Message: `CapacityProvider "non-existent-provider" not found`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"discovery-only: provider not ready (no condition)": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -141,7 +137,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Message: `CapacityProvider "cp-1" is not synchronized`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"discovery-only: stale provider generation is not ready": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-stale").
@@ -690,7 +685,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 				Obj(),
 		},
 		"feature gate disabled": {
-			enableFeatureGate: new(bool),
+			featureGates: map[featuregate.Feature]bool{features.DynamicQuotaOrchestration: false},
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-disabled").
 				DiscoveryProvider("cp-1", nil).
 				Obj(),
@@ -702,23 +697,15 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if tc.enableFeatureGate != nil {
-				features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, *tc.enableFeatureGate)
-			}
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			builder := utiltesting.NewClientBuilder()
 
 			objs := []client.Object{tc.dqo}
 			for _, cp := range tc.capacityProviders {
 				objs = append(objs, cp)
 			}
-			for _, co := range tc.cohorts {
-				objs = append(objs, co)
-			}
 			for _, cq := range tc.clusterQueues {
 				objs = append(objs, cq)
-			}
-			for _, other := range tc.otherDQOs {
-				objs = append(objs, other)
 			}
 
 			cl := builder.WithObjects(objs...).WithStatusSubresource(objs...).Build()
@@ -728,8 +715,8 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 			_, err := r.Reconcile(ctx, reconcile.Request{
 				Name: tc.dqo.Name,
 			})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Reconcile error = %v, wantErr %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("Reconcile error = %v", err)
 			}
 
 			var gotDQO kueuealpha.DynamicQuotaOrchestrator
@@ -754,17 +741,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 				}
 				if diff := cmp.Diff(wantCQ.Status.EffectiveQuotas, gotCQ.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected EffectiveQuotas for ClusterQueue %s (-want +got):\n%s", wantCQ.Name, diff)
-				}
-			}
-
-			for _, wantCohort := range tc.wantCohorts {
-				var gotCohort kueue.Cohort
-				if err := cl.Get(ctx, types.NamespacedName{Name: wantCohort.Name}, &gotCohort); err != nil {
-					t.Errorf("Failed to get Cohort %s: %v", wantCohort.Name, err)
-					continue
-				}
-				if diff := cmp.Diff(wantCohort.Status.EffectiveQuotas, gotCohort.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected EffectiveQuotas for Cohort %s (-want +got):\n%s", wantCohort.Name, diff)
 				}
 			}
 		})

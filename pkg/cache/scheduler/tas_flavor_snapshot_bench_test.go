@@ -340,8 +340,6 @@ const benchPoolLabel = "bench.kueue.x-k8s.io/pool"
 // served from matchingLeavesCache after the first cycle, so what is left is the
 // leader's.
 func BenchmarkTASLeaderFeasibility(b *testing.B) {
-	features.SetFeatureGateDuringTest(b, features.TASLeaderPodSetFeasibility, true)
-
 	for _, nodeCount := range []int{500, 2500} {
 		b.Run(fmt.Sprintf("nodes=%d", nodeCount), func(b *testing.B) {
 			b.ReportAllocs()

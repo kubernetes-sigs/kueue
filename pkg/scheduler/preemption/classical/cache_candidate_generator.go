@@ -27,6 +27,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/resources"
+	utilheap "sigs.k8s.io/kueue/pkg/util/heap"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -42,7 +43,12 @@ type cacheCandidateIterator struct {
 	// segment's output is the ordered merge of its buckets.
 	segments     [numSegments][]*bucket
 	segmentIndex int
+	segmentHeap  *utilheap.Heap[bucket, int]
 	cmp          schdcache.CandidateOrderComparator
+	// pending is the last returned bucket, whose next eligible head must be
+	// found after the caller has updated the snapshot. Callers remove yielded
+	// workloads; quota changes in other buckets are checked when they are popped.
+	pending *bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -71,6 +77,13 @@ type bucket struct {
 	hasHierarchicalAdvantage bool
 	sortedWorkloads          []*workload.Info
 	idx                      int
+	// heapOrder is the bucket's position in its segment. It keys the bucket in
+	// segmentHeap and breaks ties between equal heads.
+	heapOrder int
+}
+
+func bucketHeapOrder(b *bucket) int {
+	return b.heapOrder
 }
 
 func (b *bucket) empty() bool {
@@ -183,43 +196,68 @@ func newCacheCandidateIterator(
 	}
 }
 
+// lessBuckets orders buckets by their heads, and keeps the segment order of
+// buckets whose heads compare equal.
+func (c *cacheCandidateIterator) lessBuckets(a, b *bucket) bool {
+	if cmp := c.cmp(a.top(), b.top()); cmp != 0 {
+		return cmp < 0
+	}
+	return a.heapOrder < b.heapOrder
+}
+
 func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
+	if c.pending != nil {
+		if _, ok := c.advanceToEligible(c.pending, borrow); ok {
+			c.segmentHeap.PushOrUpdate(c.pending)
+		}
+		c.pending = nil
+	}
 	for c.segmentIndex < numSegments {
-		if wl, variant, ok := c.nextFromSegment(c.segments[c.segmentIndex], borrow); ok {
+		if len(c.segments[c.segmentIndex]) == 0 {
+			c.segmentIndex++
+			continue
+		}
+		if c.segmentHeap == nil {
+			c.initSegmentHeap(borrow)
+		}
+		for c.segmentHeap.Len() > 0 {
+			b := c.segmentHeap.Pop()
+			variant, ok := c.advanceToEligible(b, borrow)
+			if !ok {
+				continue
+			}
+
+			// A bucket's head can change while earlier preemptions update the
+			// snapshot. Reinsert it when its new head is no longer the minimum.
+			if head := c.segmentHeap.Peek(); head != nil && c.lessBuckets(head, b) {
+				c.segmentHeap.PushOrUpdate(b)
+				continue
+			}
+
+			wl := b.top()
+			b.advance()
+			if !b.empty() {
+				// Push the bucket back in the next Next(), keyed by its next eligible
+				// head. With AFS, the ordering is not transitive across ClusterQueues,
+				// so keying the bucket by an ineligible head could misplace it.
+				c.pending = b
+			}
 			return wl, variant.PreemptionReason()
 		}
 		c.segmentIndex++
+		c.segmentHeap = nil
 	}
 	return nil, ""
 }
 
-// nextFromSegment returns the next valid candidate from a single segment, merging
-// the segment's per-CQ buckets on the fly. It selects the current minimum bucket
-// head by CandidatesOrdering, scanning the buckets on each pop.
-//
-// TODO: each pop costs O(K), where K is the number of candidate ClusterQueues, so
-// merging a segment is O(K×L) over its L candidates. Candidates are usually few, so
-// this simple scan is enough; if needed we may later heap or merge-sort the bucket
-// tops to lower the per-pop cost.
-func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, bool) {
-	var bestBucket *bucket
-	var bestVariant preemptionVariant
-	for _, b := range buckets {
-		variant, ok := c.advanceToEligible(b, borrow)
-		if !ok {
-			continue
-		}
-		if bestBucket == nil || c.cmp(b.top(), bestBucket.top()) < 0 {
-			bestBucket = b
-			bestVariant = variant
+func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
+	c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
+	for i, b := range c.segments[c.segmentIndex] {
+		b.heapOrder = i
+		if _, ok := c.advanceToEligible(b, borrow); ok {
+			c.segmentHeap.PushOrUpdate(b)
 		}
 	}
-	if bestBucket == nil {
-		return nil, Never, false
-	}
-	wl := bestBucket.top()
-	bestBucket.advance()
-	return wl, bestVariant, true
 }
 
 // advanceToEligible skips candidates that cannot be returned in the current run
@@ -253,6 +291,8 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
+	c.segmentHeap = nil
+	c.pending = nil
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
