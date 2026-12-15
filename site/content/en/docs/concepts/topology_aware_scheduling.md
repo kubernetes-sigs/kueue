@@ -262,7 +262,7 @@ for instructions on configuring feature gates.
 By default, the node is assumed to have failed if it is missing (removed from the
 cluster), or if its `conditions.Status.Ready` is not `True` and the workload's Pods
 scheduled on that node are either terminated or terminating. With the
-`TASKeepNodeWithSucceededPods` feature gate enabled, a node is not considered
+`TASKeepNodeWithSucceededPods` feature gate enabled (the default), a node is not considered
 failed when all of the workload's Pods assigned to it have succeeded and have the
 `kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep` annotation, because
 no other Pod runs in their place. When Kueue starts a job, it sets the annotation to
