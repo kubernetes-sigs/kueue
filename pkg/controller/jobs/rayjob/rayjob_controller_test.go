@@ -1023,6 +1023,27 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{}},
 		)
 
+	wantRestoredK8sJobModeJob := baseJob.Clone().
+		WithSubmissionMode(rayv1.K8sJobMode).
+		WithHeadGroupSpec(rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers:   []corev1.Container{{Name: "head", Image: "ray:latest"}},
+				NodeSelector: map[string]string{"restored": "true"},
+			},
+		}}).
+		WithWorkerGroups(
+			rayv1.WorkerGroupSpec{GroupName: "group1", Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+			}},
+			rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+			}},
+		).
+		WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "submitter"}},
+		}).
+		Obj()
+
 	testCases := map[string]struct {
 		job         *rayv1.RayJob
 		podSetsInfo []podset.PodSetInfo
@@ -1073,31 +1094,30 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			wantChanged: false,
 		},
 		"K8sJobMode with matching length restores pod sets including the submitter": {
-			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).Obj(),
+			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
+				Obj(),
 			podSetsInfo: []podset.PodSetInfo{
 				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
 				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
 				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
-				{Name: "submitter", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "submitter", NodeSelector: map[string]string{"restored": "submitter"}},
 			},
 			wantChanged: true,
-			wantJob: baseJob.Clone().
-				WithSubmissionMode(rayv1.K8sJobMode).
-				WithHeadGroupSpec(rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers:   []corev1.Container{{Name: "head", Image: "ray:latest"}},
-						NodeSelector: map[string]string{"restored": "true"},
-					},
-				}}).
-				WithWorkerGroups(
-					rayv1.WorkerGroupSpec{GroupName: "group1", Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
-					}},
-					rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
-					}},
-				).
+			wantJob:     wantRestoredK8sJobModeJob,
+		},
+		"K8sJobMode restores the submitter by name when it is not the last pod set": {
+			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
 				Obj(),
+			podSetsInfo: []podset.PodSetInfo{
+				{Name: "submitter", NodeSelector: map[string]string{"restored": "submitter"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
+			},
+			wantChanged: true,
+			wantJob:     wantRestoredK8sJobModeJob,
 		},
 	}
 

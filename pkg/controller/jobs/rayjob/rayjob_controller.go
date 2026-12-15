@@ -19,6 +19,7 @@ package rayjob
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -216,17 +217,34 @@ func (j *RayJob) RestorePodSetsInfo(ctx context.Context, podSetsInfo []podset.Po
 	}
 
 	// RayCluster pod sets come first, the optional submitter pod set is last.
-	rayClusterLen := raycluster.ExpectedPodSetsCount(j.Spec.RayClusterSpec)
-	changed = raycluster.RestorePodSetsInfo(ctx, j.Spec.RayClusterSpec, podSetsInfo[:rayClusterLen]) || changed
+	rayClusterInfos := podSetsInfo[:raycluster.ExpectedPodSetsCount(j.Spec.RayClusterSpec)]
+	var submitterInfo podset.PodSetInfo
+	if j.Spec.SubmissionMode == rayv1.K8sJobMode {
+		rayClusterInfos, submitterInfo = splitSubmitterPodSetInfo(podSetsInfo)
+	}
+	changed = raycluster.RestorePodSetsInfo(ctx, j.Spec.RayClusterSpec, rayClusterInfos) || changed
 
 	// submitter
 	if j.Spec.SubmissionMode == rayv1.K8sJobMode {
 		submitterPod := getSubmitterTemplate(j)
-		info := podSetsInfo[len(podSetsInfo)-1]
-		changed = podset.RestorePodSpec(&submitterPod.ObjectMeta, &submitterPod.Spec, info) || changed
+		changed = podset.RestorePodSpec(&submitterPod.ObjectMeta, &submitterPod.Spec, submitterInfo) || changed
 	}
 
 	return changed
+}
+
+// splitSubmitterPodSetInfo separates the submitter PodSetInfo from the RayCluster ones.
+// The submitter is matched by name, so it is found at any position. Unnamed entries
+// keep the positional layout, where the submitter is last.
+func splitSubmitterPodSetInfo(podSetsInfo []podset.PodSetInfo) ([]podset.PodSetInfo, podset.PodSetInfo) {
+	idx := len(podSetsInfo) - 1
+	for i := range podSetsInfo {
+		if podSetsInfo[i].Name == submitterJobPodSetName {
+			idx = i
+			break
+		}
+	}
+	return slices.Concat(podSetsInfo[:idx], podSetsInfo[idx+1:]), podSetsInfo[idx]
 }
 func (j *RayJob) IsOnHold() bool {
 	return j.Status.JobDeploymentStatus == rayv1.JobDeploymentStatusValidationFailed
