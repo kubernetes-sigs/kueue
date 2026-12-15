@@ -50,6 +50,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 OWNERS_ALIASES_PATH = REPO_ROOT / "OWNERS_ALIASES"
 WORKFLOW_BOT_AUTHORS = frozenset({"github-actions[bot]"})
 AUTHORIZED_RELEASE_ALIASES = ("release-team", "kueue-approvers")
+_TERMINAL_RESULTS = frozenset({"success", "fail"})
 
 # Historic release-utils.yml startup latency (comment -> workflow pickup) is ~19-39s
 # (median ~28s). Warn at 90s (~3x median) and time out at 300s (5 min) when no active
@@ -60,7 +61,6 @@ CHATOPS_START_TIMEOUT_SECONDS = 300
 RESULT_TAG_RE = re.compile(
     r'<!--\s*release-result\s+command="(?P<command>[^"]*)"(?:\s+result="(?P<result>[^"]*)")?(?:\s+[^>]*)?\s*-->'
 )
-FAILURE_COMMENT_RUN_RE = re.compile(r"/actions/runs/\d+")
 REUSE_PR_RE = re.compile(r"Reusing existing open PR #(\d+)")
 
 
@@ -172,15 +172,6 @@ def parse_result_comment(comment: IssueComment) -> Optional[ParsedResultComment]
     )
 
 
-def is_workflow_failure_comment(comment: IssueComment) -> bool:
-    """Return True if an authorized bot comment looks like a workflow failure report."""
-    return (
-        validate_author(comment.author, allow_bot=True)
-        and "❌" in comment.body
-        and bool(FAILURE_COMMENT_RUN_RE.search(comment.body))
-    )
-
-
 def _is_comment_after(
     comment: IssueComment,
     after_comment: Optional[IssueComment],
@@ -200,19 +191,15 @@ def find_command_result_comment(
     after_comment: Optional[IssueComment] = None,
     after_time: Optional[datetime] = None,
 ) -> Optional[ParsedResultComment]:
-    """Return the latest non-unauthorized result or validation-failure comment for `command`."""
+    """Return the latest terminal (`success` or `fail`) result comment for `command`."""
     for comment in reversed(comments):
         if not _is_comment_after(comment, after_comment, after_time):
             if after_comment is not None and comment.id and after_comment.id and comment.id <= after_comment.id:
                 break
             continue
         parsed = parse_result_comment(comment)
-        if parsed is not None:
-            if parsed.command == command and parsed.result != "unauthorized":
-                return parsed
-            continue
-        if is_workflow_failure_comment(comment):
-            return ParsedResultComment(command=command, result="fail", comment=comment)
+        if parsed is not None and parsed.command == command and parsed.result in _TERMINAL_RESULTS:
+            return parsed
     return None
 
 
@@ -222,12 +209,10 @@ def find_pending_command_comment(
     *,
     authorized_humans: Optional[Collection[str]] = None,
 ) -> Optional[IssueComment]:
-    """Return the latest authorized `/<command>` comment with no subsequent non-unauthorized result."""
+    """Return the latest authorized `/<command>` comment with no subsequent terminal result."""
     for comment in reversed(comments):
         parsed = parse_result_comment(comment)
-        if parsed is not None and parsed.command == command:
-            if parsed.result == "unauthorized":
-                continue
+        if parsed is not None and parsed.command == command and parsed.result in _TERMINAL_RESULTS:
             return None
         if (
             validate_author(comment.author, allow_human=True, authorized_humans=authorized_humans)
@@ -246,16 +231,8 @@ def command_succeeded_in_comments(
     """Return True if the latest authorized run of `step.command` in issue comments succeeded."""
     for comment in reversed(comments):
         parsed = parse_result_comment(comment)
-        if parsed is not None:
-            if parsed.command != step.command or parsed.result == "unauthorized":
-                continue
-            if parsed.result == "fail":
-                return False
-            if parsed.result == "success":
-                return True
-            if any(m in comment.body for m in step.failure_markers):
-                return False
-            return any(m in comment.body for m in step.success_markers)
+        if parsed is not None and parsed.command == step.command and parsed.result in _TERMINAL_RESULTS:
+            return parsed.result == "success"
         if (
             validate_author(comment.author, allow_human=True, authorized_humans=authorized_humans)
             and comment_triggers_command(comment.body, step.command)
@@ -344,15 +321,9 @@ class ChatOpsHandle(PendingStepHandle):
             after_time=self.trigger_time,
         )
         if result is not None:
-            body = result.comment.body
             if result.result == "fail":
-                return "failed", f"/{self.command} reported failure.\n{body}"
-            if result.result == "success":
-                return "done", None
-            if any(m in body for m in self.step.failure_markers):
-                return "failed", f"/{self.command} reported failure.\n{body}"
-            if any(m in body for m in self.step.success_markers):
-                return "done", None
+                return "failed", f"/{self.command} reported failure.\n{result.comment.body}"
+            return "done", None
 
         # No result comment yet: check whether release-utils.yml has an active run for this issue.
         active_runs = api.list_active_workflow_runs(ctx.issue_title)
@@ -505,8 +476,6 @@ class ChatOpsStep(Step):
     """ChatOps command step posted on the release issue and verified via comments."""
 
     command: str
-    success_markers: tuple[str, ...] = ("✅",)
-    failure_markers: tuple[str, ...] = ("❌",)
 
     def validate(self) -> list[str]:
         errors = super().validate()
@@ -514,15 +483,6 @@ class ChatOpsStep(Step):
             errors.append(f"ChatOps step [{self.id}] must define a non-empty string command.")
         if not self.marker:
             errors.append(f"ChatOps step [{self.id}] must have a <!-- step:... --> marker.")
-        if (
-            not isinstance(self.success_markers, tuple)
-            or not self.success_markers
-            or not all(isinstance(m, str) and m.strip() for m in self.success_markers)
-            or not isinstance(self.failure_markers, tuple)
-            or not self.failure_markers
-            or not all(isinstance(m, str) and m.strip() for m in self.failure_markers)
-        ):
-            errors.append(f"ChatOps step [{self.id}] must define non-empty status markers.")
         return errors
 
     def _is_already_published(self, ctx: ReleaseContext, api: ReleaseAPIHandler, cli: CLIHandler) -> bool:
@@ -535,6 +495,20 @@ class ChatOpsStep(Step):
             )
             return True
         return False
+
+    def _fetch_comments_if_incomplete(
+        self,
+        ctx: ReleaseContext,
+        api: ReleaseAPIHandler,
+        cli: CLIHandler,
+    ) -> Optional[list[IssueComment]]:
+        if self._is_already_published(ctx, api, cli):
+            return None
+        comments = api.list_issue_comments(ctx.issue_number)
+        if command_succeeded_in_comments(comments, self):
+            cli.info(f"✅ Step [{self.id}] already succeeded in issue comments — skipping.")
+            return None
+        return comments
 
     def _post_command(
         self,
@@ -557,6 +531,7 @@ class ChatOpsStep(Step):
             command=command,
             trigger_comment=posted_comment,
             trigger_time=trigger_time,
+            _last_check_time=now,
         )
 
     def execute(
@@ -568,11 +543,11 @@ class ChatOpsStep(Step):
         now: datetime,
         **_kwargs: Any,
     ) -> tuple[Optional[ChatOpsHandle], None]:
-        command = self.command
-        if self._is_already_published(ctx, api, cli):
+        comments = self._fetch_comments_if_incomplete(ctx, api, cli)
+        if comments is None:
             return None, None
 
-        comments = api.list_issue_comments(ctx.issue_number)
+        command = self.command
         pending_comment = find_pending_command_comment(comments, command)
         if pending_comment is not None:
             when = (
@@ -606,11 +581,7 @@ class ChatOpsStep(Step):
         now: datetime,
         **_kwargs: Any,
     ) -> Optional[ChatOpsHandle]:
-        if self._is_already_published(ctx, api, cli):
-            return None
-        comments = api.list_issue_comments(ctx.issue_number)
-        if command_succeeded_in_comments(comments, self):
-            cli.info(f"✅ Step [{self.id}] already succeeded in issue comments — skipping.")
+        if self._fetch_comments_if_incomplete(ctx, api, cli) is None:
             return None
         return self._post_command(ctx, api, cli, now)
 
@@ -652,6 +623,8 @@ class LocalScriptStep(Step):
 
             cli.info(f"▶ Running: {' '.join(cmd)}")
             result = cli.run_local_script(cmd, {"GITHUB_USER": github_user})
+            if result.disallowed:
+                return None, None
             if result.returncode == 0:
                 captured_pr = extract_pr_from_script_output(result.stdout, ctx.repo)
                 if captured_pr is not None:

@@ -276,6 +276,7 @@ class StepTests(unittest.TestCase):
         assert handle is not None
         self.assertEqual(handle.check(ctx=ctx, api=api2, cli=cli, now=t0 + timedelta(seconds=10))[0], "pending")
 
+        # Untagged bot validation-failure comment is ignored (H1: no cross-command poisoning).
         api2.issue_comments.append(
             IssueComment(
                 id=3,
@@ -284,9 +285,21 @@ class StepTests(unittest.TestCase):
                 author="github-actions[bot]",
             )
         )
-        status, detail = handle.check(ctx=ctx, api=api2, cli=cli, now=t0 + timedelta(seconds=20))
+        self.assertEqual(handle.check(ctx=ctx, api=api2, cli=cli, now=t0 + timedelta(seconds=20))[0], "pending")
+
+        # Tagged result="fail" for this command fails immediately.
+        api2.issue_comments.append(
+            make_result_comment(
+                4,
+                "tag-release",
+                "❌ Tag creation failed.",
+                result="fail",
+                created_at=t0 + timedelta(seconds=25),
+            )
+        )
+        status, detail = handle.check(ctx=ctx, api=api2, cli=cli, now=t0 + timedelta(seconds=30))
         self.assertEqual(status, "failed")
-        self.assertIn("Missing required automation", detail or "")
+        self.assertIn("Tag creation failed", detail or "")
 
     def test_chatops_draft_release_succeeded_but_report_success_failed(self) -> None:
         ctx = self._make_context()
@@ -387,7 +400,7 @@ class StepTests(unittest.TestCase):
         ]
         self.assertIsNone(step.find_pending_command_comment(comments, "tag-release"))
 
-        # Spoofed result comment and human failure comment with run URL are ignored.
+        # Spoofed result comment and untagged failure comments (human or bot) are ignored.
         spoofed_ok = make_result_comment(2, "tag-release", "✅ Fake success", author="untrusted-user")
         human_fail = IssueComment(
             id=3,
@@ -395,19 +408,15 @@ class StepTests(unittest.TestCase):
             created_at=t0 + timedelta(seconds=10),
             author=AUTHORIZED_TEST_ACTOR,
         )
-        self.assertIsNone(step.parse_result_comment(spoofed_ok))
-        self.assertFalse(step.is_workflow_failure_comment(human_fail))
-        self.assertFalse(step.command_succeeded_in_comments([spoofed_ok], step_6))
-
-        # Empty status markers are rejected by ChatOpsStep.validate().
-        bad_markers = step.ChatOpsStep(
-            id="6",
-            description="Tag",
-            marker="tag-release",
-            command="tag-release",
-            success_markers=("",),
+        untagged_bot_fail = IssueComment(
+            id=4,
+            body="❌ Automation actions validation failed.\nSee https://github.com/kubernetes-sigs/kueue/actions/runs/456",
+            created_at=t0 + timedelta(seconds=11),
+            author="github-actions[bot]",
         )
-        self.assertTrue(any("status markers" in e for e in bad_markers.validate()))
+        self.assertIsNone(step.parse_result_comment(spoofed_ok))
+        self.assertIsNone(step.find_command_result_comment([spoofed_ok, human_fail, untagged_bot_fail], "tag-release"))
+        self.assertFalse(step.command_succeeded_in_comments([spoofed_ok], step_6))
 
     def test_command_succeeded_uses_latest_run_and_krew_skipped_succeeds(self) -> None:
         ctx = self._make_context()
@@ -508,7 +517,7 @@ class StepTests(unittest.TestCase):
         self.assertEqual(handle.pr, PullRequestRef("kubernetes-sigs/kueue", 19201))
         self.assertTrue(any("HTTP 404" in w for w in cli.warnings))
 
-    def test_chatops_status_markers_fallback_and_comment_filtering(self) -> None:
+    def test_chatops_strict_result_protocol_and_comment_filtering(self) -> None:
         ctx = self._make_context()
         graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
         step_7 = graph["7"]
@@ -518,13 +527,13 @@ class StepTests(unittest.TestCase):
         t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
         cli = FakeCLIHandler()
 
-        # ### Images Ready (without ✅) completes step [7] even with empty result="" fallback.
         api = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
         api.clock = t0
         handle_7, _ = step_7.execute(ctx, api=api, cli=cli, now=t0)
         assert handle_7 is not None and handle_7.trigger_comment is not None
 
-        # Stale bot comment (id <= trigger_comment.id) and untagged ✅ / ❌ without run URL are ignored.
+        # Stale bot comment, untagged bot comments (even with ❌ + run URL), unauthorized,
+        # and empty result="" comments (even with ✅ / ❌ / ### Images Ready) are all ignored.
         api.issue_comments.insert(
             0,
             make_result_comment(
@@ -534,59 +543,63 @@ class StepTests(unittest.TestCase):
                 created_at=t0 - timedelta(seconds=5),
             ),
         )
-        api.issue_comments.append(
+        ignored_comments = [
             IssueComment(
                 id=api.next_comment_id(),
                 body="✅ Looks good (no marker tag)",
                 created_at=t0 + timedelta(seconds=5),
                 author="github-actions[bot]",
-            )
-        )
-        api.issue_comments.append(
+            ),
             IssueComment(
                 id=api.next_comment_id(),
-                body="❌ Something failed (no run URL)",
+                body="❌ Validation failed\nSee https://github.com/kubernetes-sigs/kueue/actions/runs/999",
                 created_at=t0 + timedelta(seconds=6),
                 author="github-actions[bot]",
-            )
-        )
-        # Neutral tagged comment with empty result="" and no success/failure markers stays pending.
-        api.issue_comments.append(
+            ),
             make_result_comment(
                 api.next_comment_id(),
                 "wait-for-images",
-                "Still working...",
-                result="",
+                "❌ Actor stranger is not authorized.",
+                result="unauthorized",
                 created_at=t0 + timedelta(seconds=7),
-            )
-        )
-        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=8))[0], "pending")
+            ),
+            make_result_comment(
+                api.next_comment_id(),
+                "wait-for-images",
+                "✅ Step started\n❌ Image digest missing\n### Images Ready",
+                result="",
+                created_at=t0 + timedelta(seconds=8),
+            ),
+        ]
+        api.issue_comments.extend(ignored_comments)
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=9))[0], "pending")
+        self.assertIsNotNone(step.find_pending_command_comment(api.issue_comments, "wait-for-images"))
+        self.assertFalse(step.command_succeeded_in_comments(api.issue_comments, step_7))
 
-        # Combined ✅ and ❌ with empty result="" gives failure precedence.
+        # Only explicit result="fail" or result="success" transitions state.
         api.issue_comments.append(
             make_result_comment(
                 api.next_comment_id(),
                 "wait-for-images",
-                "✅ Step started\n❌ Image digest missing",
-                result="",
-                created_at=t0 + timedelta(seconds=9),
+                "❌ Image digest missing",
+                result="fail",
+                created_at=t0 + timedelta(seconds=10),
             )
         )
-        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=10))[0], "failed")
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=11))[0], "failed")
 
-        # ### Images Ready (no ✅) succeeds with result="" fallback.
         api.issue_comments.append(
             make_result_comment(
                 api.next_comment_id(),
                 "wait-for-images",
                 "### Images Ready\nAll digests verified.",
-                result="",
-                created_at=t0 + timedelta(seconds=11),
+                result="success",
+                created_at=t0 + timedelta(seconds=12),
             )
         )
-        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=12))[0], "done")
+        self.assertEqual(handle_7.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=13))[0], "done")
 
-        # ⚠️ Skipped completes step [10] via fallback when result="".
+        # Empty result="" on step [10] is ignored even with "⚠️ Skipped"; result="success" succeeds.
         api_10 = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
         api_10.clock = t0
         handle_10, _ = step_10.execute(ctx, api=api_10, cli=cli, now=t0)
@@ -600,7 +613,17 @@ class StepTests(unittest.TestCase):
                 created_at=t0 + timedelta(seconds=10),
             )
         )
-        self.assertEqual(handle_10.check(ctx=ctx, api=api_10, cli=cli, now=t0 + timedelta(seconds=12))[0], "done")
+        self.assertEqual(handle_10.check(ctx=ctx, api=api_10, cli=cli, now=t0 + timedelta(seconds=11))[0], "pending")
+        api_10.issue_comments.append(
+            make_result_comment(
+                api_10.next_comment_id(),
+                "update-krew-index",
+                "⚠️ Skipped: not latest version",
+                result="success",
+                created_at=t0 + timedelta(seconds=12),
+            )
+        )
+        self.assertEqual(handle_10.check(ctx=ctx, api=api_10, cli=cli, now=t0 + timedelta(seconds=13))[0], "done")
 
         # id=0 timestamp fallback ignores earlier/missing created_at and matches >= trigger_time.
         trigger_zero = IssueComment(id=0, body="/wait-for-images", created_at=t0, author=AUTHORIZED_TEST_ACTOR)
@@ -623,6 +646,76 @@ class StepTests(unittest.TestCase):
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found.comment, at_time)
+
+    def test_chatops_clock_skew_local_delta_and_midrun_skip(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        step_6 = graph["6"]
+        assert isinstance(step_6, step.ChatOpsStep)
+        t0 = datetime(2026, 11, 23, 10, 0, 0, tzinfo=timezone.utc)
+        cli = FakeCLIHandler()
+
+        # H2: Server created_at 10 minutes behind local clock does NOT cause premature timeout.
+        api = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api.clock = t0 - timedelta(minutes=10)
+        handle, _ = step_6.execute(ctx, api=api, cli=cli, now=t0)
+        assert handle is not None
+        self.assertEqual(handle._last_check_time, t0)
+        status, _ = handle.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=30))
+        self.assertEqual(status, "pending")
+        self.assertEqual(handle.unlogged_elapsed_seconds, 30.0)
+        self.assertEqual(cli.warnings, [])
+
+        # Resuming a pre-existing pending comment still uses trigger_time on first check.
+        api_resume = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_resume.issue_comments.append(
+            IssueComment(
+                id=50,
+                body="/tag-release",
+                created_at=t0 - timedelta(seconds=120),
+                author=AUTHORIZED_TEST_ACTOR,
+            )
+        )
+        resumed_handle, _ = step_6.execute(ctx, api=api_resume, cli=cli, now=t0)
+        assert resumed_handle is not None
+        self.assertIsNone(resumed_handle._last_check_time)
+        status_resume, _ = resumed_handle.check(ctx=ctx, api=api_resume, cli=cli, now=t0)
+        self.assertEqual(status_resume, "pending")
+        self.assertEqual(resumed_handle.unlogged_elapsed_seconds, 120.0)
+
+        # H7: ChatOpsStep.execute() skips without reposting if command already succeeded mid-run.
+        api_done = FakeReleaseAPIHandler(body=make_ready_body(patch=True), auto_complete_commands=False)
+        api_done.issue_comments.append(
+            make_result_comment(60, "tag-release", "✅ Tagged", result="success", created_at=t0)
+        )
+        done_handle, done_pr = step_6.execute(ctx, api=api_done, cli=cli, now=t0)
+        self.assertIsNone(done_handle)
+        self.assertIsNone(done_pr)
+        self.assertEqual(api_done.comments_posted, [])
+
+    def test_local_script_disallowed_falls_back_to_manual_pr_prompt(self) -> None:
+        ctx = self._make_context()
+        graph = rg.build_release_graph(make_ready_body(patch=True), ctx.version)
+        script_step = graph["5.1"]
+        pr_step = graph["5.2"]
+        assert isinstance(script_step, step.LocalScriptStep)
+        assert isinstance(pr_step, step.PRStep)
+
+        api = FakeReleaseAPIHandler(body=make_ready_body(patch=True))
+        api.pr_states[("kubernetes-sigs/kueue", 19555)] = ["OPEN"]
+        cli = FakeCLIHandler(
+            run_script_fn=lambda _cmd, _env: LocalScriptResult(returncode=1, stdout="", disallowed=True),
+            pr_inputs=[PullRequestRef("kubernetes-sigs/kueue", 19555)],
+        )
+
+        handle, produced_pr = script_step.execute(ctx, cli=cli, github_user=AUTHORIZED_TEST_ACTOR)
+        self.assertIsNone(handle)
+        self.assertIsNone(produced_pr)
+        self.assertFalse(any("FAILED" in msg or "completed" in msg for msg in cli.messages))
+
+        pr_handle, _ = pr_step.execute(ctx, api=api, cli=cli, step_prs={})
+        assert isinstance(pr_handle, step.PRHandle)
+        self.assertEqual(pr_handle.pr, PullRequestRef("kubernetes-sigs/kueue", 19555))
 
     def test_chatops_other_active_first_poll_and_retry_short_circuit(self) -> None:
         ctx = self._make_context()

@@ -92,7 +92,6 @@ class ReleaseGraphTests(unittest.TestCase):
         self.assertEqual(patch_graph["11.1"].required_steps, ("10",))
         self.assertEqual(minor_graph["11.1"].required_steps, ("10",))
         self.assertIsInstance(patch_graph["10"], step.ChatOpsStep)
-        self.assertIn("⚠️ Skipped", patch_graph["10"].success_markers)
         self.assertEqual(patch_graph["15"].required_steps, ("13",))
         self.assertEqual(minor_graph["15"].required_steps, ("14.3.2",))
 
@@ -204,6 +203,13 @@ class ReleaseGraphTests(unittest.TestCase):
                 '- [ ] **[1]** A <!-- step-meta:{"kind":"prereq","applies_to":{}} -->\n'
             )
 
+        # Removed legacy status-marker keys are rejected as unsupported step-meta fields.
+        with self.assertRaisesRegex(ValueError, r"unsupported step-meta field\(s\): success_markers"):
+            rg.build_release_graph(
+                '- [ ] **[1]** A <!-- step:wait-for-images --> '
+                '<!-- step-meta:{"kind":"chatops","command":"wait-for-images","success_markers":["✅"]} -->\n'
+            )
+
         bad_graph = rg.ReleaseGraph(
             {
                 "1": step.PrereqStep(id="1", description="   ", applies_to="invalid"),
@@ -211,8 +217,7 @@ class ReleaseGraphTests(unittest.TestCase):
                     id="2",
                     description="ChatOps",
                     marker="cmd",
-                    command="cmd",
-                    success_markers=(),
+                    command="",
                 ),
                 "3": step.LocalScriptStep(id="3", description="Script", command=()),
                 "4": step.PRStep(id="4", description="PR wait", pr_default_repo=""),
@@ -222,7 +227,7 @@ class ReleaseGraphTests(unittest.TestCase):
         errs = bad_graph._validate()
         self.assertTrue(any("invalid applies_to" in e for e in errs), errs)
         self.assertTrue(any("empty description" in e for e in errs), errs)
-        self.assertTrue(any("status markers" in e for e in errs), errs)
+        self.assertTrue(any("non-empty string command" in e for e in errs), errs)
         self.assertTrue(any("command tuple" in e for e in errs), errs)
         self.assertTrue(any("pr_default_repo" in e for e in errs), errs)
         self.assertTrue(any("unknown or non-leaf" in e for e in errs), errs)
