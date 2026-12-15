@@ -145,23 +145,30 @@ func DefaultPodIndexOffsetForPodSetGroup(meta *metav1.ObjectMeta) {
 	}
 }
 
-// SetFailedNodeWithSucceededPods sets PodSetFailedNodeWithSucceededPodsAnnotation
-// on a Workload's PodSet template to Keep when the job never runs a succeeded
-// Pod of the PodSet again, and to Replace otherwise. It overwrites a value copied
-// from the job's Pod template, because only the integration knows whether
-// succeeded Pods are run again.
-func SetFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
-	if !features.Enabled(features.TASKeepNodeWithSucceededPods) {
+// DefaultFailedNodeWithSucceededPods sets PodSetFailedNodeWithSucceededPodsAnnotation
+// to Keep on a job's Pod template when the job never runs a succeeded Pod again,
+// unless the user already set the annotation.
+// Integrations call it when they start an admitted job, so the value follows the
+// job's spec at each admission. Stopping the job restores the original template.
+func DefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
+	if !NeedsDefaultFailedNodeWithSucceededPods(meta, keep) {
 		return
-	}
-	value := kueue.PodSetFailedNodeWithSucceededPodsReplace
-	if keep {
-		value = kueue.PodSetFailedNodeWithSucceededPodsKeep
 	}
 	if meta.Annotations == nil {
 		meta.Annotations = make(map[string]string, 1)
 	}
-	meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] = value
+	meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] = kueue.PodSetFailedNodeWithSucceededPodsKeep
+}
+
+// NeedsDefaultFailedNodeWithSucceededPods reports whether
+// DefaultFailedNodeWithSucceededPods sets the annotation on a Pod template with
+// this metadata.
+func NeedsDefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) bool {
+	if !keep || !features.Enabled(features.TopologyAwareScheduling) || !features.Enabled(features.TASKeepNodeWithSucceededPods) {
+		return false
+	}
+	_, found := meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation]
+	return !found
 }
 
 // NeedsDefaultPodIndexOffset reports whether DefaultPodIndexOffsetForPodSetGroup

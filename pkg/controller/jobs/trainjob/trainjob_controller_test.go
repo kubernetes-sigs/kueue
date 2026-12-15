@@ -192,9 +192,26 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 	groupWithOffsetJobset := groupJobset.DeepCopy()
 	groupWithOffsetJobset.Spec.ReplicatedJobs[1].Template.Spec.Template.Annotations[kueue.PodIndexOffsetAnnotation] = "1"
 	groupWithOffsetCtr := testingtrainjob.MakeClusterTrainingRuntime("test", groupWithOffsetJobset.Spec)
+	keepJobset := testingjobset.MakeJobSet("", "").ReplicatedJobs(
+		testingjobset.ReplicatedJobRequirements{Name: "node"},
+	).Obj()
+	keepCtr := testingtrainjob.MakeClusterTrainingRuntime("test", keepJobset.Spec)
+	restartingJobset := keepJobset.DeepCopy()
+	restartingJobset.Spec.FailurePolicy = &jobsetapi.FailurePolicy{MaxRestarts: 1}
+	restartingCtr := testingtrainjob.MakeClusterTrainingRuntime("test", restartingJobset.Spec)
+	replaceJobset := testingjobset.MakeJobSet("", "").ReplicatedJobs(
+		testingjobset.ReplicatedJobRequirements{
+			Name: "node",
+			PodAnnotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+			},
+		},
+	).Obj()
+	replaceCtr := testingtrainjob.MakeClusterTrainingRuntime("test", replaceJobset.Spec)
 	errRuntimeLookup := apierrors.NewServiceUnavailable("apiserver unavailable")
 
 	cases := map[string]struct {
+		featureGates     map[featuregate.Feature]bool
 		trainJob         *kftrainerapi.TrainJob
 		runtime          *kftrainerapi.ClusterTrainingRuntime
 		interceptorFuncs interceptor.Funcs
@@ -586,10 +603,136 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				Suspend(false).
 				Obj(),
 		},
+		"should set Keep for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+			trainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						Obj(),
+				}).Obj(),
+			runtime: keepCtr,
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:            "node",
+					Labels:          map[string]string{constants.PodSetLabel: "node"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			wantTrainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						ReplicatedJobs(
+							testingtrainjob.MakeReplicatedJobPatch("node").
+								PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+								PodLabel(constants.PodSetLabel, "node").
+								SchedulingGate(kueue.TopologySchedulingGate).
+								Obj(),
+						).
+						Obj(),
+				}).
+				Suspend(false).
+				Obj(),
+		},
+		"should not set Keep when the runtime can restart the JobSet": {
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+			trainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						Obj(),
+				}).Obj(),
+			runtime: restartingCtr,
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:            "node",
+					Labels:          map[string]string{constants.PodSetLabel: "node"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			wantTrainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						ReplicatedJobs(
+							testingtrainjob.MakeReplicatedJobPatch("node").
+								PodLabel(constants.PodSetLabel, "node").
+								SchedulingGate(kueue.TopologySchedulingGate).
+								Obj(),
+						).
+						Obj(),
+				}).
+				Suspend(false).
+				Obj(),
+		},
+		"should keep the failed node value set on the runtime": {
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+			trainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						Obj(),
+				}).Obj(),
+			runtime: replaceCtr,
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:            "node",
+					Labels:          map[string]string{constants.PodSetLabel: "node"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			wantTrainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						ReplicatedJobs(
+							testingtrainjob.MakeReplicatedJobPatch("node").
+								PodLabel(constants.PodSetLabel, "node").
+								SchedulingGate(kueue.TopologySchedulingGate).
+								Obj(),
+						).
+						Obj(),
+				}).
+				Suspend(false).
+				Obj(),
+		},
+		"should not set Keep when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: false},
+			trainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						Obj(),
+				}).Obj(),
+			runtime: keepCtr,
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:            "node",
+					Labels:          map[string]string{constants.PodSetLabel: "node"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			wantTrainJob: testTrainJob.Clone().
+				RuntimePatches([]kftrainerapi.RuntimePatch{
+					testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
+						EmptyMetadata().
+						ReplicatedJobs(
+							testingtrainjob.MakeReplicatedJobPatch("node").
+								PodLabel(constants.PodSetLabel, "node").
+								SchedulingGate(kueue.TopologySchedulingGate).
+								Obj(),
+						).
+						Obj(),
+				}).
+				Suspend(false).
+				Obj(),
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			clientBuilder := utiltesting.NewClientBuilder(kftrainerapi.AddToScheme, jobsetapi.AddToScheme).WithObjects()
 			indexer := utiltesting.AsIndexer(clientBuilder)
@@ -918,7 +1061,6 @@ func TestReconciler(t *testing.T) {
 		AdmittedAt(true, now)
 
 	cases := map[string]struct {
-		featureGates      map[featuregate.Feature]bool
 		reconcilerOptions []jobframework.Option
 		trainJob          *kftrainerapi.TrainJob
 		childJobSet       *jobsetapi.JobSet
@@ -944,39 +1086,6 @@ func TestReconciler(t *testing.T) {
 							Obj(),
 						*utiltestingapi.MakePodSet("foo", 1).
 							Containers(testingjobset.TestPodSpec.Containers...).
-							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
-							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
-							SubGroupCount(new(int32(1))).
-							Obj(),
-					).
-					Obj(),
-			},
-		},
-		"workload podsets are annotated to keep a failed node with succeeded Pods": {
-			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
-			reconcilerOptions: []jobframework.Option{
-				jobframework.WithManageJobsWithoutQueueName(true),
-				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
-			},
-			trainJob:     testTrainJob.DeepCopy(),
-			wantTrainJob: testTrainJob.DeepCopy(),
-			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload(testTrainJob.Name, testTrainJob.Namespace).
-					PodSets(
-						*utiltestingapi.MakePodSet("node", 1).
-							Containers(trainerContainer).
-							Annotations(map[string]string{
-								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-							}).
-							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
-							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
-							SubGroupCount(new(int32(1))).
-							Obj(),
-						*utiltestingapi.MakePodSet("foo", 1).
-							Containers(testingjobset.TestPodSpec.Containers...).
-							Annotations(map[string]string{
-								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-							}).
 							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
 							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
 							SubGroupCount(new(int32(1))).
@@ -1051,7 +1160,6 @@ func TestReconciler(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			clientBuilder := utiltesting.NewClientBuilder(kftrainerapi.AddToScheme, jobsetapi.AddToScheme)
 			kClient := clientBuilder.WithObjects(tc.trainJob, testCtr, mpiCtr, testNamespace).Build()

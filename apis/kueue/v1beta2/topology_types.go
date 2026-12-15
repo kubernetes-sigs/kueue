@@ -119,8 +119,9 @@ const (
 	// - Replace (default, also when the annotation is absent): replace the node,
 	//   because the job may run a succeeded Pod again.
 	// - Keep: keep the node, because the job never runs a succeeded Pod again.
-	// Kueue sets the annotation on the Workload's PodSets of batch/v1 Jobs,
-	// JobSets, and TrainJobs, which run as JobSets.
+	// Kueue reads the annotation from the Pods. When it starts a batch/v1 Job, or
+	// a JobSet or TrainJob that never restarts, it sets Keep on the Pod templates,
+	// unless the user already set the annotation there.
 	// This annotation is alpha-level for the TASKeepNodeWithSucceededPods feature gate.
 	PodSetFailedNodeWithSucceededPodsAnnotation = "kueue.x-k8s.io/podset-failed-node-with-succeeded-pods"
 

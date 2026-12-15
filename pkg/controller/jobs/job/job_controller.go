@@ -381,8 +381,6 @@ func (j *Job) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, err
 			return nil, err
 		}
 		podSet.TopologyRequest = topologyRequest
-		// The Job controller never runs a succeeded Pod again.
-		jobframeworktas.SetFailedNodeWithSucceededPods(&podSet.Template.ObjectMeta, true)
 	}
 	return []kueue.PodSet{
 		podSet,
@@ -403,7 +401,12 @@ func (j *Job) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSetsIn
 			j.Spec.Completions = j.Spec.Parallelism
 		}
 	}
-	return podset.Merge(ctrl.LoggerFrom(ctx), &j.Spec.Template.ObjectMeta, &j.Spec.Template.Spec, info)
+	if err := podset.Merge(ctrl.LoggerFrom(ctx), &j.Spec.Template.ObjectMeta, &j.Spec.Template.Spec, info); err != nil {
+		return err
+	}
+	// The Job controller never runs a succeeded Pod again.
+	jobframeworktas.DefaultFailedNodeWithSucceededPods(&j.Spec.Template.ObjectMeta, true)
+	return nil
 }
 
 func (j *Job) RestorePodSetsInfo(_ context.Context, podSetsInfo []podset.PodSetInfo) bool {

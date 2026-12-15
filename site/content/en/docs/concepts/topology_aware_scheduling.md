@@ -263,11 +263,12 @@ By default, the node is assumed to have failed if it is missing (removed from th
 cluster), or if its `conditions.Status.Ready` is not `True` and the workload's Pods
 scheduled on that node are either terminated or terminating. With the
 `TASKeepNodeWithSucceededPods` feature gate enabled, a node is not considered
-failed when all of the workload's Pods assigned to it have succeeded, their
-PodSet has the `kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep`
+failed when all of the workload's Pods assigned to it have succeeded, the Pods
+have the `kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep`
 annotation, and the workload reports them in `reclaimablePods`, because none of
-them needs to run again. Kueue sets the annotation to `Keep` for a batch/v1 Job,
-and for a JobSet that cannot restart: one without a `failurePolicy`, or with
+them needs to run again. When Kueue starts a job, it sets the annotation to `Keep` for a
+batch/v1 Job, and for a JobSet that cannot restart, unless the Pod template already has
+the annotation. A JobSet cannot restart when it has no `failurePolicy`, or has
 `maxRestarts: 0` and no `RestartJobSetAndIgnoreMaxRestarts` or
 `RestartJobAndIgnoreMaxRestarts` rule. A TrainJob runs as a JobSet, so the same
 rule applies to the JobSet that it creates. This doesn't apply when Kueue can't tell
