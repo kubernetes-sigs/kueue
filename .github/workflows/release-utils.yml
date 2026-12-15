@@ -67,6 +67,7 @@ jobs:
             ".github/actions/report-result/action.yml"
             "hack/releasing/authorize_release_actor.py"
             "hack/releasing/authorize_release_actor_test.py"
+            "hack/releasing/chatops_commands.py"
             "hack/releasing/log_to_issue.py"
             "hack/releasing/mark_step_done.py"
             "hack/releasing/requirements.txt"
@@ -96,6 +97,14 @@ jobs:
           See the [failed workflow run](${RUN_URL}) for details."
           gh issue comment "$ISSUE_NUMBER" --body "$BODY"
 
+      - name: Extract Command
+        id: extract_command
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          COMMAND="$(printf '%s' "$BODY" | python3 hack/releasing/chatops_commands.py || true)"
+          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
+
       - name: Verify Actor Authorization
         id: auth
         uses: $/.github/actions/authorize-release-actor
@@ -123,36 +132,8 @@ jobs:
             echo "branch=release-${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
           fi
 
-          COMMAND=""
-          if printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/sync-release-notes[[:space:]]*$'; then
-            COMMAND="sync-release-notes"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-release-candidate[[:space:]]*$'; then
-            COMMAND="create-release-candidate"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-release-branch[[:space:]]*$'; then
-            COMMAND="create-release-branch"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-devel-tag[[:space:]]*$'; then
-            COMMAND="create-devel-tag"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/tag-release[[:space:]]*$'; then
-            COMMAND="tag-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-draft-release[[:space:]]*$'; then
-            COMMAND="create-draft-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/wait-for-images[[:space:]]*$'; then
-            COMMAND="wait-for-images"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/wait-for-prod-images[[:space:]]*$'; then
-            COMMAND="wait-for-prod-images"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/publish-release[[:space:]]*$'; then
-            COMMAND="publish-release"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/update-krew-index[[:space:]]*$'; then
-            COMMAND="update-krew-index"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/merge-main-into-website[[:space:]]*$'; then
-            COMMAND="merge-main-into-website"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/create-milestone[[:space:]]*$'; then
-            COMMAND="create-milestone"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/pin-release-issue[[:space:]]*$'; then
-            COMMAND="pin-release-issue"
-          elif printf '%s' "$BODY" | tr -d '\r' | grep -qE '^/unpin-release-issue[[:space:]]*$'; then
-            COMMAND="unpin-release-issue"
-          else
+          COMMAND="$(printf '%s' "$BODY" | python3 hack/releasing/chatops_commands.py || true)"
+          if [ -z "$COMMAND" ]; then
             echo "error_message=❌ Invalid command format in comment: $COMMENT." >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -206,7 +187,9 @@ jobs:
         if: ${{ failure() && steps.validate.outcome == 'success' }}
         uses: $/.github/actions/report-result
         with:
+          command: ${{ steps.parse.outputs.command || steps.extract_command.outputs.command }}
           alias: "Authorization"
+          result: ${{ steps.auth.outputs.result == 'unauthorized' && 'unauthorized' || 'fail' }}
           message: ${{ steps.parse.outputs.error_message || steps.auth.outputs.error_message || steps.check_published.outputs.error_message }}
 
       - name: Clear Authorization Log
@@ -258,6 +241,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: "✅ Release issue is ${{ needs.authorize.outputs.command == 'pin-release-issue' && 'pinned' || 'unpinned' }}."
           mark-done: ${{ needs.authorize.outputs.command == 'unpin-release-issue' }}
 
@@ -266,6 +250,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: "❌ Failed to update the release issue pin."
 
   sync-release-notes:
@@ -326,6 +311,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.sync.outputs.message || '✅ Release notes have been synced.' }}
           mark-done: true
 
@@ -334,6 +320,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.sync.outputs.message || '❌ Failed to sync release notes.' }}
 
   create-release-candidate:
@@ -410,6 +397,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
 
@@ -418,6 +406,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
           message: >-
             ${{ (steps.publish.outcome == 'failure' && (steps.publish.outputs.message || format('❌ Failed to publish release candidate `{0}`.', steps.rc-version.outputs.version)))
             || (steps.draft.outcome == 'failure' && (steps.draft.outputs.message || format('❌ Failed to create draft release `{0}`.', steps.rc-version.outputs.version)))
@@ -494,6 +483,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.push.outputs.message }}
           mark-done: true
 
@@ -502,6 +492,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.push.outputs.message || '❌ Command failed.' }}
 
   create-devel-tag:
@@ -532,6 +523,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.devel.outputs.message }}
           mark-done: true
 
@@ -540,6 +532,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.devel.outputs.message || '❌ Failed to create devel tag.' }}
 
   wait-for-images:
@@ -621,6 +614,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.wait_images.outputs.message }}
           mark-done: true
 
@@ -629,6 +623,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.wait_images.outputs.message || '❌ Wait for images failed.' }}
 
   tag-release:
@@ -672,6 +667,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.tag.outputs.message || '✅ Release tag created.' }}
           mark-done: true
 
@@ -680,6 +676,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.tag.outputs.message || '❌ Failed to create release tag.' }}
 
   create-draft-release:
@@ -747,6 +744,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.draft.outputs.message || '✅ Draft release created.' }}
           mark-done: true
 
@@ -755,6 +753,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
           message: >-
             ${{ (steps.sbom.outcome == 'failure' && format('❌ Failed to generate or upload SBOM for `{0}`.', needs.authorize.outputs.version))
             || (steps.openvex.outcome == 'failure' && format('❌ Failed to generate or upload OpenVEX for `{0}`.', needs.authorize.outputs.version))
@@ -793,6 +792,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
 
@@ -801,6 +801,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.publish.outputs.message || '❌ Failed to publish release.' }}
 
   update-krew-index:
@@ -832,6 +833,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.krew.outputs.message }}
           mark-done: true
 
@@ -840,6 +842,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: "❌ Failed to update krew-index for version `${{ needs.authorize.outputs.version }}`."
 
   merge-main-into-website:
@@ -868,6 +871,7 @@ jobs:
         uses: ./.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.merge-main-into-website.outputs.message }}
           mark-done: true
 
@@ -876,6 +880,7 @@ jobs:
         uses: ./.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.merge-main-into-website.outputs.message || '❌ Failed to merge the main branch into the website branch.' }}
 
   create-milestone:
@@ -907,6 +912,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: success
           message: ${{ steps.milestone.outputs.message }}
           mark-done: true
 
@@ -915,4 +921,5 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          result: fail
           message: ${{ steps.milestone.outputs.message || '❌ Failed to create milestone.' }}

@@ -245,7 +245,8 @@ YQ=$(YQ) bash $(PROJECT_DIR)/hack/testing/kustomization-set-image_test.sh
 endef
 
 define _release_utils_test_recipe
-@venv_dir=$$(mktemp -d); \
+@set -e; \
+venv_dir=$$(mktemp -d); \
 trap 'rm -r "$$venv_dir"' EXIT; \
 python3 -m venv "$$venv_dir"; \
 "$$venv_dir/bin/python" -m pip install \
@@ -256,6 +257,9 @@ python3 -m venv "$$venv_dir"; \
 	--requirement $(PROJECT_DIR)/hack/releasing/requirements.txt; \
 PYTHONPATH=$(PROJECT_DIR)/hack/releasing "$$venv_dir/bin/python" -m unittest discover \
 	-s $(PROJECT_DIR)/hack/releasing \
+	-p '*_test.py'; \
+PYTHONPATH=$(PROJECT_DIR)/hack/releasing:$(PROJECT_DIR)/hack/releasing/coordinator "$$venv_dir/bin/python" -m unittest discover \
+	-s $(PROJECT_DIR)/hack/releasing/coordinator \
 	-p '*_test.py'
 endef
 
