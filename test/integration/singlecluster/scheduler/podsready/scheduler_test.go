@@ -32,6 +32,7 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
@@ -285,14 +286,14 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 
 			devWl := utiltestingapi.MakeWorkload("dev-wl", ns.Name).Queue(kueue.LocalQueueName(devQueue.Name)).Request(corev1.ResourceCPU, "2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, devWl)
-			behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(devWl), metav1.Condition{
-				Type:   kueue.WorkloadQuotaReserved,
-				Status: metav1.ConditionFalse,
-				Reason: kueue.WorkloadQuotaReservedReasonWaitingForPodsReady,
-			})
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(devWl), devWl)).To(gomega.Succeed())
+				g.Expect(devWl.Status.Conditions).To(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonWaitingForPodsReady))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("deleting the waiting dev workload and creating another one in its place")
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, devWl, true)
+			behavioral.ExpectPendingWorkloadsMetric(devClusterQ, 0, 0)
 			nextDevWl := utiltestingapi.MakeWorkload("next-dev-wl", ns.Name).Queue(kueue.LocalQueueName(devQueue.Name)).Request(corev1.ResourceCPU, "2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, nextDevWl)
 
