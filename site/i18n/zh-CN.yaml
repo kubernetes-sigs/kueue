@@ -170,7 +170,7 @@
 
 # Homepage URLs (Chinese)
 - id: homepage_url_install
-  translation: "/docs/installation"
+  translation: "/docs/getting-started/installation"
 - id: homepage_url_quick_start
   translation: "/docs/getting-started/quick-start"
 
