@@ -57,7 +57,27 @@ function make_pr() { gh pr create; }
         }
         prepared = ["prepare", "submit"]
         submitted = prepared + ["git push", "pr create", "pr list", "issue edit"]
-        prepare_submitted = prepared + ["git push", "pr list", "pr create", "pr list", "issue edit"]
+        prepare_submitted = prepared + ["pr list", "git push", "pr create", "pr list", "issue edit"]
+        prepare_only_cases = {
+            "existing PR overwritten",
+            "existing PR overwritten (uppercase)",
+            "existing PR reused without push",
+            "existing PR reused (case-insensitive owner)",
+            "existing PR aborted",
+            "existing PR default aborted",
+            "existing PR unchanged issue body skips edit",
+            "other contributor PR not reused",
+        }
+        from mark_step_done import mark_step_done
+        already_linked_body = mark_step_done(
+            mark_step_done(
+                TEMPLATE
+                .replace("<!-- PREPARE_PULL_RELEASE -->", "#42")
+                .replace("<!-- PREPARE_PULL_MAIN -->", "#42"),
+                "prepare-pull-release",
+            ),
+            "prepare-pull-main",
+        )
         cases = {
             "confirmed": ({}, "y\ny\n", 0, submitted, True),
             "uppercase confirmation": ({}, "Y\nY\n", 0, submitted, True),
@@ -70,17 +90,62 @@ function make_pr() { gh pr create; }
             "PR creation failed": ({"CREATE_STATUS": "1"}, "y\n", 1, prepared + ["git push", "pr create"], False),
             "dry run": ({"DRY_RUN": "1"}, "", 0, ["prepare"], False),
             "PR not found": ({"NO_PR": "1"}, "y\ny\n", 0, submitted[:-1], False),
-            "existing PR reused": ({"EXISTING_PR": "1"}, "y\ny\n", 0,
-                                   prepared + ["git push", "pr list", "pr list", "issue edit"], True),
-            "existing PR reused (case-insensitive owner)": (
-                {"EXISTING_PR": "1", "EXISTING_PR_OWNER": "Release-Test"},
-                "y\ny\n",
+            "existing PR overwritten": (
+                {"EXISTING_PR": "1"},
+                "o\no\n",
                 0,
-                prepared + ["git push", "pr list", "pr list", "issue edit"],
+                prepared + ["pr list", "git push", "issue edit"],
                 True,
             ),
-            "other contributor PR not reused": ({"OTHER_PR_OWNER": "someone-else"}, "y\ny\n", 0,
-                                                prepare_submitted, True),
+            "existing PR overwritten (uppercase)": (
+                {"EXISTING_PR": "1"},
+                "O\nO\n",
+                0,
+                prepared + ["pr list", "git push", "issue edit"],
+                True,
+            ),
+            "existing PR reused without push": (
+                {"EXISTING_PR": "1"},
+                "r\nr\n",
+                0,
+                prepared + ["pr list", "issue edit"],
+                True,
+            ),
+            "existing PR reused (case-insensitive owner)": (
+                {"EXISTING_PR": "1", "EXISTING_PR_OWNER": "Release-Test"},
+                "R\nR\n",
+                0,
+                prepared + ["pr list", "issue edit"],
+                True,
+            ),
+            "existing PR aborted": (
+                {"EXISTING_PR": "1"},
+                "a\n",
+                1,
+                prepared + ["pr list"],
+                False,
+            ),
+            "existing PR default aborted": (
+                {"EXISTING_PR": "1"},
+                "\n",
+                1,
+                prepared + ["pr list"],
+                False,
+            ),
+            "existing PR unchanged issue body skips edit": (
+                {"EXISTING_PR": "1", "RELEASE_ISSUE_BODY": already_linked_body},
+                "r\nr\n",
+                0,
+                prepared + ["pr list"],
+                False,
+            ),
+            "other contributor PR not reused": (
+                {"OTHER_PR_OWNER": "someone-else"},
+                "y\ny\n",
+                0,
+                prepare_submitted,
+                True,
+            ),
         }
         for script_case, (script_name, start, target, want_steps) in scripts.items():
             phases = 2 if target == "all" else 1
@@ -102,15 +167,11 @@ function make_pr() { gh pr create; }
                 script = re.sub(r"^function prepare_local_branch\(\) \{.*?^\}", lambda _: prepare_function,
                                 script, count=1, flags=re.MULTILINE | re.DOTALL)
             for name, (env, answers, want_status, want_calls, want_edit) in cases.items():
-                if script_name != "prepare_pull.sh" and name in {
-                    "existing PR reused",
-                    "existing PR reused (case-insensitive owner)",
-                    "other contributor PR not reused",
-                }:
+                if script_name != "prepare_pull.sh" and name in prepare_only_cases:
                     continue
                 case_calls = want_calls
-                if script_name == "prepare_pull.sh" and "pr create" in want_calls and name != "other contributor PR not reused":
-                    idx = want_calls.index("pr create")
+                if script_name == "prepare_pull.sh" and "submit" in want_calls and name not in prepare_only_cases:
+                    idx = want_calls.index("submit") + 1
                     case_calls = want_calls[:idx] + ["pr list"] + want_calls[idx:]
                 with self.subTest(script=script_case, case=name), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -208,8 +269,19 @@ if args[:2] == ["pr", "list"]:
                     self.assertEqual(result.returncode, want_status, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.count("Skipping git push"),
                                      phases if test_env["DRY_RUN"] else 0)
-                    if name in {"existing PR reused", "existing PR reused (case-insensitive owner)"}:
-                        self.assertIn("https://github.com/kubernetes-sigs/kueue/pull/42", result.stdout)
+                    if name in {
+                        "existing PR overwritten",
+                        "existing PR overwritten (uppercase)",
+                        "existing PR reused without push",
+                        "existing PR reused (case-insensitive owner)",
+                        "existing PR unchanged issue body skips edit",
+                    }:
+                        self.assertIn(
+                            "+++ Reusing existing open PR #42 (https://github.com/kubernetes-sigs/kueue/pull/42)",
+                            result.stdout,
+                        )
+                    if script_name == "prepare_pull.sh" and not test_env["DRY_RUN"] and not test_env["EXISTING_PR"]:
+                        self.assertIn("git push origin -f ", result.stdout)
                     recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                     expected_calls = case_calls * phases if want_status == 0 else case_calls
                     self.assertEqual([" ".join(args[:2]) for args in recorded], expected_calls)
