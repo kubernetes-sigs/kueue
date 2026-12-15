@@ -31,8 +31,7 @@ if _COORDINATOR_DIR not in sys.path:
 
 from api import PullRequestRef
 import cli
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
+from test_helpers import REPO_ROOT
 
 
 class CliTests(unittest.TestCase):
