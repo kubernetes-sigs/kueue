@@ -29,6 +29,11 @@ debug:
 test:
 	npm test
 
+# Lint target: runs linter
+.PHONY: lint
+lint:
+	npm run lint
+
 # Clean target: cleans the build directory
 .PHONY: clean
 clean:
