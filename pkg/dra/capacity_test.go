@@ -558,6 +558,20 @@ func TestDetermineCapacityResourcesForWorkloadFirstAvailable(t *testing.T) {
 		Pool("other", 1, 1).
 		Device("other-0").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
 		Obj()
+	loganAllNodesSlice := testingdra.MakeResourceSlice("logan-shared", driver).
+		Pool("logan-shared", 1, 1).
+		AllNodes().
+		Device("logan-shared-0").Attribute("type", "logan").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	fractionalDefaultQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").
+		DeviceCapacity(pixel, "6", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("3")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("0")), Step: new(resource.MustParse("1500m"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
 
 	const alternativesPath = "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0].firstAvailable"
 
@@ -726,6 +740,34 @@ func TestDetermineCapacityResourcesForWorkloadFirstAvailable(t *testing.T) {
 			capacityGate: true,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				kueue.DefaultPodSetName: {"example.com/netint-units": resource.MustParse("4")},
+			},
+		},
+		"a device every node can reach counts for each node": {
+			slices: []client.Object{loganNodeASlice, loganAllNodesSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 2).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("1200000")},
+			},
+		},
+		"a device without a requested capacity does not serve the request": {
+			slices: []client.Object{quadraSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{"cores": "1", pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInternal, Field: alternativesPath}},
+		},
+		"a Default off the whole-unit step is accepted in both rounding modes": {
+			slices: []client.Object{fractionalDefaultQuadraSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("3")},
 			},
 		},
 		"a failed ResourceSlice lookup is returned, not skipped": {

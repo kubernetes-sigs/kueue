@@ -746,8 +746,9 @@ alternative that no device can serve when it charges the Workload.
 If devices for that alternative appear after the Workload reserves quota, and the alternative
 rounds the request to a larger charge, kube-scheduler can allocate it while the Workload keeps
 the smaller charge.
-Pending Workloads are not affected: Kueue charges them again on the ResourceSlice change and
+Kueue charges pending Workloads again about one second after the ResourceSlice change and
 rejects them when the alternatives' charges differ.
+Until then the queue holds the previous charge, and the scheduler can reserve quota on it.
 `waitForPodsReady` does not catch this case, because the Pod runs.
 Mitigation: write the alternatives so that each one has the same total charge on every device
 that could serve it: its `capacity.requests`, rounded to the `RequestPolicy` of those devices'
@@ -2594,9 +2595,10 @@ When every other alternative is charged the same capacity, Kueue charges that ca
 If no alternative can be served, or a ResourceSlice lookup fails, the Workload is rejected and
 retried with backoff, as an `exactly` request whose devices are missing.
 When a ResourceSlice is created, deleted or changes its spec while `capacity` sources are configured,
-kueue-controller-manager charges the pending Workloads with ResourceClaimTemplates again,
-so a Workload is neither reserved on a charge that the current devices would reject nor kept
-rejected after the devices change.
+kueue-controller-manager charges the pending Workloads with ResourceClaimTemplates again
+about one second later, so a Workload is not kept rejected after the devices change.
+Until that reconcile, the queue holds the previous charge, and the scheduler can reserve quota
+on it; the Workload then keeps that charge, as described below.
 A Workload that has reserved quota keeps its charge when ResourceSlices change, whether or not it
 is admitted yet, as on a DeviceClass change.
 If devices for a skipped alternative appear after the reservation, kube-scheduler can allocate an

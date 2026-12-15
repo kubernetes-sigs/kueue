@@ -288,9 +288,10 @@ amount.
 allocated` means that some devices can serve that alternative but the
 administrator's capacity source does not select them; ask your administrator to
 widen the source's `deviceSelector`. `no capacity source of its mapping covers
-that driver` means the same for a device of another driver; ask your
-administrator to add a capacity source for that driver, or narrow the
-alternative's selectors to the devices you want.
+that driver` means the same for a device of another driver; narrow the
+alternative's selectors to the devices of the driver that has a capacity source.
+Kueue does not yet charge a mapping with capacity sources for more than one
+driver correctly, so do not ask for a source for the second driver.
 `rounds the request differently with and without the DRAFractionalCapacityRange
 feature gate` means that a device's `RequestPolicy` has fractional values and
 Kueue cannot tell how kube-scheduler rounds your request; ask your administrator
