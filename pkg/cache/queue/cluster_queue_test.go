@@ -1670,6 +1670,10 @@ func TestBestEffortFIFORequeueIfNotPresent(t *testing.T) {
 			reason:           RequeueReasonFailedAfterNomination,
 			wantInadmissible: false,
 		},
+		"refill deferred": {
+			reason:           RequeueReasonRefillDeferred,
+			wantInadmissible: false,
+		},
 		"pending preemption": {
 			reason:           RequeueReasonPendingPreemption,
 			wantInadmissible: false,
