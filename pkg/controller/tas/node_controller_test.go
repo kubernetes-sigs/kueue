@@ -441,6 +441,15 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
+		"Node Deleted, TASFailedNodeReplacement feature gate off - not marked as unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			initObjs: []client.Object{
+				baseWorkload.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
 				workloadReassigned,

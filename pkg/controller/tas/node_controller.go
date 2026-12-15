@@ -147,6 +147,11 @@ type nodeReconciler struct {
 }
 
 func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// The Pod watch enqueues requests regardless of TASFailedNodeReplacement;
+	// only the Node event predicates check it.
+	if !features.Enabled(features.TASFailedNodeReplacement) {
+		return ctrl.Result{}, nil
+	}
 	log := ctrl.LoggerFrom(ctx)
 	log.V(3).Info("Reconcile Node")
 
