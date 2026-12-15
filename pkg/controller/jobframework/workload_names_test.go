@@ -89,7 +89,7 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 			ownerUID:  "uid",
 			ownerGVK:  gvk,
 			extra:     "1",
-			want:      "job-name-2514c",
+			want:      "job-name-2514c3980c",
 		},
 		"long owner name truncated (ShortWorkloadNames=false)": {
 			featureGates: map[featuregate.Feature]bool{
@@ -110,6 +110,26 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 			ownerGVK:  gvk,
 			extra:     "",
 			want:      "job-marketing-campaign-autumn-2024-region-north-america-d-218b8",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=false)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: false,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-3ce7ea1ae0",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=true)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: true,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-amer-3ce7ea1ae0",
 		},
 		"long owner name truncated at a dot (ShortWorkloadNames=false)": {
 			featureGates: map[featuregate.Feature]bool{
@@ -152,10 +172,10 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 					t.Errorf("GenerateWorkloadNameWithExtra() = %q, want prefix %q", got, tc.wantPrefix)
 				}
 			}
-			// Name should have prefix + "-" + 5-char hash
-			prefix := GenerateWorkloadNamePrefix(tc.ownerName, tc.ownerUID, tc.ownerGVK)
-			if len(got) != len(prefix)+1+hashLength {
-				t.Errorf("GenerateWorkloadNameWithExtra() length = %d, want %d (prefix=%d + 1 + hash=%d)", len(got), len(prefix)+1+hashLength, len(prefix), hashLength)
+			hashLen := hashLengthForExtra(tc.extra)
+			prefix := utilstrings.TruncateNamePrefix(strings.ToLower(tc.ownerGVK.Kind)+"-"+tc.ownerName, maxPrefixLength(hashLen))
+			if len(got) != len(prefix)+1+hashLen {
+				t.Errorf("GenerateWorkloadNameWithExtra() length = %d, want %d (prefix=%d + 1 + hash=%d)", len(got), len(prefix)+1+hashLen, len(prefix), hashLen)
 			}
 		})
 	}
@@ -245,6 +265,15 @@ func TestGenerateWorkloadNameWithGeneration(t *testing.T) {
 			uid2:        "uid-123",
 			generation2: 1,
 			wantEqual:   true,
+		},
+		"generations colliding in 5-char prefix produce different names": {
+			ownerName1:  "elastic-job",
+			uid1:        "c4c33872-1713-4984-965d-744a913433ec",
+			generation1: 1,
+			ownerName2:  "elastic-job",
+			uid2:        "c4c33872-1713-4984-965d-744a913433ec",
+			generation2: 3,
+			wantEqual:   false,
 		},
 	}
 
@@ -345,7 +374,7 @@ func TestGetWorkloadNameForVariant(t *testing.T) {
 				t.Errorf("GetWorkloadNameForVariant() = %q is not a valid name: %v", got, errs)
 			}
 			parentPrefix := getWorkloadBaseName(tc.parentName)
-			prefixWithFlavor := utilstrings.TruncateNamePrefix(fmt.Sprintf("%s-variant-%s", parentPrefix, tc.flavor), maxPrefixLength())
+			prefixWithFlavor := utilstrings.TruncateNamePrefix(fmt.Sprintf("%s-variant-%s", parentPrefix, tc.flavor), maxPrefixLength(hashLength))
 			wantLength := len(prefixWithFlavor) + 1 + hashLength
 			if len(got) != wantLength {
 				t.Errorf("GetWorkloadNameForVariant() length = %d, want %d", len(got), wantLength)

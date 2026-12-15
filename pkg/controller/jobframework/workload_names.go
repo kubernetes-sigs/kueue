@@ -31,7 +31,11 @@ import (
 )
 
 const (
-	hashLength                = 5
+	hashLength = 5
+	// extraHashLength is used when an extra discriminator (such as Job generation
+	// for elastic workload slices) is hashed, reducing collision probability across
+	// slice revisions while keeping workload names deterministic.
+	extraHashLength           = 10
 	longMaxWorkloadNameLength = 253
 	// shortMaxWorkloadNameLength is set to 63 to comply with Kubernetes label value length constraints.
 	// Kubernetes label values must be 63 characters or less per the Kubernetes specification.
@@ -50,8 +54,15 @@ func maxWorkloadNameLength() int {
 }
 
 // maxPrefixLength calculates the maximum length of the workload name prefix, subtracting the hash length and separator.
-func maxPrefixLength() int {
-	return maxWorkloadNameLength() - 1 - hashLength
+func maxPrefixLength(hashLen int) int {
+	return maxWorkloadNameLength() - 1 - hashLen
+}
+
+func hashLengthForExtra(extra string) int {
+	if extra != "" {
+		return extraHashLength
+	}
+	return hashLength
 }
 
 func GetWorkloadNameForOwnerWithGVK(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {
@@ -63,11 +74,11 @@ func GetWorkloadNameForVariant(parentName string, ownerUID types.UID, ownerGVK s
 	prefix := getWorkloadBaseName(parentName)
 	prefixWithFlavor := fmt.Sprintf("%s-variant-%s", prefix, flavor)
 	// get unique hash - parentName has already hash that includes Job's GVK so it won't colide in case different kinds of Job have the same name
-	return generateWorkloadNameWithHash(prefixWithFlavor, parentName, ownerUID, ownerGVK, flavor)
+	return generateWorkloadNameWithHash(prefixWithFlavor, parentName, ownerUID, ownerGVK, flavor, hashLength)
 }
 
 func GenerateWorkloadNamePrefix(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {
-	return utilstrings.TruncateNamePrefix(strings.ToLower(ownerGVK.Kind)+"-"+ownerName, maxPrefixLength())
+	return utilstrings.TruncateNamePrefix(strings.ToLower(ownerGVK.Kind)+"-"+ownerName, maxPrefixLength(hashLength))
 }
 
 func GetWorkloadNameForOwnerWithGVKAndGeneration(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, generation int64) string {
@@ -77,14 +88,14 @@ func GetWorkloadNameForOwnerWithGVKAndGeneration(ownerName string, ownerUID type
 
 func GenerateWorkloadNameWithExtra(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string) string {
 	prefixedName := GenerateWorkloadNamePrefix(ownerName, ownerUID, ownerGVK)
-	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra)
+	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra, hashLengthForExtra(extra))
 }
 
-func generateWorkloadNameWithHash(prefix string, ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string) string {
+func generateWorkloadNameWithHash(prefix string, ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string, hashLen int) string {
 	return fmt.Sprintf(
 		"%s-%s",
-		utilstrings.TruncateNamePrefix(prefix, maxPrefixLength()),
-		getHash(ownerName, ownerUID, ownerGVK, extra)[:hashLength],
+		utilstrings.TruncateNamePrefix(prefix, maxPrefixLength(hashLen)),
+		getHash(ownerName, ownerUID, ownerGVK, extra)[:hashLen],
 	)
 }
 

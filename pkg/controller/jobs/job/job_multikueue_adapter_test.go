@@ -569,7 +569,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				ResourceVersion("2").
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				PrebuiltWorkloadLabel("test-workload").
-				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b2").
+				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b22f7ae").
 				Parallelism(22).
 				Condition(runningJobCondition).
 				Obj(),
