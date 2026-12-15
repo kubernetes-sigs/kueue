@@ -29,6 +29,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
@@ -62,6 +63,8 @@ import (
 
 const (
 	// admissionCheckLabelKey records which AdmissionCheck a CapacityBuffer was created for.
+	// An AdmissionCheck name longer than a label value allows is recorded in the
+	// annotation with the same key instead, see bufferCheck.
 	admissionCheckLabelKey = "kueue.x-k8s.io/capacity-buffer-admission-check"
 	// podSetLabelKey records which PodSet a CapacityBuffer was created for.
 	podSetLabelKey = "kueue.x-k8s.io/capacity-buffer-podset"
@@ -159,7 +162,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	buffersForCheck := make(map[kueue.AdmissionCheckReference][]*autoscaling.CapacityBuffer, len(relevantChecks))
 	var stale []*autoscaling.CapacityBuffer
 	for _, cb := range buffers {
-		check := kueue.AdmissionCheckReference(cb.Labels[admissionCheckLabelKey])
+		check := bufferCheck(cb)
 		if !relevant.Has(check) {
 			stale = append(stale, cb)
 			continue
@@ -542,22 +545,31 @@ func (c *Controller) createCapacityBuffer(
 	name := CapacityBufferName(wl.Name, check, ps.Name)
 	labels := map[string]string{
 		constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
-		admissionCheckLabelKey:           string(check),
 		podSetLabelKey:                   string(ps.Name),
+	}
+	var annotations map[string]string
+	// AdmissionCheck names can be longer than a label value, and the API server
+	// rejects both objects for such a label.
+	if len(check) <= validation.LabelValueMaxLength {
+		labels[admissionCheckLabelKey] = string(check)
+	} else {
+		annotations = map[string]string{admissionCheckLabelKey: string(check)}
 	}
 
 	pt, err := c.buildPodTemplate(ctx, wl, name, labels, ps, psa)
 	if err != nil {
 		return nil, err
 	}
+	pt.Annotations = annotations
 	if err := c.syncPodTemplate(ctx, wl, pt); err != nil {
 		return nil, err
 	}
 
 	cb := &autoscaling.CapacityBuffer{
-		Name:      name,
-		Namespace: wl.Namespace,
-		Labels:    labels,
+		Name:        name,
+		Namespace:   wl.Namespace,
+		Labels:      labels,
+		Annotations: annotations,
 		Spec: autoscaling.CapacityBufferSpec{
 			ProvisioningStrategy: new(ProvisioningStrategy),
 			PodTemplateRef:       &autoscaling.LocalObjectRef{Name: pt.Name},
@@ -673,6 +685,15 @@ func (c *Controller) deleteCapacityBuffers(ctx context.Context, buffers []*autos
 		ctrl.LoggerFrom(ctx).V(3).Info("Deleted CapacityBuffer", "capacityBuffer", klog.KObj(cb))
 	}
 	return nil
+}
+
+// bufferCheck returns the AdmissionCheck the buffer was created for. It is in
+// the label, or in the annotation when the name does not fit a label value.
+func bufferCheck(cb *autoscaling.CapacityBuffer) kueue.AdmissionCheckReference {
+	if check, found := cb.Labels[admissionCheckLabelKey]; found {
+		return kueue.AdmissionCheckReference(check)
+	}
+	return kueue.AdmissionCheckReference(cb.Annotations[admissionCheckLabelKey])
 }
 
 // allBuffersReady reports whether every buffer has Provisioning=True with

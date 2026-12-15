@@ -1212,3 +1212,30 @@ func TestCapacityBufferName(t *testing.T) {
 		})
 	}
 }
+
+func TestBufferCheck(t *testing.T) {
+	longCheck := "check-" + strings.Repeat("x", 60)
+	cases := map[string]struct {
+		labels      map[string]string
+		annotations map[string]string
+		want        kueue.AdmissionCheckReference
+	}{
+		"check in the label": {
+			labels: map[string]string{admissionCheckLabelKey: "check"},
+			want:   "check",
+		},
+		"check longer than a label value in the annotation": {
+			annotations: map[string]string{admissionCheckLabelKey: longCheck},
+			want:        kueue.AdmissionCheckReference(longCheck),
+		},
+		"no check": {},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cb := &autoscaling.CapacityBuffer{Labels: tc.labels, Annotations: tc.annotations}
+			if got := bufferCheck(cb); got != tc.want {
+				t.Errorf("bufferCheck() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

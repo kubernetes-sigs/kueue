@@ -18,6 +18,7 @@ package capacitybuffer
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -107,6 +108,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 		admission *kueue.Admission
 		// createConfig is false for specs that create the config themselves.
 		createConfig bool
+		acName       string
 	)
 
 	ginkgo.BeforeEach(func() {
@@ -132,6 +134,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{resourceGPU}},
 			}
 			createConfig = true
+			acName = "ac-capacity-buffer"
 		})
 
 		ginkgo.JustBeforeEach(func() {
@@ -140,7 +143,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				behavioral.MustCreate(ctx, k8sClient, cbc)
 			}
 
-			ac = utiltestingapi.MakeAdmissionCheck("ac-capacity-buffer").
+			ac = utiltestingapi.MakeAdmissionCheck(acName).
 				ControllerName(kueuealpha.CapacityBufferControllerName).
 				Parameters(kueuealpha.SchemeGroupVersion.Group, "CapacityBufferConfig", cbc.Name).
 				Obj()
@@ -291,6 +294,48 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 
 			ginkgo.By("Checking that the Pods are ungated", func() {
 				expectPodsGated(pods, false)
+			})
+		})
+
+		ginkgo.When("The admission check name is longer than a label value", func() {
+			ginkgo.BeforeEach(func() {
+				acName = "ac-capacity-buffer-" + strings.Repeat("x", 60)
+			})
+
+			ginkgo.It("Should create the buffer, admit the workload and release the buffer once the Pods exist", func() {
+				ginkgo.By("Setting the quota reservation to the workload", func() {
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				})
+
+				ginkgo.By("Checking that the PodTemplate and the CapacityBuffer are created", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, bufferKey, &corev1.PodTemplate{})).To(gomega.Succeed())
+						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Setting the CapacityBuffer as fitting existing capacity", func() {
+					setCapacityBufferFitsExistingCapacity(bufferKey)
+				})
+
+				ginkgo.By("Checking that the admission check is ready and the workload is admitted", func() {
+					behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
+					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				})
+
+				var pods []*corev1.Pod
+				ginkgo.By("Creating the Pods of the podset", func() {
+					pods = createGatedPods(wl, "trainer", 0, 2)
+				})
+
+				ginkgo.By("Checking that the CapacityBuffer is released and the Pods are ungated", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+						g.Expect(k8sClient.Get(ctx, bufferKey, &corev1.PodTemplate{})).Should(utiltesting.BeNotFoundError())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					expectPodsGated(pods, false)
+				})
 			})
 		})
 
