@@ -42,16 +42,17 @@ func Confirmed(ctx context.Context, reader client.Reader, obs *kueue.LocalCapaci
 	}); err != nil {
 		return false, err
 	}
-	if nodes.ResourceVersion != obs.NodeListResourceVersion {
+	if nodes.ResourceVersion != obs.NodeListResourceVersion || len(nodes.Items) != 1 {
 		return false, nil
 	}
-	if len(nodes.Items) == 0 {
-		return true, nil
-	}
 	node := &nodes.Items[0]
+	// A missing node or different UID may describe a snapshot taken before
+	// the failed node was created. Only the recorded Ready transition proves
+	// that this capacity observation included the failure.
 	if string(node.UID) != recovery.NodeUID {
-		return true, nil
+		return false, nil
 	}
 	ready := utiltas.GetNodeCondition(node, corev1.NodeReady)
-	return ready != nil && ready.Status != corev1.ConditionTrue && ready.LastTransitionTime.Equal(&recovery.FailedSince), nil
+	return ready != nil && (ready.Status == corev1.ConditionFalse || ready.Status == corev1.ConditionUnknown) &&
+		ready.LastTransitionTime.Equal(&recovery.FailedSince), nil
 }

@@ -17,13 +17,16 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -37,22 +40,25 @@ import (
 
 type nodeObservationReader struct {
 	client.Reader
-	list func(*corev1.NodeList, *metav1.ListOptions)
+	list func(*corev1.NodeList, *metav1.ListOptions) error
 }
 
 func (r nodeObservationReader) List(_ context.Context, list client.ObjectList, options ...client.ListOption) error {
 	opts := (&client.ListOptions{}).ApplyOptions(options)
-	r.list(list.(*corev1.NodeList), opts.AsListOptions())
-	return nil
+	return r.list(list.(*corev1.NodeList), opts.AsListOptions())
 }
 
 func TestWaitForNodeFailureQuota(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.NonTASNodeFailureRecovery, true)
 	now := time.Now().Truncate(time.Second)
 	failedSince := metav1.NewTime(now.Add(-time.Minute))
 	for name, tc := range map[string]struct {
 		observation string
 		nodeReady   corev1.ConditionStatus
+		nodeUID     string
+		providerUID string
+		nodeMissing bool
+		readerError error
+		gateOff     bool
 		deadline    time.Time
 		wantWait    bool
 	}{
@@ -62,6 +68,24 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 		"an observation of the failed node allows normal assignment": {
 			observation: "101", nodeReady: corev1.ConditionUnknown, deadline: now.Add(time.Minute),
 		},
+		"a different provider can confirm the same failure": {
+			observation: "101", nodeReady: corev1.ConditionUnknown, providerUID: "new-provider", deadline: now.Add(time.Minute),
+		},
+		"a healthy predecessor with the same name keeps the workload pending": {
+			observation: "100", nodeReady: corev1.ConditionTrue, nodeUID: "old-worker-uid", deadline: now.Add(time.Minute), wantWait: true,
+		},
+		"a replacement with the same name leaves confirmation to the ordinary timeout": {
+			observation: "102", nodeReady: corev1.ConditionTrue, nodeUID: "new-worker-uid", deadline: now.Add(time.Minute), wantWait: true,
+		},
+		"a snapshot without the node does not establish when it disappeared": {
+			observation: "100", nodeMissing: true, deadline: now.Add(time.Minute), wantWait: true,
+		},
+		"an API error keeps the workload pending": {
+			observation: "101", readerError: errors.New("snapshot unavailable"), deadline: now.Add(time.Minute), wantWait: true,
+		},
+		"disabling the gate ignores persisted recovery state": {
+			observation: "100", nodeReady: corev1.ConditionTrue, gateOff: true, deadline: now.Add(time.Minute),
+		},
 		"spec quota fallback keeps the workload pending": {
 			deadline: now.Add(time.Minute), wantWait: true,
 		},
@@ -70,6 +94,7 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.NonTASNodeFailureRecovery, !tc.gateOff)
 			wl := utiltestingapi.MakeWorkload("job", "default").Obj()
 			wl.Status.NodeFailureRecovery = &kueue.NodeFailureRecoveryStatus{
 				NodeName: "worker", NodeUID: "worker-uid", FailedSince: failedSince,
@@ -78,23 +103,30 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 			cq := &schdcache.ClusterQueueSnapshot{}
 			if tc.observation != "" {
 				cq.LocalCapacityObservation = &kueue.LocalCapacityObservation{
-					ProviderUID: "provider", NodeListResourceVersion: tc.observation,
+					ProviderUID: cmp.Or(tc.providerUID, "provider"), NodeListResourceVersion: tc.observation,
 				}
 			}
 			var listCalled bool
 			s := Scheduler{
 				clock: clocktesting.NewFakeClock(now),
-				nodeFailureRecoveryAPIReader: nodeObservationReader{list: func(list *corev1.NodeList, opts *metav1.ListOptions) {
+				nodeFailureRecoveryAPIReader: nodeObservationReader{list: func(list *corev1.NodeList, opts *metav1.ListOptions) error {
 					listCalled = true
 					if opts.ResourceVersion != tc.observation || opts.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
 						t.Fatalf("Node list request = %+v, want exact version %q", opts, tc.observation)
 					}
+					if tc.readerError != nil {
+						return tc.readerError
+					}
 					list.ResourceVersion = opts.ResourceVersion
+					if tc.nodeMissing {
+						return nil
+					}
 					node := testingnode.MakeNode("worker").StatusConditions(corev1.NodeCondition{
 						Type: corev1.NodeReady, Status: tc.nodeReady, LastTransitionTime: failedSince,
 					}).Obj()
-					node.UID = "worker-uid"
+					node.UID = types.UID(cmp.Or(tc.nodeUID, "worker-uid"))
 					list.Items = []corev1.Node{*node}
+					return nil
 				}},
 			}
 			e := &entry{
@@ -104,7 +136,7 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 			if got := s.waitForNodeFailureQuota(t.Context(), logr.Discard(), e); got != tc.wantWait {
 				t.Errorf("waitForNodeFailureQuota() = %t, want %t", got, tc.wantWait)
 			}
-			if want := tc.observation != ""; listCalled != want {
+			if want := tc.observation != "" && !tc.gateOff; listCalled != want {
 				t.Errorf("Node list called = %t, want %t", listCalled, want)
 			}
 			if tc.wantWait && (e.retryAt == nil || !e.retryAt.After(now) || e.retryAt.After(tc.deadline)) {

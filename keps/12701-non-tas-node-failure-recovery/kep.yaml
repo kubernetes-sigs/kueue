@@ -17,9 +17,9 @@ see-also:
   - "/keps/12382-dynamic-quota-orchestration"
 
 stage: alpha
-latest-milestone: "TBD"
+latest-milestone: "v0.22"
 milestone:
-  alpha: "TBD"
+  alpha: "v0.22"
   beta: "TBD"
   stable: "TBD"
 

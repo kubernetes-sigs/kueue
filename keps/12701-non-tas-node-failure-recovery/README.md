@@ -10,6 +10,10 @@
   - [Eligibility and recovery](#eligibility-and-recovery)
   - [Confirming the capacity used for admission](#confirming-the-capacity-used-for-admission)
   - [Configuration](#configuration)
+  - [API](#api)
+  - [Validation](#validation)
+  - [Handling](#handling)
+  - [Interactions](#interactions)
   - [Risks and mitigations](#risks-and-mitigations)
   - [Test plan](#test-plan)
   - [Graduation criteria](#graduation-criteria)
@@ -69,8 +73,8 @@ Require a previously ready and still admitted Workload whose Pods are
 waiting for recovery. Correlate affected Pods to the owning Job by UID and
 check that the non-ready, non-terminal Pods still belong to a single node
 whose Ready condition is False or Unknown. A pending replacement Pod may
-recover normally. Alpha requires an observed failed node before eviction and
-can confirm its disappearance from a later capacity snapshot.
+recover normally. Alpha requires a capacity snapshot containing the failed
+node instance and its observed Ready transition.
 
 Alpha requires `WaitForPodsReady` with a recovery timeout, an
 administrator-configured node failure recovery grace period shorter than that
@@ -92,10 +96,11 @@ insufficient because the scheduler cache updates independently.
 The proposed Alpha design is to carry the opaque Node LIST resource version
 and provider identity through the effective quota. This requires a consistent
 Node LIST with a resource version supplied by the API server. Before using
-the early path, verify in that exact Node snapshot that the affected node UID
-was absent or unhealthy. An expired snapshot or an unavailable validation
-read cannot authorize early recovery. A refreshed observation can be tried
-while the existing timeout still permits early recovery.
+the early path, verify in that exact Node snapshot that the node has the
+recorded UID and the recorded unhealthy Ready transition. An absent node or
+a different UID could belong to a snapshot from before that node existed.
+An expired snapshot or an unavailable validation read also leaves the failure
+unconfirmed. A refreshed observation can be tried before the recovery deadline.
 
 A Kubernetes v1.37 Kind test read the same node at two exact LIST revisions
 and observed Ready=True before the failure and Ready=Unknown afterward.
@@ -103,11 +108,12 @@ This experiment covered a single node and recent revisions.
 
 Persist the failed node identity on an expedited Workload as part of eviction
 so it survives quota release, backoff and controller restart. At admission,
-validate the observation attached to the scheduler snapshot again. If the
-effective quota has expired, fallen back to spec or changed to another
-provider, keep the expedited Workload pending until a valid observation
-arrives or the normal recovery deadline permits the existing fallback.
-Clear the recovery state once the Workload reserves quota again.
+validate the observation attached to the scheduler snapshot again. A different
+local provider can supply that evidence if its snapshot confirms the same
+failure. If effective quota expires, falls back to spec, or lacks a confirming
+observation, keep the Workload pending until a confirming observation arrives
+or the ordinary recovery deadline permits fallback. Clear the recovery state
+once the Workload reserves quota again.
 
 ### Configuration
 
@@ -128,6 +134,121 @@ waitForPodsReady:
   nodeFailureRecoveryGracePeriod: 15s
 ```
 
+### API
+
+The v1beta2 `Configuration.waitForPodsReady` gains:
+
+```go
+// NodeFailureRecoveryGracePeriod is the time a previously ready non-TAS
+// Job can recover after losing readiness before Kueue may requeue it early
+// using confirmed local dynamic quota. It must be shorter than the
+// recovery timeout. When unset, early recovery is disabled.
+// Requires the NonTASNodeFailureRecovery feature gate.
+// +optional
+NodeFailureRecoveryGracePeriod *metav1.Duration `json:"nodeFailureRecoveryGracePeriod,omitempty"`
+```
+
+The v1alpha1 `CapacityProvider.status.capacity` gains:
+
+```go
+// nodeListResourceVersion is the opaque resource version of the Node list
+// used by the built-in local capacity provider to compute these flavors.
+// An unset value means this capacity has no verifiable Node snapshot.
+// +optional
+// +kubebuilder:validation:MaxLength=128
+NodeListResourceVersion *string `json:"nodeListResourceVersion,omitempty"`
+```
+
+The v1beta2 `ClusterQueue.status.effectiveQuotas` gains:
+
+```go
+// localCapacityObservation identifies the Node snapshot used to compute
+// these quotas from a single local capacity provider. When unset, this
+// quota does not confirm a Node snapshot for early failure recovery.
+// +optional
+LocalCapacityObservation *LocalCapacityObservation `json:"localCapacityObservation,omitempty"`
+
+type LocalCapacityObservation struct {
+	// providerUID identifies the local CapacityProvider instance.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	ProviderUID string `json:"providerUID,omitempty"`
+
+	// nodeListResourceVersion is the opaque resource version of the Node list
+	// used to compute effective quota.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	NodeListResourceVersion string `json:"nodeListResourceVersion,omitempty"`
+}
+```
+
+The v1beta2 `Workload.status` gains:
+
+```go
+// nodeFailureRecovery records the node that caused an early eviction
+// until the scheduler reserves quota for the workload again.
+// +optional
+NodeFailureRecovery *NodeFailureRecoveryStatus `json:"nodeFailureRecovery,omitempty"`
+
+type NodeFailureRecoveryStatus struct {
+	// nodeName identifies the failed node.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
+	// nodeUID identifies the failed node instance.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	NodeUID string `json:"nodeUID,omitempty"`
+	// failedSince identifies the Ready transition for this failure.
+	// +required
+	FailedSince metav1.Time `json:"failedSince,omitempty,omitzero"`
+	// recoveryDeadline is the deadline at which the ordinary recovery
+	// timeout would have allowed the workload to requeue.
+	// +required
+	RecoveryDeadline metav1.Time `json:"recoveryDeadline,omitempty,omitzero"`
+}
+```
+
+### Validation
+
+Setting the cluster-wide grace period requires `NonTASNodeFailureRecovery`
+and enabled `WaitForPodsReady`. Its duration must be positive and strictly
+less than the configured cluster-wide recovery timeout.
+
+The required status identifiers are non-empty strings. Node names are limited
+to 253 characters. UIDs and resource versions are limited to 128 characters.
+`failedSince` and `recoveryDeadline` are timestamps.
+
+### Handling
+
+The local provider writes the capacity and Node LIST version together. DQO
+propagates the observation when it computes all quota for a standalone
+ClusterQueue from a single local source. During early eviction Kueue records
+the recovery state and reports the `NodeFailures` reason. The scheduler
+rechecks that evidence before admission. Disabling the feature gate stops
+early eviction and lets ordinary admission handle already queued Workloads.
+
+### Interactions
+
+**WaitForPodsReady and workload-level timeouts.** A valid
+`recoveryTimeoutSeconds` override takes precedence over the cluster-wide
+recovery timeout and sets the ordinary recovery deadline. If the effective
+timeout exceeds the grace period, early recovery can run after the grace
+period and before that deadline. At or below the grace period, only ordinary
+recovery applies. Cluster configuration validation allows either override.
+
+**DynamicQuotaOrchestration and DQOLocalCapacityProvider.** Early recovery
+depends on both gates and a currently active observation from a single local
+provider. Static quota and Cohort borrowing use the ordinary recovery path.
+
+**TopologyAwareScheduling and MultiKueue.** This Alpha path applies to
+locally running non-TAS Jobs. Existing TAS recovery and remote Workload
+handling continue independently.
+
 ### Risks and mitigations
 
 Shortening the recovery window can restart a Job that would soon have
@@ -135,8 +256,7 @@ recovered without interruption. Require administrator opt-in and recheck
 current Pod readiness before eviction.
 
 Node watches and confirmation reads add work during widespread failure.
-Rate-limit retries and reuse a confirmation for the same Node snapshot and
-failed node UID within a scheduler cycle.
+The controller and scheduler space out confirmation retries.
 
 ### Test plan
 

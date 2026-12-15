@@ -839,6 +839,7 @@ const (
 
 	// owner: @Joey0v0
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/12701
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/12701-non-tas-node-failure-recovery
 	//
 	// Enables node failure recovery for eligible non-TAS Jobs using local dynamic quota.
 	NonTASNodeFailureRecovery featuregate.Feature = "NonTASNodeFailureRecovery"

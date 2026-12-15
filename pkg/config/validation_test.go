@@ -799,6 +799,55 @@ func TestValidate(t *testing.T) {
 				&field.Error{Type: field.ErrorTypeInvalid, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
 			},
 		},
+		"node failure recovery rejects a zero grace period": {
+			featureGates: map[featuregate.Feature]bool{
+				features.NonTASNodeFailureRecovery: true,
+			},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: 0},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
+			},
+		},
+		"node failure recovery rejects a negative grace period": {
+			featureGates: map[featuregate.Feature]bool{
+				features.NonTASNodeFailureRecovery: true,
+			},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: -time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
+			},
+		},
+		"node failure recovery requires WaitForPodsReady": {
+			featureGates: map[featuregate.Feature]bool{
+				features.NonTASNodeFailureRecovery: true,
+				features.DisableWaitForPodsReady:   true,
+			},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				WaitForPodsReady: &configapi.WaitForPodsReady{
+					Timeout:                        metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout:                &metav1.Duration{Duration: time.Minute},
+					NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: 15 * time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "waitForPodsReady.nodeFailureRecoveryGracePeriod"},
+			},
+		},
 		"negative waitForPodsReady.unscheduledTimeout": {
 			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			cfg: &configapi.Configuration{
