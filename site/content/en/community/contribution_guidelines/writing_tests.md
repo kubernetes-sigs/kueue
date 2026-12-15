@@ -45,6 +45,14 @@ guidelines and examples.
   Keep wrappers focused on constructing objects and setting fields. Avoid
   complex fallback logic or deeply nested conditionals.
 
+- Write each test's steps and assertions in the spec or table case itself,
+  even when that repeats code. This follows DAMP (Descriptive And Meaningful
+  Phrases). Don't move them into a local closure, a callback, or a test-only
+  helper in the same file. Shared helpers, such as `test/util/behavioral` and
+  the suite cleanup helpers, are fine. So are the runner of a unit-test table
+  and the function literals that Ginkgo, Gomega, `cmp`, or another API
+  requires.
+
 - Build fixtures in the state that a real cluster would have, for example with
   the owner references and labels that controllers set. Don't add a case that
   locks in behavior known to be wrong. Leave that input out of the case
