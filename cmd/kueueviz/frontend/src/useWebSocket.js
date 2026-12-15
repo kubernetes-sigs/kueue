@@ -78,7 +78,7 @@ const useWebSocket = (url) => {
       }
     };
 
-    ws.onerror = (err) => {
+    ws.onerror = () => {
       handledErrorEvent = true;
       if (ws.readyState === WebSocket.CONNECTING) {
         setError('Failed to connect to WebSocket.');

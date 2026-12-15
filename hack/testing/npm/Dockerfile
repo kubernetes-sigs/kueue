@@ -6,13 +6,14 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 
-# Skip downloading the binary since this is just for dependency check
+# Skip downloading the binary since this only runs npm checks
 ENV CYPRESS_INSTALL_BINARY=0
 
-# Install ALL dependencies (including dev dependencies needed for build)
+# Install ALL dependencies (including dev dependencies needed by the checks)
 RUN npm install
 
 # Copy source files
 COPY . .
 
-RUN npm run check-unused
+ARG NPM_SCRIPT
+RUN npm run "${NPM_SCRIPT}"
