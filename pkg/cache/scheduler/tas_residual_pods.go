@@ -77,11 +77,7 @@ func (n *nonTasUsageCache) refreshResidualTASPods(refs []workload.Reference) {
 		if ref == "" {
 			continue
 		}
-		for _, pod := range n.tasPodsByWorkload[ref] {
-			n.unmarkResidualTASPod(pod.podKey)
-			n.markResidualTASPod(*pod)
-		}
-		for _, pod := range n.tasPodsBySliceWorkload[ref] {
+		for pod := range n.tasPodsReferencing(ref) {
 			n.unmarkResidualTASPod(pod.podKey)
 			n.markResidualTASPod(*pod)
 		}
