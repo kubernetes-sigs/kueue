@@ -130,16 +130,15 @@ func (j *JobSet) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, 
 				return nil, err
 			}
 			podSets[index].TopologyRequest = topologyRequest
-			jobframeworktas.SetFailedNodeWithSucceededPods(&podSets[index].Template.ObjectMeta, j.neverRestarts())
 		}
 	}
 	return podSets, nil
 }
 
-// neverRestarts reports whether the JobSet controller never recreates a Job of
+// NeverRestarts reports whether the JobSet controller never recreates a Job of
 // the JobSet, so it never runs a succeeded Pod again. A restart action that
 // counts toward maxRestarts fails the JobSet instead when maxRestarts is 0.
-func (j *JobSet) neverRestarts() bool {
+func (j *JobSet) NeverRestarts() bool {
 	policy := j.Spec.FailurePolicy
 	if policy == nil {
 		return true
@@ -171,6 +170,7 @@ func (j *JobSet) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSet
 			return err
 		}
 		jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&template.ObjectMeta)
+		jobframeworktas.DefaultFailedNodeWithSucceededPods(&template.ObjectMeta, j.NeverRestarts())
 	}
 	return nil
 }

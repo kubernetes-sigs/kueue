@@ -17,6 +17,7 @@ limitations under the License.
 package jobset
 
 import (
+	"maps"
 	"testing"
 	"time"
 
@@ -342,60 +343,6 @@ func TestPodSets(t *testing.T) {
 			},
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
 		},
-		"JobSet that cannot restart is annotated to keep a failed node with succeeded Pods": {
-			jobSet: (*JobSet)(jobSetTemplate.Clone().
-				ReplicatedJobs(
-					testingjobset.ReplicatedJobRequirements{Name: "job1", Replicas: 2, Parallelism: 1, Completions: 1},
-				).
-				Obj()),
-			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
-				return []kueue.PodSet{
-					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 2).
-						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
-						Annotations(map[string]string{
-							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-						}).
-						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
-						SubGroupIndexLabel(new(jobset.JobIndexKey)).
-						SubGroupCount(new(int32(2))).
-						Obj(),
-				}
-			},
-			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
-		},
-		"JobSet that can restart overwrites Keep from the Pod template": {
-			jobSet: func() *JobSet {
-				js := jobSetTemplate.Clone().
-					ReplicatedJobs(
-						testingjobset.ReplicatedJobRequirements{
-							Name:        "job1",
-							Replicas:    2,
-							Parallelism: 1,
-							Completions: 1,
-							PodAnnotations: map[string]string{
-								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-							},
-						},
-					).
-					Obj()
-				js.Spec.FailurePolicy = &jobset.FailurePolicy{MaxRestarts: 1}
-				return (*JobSet)(js)
-			}(),
-			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
-				return []kueue.PodSet{
-					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 2).
-						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
-						Annotations(map[string]string{
-							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
-						}).
-						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
-						SubGroupIndexLabel(new(jobset.JobIndexKey)).
-						SubGroupCount(new(int32(2))).
-						Obj(),
-				}
-			},
-			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
-		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -407,6 +354,74 @@ func TestPodSets(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPodSets(tc.jobSet), gotPodSets); diff != "" {
 				t.Errorf("pod sets mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
+	keep := map[string]string{
+		kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+	}
+	replace := map[string]string{
+		kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+	}
+	testCases := map[string]struct {
+		gateDisabled       bool
+		maxRestarts        int32
+		templateAnnotation map[string]string
+		wantAnnotations    map[string]string
+	}{
+		"sets Keep when the JobSet never restarts": {
+			wantAnnotations: keep,
+		},
+		"does not set Keep when the JobSet can restart": {
+			maxRestarts: 1,
+		},
+		"preserves Replace set by the user": {
+			templateAnnotation: replace,
+			wantAnnotations:    replace,
+		},
+		"preserves Keep set by the user when the JobSet can restart": {
+			maxRestarts:        1,
+			templateAnnotation: keep,
+			wantAnnotations:    keep,
+		},
+		"does not set Keep when the feature gate is disabled": {
+			gateDisabled: true,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASKeepNodeWithSucceededPods, !tc.gateDisabled)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+				testingjobset.ReplicatedJobRequirements{
+					Name: "job1", Replicas: 1, Parallelism: 1, Completions: 1,
+					PodAnnotations: maps.Clone(tc.templateAnnotation),
+				},
+			).Obj()
+			js.Spec.FailurePolicy = &jobset.FailurePolicy{MaxRestarts: tc.maxRestarts}
+			kJobSet := (*JobSet)(js)
+			podSets, err := kJobSet.PodSets(ctx, nil)
+			if err != nil {
+				t.Fatalf("PodSets() unexpected error: %v", err)
+			}
+			original := podset.FromPodSet(&podSets[0])
+
+			// The second round covers an eviction followed by a re-admission.
+			for range 2 {
+				if err := kJobSet.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{{Name: "job1"}}); err != nil {
+					t.Fatalf("RunWithPodSetsInfo() unexpected error: %v", err)
+				}
+				template := &js.Spec.ReplicatedJobs[0].Template.Spec.Template
+				if diff := cmp.Diff(tc.wantAnnotations, template.Annotations, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected annotations after start (-want,+got):\n%s", diff)
+				}
+				kJobSet.RestorePodSetsInfo(ctx, []podset.PodSetInfo{original})
+				if diff := cmp.Diff(tc.templateAnnotation, template.Annotations, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected annotations after stop (-want,+got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -459,8 +474,8 @@ func TestNeverRestarts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			js := testingjobset.MakeJobSet("jobset", "ns").Obj()
 			js.Spec.FailurePolicy = tc.failurePolicy
-			if got := (*JobSet)(js).neverRestarts(); got != tc.want {
-				t.Errorf("neverRestarts() = %v, want %v", got, tc.want)
+			if got := (*JobSet)(js).NeverRestarts(); got != tc.want {
+				t.Errorf("NeverRestarts() = %v, want %v", got, tc.want)
 			}
 		})
 	}

@@ -467,6 +467,33 @@ func TestPodSetsInfo(t *testing.T) {
 				},
 			},
 		},
+		"sets Keep for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"preserves the user value for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1, Annotations: map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace}}},
+		},
+		"does not set Keep when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: false,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
 		"noInfoOnRun": {
 			job: (*Job)(utiltestingjob.MakeJob("job", "ns").
 				Parallelism(5).
@@ -606,21 +633,6 @@ func TestPodSets(t *testing.T) {
 			wantPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
 					PodSpec(*jobTemplate.Clone().Spec.Template.Spec.DeepCopy()).
-					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
-					Obj(),
-			},
-		},
-		"annotated to keep a failed node with succeeded Pods": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASKeepNodeWithSucceededPods: true,
-			},
-			job: (*Job)(jobTemplate.Clone().Parallelism(3).Obj()),
-			wantPodSets: []kueue.PodSet{
-				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
-					PodSpec(*jobTemplate.Clone().Spec.Template.Spec.DeepCopy()).
-					Annotations(map[string]string{
-						kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-					}).
 					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 					Obj(),
 			},

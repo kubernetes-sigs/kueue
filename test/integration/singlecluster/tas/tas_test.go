@@ -5582,14 +5582,11 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
-					ginkgo.By("creating a workload with a single pod assigned to nodeName, annotated to keep the node", func() {
+					ginkgo.By("creating a workload with a single pod assigned to nodeName", func() {
 						wl1 = utiltestingapi.MakeWorkload("wl1", ns.Name).
 							PodSets(*utiltestingapi.MakePodSet("worker", 1).
 								RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
 								NodeSelector(map[string]string{corev1.LabelHostname: nodeName}).
-								Annotations(map[string]string{
-									kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-								}).
 								Obj()).
 							Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "1").Obj()
 						behavioral.MustCreate(ctx, k8sClient, wl1)
@@ -5600,10 +5597,11 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 
 					var pod *corev1.Pod
-					ginkgo.By("creating a running pod for the workload on nodeName", func() {
+					ginkgo.By("creating a running pod for the workload on nodeName, annotated to keep the node", func() {
 						pod = testingpod.MakePod("pod1", ns.Name).
 							Annotation(kueue.WorkloadAnnotation, wl1.Name).
 							Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+							Annotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 							Label(constants.PodSetLabel, "worker").
 							NodeSelector(corev1.LabelHostname, nodeName).
 							NodeName(nodeName).

@@ -446,7 +446,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 	}
 	// The node is NotReady or has taints the workload does not tolerate permanently,
 	// so its health depends on whether its pods on the node are still progressing.
-	return r.checkPodsOnNode(ctx, node.Name, nodeName, wl, nodeSelectorAssignedPods)
+	return r.checkPodsOnNode(ctx, node, wl, nodeSelectorAssignedPods)
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -500,18 +500,17 @@ func (r *nodeReconciler) podSetsWithEffectiveTolerationsOnNode(ctx context.Conte
 // to the node is still progressing, and as unhealthy otherwise.
 func (r *nodeReconciler) checkPodsOnNode(
 	ctx context.Context,
-	nodeName string,
-	hostname string,
+	node *corev1.Node,
 	wl *kueue.Workload,
 	nodeSelectorAssignedPods []*corev1.Pod,
 ) (workloadHealthCheck, error) {
-	boundPods, err := r.listPodsOnNode(ctx, wl, nodeName)
+	boundPods, err := r.listPodsOnNode(ctx, wl, node.Name)
 	if err != nil {
-		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", nodeName, err)
+		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", node.Name, err)
 	}
 	status := workloadUnhealthy
 	if hasProgressingPods(boundPods) ||
-		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, hostname, slices.Concat(boundPods, nodeSelectorAssignedPods))) {
+		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, utiltas.NodeHostname(node), nodeSelectorAssignedPods)) {
 		status = workloadHealthy
 	}
 	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
@@ -528,29 +527,33 @@ type podIndex struct {
 // TopologyAssignment places on the node has completed, so no pod of the
 // workload needs to run on the node again.
 //
-// Only the job integration knows whether a succeeded Pod is run again, so the
-// PodSet must also be annotated with PodSetFailedNodeWithSucceededPodsAnnotation
-// set to Keep, and the workload's reclaimablePods must cover the completed
-// indexes on the node. Other workloads keep the node unhealthy.
+// Only the job integration or the user knows whether a succeeded Pod is run
+// again, so the Pods must also be annotated with
+// PodSetFailedNodeWithSucceededPodsAnnotation set to Keep, and the workload's
+// reclaimablePods must cover the completed indexes on the node. Other workloads
+// keep the node unhealthy.
 //
 // Completion is tracked per pod index rather than per Pod object: an index can
 // have several Pods (for example, a failed Pod and its successful retry, or two
 // Pods created for the same index), and only one success counts. When a Pod's
 // index cannot be determined, the node is conservatively treated as still needed.
 //
-// hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment.
+// hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment,
+// and pods are the workload's Pods whose nodeSelector assigns them to that hostname.
 func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev1.Pod) bool {
 	if !features.Enabled(features.ReclaimablePods) || wl.Status.Admission == nil {
 		return false
 	}
 	succeeded := make(map[podIndex]bool)
 	for _, pod := range pods {
-		if pod.Annotations[kueue.WorkloadAnnotation] != wl.Name {
-			continue
-		}
 		// A Pod that is still running needs the node, even when another Pod of the
 		// same index has succeeded.
 		if isProgressingPod(pod) {
+			return false
+		}
+		// For example, a JobSet that can restart recreates its Jobs together with
+		// their succeeded Pods, and a serving workload replaces its succeeded Pods.
+		if pod.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] != kueue.PodSetFailedNodeWithSucceededPodsKeep {
 			return false
 		}
 		key, ok := podIndexKey(wl, pod)
@@ -573,14 +576,6 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		if completedCount[psa.Name] < utiltas.PodCountOnNodeInPodSetAssignment(psa, hostname) {
 			return false
 		}
-		if completedCount[psa.Name] == 0 {
-			continue
-		}
-		// For example, a JobSet that can restart recreates its Jobs together with
-		// their succeeded Pods, and a serving workload replaces its succeeded Pods.
-		if !keepsNodeWithSucceededPods(wl, psa.Name) {
-			return false
-		}
 		// Keep alone is not enough: a Job with more completions than parallelism
 		// runs its next index in the slot that the succeeded Pod freed, and only
 		// reclaimablePods tells that no index is left to run.
@@ -589,13 +584,6 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		}
 	}
 	return true
-}
-
-// keepsNodeWithSucceededPods reports whether the PodSet is annotated to keep a
-// failed node on which all its Pods have succeeded.
-func keepsNodeWithSucceededPods(wl *kueue.Workload, psName kueue.PodSetReference) bool {
-	ps := utilpodset.FindPodSetByName(wl.Spec.PodSets, psName)
-	return ps != nil && ps.Template.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] == kueue.PodSetFailedNodeWithSucceededPodsKeep
 }
 
 // podIndexKey returns the pod index of the pod within its PodSet.
