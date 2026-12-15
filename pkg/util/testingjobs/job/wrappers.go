@@ -317,6 +317,12 @@ func (j *JobWrapper) StartTime(t time.Time) *JobWrapper {
 	return j
 }
 
+// CompletionTime sets the .status.completionTime
+func (j *JobWrapper) CompletionTime(t time.Time) *JobWrapper {
+	j.Status.CompletionTime = &metav1.Time{Time: t}
+	return j
+}
+
 // Active sets the .status.active
 func (j *JobWrapper) Active(c int32) *JobWrapper {
 	j.Status.Active = c
@@ -338,6 +344,12 @@ func (j *JobWrapper) Succeeded(c int32) *JobWrapper {
 // Ready sets the .status.ready
 func (j *JobWrapper) Ready(c int32) *JobWrapper {
 	j.Status.Ready = &c
+	return j
+}
+
+// Terminating sets the .status.terminating
+func (j *JobWrapper) Terminating(c int32) *JobWrapper {
+	j.Status.Terminating = &c
 	return j
 }
 

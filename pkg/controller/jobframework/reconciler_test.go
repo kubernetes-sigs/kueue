@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -183,6 +184,17 @@ func TestReconcileGenericJob(t *testing.T) {
 		errors.New("preferred topology is not supported"),
 	)
 	transientWorkloadCreateError := apierrors.NewServiceUnavailable("API server overloaded")
+	invalidStartErr := apierrors.NewInvalid(testGVK.GroupKind(), testJobName, nil)
+	conflictStartErr := apierrors.NewConflict(batchv1.Resource("jobs"), testJobName, errors.New("conflict"))
+	internalStartErr := apierrors.NewInternalError(errors.New("internal error"))
+	admittedWorkload := baseWl.Clone().Name("job-test-job-1").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Obj(),
+		).Obj(), reservedAt).
+		AdmittedAt(true, reservedAt)
+	wantAdmittedWorkload := admittedWorkload.Clone()
+	wantAdmittedWorkload.Status.Admission.PodSetAssignments[0].Flavors = nil
+	wantAdmittedWorkload.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
 
 	const (
 		maxEventMessageLength  = 1024
@@ -210,9 +222,57 @@ func TestReconcileGenericJob(t *testing.T) {
 		wantPodSets       []podset.PodSetInfo
 		namespaceMissing  bool
 		workloadCreateErr error
+		composable        bool
+		startErr          error
 		wantErr           error
 		wantErrIs         error
 	}{
+		"atomic invalid start error finishes the Workload": {
+			reconcilerOptions: []Option{WithClock(testingclock.NewFakeClock(reservedAt))},
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			objs:              []client.Object{admittedWorkload.DeepCopy()},
+			startErr:          invalidStartErr,
+			wantWorkloads: []kueue.Workload{
+				*wantAdmittedWorkload.Clone().ResourceVersion("2").
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             FailedToStartFinishedReason,
+						Message:            invalidStartErr.Error(),
+						LastTransitionTime: metav1.NewTime(reservedAt),
+					}).Obj(),
+			},
+		},
+		"atomic conflict start error is retried": {
+			req:           baseReq,
+			job:           baseJob.DeepCopy(),
+			podSets:       basePodSets,
+			objs:          []client.Object{admittedWorkload.DeepCopy()},
+			startErr:      conflictStartErr,
+			wantErrIs:     conflictStartErr,
+			wantWorkloads: []kueue.Workload{*wantAdmittedWorkload.Obj()},
+		},
+		"atomic internal start error is retried": {
+			req:           baseReq,
+			job:           baseJob.DeepCopy(),
+			podSets:       basePodSets,
+			objs:          []client.Object{admittedWorkload.DeepCopy()},
+			startErr:      internalStartErr,
+			wantErrIs:     internalStartErr,
+			wantWorkloads: []kueue.Workload{*wantAdmittedWorkload.Obj()},
+		},
+		"composable invalid start error is retried without finishing the Workload": {
+			req:           baseReq,
+			job:           baseJob.DeepCopy(),
+			podSets:       basePodSets,
+			objs:          []client.Object{admittedWorkload.DeepCopy()},
+			composable:    true,
+			startErr:      invalidStartErr,
+			wantErrIs:     invalidStartErr,
+			wantWorkloads: []kueue.Workload{*wantAdmittedWorkload.Obj()},
+		},
 		"job whose workload the cache has not seen yet is not an error": {
 			req:               baseReq,
 			job:               baseJob.DeepCopy(),
@@ -1279,10 +1339,13 @@ func TestReconcileGenericJob(t *testing.T) {
 			mgj.EXPECT().GVK().Return(testGVK).AnyTimes()
 			mgj.EXPECT().IsSuspended().Return(ptr.Deref(tc.job.Spec.Suspend, false)).AnyTimes()
 			mgj.EXPECT().IsActive().Return(tc.job.Status.Active != 0).AnyTimes()
-			if tc.wantPodSets != nil {
-				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), tc.wantPodSets).Return(nil).Times(1)
-			} else {
-				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), tc.wantPodSets).Return(nil).AnyTimes()
+			switch {
+			case tc.startErr != nil && !tc.composable:
+				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.startErr).Times(1)
+			case tc.wantPodSets != nil:
+				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), tc.wantPodSets).Return(tc.startErr).Times(1)
+			default:
+				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), tc.wantPodSets).Return(tc.startErr).AnyTimes()
 			}
 			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
@@ -1297,7 +1360,18 @@ func TestReconcileGenericJob(t *testing.T) {
 					*mocks.MockElasticWorkloadNameProvider
 				}{mgj, provider}
 			}
-			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme)
+			if tc.composable {
+				mockComposableJob := mocks.NewMockComposableJob(mockctrl)
+				mockComposableJob.EXPECT().Load(gomock.Any(), gomock.Any(), gomock.Any()).Return(NewLoadResult(false, true), nil).Times(1)
+				mockComposableJob.EXPECT().FindMatchingWorkloads(gomock.Any(), gomock.Any(), gomock.Any()).Return(admittedWorkload.Obj(), nil, nil).Times(1)
+				mockComposableJob.EXPECT().Run(gomock.Any(), gomock.Any(), admittedWorkload.Obj(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.startErr).Times(1)
+				genericJob = &struct {
+					GenericJob
+					*mocks.MockComposableJob
+				}{GenericJob: genericJob, MockComposableJob: mockComposableJob}
+			}
+			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
+				WithStatusSubresource(&kueue.Workload{})
 			if !tc.namespaceMissing {
 				clBuilder = clBuilder.WithObjects(utiltesting.MakeNamespace(tc.req.Namespace))
 			}
@@ -1359,6 +1433,135 @@ func TestReconcileGenericJob(t *testing.T) {
 				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected events (-want +got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+// TestReconcileChildJobWithUnadoptedAncestorSlice covers a child job whose
+// elastic ancestor, as on a MultiKueue worker, points at a prebuilt slice and
+// owns no unfinished Workload, because it has not adopted the latest slice yet.
+func TestReconcileChildJobWithUnadoptedAncestorSlice(t *testing.T) {
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	now := time.Now().Truncate(time.Second)
+	sliceWrapper := func(name string) *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload(name, metav1.NamespaceDefault).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "slice-a").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())
+	}
+	replacedSlice := sliceWrapper("slice-a").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadFinished,
+			Status: metav1.ConditionTrue,
+			Reason: kueue.WorkloadSliceReplaced,
+		}).
+		Obj()
+	admittedReplacement := sliceWrapper("slice-b").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/slice-a").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	pendingReplacement := sliceWrapper("slice-b").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/slice-a").
+		Obj()
+	suspendedEvent := []utiltesting.EventRecord{{
+		Key:       types.NamespacedName{Name: "child", Namespace: metav1.NamespaceDefault},
+		EventType: corev1.EventTypeNormal,
+		Reason:    ReasonSuspended,
+		Message:   "Kueue managed child job suspended",
+	}}
+
+	cases := map[string]struct {
+		elasticJobsDisabled bool
+		ancestorNotElastic  bool
+		prebuiltWorkload    string
+		workloads           []client.Object
+		wantSuspended       bool
+		wantEvents          []utiltesting.EventRecord
+	}{
+		"the prebuilt slice was replaced by an admitted slice that the ancestor has not adopted": {
+			prebuiltWorkload: "slice-a",
+			workloads:        []client.Object{replacedSlice, admittedReplacement},
+		},
+		"the ancestor was repointed to an admitted slice that it has not adopted": {
+			prebuiltWorkload: "slice-b",
+			workloads:        []client.Object{replacedSlice, admittedReplacement},
+		},
+		"the prebuilt slice was replaced by a slice that is not admitted": {
+			prebuiltWorkload: "slice-a",
+			workloads:        []client.Object{replacedSlice, pendingReplacement},
+			wantSuspended:    true,
+			wantEvents:       suspendedEvent,
+		},
+		"the prebuilt slice is not found": {
+			prebuiltWorkload: "slice-a",
+			wantSuspended:    true,
+			wantEvents:       suspendedEvent,
+		},
+		"ElasticJobsViaWorkloadSlices is disabled": {
+			elasticJobsDisabled: true,
+			prebuiltWorkload:    "slice-a",
+			workloads:           []client.Object{replacedSlice, admittedReplacement},
+			wantSuspended:       true,
+			wantEvents:          suspendedEvent,
+		},
+		"the ancestor is not elastic and has an admitted prebuilt workload that it has not adopted": {
+			ancestorNotElastic: true,
+			prebuiltWorkload:   "prebuilt",
+			workloads: []client.Object{
+				utiltestingapi.MakeWorkload("prebuilt", metav1.NamespaceDefault).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantSuspended: true,
+			wantEvents:    suspendedEvent,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, !tc.elasticJobsDisabled)
+
+			parentJobWrapper := testingjob.MakeJob("parent", metav1.NamespaceDefault).UID("parent").Queue("test-lq").
+				PrebuiltWorkloadLabel(tc.prebuiltWorkload)
+			if !tc.ancestorNotElastic {
+				parentJobWrapper.SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+			}
+			parentJob := parentJobWrapper.Obj()
+			childJob := testingjob.MakeJob("child", metav1.NamespaceDefault).UID("child").
+				OwnerReference("parent", jobGVK).
+				Suspend(false).
+				Obj()
+
+			integrationManager := jobs.NewIntegrationManager()
+			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, job.FrameworkName))
+
+			objs := append([]client.Object{utiltesting.MakeNamespace(metav1.NamespaceDefault), parentJob, childJob}, tc.workloads...)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(objs...).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(jobGVK), indexer.WorkloadOwnerIndexFunc(jobGVK)).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+				Build()
+
+			ctx, _ := utiltesting.ContextWithLog(t)
+			recorder := &utiltesting.EventRecorder{}
+			rec := NewReconciler(cl, recorder, WithIntegrationManager(integrationManager))
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+			if _, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy())); err != nil {
+				t.Fatalf("Unexpected error from ReconcileGenericJob: %v", err)
+			}
+
+			gotChildJob := &batchv1.Job{}
+			if err := cl.Get(ctx, req.NamespacedName, gotChildJob); err != nil {
+				t.Fatalf("Failed to get the child job: %v", err)
+			}
+			if gotSuspended := ptr.Deref(gotChildJob.Spec.Suspend, false); gotSuspended != tc.wantSuspended {
+				t.Errorf("Unexpected suspend of the child job: got %t, want %t", gotSuspended, tc.wantSuspended)
+			}
+			if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected events (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1805,7 +2008,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 		job          GenericJob
 		wl           *kueue.Workload
 		want         bool
-		wantErr      bool
+		wantErr      error
 	}{
 		"no controller owner reference (previously panicked)": {
 			job: baseJob(),
@@ -1985,7 +2188,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl: baseWl.Clone().Name("owned").
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
-			wantErr: true,
+			wantErr: strconv.ErrSyntax,
 		},
 		"custom equivalence options: WithIgnoreTopologyIndexLabels matches missing index on workload": {
 			job:  &jobWithCustomEquivalence{Job: tasJob, options: []equality.ComparePodSetsOption{equality.WithIgnoreTopologyIndexLabels()}},
@@ -2041,14 +2244,11 @@ func TestEquivalentToWorkload(t *testing.T) {
 			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).Build()
 
 			got, err := EquivalentToWorkload(ctx, cl, tc.job, tc.wl)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("EquivalentToWorkload expected error, got nil (result %t)", got)
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("EquivalentToWorkload() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
-				t.Fatalf("EquivalentToWorkload returned error: %v", err)
+				return
 			}
 			if got != tc.want {
 				t.Errorf("EquivalentToWorkload = %t, want %t", got, tc.want)

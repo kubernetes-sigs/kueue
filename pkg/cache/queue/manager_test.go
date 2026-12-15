@@ -696,6 +696,66 @@ func TestAddClusterQueueOrphans(t *testing.T) {
 	}
 }
 
+// TestAddQueuesRespectRequeueBackoff tests that a workload still waiting for
+// its requeue backoff is not made available to the scheduler when its
+// LocalQueue or ClusterQueue is added, for example when Kueue starts.
+func TestAddQueuesRespectRequeueBackoff(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+	lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("cq").Obj()
+
+	cases := map[string]struct {
+		localQueueFirst bool
+	}{
+		"LocalQueue added after the ClusterQueue": {},
+		"ClusterQueue added after the LocalQueue": {
+			localQueueFirst: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			kClient := utiltesting.NewFakeClient(
+				utiltestingapi.MakeWorkload("ready", "earth").Queue("foo").Obj(),
+				utiltestingapi.MakeWorkload("backoff", "earth").Queue("foo").
+					RequeueState(new(int32(1)), new(metav1.NewTime(now.Add(time.Hour)))).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadRequeued,
+						Status: metav1.ConditionFalse,
+						Reason: kueue.WorkloadEvictedByPodsReadyTimeout,
+					}).
+					Obj(),
+				lq,
+			)
+			manager := NewManagerForUnitTests(kClient, nil,
+				WithClock(testingclock.NewFakeClock(now)),
+				WithPreemptionExpectations(preemptexpectations.New()))
+			if tc.localQueueFirst {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Failed adding queue: %v", err)
+				}
+			}
+			if err := manager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed adding clusterQueue: %v", err)
+			}
+			if !tc.localQueueFirst {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Failed adding queue: %v", err)
+				}
+			}
+
+			wantActive := map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"earth/ready"}}
+			if diff := gocmp.Diff(wantActive, manager.Dump(), cmpDump...); diff != "" {
+				t.Errorf("Unexpected active workloads (-want,+got):\n%s", diff)
+			}
+			wantInadmissible := map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"earth/backoff"}}
+			if diff := gocmp.Diff(wantInadmissible, manager.DumpInadmissible(), cmpDump...); diff != "" {
+				t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestUpdateClusterQueue tests that a ClusterQueue transfers cohorts on update.
 // Inadmissible workloads should become active.
 func TestUpdateClusterQueue(t *testing.T) {
@@ -2383,7 +2443,7 @@ func TestRequeueWorkload(t *testing.T) {
 			if tc.popped && manager.hm.ClusterQueue("cq").workloads.HasInflight(workload.Key(tc.workload)) {
 				t.Errorf("ClusterQueue %q still claims %q", "cq", workload.Key(tc.workload))
 			}
-			if tc.wantTrackedClusterQueue != "" && manager.hm.ClusterQueue(tc.wantTrackedClusterQueue).workloads.Get(workload.Key(tc.workload)) == nil {
+			if tc.wantTrackedClusterQueue != "" && manager.hm.ClusterQueue(tc.wantTrackedClusterQueue).workloads.GetTracked(workload.Key(tc.workload)) == nil {
 				t.Errorf("ClusterQueue %q does not track %q", tc.wantTrackedClusterQueue, workload.Key(tc.workload))
 			}
 			if tc.wantRecoveredClusterQueue != "" {
@@ -2813,6 +2873,9 @@ func TestHeads(t *testing.T) {
 				t.Errorf("Unexpected assigned workloads before heads retrieved (-want,+got):\n%s", diff)
 			}
 
+			if got, want := manager.HasReadyHeadsForTest(), len(tc.wantWorkloads) != 0; got != want {
+				t.Errorf("Unexpected readiness before retrieving heads: got %v, want %v", got, want)
+			}
 			wlNames := sets.New[string]()
 			heads := manager.Heads(ctx)
 			for _, h := range heads {
@@ -3385,9 +3448,15 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 				t.Error("Unexpected pending second-pass timer")
 			}
 
+			if got, want := manager.HasReadyHeadsForTest(), len(tc.wantReady) != 0; got != want {
+				t.Errorf("Unexpected second-pass readiness: got %v, want %v", got, want)
+			}
 			gotReady := sets.New[workload.Reference]()
 			for _, head := range manager.secondPassQueue.takeAllReady() {
 				gotReady.Insert(workload.Key(head.Obj))
+			}
+			if manager.HasReadyHeadsForTest() {
+				t.Error("Unexpected ready heads after consuming second-pass workloads")
 			}
 
 			if diff := gocmp.Diff(tc.wantReady, gotReady); diff != "" {

@@ -21,6 +21,9 @@ package heap
 
 import (
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func testHeapObjectKeyFunc(obj *testHeapObject) string {
@@ -236,29 +239,26 @@ func TestHeap_GetByKey(t *testing.T) {
 func TestHeap_List(t *testing.T) {
 	h := New(testHeapObjectKeyFunc, compareInts)
 	list := h.List()
-	if len(list) != 0 {
-		t.Errorf("expected an empty list")
+	if diff := cmp.Diff([]*testHeapObject(nil), list, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("Unexpected list (-want,+got):\n%s", diff)
 	}
 
-	items := map[string]int{
-		"foo": 10,
-		"bar": 1,
-		"bal": 30,
-		"baz": 11,
-		"faz": 30,
+	wantHeaps := []*testHeapObject{
+		mkHeapObj("foo", 10),
+		mkHeapObj("bar", 1),
+		mkHeapObj("bal", 30),
+		mkHeapObj("baz", 11),
+		mkHeapObj("faz", 30),
 	}
-	for k, v := range items {
-		h.PushOrUpdate(mkHeapObj(k, v))
+	for _, obj := range wantHeaps {
+		h.PushOrUpdate(mkHeapObj(obj.name, obj.val))
 	}
 	list = h.List()
-	if len(list) != len(items) {
-		t.Errorf("expected %d items, got %d", len(items), len(list))
-	}
-	for _, obj := range list {
-		v, ok := items[obj.name]
-		if !ok || v != obj.val {
-			t.Errorf("unexpected item in the list: %v", obj)
-		}
+	if diff := cmp.Diff(wantHeaps, list,
+		cmp.AllowUnexported(testHeapObject{}),
+		cmpopts.SortSlices(func(a, b *testHeapObject) bool { return a.name < b.name }),
+	); diff != "" {
+		t.Errorf("Unexpected list (-want,+got):\n%s", diff)
 	}
 }
 

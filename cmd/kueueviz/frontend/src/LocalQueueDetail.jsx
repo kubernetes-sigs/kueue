@@ -14,15 +14,26 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
-import { Typography, Paper, Grid, CircularProgress, Table, TableBody, TableCell, TableContainer, TableHead, TableRow } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import FlavorTable from './FlavorTable';
-import './App.css';
-import { Link } from 'react-router-dom';
-import ErrorMessage from './ErrorMessage';
-import { getWorkloadStatus } from './utils/workloadStatus';
+import { useState, useEffect } from "react";
+import { useParams } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Grid,
+  CircularProgress,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import FlavorTable from "./FlavorTable";
+import "./App.css";
+import { Link } from "react-router-dom";
+import ErrorMessage from "./ErrorMessage";
+import { getWorkloadStatus } from "./utils/workloadStatus";
 
 const LocalQueueDetail = () => {
   const { namespace, queueName } = useParams();
@@ -49,24 +60,48 @@ const LocalQueueDetail = () => {
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Local Queue Detail: {queueName}</Typography>
+      <Typography variant="h4" gutterBottom>
+        Local Queue Detail: {queueName}
+      </Typography>
 
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
-          <Typography variant="body1"><strong>Name:</strong> {queue.metadata?.name}</Typography>
-          <Typography variant="body1"><strong>Namespace:</strong> {queue.metadata?.namespace}</Typography>
-          <Typography variant="body1"><strong>UID:</strong> {queue.metadata?.uid}</Typography>
-          <Typography variant="body1"><strong>Creation Timestamp:</strong> {new Date(queue.metadata?.creationTimestamp).toLocaleString()}</Typography>
+          <Typography variant="body1">
+            <strong>Name:</strong> {queue.metadata?.name}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Namespace:</strong> {queue.metadata?.namespace}
+          </Typography>
+          <Typography variant="body1">
+            <strong>UID:</strong> {queue.metadata?.uid}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Creation Timestamp:</strong>{" "}
+            {new Date(queue.metadata?.creationTimestamp).toLocaleString()}
+          </Typography>
         </Grid>
         <Grid item xs={12} sm={6}>
-          <Typography variant="body1"><strong>Cluster Queue:</strong><Link to={`/cluster-queue/${queue.spec?.clusterQueue}`}>{queue.spec?.clusterQueue}</Link></Typography>
-          <Typography variant="body1"><strong>Admitted Workloads:</strong> {queue.status?.admittedWorkloads}</Typography>
-          <Typography variant="body1"><strong>Pending Workloads:</strong> {queue.status?.pendingWorkloads}</Typography>
-          <Typography variant="body1"><strong>Reserving Workloads:</strong> {queue.status?.reservingWorkloads}</Typography>
+          <Typography variant="body1">
+            <strong>Cluster Queue:</strong>
+            <Link to={`/cluster-queue/${queue.spec?.clusterQueue}`}>
+              {queue.spec?.clusterQueue}
+            </Link>
+          </Typography>
+          <Typography variant="body1">
+            <strong>Admitted Workloads:</strong> {queue.status?.admittedWorkloads}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Pending Workloads:</strong> {queue.status?.pendingWorkloads}
+          </Typography>
+          <Typography variant="body1">
+            <strong>Reserving Workloads:</strong> {queue.status?.reservingWorkloads}
+          </Typography>
         </Grid>
       </Grid>
 
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>Conditions</Typography>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Conditions
+      </Typography>
       <TableContainer component={Paper} className="tableContainerWithBorder">
         <Table>
           <TableHead>
@@ -91,11 +126,21 @@ const LocalQueueDetail = () => {
       </TableContainer>
 
       {/* Reusable FlavorTable Component for Flavor Usage */}
-      <FlavorTable title="Flavor Usage" flavorData={queue.status?.flavorsUsage} linkToFlavor={true} />
+      <FlavorTable
+        title="Flavor Usage"
+        flavorData={queue.status?.flavorsUsage}
+        linkToFlavor={true}
+      />
       {/* Reusable FlavorTable Component for Flavors Reservation */}
-      <FlavorTable title="Flavors Reservation" flavorData={queue.status?.flavorsReservation} linkToFlavor={true} />
+      <FlavorTable
+        title="Flavors Reservation"
+        flavorData={queue.status?.flavorsReservation}
+        linkToFlavor={true}
+      />
 
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>Admitted Workloads</Typography>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+        Admitted Workloads
+      </Typography>
       <TableContainer component={Paper} className="tableContainerWithBorder">
         <Table>
           <TableHead>
@@ -107,7 +152,11 @@ const LocalQueueDetail = () => {
           <TableBody>
             {workloads.map((workload) => (
               <TableRow key={workload.metadata.name}>
-                <TableCell><Link to={`/workload/${namespace}/${workload.metadata.name}`}>{workload.metadata.name}</Link></TableCell>
+                <TableCell>
+                  <Link to={`/workload/${namespace}/${workload.metadata.name}`}>
+                    {workload.metadata.name}
+                  </Link>
+                </TableCell>
                 <TableCell>{getWorkloadStatus(workload)}</TableCell>
               </TableRow>
             ))}

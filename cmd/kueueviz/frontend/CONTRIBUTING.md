@@ -11,7 +11,7 @@ REACT_APP_WEBSOCKET_URL=wss://localhost:8080
 
 Download dependencies and build the frontend:
 ```
-make build
+make install build
 ```
 
 Start npm in dev mode:
@@ -32,6 +32,26 @@ Run unit tests with a coverage report (printed to the terminal and written to
 `coverage/index.html`):
 ```
 make test-coverage
+```
+
+Run ESLint (any warning fails the check, as in CI):
+```
+make lint
+```
+
+Fix the findings ESLint can fix automatically:
+```
+npm run lint:fix
+```
+
+Check the Prettier formatting (as in CI):
+```
+make format-check
+```
+
+Format the sources with Prettier:
+```
+make format
 ```
 
 ### Writing tests

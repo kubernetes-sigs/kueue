@@ -453,14 +453,10 @@ func (c *clusterQueue) isTASViolated() bool {
 	if !features.Enabled(features.TopologyAwareScheduling) || len(c.tasFlavors) == 0 {
 		return false
 	}
-	// Skip TAS cache validation when MultiKueue is enabled; topology runs on worker clusters.
-	if c.hasMultiKueueAdmissionCheck() {
-		return false
-	}
-	if !c.isTASInitialized() {
-		return true
-	}
-	return false
+	// A ClusterQueue with a MultiKueue AdmissionCheck needs the Topology too: the
+	// topology is assigned on the worker clusters, but the scheduler skips a
+	// ClusterQueue whose TAS usage is not synced, so it would admit nothing.
+	return !c.isTASInitialized()
 }
 
 // UpdateWithFlavors updates a ClusterQueue based on the passed ResourceFlavors set.

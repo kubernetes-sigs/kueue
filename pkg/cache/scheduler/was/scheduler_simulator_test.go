@@ -55,6 +55,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -263,6 +264,7 @@ func TestNodePortsFeasibility(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CreateSnapshot failed: %v", err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 			stats := &simulator.NodeExclusionStats{}
 			podTemplate := &corev1.PodTemplateSpec{Spec: tc.candidateSpec}
@@ -284,14 +286,8 @@ func TestNodePortsFeasibility(t *testing.T) {
 				gotNames[r.GetNode().Name] = true
 			}
 
-			if len(gotNames) != len(tc.wantFeasible) {
-				t.Errorf("got feasible nodes %v, want %v", gotNames, tc.wantFeasible)
-				return
-			}
-			for n := range tc.wantFeasible {
-				if !gotNames[n] {
-					t.Errorf("expected node %s to be feasible, got %v", n, gotNames)
-				}
+			if diff := cmp.Diff(tc.wantFeasible, gotNames); diff != "" {
+				t.Errorf("Unexpected feasible nodes (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -323,6 +319,7 @@ func TestNodeUnschedulableFeasibility(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Snapshot failed: %v", err)
 		}
+		schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 		candidates := func(yield func(simulator.Candidate) bool) {
 			for _, n := range nodes {
@@ -395,6 +392,7 @@ func TestProfileSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidates := func(yield func(simulator.Candidate) bool) {
 		for _, n := range nodes {
@@ -584,6 +582,7 @@ func TestPreemptWorkload(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Snapshot failed: %v", err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 			if checkFeasible(schedulerSimulator) {
 				t.Errorf("expected non-feasible before preemption")
@@ -632,6 +631,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating WAS snapshot: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 	feasible := func(port int32) bool {
 		candidate := corev1.PodTemplateSpec{Spec: *first.Spec.DeepCopy()}
 		candidate.Spec.Containers[0].Ports[0].HostPort = port
@@ -678,6 +678,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating replacement snapshot: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 	wrongRevert, err = sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
 	if err != nil {
 		t.Fatalf("probing the old UID in the next snapshot: %v", err)
@@ -753,6 +754,7 @@ func TestSimulate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	if checkFeasible(schedulerSimulator) {
 		t.Errorf("Expected node1 to be unfeasible before simulation")
@@ -835,6 +837,7 @@ func TestSnapshotWithVirtualPods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidateSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -1009,6 +1012,7 @@ func TestPreemptVirtualPods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidateSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -1097,6 +1101,7 @@ func TestPreemptWorkloadReleasesPodsOnEveryNode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 			probe := testingpod.MakePod("probe", ns).Obj()
 			probe.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080, Protocol: corev1.ProtocolTCP}}
 			feasible := func() []string {
@@ -1172,6 +1177,7 @@ func withPreFilterErrorPlugin(profile *schedulerconfig.KubeSchedulerProfile, reg
 // newTestSimulatorWithPodGroups builds a wasSimulator the same way the factory
 // does, but seeds the snapshot with PodGroups, which ScheduleWorkload resolves the
 // workload's Pods against and the factory has no way to provide yet.
+// The returned simulator checks the SchedulerSimulator contract on every call.
 func newTestSimulatorWithPodGroups(
 	ctx context.Context,
 	t *testing.T,
@@ -1179,7 +1185,7 @@ func newTestSimulatorWithPodGroups(
 	existingPods []*corev1.Pod,
 	podGroups []*schedulingv1beta1.PodGroup,
 	opts ...testSimulatorOption,
-) *wasSimulator {
+) simulator.SchedulerSimulator {
 	t.Helper()
 	cfg := newWASSchedulerConfig()
 	registry := frameworkruntime.Registry{}
@@ -1210,7 +1216,8 @@ func newTestSimulatorWithPodGroups(
 	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
 		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
 	}
-	return sim
+	wrapped, _ := simulatortesting.WrapForTest(t, sim)
+	return wrapped
 }
 
 // cmpErrorMessage compares errors by message, as the scheduler-library returns
@@ -2020,6 +2027,7 @@ func TestAddPodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
 	pg := &schedulingv1beta1.PodGroup{
 		Name:      "pg",
@@ -2068,6 +2076,7 @@ func TestRemovePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
 	pg := &schedulingv1beta1.PodGroup{
 		Name:      "pg",
@@ -2136,6 +2145,7 @@ func TestAddCompositePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
 	cpg := &schedulingv1alpha3.CompositePodGroup{
 		Name:      "cpg",
@@ -2202,6 +2212,7 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
 	cpg := &schedulingv1alpha3.CompositePodGroup{
 		Name:      "cpg",
@@ -2305,6 +2316,7 @@ func TestScheduleWorkload_GangScheduling(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewSimulator failed: %v", err)
 			}
+			sim, _ = simulatortesting.WrapForTest(t, sim)
 			pg := &schedulingv1beta1.PodGroup{
 				Name:      "pg",
 				Namespace: "default",
@@ -2470,6 +2482,7 @@ func TestWASLoggerName(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSimulator failed: %v", err)
 		}
+		sim, _ = simulatortesting.WrapForTest(t, sim)
 		pg := &schedulingv1beta1.PodGroup{
 			Name:      "pg",
 			Namespace: "default",

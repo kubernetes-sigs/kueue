@@ -2245,6 +2245,73 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 	}
 }
 
+func TestFindAssignmentsForPodSetGroup(t *testing.T) {
+	const groupName = "training"
+	const oversizedGroupReason = "PodSet group has 3 PodSets, exceeding the TAS limit of 2"
+	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
+	leader := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("leader", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	workers := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("workers", 2).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             2,
+		SinglePodRequests: oneCPU,
+	}
+	evaluator := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("evaluator", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	nodes := []*corev1.Node{node.MakeNode("n1").Label(corev1.LabelHostname, "n1").StatusAllocatable(corev1.ResourceList{
+		corev1.ResourceCPU:  resource.MustParse("8"),
+		corev1.ResourcePods: resource.MustParse("10"),
+	}).Ready().Obj()}
+
+	cases := map[string]struct {
+		requests FlavorTASRequests
+		want     TASAssignmentsResult
+	}{
+		"two PodSets are placed together": {
+			requests: FlavorTASRequests{leader, workers},
+			want: TASAssignmentsResult{
+				"leader": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+				"workers": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 2}},
+				}},
+			},
+		},
+		"three PodSets receive a placement failure": {
+			requests: FlavorTASRequests{leader, workers, evaluator},
+			want: TASAssignmentsResult{
+				"leader":    {FailureReason: oversizedGroupReason},
+				"workers":   {FailureReason: oversizedGroupReason},
+				"evaluator": {FailureReason: oversizedGroupReason},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			tree := newTopologyTree([]string{corev1.LabelHostname}, nodes, 0)
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
+			for _, simulateEmpty := range []bool{false, true} {
+				got := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests,
+					WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))),
+					WithSimulateEmpty(simulateEmpty))
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("FindTopologyAssignmentsForFlavor(simulateEmpty=%t) mismatch (-want,+got):\n%s", simulateEmpty, diff)
+				}
+			}
+		})
+	}
+}
+
 // Usage domain IDs name the explicit-lowest level while the hostname level is
 // virtual, so a node whose name equals a domain ID must not capture that
 // domain's usage.

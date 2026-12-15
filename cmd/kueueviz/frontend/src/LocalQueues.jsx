@@ -14,19 +14,35 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { CircularProgress, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography, Box, FormControl, InputLabel, Select, MenuItem, Alert } from '@mui/material';
-import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
-import { toNumber, formatResourceValue, discoverResourceNames } from './UsageBar';
+import {
+  CircularProgress,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Typography,
+  Box,
+  FormControl,
+  InputLabel,
+  Select,
+  MenuItem,
+  Alert,
+} from "@mui/material";
+import React, { useState } from "react";
+import { Link } from "react-router-dom";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
+import { toNumber, formatResourceValue, discoverResourceNames } from "./UsageBar";
 
 const LocalQueues = () => {
-  const [selectedNamespace, setSelectedNamespace] = useState('');
+  const [selectedNamespace, setSelectedNamespace] = useState("");
 
-  const { data: namespacesData, error: namespacesError } = useWebSocket('/ws/namespaces');
+  const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
   const namespaces = React.useMemo(() => {
     if (namespacesData?.namespaces) {
       return [...namespacesData.namespaces].sort();
@@ -34,13 +50,18 @@ const LocalQueues = () => {
     return [];
   }, [namespacesData]);
 
-  const queuesUrl = selectedNamespace === '' ? '/ws/local-queues' : `/ws/local-queues?namespace=${selectedNamespace}`;
+  const queuesUrl =
+    selectedNamespace === ""
+      ? "/ws/local-queues"
+      : `/ws/local-queues?namespace=${selectedNamespace}`;
   const { data: localQueues, error: queuesError } = useWebSocket(queuesUrl);
-  
+
   const queues = React.useMemo(() => {
     if (!localQueues || !Array.isArray(localQueues)) return [];
-    return [...localQueues].sort((a, b) =>
-      (a.namespace || '').localeCompare(b.namespace || '') || (a.name || '').localeCompare(b.name || '')
+    return [...localQueues].sort(
+      (a, b) =>
+        (a.namespace || "").localeCompare(b.namespace || "") ||
+        (a.name || "").localeCompare(b.name || "")
     );
   }, [localQueues]);
 
@@ -60,10 +81,12 @@ const LocalQueues = () => {
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Local Queues</Typography>
+      <Typography variant="h4" gutterBottom>
+        Local Queues
+      </Typography>
 
       {/* Namespace filter dropdown */}
-      <FormControl variant="outlined" style={{ minWidth: 200, marginBottom: '20px' }}>
+      <FormControl variant="outlined" style={{ minWidth: 200, marginBottom: "20px" }}>
         <InputLabel id="local-queue-namespace-select-label">Filter by Namespace</InputLabel>
         <Select
           labelId="local-queue-namespace-select-label"
@@ -88,10 +111,9 @@ const LocalQueues = () => {
         </Box>
       ) : queues.length === 0 ? (
         <Alert severity="info">
-          {selectedNamespace === '' 
-            ? 'No Local Queues found.' 
-            : `No Local Queues found in namespace "${selectedNamespace}".`
-          }
+          {selectedNamespace === ""
+            ? "No Local Queues found."
+            : `No Local Queues found in namespace "${selectedNamespace}".`}
         </Alert>
       ) : (
         <TableContainer component={Paper} className="tableContainerWithBorder">
@@ -104,42 +126,38 @@ const LocalQueues = () => {
                 <TableCell>Admitted Workloads</TableCell>
                 <TableCell>Pending Workloads</TableCell>
                 <TableCell>Reserving Workloads</TableCell>
-                {resourceNames.map(r => (
+                {resourceNames.map((r) => (
                   <TableCell key={r}>{r}</TableCell>
                 ))}
                 <TableCell align="right">Actions</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
-              {Object.entries(queuesByNamespace).flatMap(([namespace, queues]) => (
+              {Object.entries(queuesByNamespace).flatMap(([namespace, queues]) =>
                 queues.map((queue, index) => (
                   <TableRow key={`${namespace}/${queue.name}`}>
-                    {index === 0 && (
-                      <TableCell rowSpan={queues.length}>
-                        {namespace}
-                      </TableCell>
-                    )}
+                    {index === 0 && <TableCell rowSpan={queues.length}>{namespace}</TableCell>}
                     <TableCell>
-                      <Link to={`/local-queue/${queue.namespace}/${queue.name}`}>
-                        {queue.name}
-                      </Link>
+                      <Link to={`/local-queue/${queue.namespace}/${queue.name}`}>{queue.name}</Link>
                     </TableCell>
                     <TableCell>
-                      <Link to={`/cluster-queue/${queue.spec?.clusterQueue}`}>{queue.spec?.clusterQueue}</Link>
+                      <Link to={`/cluster-queue/${queue.spec?.clusterQueue}`}>
+                        {queue.spec?.clusterQueue}
+                      </Link>
                     </TableCell>
                     <TableCell>{queue.status?.admittedWorkloads}</TableCell>
                     <TableCell>{queue.status?.pendingWorkloads}</TableCell>
                     <TableCell>{queue.status?.reservingWorkloads}</TableCell>
-                    {resourceNames.map(resName => {
+                    {resourceNames.map((resName) => {
                       let total = 0;
-                      (queue.status?.flavorsUsage || []).forEach(f => {
-                        (f.resources || []).forEach(r => {
+                      (queue.status?.flavorsUsage || []).forEach((f) => {
+                        (f.resources || []).forEach((r) => {
                           if (String(r.name) === resName) total += toNumber(r.total);
                         });
                       });
                       return (
                         <TableCell key={resName}>
-                          {total > 0 ? formatResourceValue(total, resName) : '-'}
+                          {total > 0 ? formatResourceValue(total, resName) : "-"}
                         </TableCell>
                       );
                     })}
@@ -154,7 +172,7 @@ const LocalQueues = () => {
                     </TableCell>
                   </TableRow>
                 ))
-              ))}
+              )}
             </TableBody>
           </Table>
         </TableContainer>

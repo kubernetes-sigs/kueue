@@ -91,10 +91,12 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 		JobType:               &sparkv1beta2.SparkApplication{},
 		AddToScheme:           sparkv1beta2.AddToScheme,
 		CanSupportIntegration: CanSupportIntegration,
+		MultiKueueAdapter:     &multiKueueAdapter{},
 	})
 }
 
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications/status,verbs=get;update
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications/finalizers,verbs=get;update
 
 func NewJob() jobframework.GenericJob {
@@ -139,6 +141,7 @@ var _ jobframework.ElasticWorkloadNameProvider = (*SparkApplication)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*SparkApplication)(nil)
 var _ jobframework.JobWithPartialPreemption = (*SparkApplication)(nil)
 var _ jobframework.JobWithCustomEquivalenceOptions = (*SparkApplication)(nil)
+var _ jobframework.JobWithManagedBy = (*SparkApplication)(nil)
 
 // CustomEquivalenceOptions preserves compatible running reservations across the
 // change from role-only to template-aware init-container accounting.
@@ -186,6 +189,26 @@ func (j *SparkApplication) Suspend() {
 
 func (j *SparkApplication) GVK() schema.GroupVersionKind {
 	return gvk
+}
+
+func (j *SparkApplication) CanDefaultManagedBy() bool {
+	managedBy := j.Spec.ManagedBy
+	return features.Enabled(features.MultiKueue) &&
+		(managedBy == nil || *managedBy == sparkcommon.SparkOperatorManagerName)
+}
+
+func (j *SparkApplication) ManagedBy() *string {
+	return j.Spec.ManagedBy
+}
+
+func (j *SparkApplication) SetManagedBy(managedBy *string) {
+	j.Spec.ManagedBy = managedBy
+}
+
+// managedByMultiKueue reports whether MultiKueue runs the SparkApplication in a
+// worker cluster.
+func (j *SparkApplication) managedByMultiKueue() bool {
+	return ptr.Deref(j.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
 }
 
 func (j *SparkApplication) PodLabelSelector() string {
@@ -438,6 +461,12 @@ func (j *SparkApplication) PodsReady(ctx context.Context, c client.Client, optio
 	// Driver must be running.
 	if j.Status.AppState.State != sparkv1beta2.ApplicationStateRunning {
 		return false
+	}
+	// The executor pods of a SparkApplication managed by MultiKueue are in the
+	// worker cluster, where Kueue checks them. Here only the status copied from
+	// the worker cluster is available.
+	if j.managedByMultiKueue() {
+		return true
 	}
 	// And enough executors must be ready: running and ready, and not being deleted.
 	// AppState.State alone goes to Running as soon as the driver starts even if

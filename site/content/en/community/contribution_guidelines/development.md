@@ -10,7 +10,8 @@ type: docs
 ## Prerequisites
 
 - Go (version declared in `go.mod`)
-- Docker (required for shell-lint and npm-depcheck)
+- Docker (required for shell-lint, npm-depcheck, npm-lint and npm-format-check)
+- Node.js (only for npm-lint-fix and npm-format)
 - `kubectl`
 - GNU sed (macOS: `brew install gnu-sed`)
 - Python 3.9 or later (tool installation and installer tests)
@@ -62,6 +63,16 @@ Verify frontend npm dependencies (requires Docker):
 make npm-depcheck
 ```
 
+Run ESLint on the KueueViz frontend and e2e tests (requires Docker):
+```shell
+make npm-lint
+```
+
+Check Prettier formatting of the KueueViz frontend and e2e tests (requires Docker):
+```shell
+make npm-format-check
+```
+
 ## Fixing lint
 
 Auto-fix Go lint issues where possible:
@@ -77,6 +88,14 @@ make lint-api-fix
 Auto-format Go code:
 ```shell
 make fmt
+```
+
+Auto-fix ESLint issues and format the KueueViz frontend and e2e tests with
+Prettier. These targets run the local npm, so run `npm install` in
+`cmd/kueueviz/frontend` and `test/e2e/kueueviz` first:
+```shell
+make npm-lint-fix
+make npm-format
 ```
 
 ## Running verify
@@ -104,6 +123,8 @@ make helm-verify       # Helm chart rendering
 make helm-unit-test    # Helm unit tests
 make shell-lint        # shellcheck (requires Docker)
 make npm-depcheck      # frontend dependency check (requires Docker)
+make npm-lint          # frontend and e2e ESLint (requires Docker)
+make npm-format-check  # frontend and e2e Prettier check (requires Docker)
 make gomod-verify      # go.mod / go.sum tidy check
 ```
 
@@ -128,8 +149,8 @@ VERIFY_NPROCS=4 make verify
 ```
 
 {{% alert title="Note" color="primary" %}}
-`make verify` requires Docker for the `shell-lint` and `npm-depcheck` steps.
-If Docker is unavailable, run `make verify-checks` and skip those two targets, or run `make ci-lint fmt-verify helm-verify gomod-verify` as a lighter substitute.
+`make verify` requires Docker for the `shell-lint`, `npm-depcheck`, `npm-lint` and `npm-format-check` steps.
+If Docker is unavailable, run `make verify-checks` and skip those four targets, or run `make ci-lint fmt-verify helm-verify gomod-verify` as a lighter substitute.
 {{% /alert %}}
 
 ## Running tests

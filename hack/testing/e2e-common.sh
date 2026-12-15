@@ -1447,9 +1447,9 @@ function install_sparkoperator {
     cluster_kind_load_image "${cluster_name}" "${E2E_TEST_SPARK_IMAGE}"
 
     if [[ "${E2E_MODE}" == "dev" ]] && ! e2e_is_truthy "${E2E_ENFORCE_OPERATOR_UPDATE}"; then
-        if helm list --namespace "${ns}" | grep -q "${helm_release_name}"; then
+        if "${HELM}" --kubeconfig="${kubeconfig}" list --namespace "${ns}" | grep -q "${helm_release_name}"; then
             local installed_version=""
-            installed_version=$(helm get values --namespace="${ns}" "${helm_release_name}" -o json | jq -r '.image.tag')
+            installed_version=$("${HELM}" --kubeconfig="${kubeconfig}" get values --namespace="${ns}" "${helm_release_name}" -o json | jq -r '.image.tag')
             if [[ -n "${installed_version}" ]] && { [[ -z "${expected_version}" ]] || e2e_versions_match "${installed_version}" "${expected_version}"; }; then
                 echo "Spark operator already installed (${installed_version}); skipping install (E2E_MODE=dev)."
                 return 0
