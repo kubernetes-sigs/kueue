@@ -1191,6 +1191,42 @@ func TestDeletedTASIntentDetachesOnPodAttributionChange(t *testing.T) {
 	}
 }
 
+func TestDeletedTASIntentPreservedOnPodSetLabelChange(t *testing.T) {
+	cache := &nonTasUsageCache{}
+	wl := utiltestingapi.MakeWorkload("victim", "ns").Obj()
+	wl.UID = "old"
+	wl.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue}}
+
+	pod := makePod("bound", "ns", "node-a", "1")
+	pod.UID = "old-pod"
+	pod.Annotations = map[string]string{kueue.WorkloadAnnotation: wl.Name}
+	pod.Labels = map[string]string{constants.PodSetLabel: "ps-old"}
+	cache.updateTAS(pod, logr.Discard())
+	cache.observeWorkload(wl)
+	cache.deleteWorkload(workload.Key(wl), wl.UID)
+
+	pod.Labels[constants.PodSetLabel] = "ps-new"
+	gotChangedNode := cache.updateTAS(pod, logr.Discard())
+	if diff := cmp.Diff("node-a", gotChangedNode); diff != "" {
+		t.Fatalf("Unexpected changed node after PodSet label update (-want,+got):\n%s", diff)
+	}
+	usage, residual := cache.unreservedTASUsageAndPods()
+	if len(residual) != 1 || !residual[0].releasing || usage["node-a"].ResourceValue(corev1.ResourceCPU).CmpInt64(1000) != 0 {
+		t.Fatalf("PodSet label update dropped frozen release intent or physical usage: pods=%v, usage=%v", residual, usage)
+	}
+	if len(cache.releasingTASWorkloads) != 1 || len(cache.deletedWorkloadsByPod) != 1 {
+		t.Fatalf("expected frozen release intent indexes to be preserved, got releasing=%d byPod=%d",
+			len(cache.releasingTASWorkloads), len(cache.deletedWorkloadsByPod))
+	}
+
+	pod.UID = "replacement"
+	cache.updateTAS(pod, logr.Discard())
+	_, residualAfterUIDChange := cache.unreservedTASUsageAndPods()
+	if len(residualAfterUIDChange) != 1 || residualAfterUIDChange[0].releasing {
+		t.Fatalf("Pod UID replacement retained frozen release intent: pods=%v", residualAfterUIDChange)
+	}
+}
+
 func TestUnreservedTASUsageForMixedPodGroupOwners(t *testing.T) {
 	cache := &nonTasUsageCache{}
 	owners := make([]metav1.OwnerReference, 0, 32)

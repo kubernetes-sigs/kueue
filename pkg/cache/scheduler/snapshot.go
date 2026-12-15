@@ -140,27 +140,31 @@ func (s *Snapshot) ReleaseWorkloadUsage(wl *workload.Info) {
 // AddUsage adds usage to the ClusterQueue and updates overlapping TAS flavors.
 func (s *Snapshot) AddUsage(cq *ClusterQueueSnapshot, usage workload.Usage) {
 	cq.AddUsage(usage)
-	s.updateOverlappingTASUsage(cq.TASFlavors, usage.TAS, add)
+	s.updateOverlappingTASUsage(cq.TASFlavors, usage, add)
 }
 
 func (s *Snapshot) removeUsage(cq *ClusterQueueSnapshot, usage workload.Usage) {
 	cq.RemoveUsage(usage)
-	s.updateOverlappingTASUsage(cq.TASFlavors, usage.TAS, subtract)
+	s.updateOverlappingTASUsage(cq.TASFlavors, usage, subtract)
 }
 
 // updateOverlappingTASUsage keeps hostname-leaf flavor snapshots consistent
 // with the cross-flavor usage aggregated when the snapshot is built.
-func (s *Snapshot) updateOverlappingTASUsage(sourceFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, usage workload.TASUsage, op usageOp) {
-	if len(usage) == 0 {
+func (s *Snapshot) updateOverlappingTASUsage(sourceFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, usage workload.Usage, op usageOp) {
+	if len(usage.TAS) == 0 {
 		return
 	}
 
-	for sourceFlavor, tasUsage := range usage {
+	for sourceFlavor, tasUsage := range usage.TAS {
 		if sourceFlavors[sourceFlavor] == nil || s.hostnameLeafTASFlavors[sourceFlavor] == nil {
 			continue
 		}
+		levels := usage.TASLevels[sourceFlavor]
 		for flavor, tasFlavor := range s.hostnameLeafTASFlavors {
 			if flavor == sourceFlavor {
+				continue
+			}
+			if len(levels) > 0 && !assignmentLevelsMatchFlavor(levels, tasFlavor.declaredLevels()) {
 				continue
 			}
 			tasFlavor.updateTASUsageForHeldDomains(tasUsage, op)
@@ -173,19 +177,36 @@ func (s *Snapshot) updateOverlappingTASUsage(sourceFlavors map[kueue.ResourceFla
 // Flavors with a hostname lowest level account for the usage of each other on
 // the nodes they share, so other flavors are ignored.
 func (s *Snapshot) UsesTASNodesOf(wl *workload.Info, flavors sets.Set[kueue.ResourceFlavorReference]) bool {
-	usage := wl.TASUsage()
+	if !features.Enabled(features.TopologyAwareScheduling) || !wl.IsUsingTAS() {
+		return false
+	}
+	reclaimable := features.Enabled(features.ReclaimablePods)
 	for flavor := range flavors {
 		target := s.hostnameLeafTASFlavors[flavor]
 		if target == nil {
 			continue
 		}
-		for usageFlavor, flavorUsage := range usage {
-			// Only flavors with a hostname leaf level record their usage per
-			// node, while the domains of other levels can be named like nodes.
-			if s.hostnameLeafTASFlavors[usageFlavor] == nil {
+		flavorLevels := target.declaredLevels()
+		for _, ps := range wl.TotalRequests {
+			if ps.TopologyRequest == nil || (reclaimable && ps.Count == 0) {
 				continue
 			}
-			for _, tr := range flavorUsage {
+			if !assignmentLevelsMatchFlavor(ps.TopologyRequest.Levels, flavorLevels) {
+				continue
+			}
+			// Only flavors with a hostname leaf level record their usage per
+			// node, while the domains of other levels can be named like nodes.
+			usedHostnameFlavor := false
+			for _, psFlavor := range ps.Flavors {
+				if s.hostnameLeafTASFlavors[psFlavor] != nil {
+					usedHostnameFlavor = true
+					break
+				}
+			}
+			if !usedHostnameFlavor {
+				continue
+			}
+			for _, tr := range ps.TopologyRequest.DomainRequests {
 				if target.hasDomain(utiltas.DomainID(tr.Values)) {
 					return true
 				}
@@ -433,7 +454,7 @@ func (c *Cache) snapshotTASFlavors(
 }
 
 func (c *Cache) applyResidualTASUsage(snap *Snapshot, tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot) {
-	unreservedTASUsage, residualTASPods := c.tasCache.unreservedTASUsageAndPods()
+	unreservedTASUsage, residualTASPods := c.tasCache.unreservedTASUsageAndPodsForSnapshots(tasSnapshots)
 	snap.residualTASPods = residualTASPods
 	for _, snapshot := range tasSnapshots {
 		for nodeName, usage := range unreservedTASUsage {

@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -62,7 +63,11 @@ type nonTasUsageCache struct {
 	// keep them up to date, so a snapshot does not check every Pod.
 	residualTASPods      map[client.ObjectKey]tasPodUsageValue
 	residualTASNodeUsage map[string]resources.Requests
-	lock                 sync.RWMutex
+	// partialNonHostnameRefs lists Workloads whose active reservation is partial
+	// and retains at least one non-hostname-leaf PodSet, requiring snapshot-time
+	// domain resolution for Pods not already marked residual at event time.
+	partialNonHostnameRefs sets.Set[workload.Reference]
+	lock                   sync.RWMutex
 }
 
 type podUsageValue struct {
@@ -339,12 +344,44 @@ func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
 	if wi == nil || wi.Obj == nil {
 		return
 	}
+	n.addPreparedTASReservation(tasReservation{
+		ref:               workload.Key(wi.Obj),
+		aliases:           workload.Aliases(wi.Obj),
+		owners:            newTASReservationOwnerIndex(wi.Obj),
+		hostnamesByPodSet: reservationHostnames(wi.TotalRequests),
+	})
+}
+
+// addTASReservationForFlavors lists the reservation of wi restricted to active
+// TAS PodSets backed by a compatible entry in flavorCache. If no active TAS
+// PodSet is backed, any existing reservation for wi is removed.
+func (n *nonTasUsageCache) addTASReservationForFlavors(wi *workload.Info, flavorCache map[kueue.ResourceFlavorReference]*TASFlavorCache) {
+	if wi == nil || wi.Obj == nil {
+		return
+	}
+	hostnamesByPodSet, singleFlavor, multi := reservationForFlavors(wi.TotalRequests, flavorCache)
+	ref := workload.Key(wi.Obj)
+	if len(hostnamesByPodSet) == 0 {
+		n.removeTASReservation(ref)
+		return
+	}
+	n.addPreparedTASReservation(tasReservation{
+		ref:               ref,
+		aliases:           workload.Aliases(wi.Obj),
+		owners:            newTASReservationOwnerIndex(wi.Obj),
+		hostnamesByPodSet: hostnamesByPodSet,
+		flavor:            singleFlavor,
+		multiFlavor:       multi,
+	})
+}
+
+func (n *nonTasUsageCache) addPreparedTASReservation(res tasReservation) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
 	if n.reservations == nil {
 		n.reservations = make(tasReservations)
 	}
-	ref := workload.Key(wi.Obj)
+	ref := res.ref
 	old, found := n.reservations.get(ref)
 	oldRefs := n.reservations.listedUnder(ref)
 	if !found {
@@ -352,11 +389,65 @@ func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
 		oldRefs = n.pendingRemovals.listedUnder(ref)
 		n.pendingRemovals.remove(ref)
 	}
-	n.reservations.add(wi)
-	if current, _ := n.reservations.get(ref); found && current.coversSamePods(old) {
+	n.reservations.remove(ref)
+	n.reservations.list(res)
+	n.syncPartialNonHostnameRef(ref)
+	if found && res.coversSamePods(old) {
 		return
 	}
 	n.refreshResidualTASPods(oldRefs)
+	n.refreshResidualTASPods(n.reservations.listedUnder(ref))
+}
+
+// dropFlavorFromTASReservation removes flavor from the reservation of ref. If
+// no PodSet remains backed by a TAS flavor cache, the reservation moves to
+// pendingRemovals; otherwise it is marked partial and its Pods are refreshed.
+func (n *nonTasUsageCache) dropFlavorFromTASReservation(ref workload.Reference, flavor kueue.ResourceFlavorReference) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	res, found := n.reservations.get(ref)
+	if !found {
+		return
+	}
+	if res.multiFlavor == nil {
+		if res.flavor == flavor || res.flavor == "" {
+			n.removeTASReservationLocked(ref)
+		}
+		return
+	}
+	updated := maps.Clone(res.multiFlavor.podSets)
+	updatedHostnames := maps.Clone(res.hostnamesByPodSet)
+	dropped := false
+	for psName, ps := range updated {
+		if !ps.flavors.Has(flavor) {
+			continue
+		}
+		dropped = true
+		if ps.flavors.Len() == 1 {
+			delete(updated, psName)
+			delete(updatedHostnames, psName)
+			continue
+		}
+		ps.flavors = maps.Clone(ps.flavors)
+		ps.flavors.Delete(flavor)
+		updated[psName] = ps
+	}
+	if !dropped {
+		return
+	}
+	if len(updated) == 0 {
+		n.removeTASReservationLocked(ref)
+		return
+	}
+	materializeNonHostnameDomains(updated)
+	res.hostnamesByPodSet = updatedHostnames
+	res.multiFlavor = &multiFlavorTASReservation{
+		podSets:        updated,
+		partial:        true,
+		hasNonHostname: hasNonHostnamePodSet(updated),
+	}
+	n.reservations.replace(res)
+	n.syncPartialNonHostnameRef(ref)
 	n.refreshResidualTASPods(n.reservations.listedUnder(ref))
 }
 
@@ -367,15 +458,31 @@ func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
 func (n *nonTasUsageCache) removeTASReservation(ref workload.Reference) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
+	n.removeTASReservationLocked(ref)
+}
+
+func (n *nonTasUsageCache) removeTASReservationLocked(ref workload.Reference) {
 	reservation, found := n.reservations.get(ref)
 	if !found {
 		return
 	}
 	n.reservations.remove(ref)
+	delete(n.partialNonHostnameRefs, ref)
 	if n.pendingRemovals == nil {
 		n.pendingRemovals = make(tasReservations)
 	}
 	n.pendingRemovals.list(reservation)
+}
+
+func (n *nonTasUsageCache) syncPartialNonHostnameRef(ref workload.Reference) {
+	if res, found := n.reservations.get(ref); found && res.hasPartialNonHostname() {
+		if n.partialNonHostnameRefs == nil {
+			n.partialNonHostnameRefs = make(sets.Set[workload.Reference])
+		}
+		n.partialNonHostnameRefs.Insert(ref)
+		return
+	}
+	delete(n.partialNonHostnameRefs, ref)
 }
 
 // unreservedTASUsage returns the residual physical usage that Pod and
@@ -387,6 +494,12 @@ func (n *nonTasUsageCache) unreservedTASUsage() map[string]resources.Requests {
 }
 
 func (n *nonTasUsageCache) unreservedTASUsageAndPods() (map[string]resources.Requests, []tasPodUsageValue) {
+	return n.unreservedTASUsageAndPodsForSnapshots(nil)
+}
+
+func (n *nonTasUsageCache) unreservedTASUsageAndPodsForSnapshots(
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) (map[string]resources.Requests, []tasPodUsageValue) {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil, nil
 	}
@@ -412,6 +525,9 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods() (map[string]resources.Req
 		uid, known := releasingPods[pod.podKey]
 		pod.releasing = (known && uid == pod.podUID) || releasing.covers(&pod)
 		residualPods = append(residualPods, pod)
+	}
+	if len(n.partialNonHostnameRefs) > 0 && tasSnapshots != nil {
+		n.appendUncoveredPartialNonHostnamePods(tasSnapshots, releasing, releasingPods, result, &residualPods)
 	}
 	return result, residualPods
 }

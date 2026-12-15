@@ -85,12 +85,12 @@ func (r *rfReconciler) logger() logr.Logger {
 func (r *rfReconciler) setupWithManager(mgr ctrl.Manager, cache *schdcache.Cache, cfg *configapi.Configuration) (string, error) {
 	bld := builder.TypedControllerManagedBy[reconcile.Request](mgr).
 		Named("tas_resource_flavor_controller").
-		WatchesRawSource(cache.TrackInitialSync(source.TypedKind(
+		WatchesRawSource(source.TypedKind(
 			mgr.GetCache(),
 			&kueue.ResourceFlavor{},
 			&handler.TypedEnqueueRequestForObject[*kueue.ResourceFlavor]{},
 			r,
-		))).
+		)).
 		WatchesRawSource(source.Channel(r.nodeUpdateCh, &nodeHandler{cache: cache}))
 	if features.Enabled(features.KueueDRADeviceFeasibility) {
 		h := &draDeviceHandler{cache: cache}
@@ -236,14 +236,7 @@ func (r *rfReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 }
 
 func (r *rfReconciler) Create(event event.TypedCreateEvent[*kueue.ResourceFlavor]) bool {
-	if event.Object.Spec.TopologyName != nil {
-		log := r.logger().WithValues("resourceFlavor", klog.KObj(event.Object))
-		log.V(3).Info("Topology TAS ResourceFlavor create event")
-
-		r.cache.AddOrUpdateResourceFlavor(log, event.Object)
-		return true
-	}
-	return false
+	return event.Object.Spec.TopologyName != nil
 }
 
 func (r *rfReconciler) Delete(event event.TypedDeleteEvent[*kueue.ResourceFlavor]) bool {
@@ -251,24 +244,13 @@ func (r *rfReconciler) Delete(event event.TypedDeleteEvent[*kueue.ResourceFlavor
 }
 
 func (r *rfReconciler) Update(event event.TypedUpdateEvent[*kueue.ResourceFlavor]) bool {
-	switch {
-	case ptr.Equal(event.ObjectOld.Spec.TopologyName, event.ObjectNew.Spec.TopologyName):
-		if event.ObjectNew.Spec.TopologyName != nil &&
+	if ptr.Equal(event.ObjectOld.Spec.TopologyName, event.ObjectNew.Spec.TopologyName) {
+		return event.ObjectNew.Spec.TopologyName != nil &&
 			(!equality.Semantic.DeepEqual(event.ObjectOld.Spec.Tolerations, event.ObjectNew.Spec.Tolerations) ||
 				!equality.Semantic.DeepEqual(event.ObjectOld.Spec.NodeTaints, event.ObjectNew.Spec.NodeTaints) ||
-				!equality.Semantic.DeepEqual(event.ObjectOld.Spec.NodeLabels, event.ObjectNew.Spec.NodeLabels)) {
-			log := r.logger().WithValues("resourceFlavor", klog.KObj(event.ObjectNew))
-			log.V(3).Info("TAS ResourceFlavor tolerations, nodeTaints or nodeLabels updated")
-			r.cache.AddOrUpdateResourceFlavor(log, event.ObjectNew)
-			return true
-		}
-		return false
-	case event.ObjectOld.Spec.TopologyName == nil:
-		return true
-	default:
-		// topologyName was set so is changed or removed
-		return event.ObjectNew.Spec.TopologyName != nil
+				!equality.Semantic.DeepEqual(event.ObjectOld.Spec.NodeLabels, event.ObjectNew.Spec.NodeLabels))
 	}
+	return event.ObjectNew.Spec.TopologyName != nil
 }
 
 func (r *rfReconciler) Generic(event event.TypedGenericEvent[*kueue.ResourceFlavor]) bool {

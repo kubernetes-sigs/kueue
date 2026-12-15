@@ -543,9 +543,21 @@ func computeTopologySpreading(log logr.Logger, wl *kueue.Workload) map[tas.PodSe
 // Usage returns the total resource usage for the workload, including regular
 // quota and TAS usage.
 func (i *Info) Usage() Usage {
+	tasUsage, tasLevels := i.TASUsageWithLevels()
 	return Usage{
-		Quota: i.ResourceUsage(),
-		TAS:   i.TASUsage(),
+		Quota:     i.ResourceUsage(),
+		TAS:       tasUsage,
+		TASLevels: tasLevels,
+	}
+}
+
+// OnlyTASUsage returns a Usage containing only the Workload's TAS usage and
+// published TopologyAssignment levels.
+func (i *Info) OnlyTASUsage() Usage {
+	tasUsage, tasLevels := i.TASUsageWithLevels()
+	return Usage{
+		TAS:       tasUsage,
+		TASLevels: tasLevels,
 	}
 }
 
@@ -648,10 +660,18 @@ func IsExplicitlyRequestingTAS(podSets ...kueue.PodSet) bool {
 
 // TASUsage returns topology usage requested by the Workload
 func (i *Info) TASUsage() TASUsage {
+	usage, _ := i.TASUsageWithLevels()
+	return usage
+}
+
+// TASUsageWithLevels returns topology usage requested by the Workload along
+// with the published TopologyAssignment.Levels recorded per ResourceFlavor.
+func (i *Info) TASUsageWithLevels() (TASUsage, map[kueue.ResourceFlavorReference][]string) {
 	if !features.Enabled(features.TopologyAwareScheduling) || !i.IsUsingTAS() {
-		return nil
+		return nil, nil
 	}
 	result := make(TASUsage, 0)
+	var levels map[kueue.ResourceFlavorReference][]string
 	for _, ps := range i.TotalRequests {
 		// Do not count PodSets which can be fully reclaimed towards TAS usage.
 		// This way the assigned topology of the finished parts in a multi-PodSet workload (like JobSet) is freed.
@@ -663,10 +683,18 @@ func (i *Info) TASUsage() TASUsage {
 			}
 			for psFlavor := range psFlavors {
 				result[psFlavor] = append(result[psFlavor], ps.TopologyRequest.DomainRequests...)
+				if len(ps.TopologyRequest.Levels) > 0 {
+					if levels == nil {
+						levels = make(map[kueue.ResourceFlavorReference][]string, len(psFlavors))
+					}
+					if _, exists := levels[psFlavor]; !exists {
+						levels[psFlavor] = ps.TopologyRequest.Levels
+					}
+				}
 			}
 		}
 	}
-	return result
+	return result, levels
 }
 
 func (i *Info) SumTotalRequests() queueafs.Usage {

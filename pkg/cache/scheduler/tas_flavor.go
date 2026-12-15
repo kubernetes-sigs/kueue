@@ -173,6 +173,25 @@ func (c *TASFlavorCache) TopologyLevels() []string {
 	return c.topology.Levels
 }
 
+// assignmentLevelsMatchFlavor reports whether a TopologyAssignment's Levels
+// match the domain key space of a flavor with flavorLevels. For topologies
+// declaring kubernetes.io/hostname as the lowest level, TopologyAssignments
+// publish only [kubernetes.io/hostname]; otherwise they publish all declared
+// levels of the Topology.
+func assignmentLevelsMatchFlavor(assignmentLevels, flavorLevels []string) bool {
+	if len(flavorLevels) == 0 {
+		return false
+	}
+	if utiltas.IsLowestLevelHostname(flavorLevels) {
+		return len(assignmentLevels) == 1 && assignmentLevels[0] == corev1.LabelHostname
+	}
+	return slices.Equal(assignmentLevels, flavorLevels)
+}
+
+func (c *TASFlavorCache) matchesAssignmentLevels(assignmentLevels []string) bool {
+	return assignmentLevelsMatchFlavor(assignmentLevels, c.TopologyLevels())
+}
+
 func (c *TASFlavorCache) snapshot(
 	ctx context.Context,
 	log logr.Logger,
