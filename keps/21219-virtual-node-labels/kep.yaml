@@ -1,0 +1,35 @@
+title: Virtual Node Labels for Topology-Aware Scheduling
+kep-number: 21219
+authors:
+  - "@pajakd"
+  - "@mwielgus"
+status: provisional
+creation-date: 2026-12-14
+reviewers:
+  - "@mimowo"
+  - "@tenzen-y"
+  - "@kshalot"
+  - "@olekzabl"
+approvers:
+  - "@mimowo"
+  - "@tenzen-y"
+see-also:
+  - "/keps/2724-topology-aware-scheduling"
+  - "/keps/2941-DRA"
+  - "/keps/13746-tas-topology-spreading"
+  - "/keps/16450-configurable-inadmissible-workload-requeuer"
+replaces: []
+stage: alpha
+latest-milestone: "v0.22"
+milestone:
+  alpha: "v0.22"
+  beta: "TBD"
+  stable: "TBD"
+feature-gates:
+  - name: TASVirtualNodeLabels
+disable-supported: true
+metrics:
+  - kueue_virtual_node_labels_evaluations_total
+  - kueue_virtual_node_labels_evaluation_duration_seconds
+  - kueue_virtual_node_labels_nodes_enriched
+  - kueue_virtual_node_labels_source_synced
