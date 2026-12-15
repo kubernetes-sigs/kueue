@@ -95,7 +95,7 @@ jobs:
           BODY="${ERR_MSG:-❌ Automation actions validation failed: the actions folder is missing or invalid.}
 
           See the [failed workflow run](${RUN_URL}) for details."
-          gh issue comment "$ISSUE_NUMBER" --body "$BODY"
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"
 
       - name: Extract Command
         id: extract_command
