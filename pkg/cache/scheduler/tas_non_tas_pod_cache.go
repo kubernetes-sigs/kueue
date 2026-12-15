@@ -610,26 +610,43 @@ func (n *nonTasUsageCache) forEachNodeUsage(fn func(node string, usage resources
 // addNodeUsage increments the pre-aggregated per-node usage.
 // Must be called under write lock.
 func (n *nonTasUsageCache) addNodeUsage(node string, usage resources.Requests) {
-	if _, found := n.nodeUsage[node]; !found {
-		n.nodeUsage[node] = resources.NewRequests()
-	}
-	n.nodeUsage[node].Add(usage)
-	n.nodeUsage[node].Add(resources.OnePodRequest)
+	addPodNodeUsage(n.nodeUsage, node, usage)
 }
 
 // removeNodeUsage decrements the pre-aggregated per-node usage.
 // Must be called under write lock.
 func (n *nonTasUsageCache) removeNodeUsage(node string, usage resources.Requests, log logr.Logger) {
-	existing, found := n.nodeUsage[node]
+	if pods := subtractPodNodeUsage(n.nodeUsage, node, usage); pods.Sign() < 0 {
+		log.V(1).Info("Unexpected negative pod count in nodeUsage", "node", klog.KRef("", node), "podCount", pods)
+	}
+}
+
+// addPodNodeUsage adds the usage of one Pod on the node, and its Pod slot, to
+// the per-node usage.
+func addPodNodeUsage(nodeUsage map[string]resources.Requests, node string, usage resources.Requests) {
+	total, found := nodeUsage[node]
 	if !found {
-		return
+		total = resources.NewRequests()
+		nodeUsage[node] = total
 	}
-	existing.Sub(usage)
-	existing.Sub(resources.OnePodRequest)
-	if pods := existing.ResourceValue(corev1.ResourcePods); pods.Sign() <= 0 {
-		if pods.Sign() < 0 {
-			log.V(1).Info("Unexpected negative pod count in nodeUsage", "node", klog.KRef("", node), "podCount", pods)
-		}
-		delete(n.nodeUsage, node)
+	total.Add(usage)
+	total.Add(resources.OnePodRequest)
+}
+
+// subtractPodNodeUsage subtracts the usage of one Pod on the node, and its Pod
+// slot, from the per-node usage, and drops the node when no Pod is left on it.
+// It returns the Pod count left on the node, which is negative only if the
+// per-node usage is out of sync.
+func subtractPodNodeUsage(nodeUsage map[string]resources.Requests, node string, usage resources.Requests) resources.Amount {
+	total, found := nodeUsage[node]
+	if !found {
+		return resources.Amount{}
 	}
+	total.Sub(usage)
+	total.Sub(resources.OnePodRequest)
+	pods := total.ResourceValue(corev1.ResourcePods)
+	if pods.Sign() <= 0 {
+		delete(nodeUsage, node)
+	}
+	return pods
 }
