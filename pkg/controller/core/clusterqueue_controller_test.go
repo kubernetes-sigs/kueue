@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -46,6 +47,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 // TestUpdateCqStatusIfChanged verifies the recomputed ClusterQueue status and that the status is
@@ -1033,6 +1035,121 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 				if len(got) != 1 || got[0].Value != 1 {
 					t.Errorf("Expected %s to keep value 1 after the label update, got %v", name, got)
 				}
+			}
+		})
+	}
+}
+
+func TestClusterQueueUpdatePreemptionConfigRequeue(t *testing.T) {
+	const (
+		cqName = kueue.ClusterQueueReference("cq")
+		lqName = kueue.LocalQueueName("lq")
+	)
+
+	testCases := map[string]struct {
+		configurablePreemptions bool
+		oldPreemptionConfig     string
+		newPreemptionConfig     string
+		wantRequeued            bool
+	}{
+		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
+			configurablePreemptions: true,
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-b",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions enabled: no PreemptionConfig reference before or after update": {
+			configurablePreemptions: true,
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
+			configurablePreemptions: false,
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			oldCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			newCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			if tc.oldPreemptionConfig != "" {
+				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldPreemptionConfig)
+			}
+			if tc.newPreemptionConfig != "" {
+				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newPreemptionConfig)
+			}
+			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
+			wlKey := workload.Key(wl)
+
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithObjects(utiltesting.MakeNamespace("default"), wl).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			r := NewClusterQueueReconciler(cl, qManager, cqCache)
+
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ.Obj()})
+			// Drain any requeue notifications generated during initial setup.
+			requeuer.ProcessRequeues(ctx)
+			lq := utiltestingapi.MakeLocalQueue(string(lqName), "default").ClusterQueue(string(cqName)).Obj()
+			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Adding localQueue to manager: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+				t.Fatalf("Adding workload to manager: %v", err)
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("Expected 1 head workload, got %d", len(heads))
+			}
+			if !qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, "") {
+				t.Fatal("Expected RequeueWorkload to move workload to inadmissible queue")
+			}
+
+			wantInCQ := map[kueue.ClusterQueueReference][]workload.Reference{
+				cqName: {wlKey},
+			}
+			if diff := cmp.Diff(wantInCQ, qManager.DumpInadmissible()); diff != "" {
+				t.Fatalf("Precondition: expected workload in inadmissible queue (-want,+got):\n%s", diff)
+			}
+
+			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ.Obj(), ObjectNew: newCQ.Obj()})
+			requeuer.ProcessRequeues(ctx)
+
+			var wantActive, wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference
+			if tc.wantRequeued {
+				wantActive = wantInCQ
+			} else {
+				wantInadmissible = wantInCQ
+			}
+			if diff := cmp.Diff(wantActive, qManager.Dump(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected active queue contents after Update (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantInadmissible, qManager.DumpInadmissible(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected inadmissible queue contents after Update (-want,+got):\n%s", diff)
 			}
 		})
 	}
