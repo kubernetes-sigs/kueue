@@ -330,12 +330,17 @@ for pr in prs:
 # $1 - base branch
 # $2 - remote branch
 # $3 - pr name
+# $4 - optional existing open PR number (pass "" if already checked and none found)
 function make_pr() {
   local rel
   rel="$(basename "$1")"
 
   local existing_pr
-  existing_pr="$(find_open_pr "$1" "$2")"
+  if [[ $# -ge 4 ]]; then
+    existing_pr="$4"
+  else
+    existing_pr="$(find_open_pr "$1" "$2")"
+  fi
   if [[ -n "${existing_pr}" ]]; then
     echo
     echo "+++ Reusing existing open PR #${existing_pr} (https://github.com/${MAIN_REPO_ORG}/${MAIN_REPO_NAME}/pull/${existing_pr}) (${3}); skipping gh pr create."
@@ -373,10 +378,43 @@ EOF
 # $3 - local branch
 # $4 - pr name
 function push_and_create_pr() {
+  local rel
+  rel="$(basename "$1")"
+  local existing_pr
+  existing_pr="$(find_open_pr "$1" "$2")"
+  SUBMITTED_PR_NUMBER="${existing_pr}"
+
+  if [[ -n "${existing_pr}" ]]; then
+    local pr_url="https://github.com/${MAIN_REPO_ORG}/${MAIN_REPO_NAME}/pull/${existing_pr}"
+    echo
+    echo "+++ An open PR already exists for ${GITHUB_USER}:${2} -> ${rel}: #${existing_pr} (${pr_url})"
+    echo "+++ Choose how to proceed:"
+    echo "  [o]verwrite - force-push (git push ${FORK_REMOTE} -f ${3}:${2}) to refresh PR #${existing_pr}"
+    echo "  [r]euse     - keep remote branch as-is without force-pushing and reuse PR #${existing_pr}"
+    echo "  [a]bort     - exit without modifying the remote branch or release issue"
+    echo
+    read -p "+++ Action? [o]verwrite / [r]euse / [a]bort: " -r
+    case "${REPLY}" in
+      o|O)
+        git push "${FORK_REMOTE}" -f "${3}:${2}"
+        make_pr "$1" "$2" "$4" "${existing_pr}"
+        ;;
+      r|R)
+        echo "+++ Keeping existing remote branch without force-pushing."
+        make_pr "$1" "$2" "$4" "${existing_pr}"
+        ;;
+      *)
+        echo "Aborting." >&2
+        exit 1
+        ;;
+    esac
+    return 0
+  fi
+
   echo
   echo "+++ I'm about to do the following to push to GitHub (and I'm assuming ${FORK_REMOTE} is your personal fork):"
   echo
-  echo "  git push ${FORK_REMOTE} ${3}:${2}"
+  echo "  git push ${FORK_REMOTE} -f ${3}:${2}"
   echo
 
   read -p "+++ Proceed (anything other than 'y' aborts it)? [y/n] " -r
@@ -385,7 +423,7 @@ function push_and_create_pr() {
     exit 1
   else
     git push "${FORK_REMOTE}" -f "${3}:${2}"
-    make_pr "$1" "$2" "$4"
+    make_pr "$1" "$2" "$4" ""
   fi
 }
 
@@ -402,18 +440,24 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
 
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
+    SUBMITTED_PR_NUMBER=""
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
-    PREPARE_RELEASE_PR_NUMBER="$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")"
+    PREPARE_RELEASE_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")}"
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
+      ORIG_BODY="${RELEASE_ISSUE_BODY}"
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
-      UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release) || {
+      if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release && printf x); then
+        UPDATED_BODY="${UPDATED_BODY%x}"
+      else
         echo "!!! Warning: failed to mark step prepare-pull-release done; continuing with PR link update." >&2
         UPDATED_BODY="${RELEASE_ISSUE_BODY}"
-      }
+      fi
       RELEASE_ISSUE_BODY="${UPDATED_BODY}"
-      printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
-        echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
-      }
+      if [[ "${RELEASE_ISSUE_BODY}" != "${ORIG_BODY}" ]]; then
+        printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+          echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
+        }
+      fi
     fi
   else
     echo "!!! Skipping git push, PR creation and issue update because you set DRY_RUN."
@@ -435,17 +479,23 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
     exit 0
   fi
 
+  SUBMITTED_PR_NUMBER=""
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
-  PREPARE_MAIN_PR_NUMBER="$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")"
+  PREPARE_MAIN_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")}"
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
+    ORIG_BODY="${RELEASE_ISSUE_BODY}"
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
-    UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main) || {
+    if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main && printf x); then
+      UPDATED_BODY="${UPDATED_BODY%x}"
+    else
       echo "!!! Warning: failed to mark step prepare-pull-main done; continuing with PR link update." >&2
       UPDATED_BODY="${RELEASE_ISSUE_BODY}"
-    }
+    fi
     RELEASE_ISSUE_BODY="${UPDATED_BODY}"
-    printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
-      echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
-    }
+    if [[ "${RELEASE_ISSUE_BODY}" != "${ORIG_BODY}" ]]; then
+      printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+        echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
+      }
+    fi
   fi
 fi

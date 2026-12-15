@@ -42,6 +42,7 @@ class LocalScriptResult:
 
     returncode: int
     stdout: str = ""
+    disallowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,15 +169,11 @@ class TerminalCLIHandler(CLIHandler):
         repo_root: Path,
         *,
         is_mock_api: bool = False,
-        allow_live_scripts: bool = False,
-        mock_local_scripts: bool = False,
         input_fn: Callable[[str], str] = input,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.repo_root = repo_root
         self.is_mock_api = is_mock_api
-        self.allow_live_scripts = allow_live_scripts
-        self.mock_local_scripts = mock_local_scripts
         self.input_fn = input_fn
         self.sleep_fn = sleep_fn
 
@@ -349,34 +346,45 @@ class TerminalCLIHandler(CLIHandler):
 
     def run_local_script(self, cmd: list[str], env: dict[str, str]) -> LocalScriptResult:
         if self.is_mock_api:
-            if self.mock_local_scripts:
-                cmd_display = " ".join(shlex.quote(part) for part in cmd)
-                self.info(f"[mock] Skipping live local script: {cmd_display}")
-                return LocalScriptResult(returncode=0, stdout="")
-            if not self.allow_live_scripts:
-                raise RuntimeError(
-                    "Refusing to run live local release script against a non-default --api-url. "
-                    "Pass --mock-local-scripts to simulate local scripts, or --allow-live-scripts "
-                    "if running in an explicitly isolated test environment."
-                )
+            cmd_display = " ".join(shlex.quote(part) for part in cmd)
+            self.warn(
+                f"❌ Running local release scripts is not allowed against a non-default --api-url "
+                f"(mock API mode): {cmd_display}. Falling back to manual PR resolution."
+            )
+            return LocalScriptResult(returncode=1, stdout="", disallowed=True)
 
         merged_env = os.environ.copy()
         merged_env.update(env)
         captured: list[str] = []
-        with subprocess.Popen(
-            cmd,
-            cwd=self.repo_root,
-            env=merged_env,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        ) as proc:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=self.repo_root,
+                env=merged_env,
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as err:
+            raise RuntimeError(f"Failed to launch local script {cmd[0]!r}: {err}") from err
+        with proc:
             assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                captured.append(line)
-            proc.wait()
+            try:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    captured.append(line)
+                proc.wait()
+            except BaseException:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise
             return LocalScriptResult(returncode=proc.returncode, stdout="".join(captured))
 
     def wait_for_command(self, timeout_seconds: float) -> Optional[WaitCommand]:
