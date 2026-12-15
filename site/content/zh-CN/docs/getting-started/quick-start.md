@@ -88,8 +88,8 @@ kubectl get workloads -n default
 输出类似于：
 
 ```
-NAME          QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
-sample-job    user-queue   cluster-queue   True                  10s
+NAME                  QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-<id>   user-queue   cluster-queue   True                  10s
 ```
 
 Job 获准入后，其 Pod 开始运行。查看这些 Pod 的状态：
@@ -138,7 +138,7 @@ kubectl get workloads -n default
 ```
 
 ```
-NAME                   QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+NAME                  QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
 job-sample-job-<id>   user-queue   cluster-queue   True       True       46s
 ```
 
