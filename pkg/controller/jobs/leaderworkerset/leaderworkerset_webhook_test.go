@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
@@ -57,17 +58,61 @@ var (
 )
 
 func TestDefault(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label("managed", "true").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
 	testCases := map[string]struct {
-		oldLWS                     *leaderworkersetv1.LeaderWorkerSet
-		lws                        *leaderworkersetv1.LeaderWorkerSet
-		manageJobsWithoutQueueName bool
-		defaultLqExist             bool
-		defaultWPCExist            bool
-		enableIntegrations         []string
-		featureGates               map[featuregate.Feature]bool
-		want                       *leaderworkersetv1.LeaderWorkerSet
-		wantErr                    error
+		initObjs                     []client.Object
+		oldLWS                       *leaderworkersetv1.LeaderWorkerSet
+		lws                          *leaderworkersetv1.LeaderWorkerSet
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		defaultLqExist               bool
+		defaultWPCExist              bool
+		enableIntegrations           []string
+		featureGates                 map[featuregate.Feature]bool
+		want                         *leaderworkersetv1.LeaderWorkerSet
+		wantErr                      error
 	}{
+		"LeaderWorkerSet with queue in a namespace matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", managedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+			want: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", managedNamespace.Name).
+				Queue("test-queue").
+				WorkerTemplateSpecLabel(constants.QueueLabel, "test-queue").
+				WorkerTemplateSpecAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				WorkerTemplateSpecAnnotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+				Obj(),
+		},
+		// The Pod reconciler skips Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so marking the Pod templates as suspended by the parent there
+		// would leave its Pods gated forever.
+		"LeaderWorkerSet with queue in a namespace not matching managedJobsNamespaceSelector": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", unmanagedNamespace.Name).
+				LeaderTemplate(corev1.PodTemplateSpec{}).
+				Queue("test-queue").
+				Obj(),
+			want: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", unmanagedNamespace.Name).
+				LeaderTemplate(corev1.PodTemplateSpec{}).
+				Queue("test-queue").
+				Obj(),
+		},
+		"LeaderWorkerSet with queue in a namespace not matching managedJobsNamespaceSelector with manageJobsWithoutQueueName": {
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+			want: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", unmanagedNamespace.Name).
+				Queue("test-queue").
+				Obj(),
+		},
 		"LeaderWorkerSet with WorkloadPriorityClass": {
 			defaultLqExist: true,
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "default").
@@ -406,7 +451,7 @@ func TestDefault(t *testing.T) {
 				ctx = utiltesting.ContextWithUpdateRequest(ctx, t, tc.oldLWS)
 			}
 
-			builder := utiltesting.NewClientBuilder()
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.initObjs...)
 			if tc.defaultWPCExist {
 				builder = builder.WithObjects(utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj())
 			}
@@ -421,10 +466,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			w := &Webhook{
-				integrationManager:         integrationManager,
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
+				integrationManager:           integrationManager,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
 			}
 
 			err := w.Default(ctx, tc.lws)

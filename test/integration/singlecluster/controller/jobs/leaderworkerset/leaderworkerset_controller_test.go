@@ -593,3 +593,102 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 		})
 	})
 })
+
+var _ = ginkgo.Describe("LeaderWorkerSet controller with managedJobsNamespaceSelector", ginkgo.Label("job:leaderworkerset", "area:jobs"), func() {
+	var (
+		managedNs   *corev1.Namespace
+		unmanagedNs *corev1.Namespace
+		fl          *kueue.ResourceFlavor
+		cq          *kueue.ClusterQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		managedNs = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "lws-managed-")
+		unmanagedNs = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "lws-unmanaged-")
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+			jobframework.WithKubeServerVersion(serverVersionFetcher),
+			jobframework.WithEnabledFrameworks([]string{"leaderworkerset.x-k8s.io/leaderworkerset", "pod"}),
+			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNs.Name)),
+		))
+
+		fl = utiltestingapi.MakeResourceFlavor("fl").Obj()
+		behavioral.MustCreate(ctx, k8sClient, fl)
+		cq = utiltestingapi.MakeClusterQueue("cq").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(fl.Name).
+				Resource(corev1.ResourceCPU, "9").
+				Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+		behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("lq", managedNs.Name).ClusterQueue(cq.Name).Obj())
+		behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("lq", unmanagedNs.Name).ClusterQueue(cq.Name).Obj())
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, managedNs)).To(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanagedNs)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, fl, true)
+	})
+
+	// createPodFromWorkerTemplate mimics the LeaderWorkerSet controller creating
+	// a worker Pod, so that the Pod webhook sees the labels and annotations the
+	// LeaderWorkerSet webhook stamped on the worker template.
+	createPodFromWorkerTemplate := func(lws *leaderworkersetv1.LeaderWorkerSet) *corev1.Pod {
+		ginkgo.GinkgoHelper()
+		pod := testingjobspod.MakePod(lws.Name+"-0-1", lws.Namespace).Obj()
+		pod.Labels = lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Labels
+		pod.Annotations = lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations
+		behavioral.MustCreate(ctx, k8sClient, pod)
+		return pod
+	}
+
+	ginkgo.It("Should manage a queued LeaderWorkerSet in a selected namespace", func() {
+		lws := testinglws.MakeLeaderWorkerSet("lws", managedNs.Name).
+			Queue("lq").
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		gomega.Expect(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+			To(gomega.HaveKeyWithValue(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName))
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name:      leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"),
+				Namespace: managedNs.Name,
+			}, wl)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		pod := createPodFromWorkerTemplate(lws)
+		gomega.Expect(pod.Spec.SchedulingGates).
+			To(gomega.ContainElement(corev1.PodSchedulingGate{Name: constants.SchedulingGateName}))
+	})
+
+	// Kueue does not reconcile Pods in a namespace that managedJobsNamespaceSelector
+	// doesn't match, so a Pod gated there is never ungated, even when its
+	// LeaderWorkerSet has a queue name.
+	ginkgo.It("Should leave a queued LeaderWorkerSet and its Pods unmanaged outside selected namespaces", func() {
+		lws := testinglws.MakeLeaderWorkerSet("lws", unmanagedNs.Name).
+			Queue("lq").
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		gomega.Expect(lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+			NotTo(gomega.HaveKey(constants.SuspendedByParentAnnotation))
+
+		pod := createPodFromWorkerTemplate(lws)
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(unmanagedNs.Name))).To(gomega.Succeed())
+			g.Expect(wls.Items).To(gomega.BeEmpty())
+			gotPod := &corev1.Pod{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), gotPod)).To(gomega.Succeed())
+			g.Expect(gotPod.Spec.SchedulingGates).To(gomega.BeEmpty())
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+	})
+})

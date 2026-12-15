@@ -197,17 +197,30 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			})
 		})
 
-		ginkgo.It("Should create a Workload for a queued StatefulSet outside selected namespaces", func() {
+		// Kueue does not reconcile Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so a Pod gated there is never ungated, even when its
+		// StatefulSet has a queue name.
+		ginkgo.It("Should leave a queued StatefulSet and its Pods unmanaged outside selected namespaces", func() {
 			sts := testingstatefulset.MakeStatefulSet("queued-sts", ns.Name).Queue(lq.Name).Replicas(1).Obj()
 			behavioral.MustCreate(ctx, k8sClient, sts)
 
-			gomega.Eventually(func(g gomega.Gomega) {
-				var wl kueue.Workload
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Namespace: ns.Name, Name: statefulset.GetWorkloadName(sts.UID, sts.Name),
-				}, &wl)).Should(gomega.Succeed())
-				g.Expect(wl.Spec.QueueName).Should(gomega.Equal(kueue.LocalQueueName(lq.Name)))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Expect(sts.Spec.Template.Annotations).ShouldNot(gomega.HaveKey(constants.SuspendedByParentAnnotation))
+
+			ginkgo.By("Creating a Pod from the StatefulSet Pod template")
+			pod := testingjobspod.MakePod("queued-sts-0", ns.Name).
+				OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
+			pod.Labels = sts.Spec.Template.Labels
+			pod.Annotations = sts.Spec.Template.Annotations
+			behavioral.MustCreate(ctx, k8sClient, pod)
+
+			gomega.Consistently(func(g gomega.Gomega) {
+				var workloads kueue.WorkloadList
+				g.Expect(k8sClient.List(ctx, &workloads, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+				g.Expect(workloads.Items).Should(gomega.BeEmpty())
+				var gotPod corev1.Pod
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &gotPod)).Should(gomega.Succeed())
+				g.Expect(gotPod.Spec.SchedulingGates).Should(gomega.BeEmpty())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 

@@ -27,14 +27,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	deploymentcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
+	podcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/pod"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdeployment "sigs.k8s.io/kueue/pkg/util/testingjobs/deployment"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -459,5 +463,86 @@ var _ = ginkgo.Describe("Deployment Webhook", func() {
 			terminatingChild.Finalizers = nil
 			gomega.Expect(k8sClient.Patch(ctx, &terminatingChild, patch)).To(gomega.Succeed())
 		})
+	})
+})
+
+var _ = ginkgo.Describe("Deployment Webhook with managedJobsNamespaceSelector", func() {
+	var (
+		managedNs   *corev1.Namespace
+		unmanagedNs *corev1.Namespace
+	)
+
+	ginkgo.BeforeEach(func() {
+		discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		serverVersionFetcher = kubeversion.NewServerVersionFetcher(discoveryClient)
+		gomega.Expect(serverVersionFetcher.FetchServerVersion()).To(gomega.Succeed())
+
+		managedNs = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "deployment-managed-")
+		unmanagedNs = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "deployment-unmanaged-")
+
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+			func(mgr ctrl.Manager, opts ...jobframework.Option) error {
+				options := jobframework.ProcessOptions(opts...)
+				configuration := &configapi.Configuration{}
+				mgr.GetScheme().Default(configuration)
+				failedCtrl, err := core.SetupControllers(mgr, options.Queues, options.Cache, configuration,
+					core.SetupControllersOpts{})
+				gomega.Expect(err).ToNot(gomega.HaveOccurred(), "controller", failedCtrl)
+				if err := podcontroller.SetupWebhook(mgr, opts...); err != nil {
+					return err
+				}
+				return deploymentcontroller.SetupWebhook(mgr, opts...)
+			},
+			jobframework.WithKubeServerVersion(serverVersionFetcher),
+			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNs.Name)),
+		))
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, managedNs)).To(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanagedNs)).To(gomega.Succeed())
+	})
+
+	// createPodFromTemplate mimics the ReplicaSet controller creating a Pod
+	// from the Deployment's Pod template, so that the Pod webhook sees the
+	// labels and annotations the Deployment webhook stamped on the template.
+	createPodFromTemplate := func(deployment *appsv1.Deployment) *corev1.Pod {
+		ginkgo.GinkgoHelper()
+		pod := testingpod.MakePod(deployment.Name+"-pod", deployment.Namespace).Obj()
+		pod.Labels = deployment.Spec.Template.Labels
+		pod.Annotations = deployment.Spec.Template.Annotations
+		behavioral.MustCreate(ctx, k8sClient, pod)
+		return pod
+	}
+
+	ginkgo.It("should manage the Pods of a Deployment with a queue name in a managed namespace", func() {
+		deployment := testingdeployment.MakeDeployment("deployment", managedNs.Name).Queue("user-queue").Obj()
+		behavioral.MustCreate(ctx, k8sClient, deployment)
+
+		gomega.Expect(deployment.Spec.Template.Annotations).
+			To(gomega.HaveKeyWithValue(podconstants.SuspendedByParentAnnotation, deploymentcontroller.FrameworkName))
+		gomega.Expect(deployment.Spec.Template.Labels).
+			To(gomega.HaveKeyWithValue(kueueconstants.ManagedByKueueLabelKey, kueueconstants.ManagedByKueueLabelValue))
+
+		pod := createPodFromTemplate(deployment)
+		gomega.Expect(pod.Spec.SchedulingGates).
+			To(gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}))
+	})
+
+	// Kueue does not reconcile Pods in a namespace that managedJobsNamespaceSelector
+	// doesn't match, so a Pod gated there is never ungated.
+	ginkgo.It("should not manage the Pods of a Deployment with a queue name in an unmanaged namespace", func() {
+		deployment := testingdeployment.MakeDeployment("deployment", unmanagedNs.Name).Queue("user-queue").Obj()
+		behavioral.MustCreate(ctx, k8sClient, deployment)
+
+		gomega.Expect(deployment.Spec.Template.Annotations).
+			NotTo(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+		gomega.Expect(deployment.Spec.Template.Labels).
+			NotTo(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+
+		pod := createPodFromTemplate(deployment)
+		gomega.Expect(pod.Spec.SchedulingGates).
+			NotTo(gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}))
 	})
 })

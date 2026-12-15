@@ -142,6 +142,22 @@ func TestWorkloadShouldBeSuspended(t *testing.T) {
 			manageJobsWithoutQueueName: true,
 			wantSuspend:                false,
 		},
+		// The job reconcilers skip every object in a namespace that
+		// managedJobsNamespaceSelector doesn't match, even with a queue name.
+		// Pod-based integrations (Deployment, StatefulSet, LeaderWorkerSet,
+		// DisaggregatedSet) rely on this function to decide whether to mark their
+		// Pods as suspended by the parent, so it must return false here or the
+		// Pods stay gated forever.
+		"job with queue name in unmanaged ns": {
+			obj:                        utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Queue("default").Obj(),
+			manageJobsWithoutQueueName: false,
+			wantSuspend:                false,
+		},
+		"job with queue name with manageJobs in unmanaged ns": {
+			obj:                        utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Queue("default").Obj(),
+			manageJobsWithoutQueueName: true,
+			wantSuspend:                false,
+		},
 	}
 
 	for tcName, tc := range cases {

@@ -305,4 +305,53 @@ var _ = ginkgo.Describe("DisaggregatedSet management", ginkgo.Label("job:disaggr
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
+
+	ginkgo.When("only DisaggregatedSets with a queue name in selected namespaces are managed", func() {
+		const unmanagedNamespace = "ds-queued-unmanaged"
+
+		ginkgo.BeforeEach(func() {
+			startManager(
+				jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNamespace)),
+			)
+		})
+
+		ginkgo.It("should manage a DisaggregatedSet with a queue name in a selected namespace", func() {
+			ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
+				Queue("lq").
+				Roles(testingds.MakeRole("prefill").Request(corev1.ResourceCPU, "100m")).
+				Obj()
+			behavioral.MustCreateWithRetry(ctx, k8sClient, ds)
+
+			gomega.Expect(ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+				To(gomega.HaveKeyWithValue(podconstants.SuspendedByParentAnnotation, disaggregatedset.FrameworkName))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, sliceKey(ds), &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		// Kueue does not reconcile Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so a Pod gated there is never ungated, even when its
+		// DisaggregatedSet has a queue name.
+		ginkgo.It("should not manage a DisaggregatedSet with a queue name in a namespace that the selector excludes", func() {
+			unmanaged := utiltesting.MakeNamespace(unmanagedNamespace)
+			behavioral.MustCreate(ctx, k8sClient, unmanaged)
+			ginkgo.DeferCleanup(func() {
+				gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanaged)).To(gomega.Succeed())
+			})
+
+			ds := testingds.MakeDisaggregatedSet("ds", unmanagedNamespace).
+				Queue("lq").
+				Roles(testingds.MakeRole("prefill").Request(corev1.ResourceCPU, "100m")).
+				Obj()
+			behavioral.MustCreateWithRetry(ctx, k8sClient, ds)
+
+			gomega.Expect(ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).
+				NotTo(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+			gomega.Consistently(func(g gomega.Gomega) {
+				wls := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, wls, client.InNamespace(unmanagedNamespace))).To(gomega.Succeed())
+				g.Expect(wls.Items).To(gomega.BeEmpty())
+			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
 })

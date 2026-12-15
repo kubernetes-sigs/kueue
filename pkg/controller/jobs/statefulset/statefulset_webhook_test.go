@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
@@ -64,15 +65,63 @@ var (
 
 func TestDefault(t *testing.T) {
 	defaultWPC := utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj()
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed-ns").Label("managed", "true").Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
+	managedJobsNamespaceSelector := labels.SelectorFromSet(labels.Set{"managed": "true"})
 	testCases := map[string]struct {
-		initObjs                   []client.Object
-		oldStatefulSet             *appsv1.StatefulSet
-		statefulset                *appsv1.StatefulSet
-		manageJobsWithoutQueueName bool
-		defaultLqExist             bool
-		enableIntegrations         []string
-		want                       *appsv1.StatefulSet
+		initObjs                     []client.Object
+		oldStatefulSet               *appsv1.StatefulSet
+		statefulset                  *appsv1.StatefulSet
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		defaultLqExist               bool
+		enableIntegrations           []string
+		want                         *appsv1.StatefulSet
 	}{
+		"statefulset with queue in a namespace matching managedJobsNamespaceSelector": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", managedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", managedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				Obj(),
+		},
+		// The Pod reconciler skips Pods in a namespace that managedJobsNamespaceSelector
+		// doesn't match, so marking the Pod template as suspended by the parent there
+		// would leave its Pods gated forever.
+		"statefulset with queue in a namespace not matching managedJobsNamespaceSelector": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+		},
+		"statefulset with queue in a namespace not matching managedJobsNamespaceSelector with manageJobsWithoutQueueName": {
+			enableIntegrations:           []string{"pod"},
+			initObjs:                     []client.Object{managedNamespace, unmanagedNamespace},
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: managedJobsNamespaceSelector,
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", unmanagedNamespace.Name).
+				Replicas(10).
+				Queue("test-queue").
+				Obj(),
+		},
 		"statefulset without queue with manageJobsWithoutQueueName": {
 			enableIntegrations:         []string{"pod"},
 			manageJobsWithoutQueueName: true,
@@ -248,10 +297,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			w := &Webhook{
-				integrationManager:         integrationManager,
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
+				integrationManager:           integrationManager,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
 			}
 
 			if err := w.Default(ctx, tc.statefulset); err != nil {
