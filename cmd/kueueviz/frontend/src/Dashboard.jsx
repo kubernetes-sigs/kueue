@@ -14,18 +14,34 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select } from '@mui/material';
-import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { toast, ToastContainer } from 'react-toastify';
-import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
-import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import { AccessTime, CheckCircle } from '@mui/icons-material';
-import ErrorMessage from './ErrorMessage';
-import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from './UsageBar';
-import { podCount } from './utils/workloadStatus';
+import {
+  Grid,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  Tooltip,
+  Typography,
+  IconButton,
+  Collapse,
+  FormControl,
+  MenuItem,
+  Select,
+} from "@mui/material";
+import React, { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { toast, ToastContainer } from "react-toastify";
+import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
+import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import { AccessTime, CheckCircle } from "@mui/icons-material";
+import ErrorMessage from "./ErrorMessage";
+import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "./UsageBar";
+import { podCount } from "./utils/workloadStatus";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
 // writes as "(UID: <workload-uid>, JobUID: <job-uid>)".
@@ -41,7 +57,9 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
       return { text: part };
     }
     const target = workloadsByUid[part];
-    return target ? { text: `(UID: ${part}`, to: `/workload/${target}` } : { text: `(UID: ${part}` };
+    return target
+      ? { text: `(UID: ${part}`, to: `/workload/${target}` }
+      : { text: `(UID: ${part}` };
   });
 
 const Dashboard = () => {
@@ -53,14 +71,17 @@ const Dashboard = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [workloadsByUid, setWorkloadsByUid] = useState({});
-  const [selectedNamespace, setSelectedNamespace] = useState('');
+  const [selectedNamespace, setSelectedNamespace] = useState("");
 
   // Fetch namespaces from our new endpoint
-  const { data: namespacesData, error: namespacesError } = useWebSocket('/ws/namespaces');
+  const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
   const [namespaces, setNamespaces] = useState([]);
 
   // Fetch dashboard data with namespace filter
-  const dashboardUrl = selectedNamespace === '' ? '/ws/workloads/dashboard' : `/ws/workloads/dashboard?namespace=${selectedNamespace}`;
+  const dashboardUrl =
+    selectedNamespace === ""
+      ? "/ws/workloads/dashboard"
+      : `/ws/workloads/dashboard?namespace=${selectedNamespace}`;
   const { data: kueueData, error: kueueError } = useWebSocket(dashboardUrl);
 
   useEffect(() => {
@@ -75,16 +96,25 @@ const Dashboard = () => {
     if (kueueData) {
       setQueues(kueueData.queues || []);
       setClusterQueues(kueueData.clusterQueues || []);
-      setWorkloads([...(kueueData.workloads?.items || [])].sort((a, b) =>
-        (a.metadata?.namespace || '').localeCompare(b.metadata?.namespace || '') || (a.metadata?.name || '').localeCompare(b.metadata?.name || '')
-      ));
+      setWorkloads(
+        [...(kueueData.workloads?.items || [])].sort(
+          (a, b) =>
+            (a.metadata?.namespace || "").localeCompare(b.metadata?.namespace || "") ||
+            (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
+        )
+      );
       setWorkloadsByUid(kueueData.workloads.workloads_by_uid || {});
 
-      kueueData.workloads?.items?.forEach(workload => {
+      kueueData.workloads?.items?.forEach((workload) => {
         if (workload.preemption?.preempted) {
-          toast.error(`Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`, {
-            toastId: workload.metadata?.uid || `${workload.metadata?.namespace}/${workload.metadata?.name}`
-          });
+          toast.error(
+            `Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`,
+            {
+              toastId:
+                workload.metadata?.uid ||
+                `${workload.metadata?.namespace}/${workload.metadata?.name}`,
+            }
+          );
         }
       });
       setLoading(false);
@@ -110,7 +140,7 @@ const Dashboard = () => {
     const newExpandAll = !expandAll;
     setExpandAll(newExpandAll);
     const newExpandedRows = {};
-    workloads.forEach(workload => {
+    workloads.forEach((workload) => {
       newExpandedRows[workload.metadata?.name] = newExpandAll;
     });
     setExpandedRows(newExpandedRows);
@@ -123,17 +153,18 @@ const Dashboard = () => {
 
     return (
       <Tooltip
-        title={
-          splitPreemptionMessage(preemptedText, workloadsByUid).map((segment, index) => (
-            segment.to ? (
-              <Link key={index} to={segment.to}>{segment.text}</Link>
-            ) : (
-              <span key={index}>{segment.text}</span>
-            )
-          ))
-        }
+        title={splitPreemptionMessage(preemptedText, workloadsByUid).map((segment, index) =>
+          segment.to ? (
+            <Link key={index} to={segment.to}>
+              {segment.text}
+            </Link>
+          ) : (
+            <span key={index}>{segment.text}</span>
+          )
+        )}
         arrow
-      >{preemptedCondition.type}
+      >
+        {preemptedCondition.type}
       </Tooltip>
     );
   };
@@ -163,84 +194,97 @@ const Dashboard = () => {
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Completed Workloads</Typography>
               <Typography variant="h3">
-                {workloads.filter(wl =>
-                  wl.status?.conditions?.some(
-                    condition => condition.type === "Finished" && condition.status === "True"
-                  )
-                ).length}
+                {
+                  workloads.filter((wl) =>
+                    wl.status?.conditions?.some(
+                      (condition) => condition.type === "Finished" && condition.status === "True"
+                    )
+                  ).length
+                }
               </Typography>
             </Paper>
           </Grid>
         </Grid>
 
         {/* Per-Cohort Resource Utilization */}
-        {clusterQueues.length > 0 && (() => {
-          const cohortMap = {};
-          clusterQueues.forEach(cq => {
-            const cohort = cq.cohort || '';
-            if (!cohortMap[cohort]) cohortMap[cohort] = [];
-            cohortMap[cohort].push(cq);
-          });
+        {clusterQueues.length > 0 &&
+          (() => {
+            const cohortMap = {};
+            clusterQueues.forEach((cq) => {
+              const cohort = cq.cohort || "";
+              if (!cohortMap[cohort]) cohortMap[cohort] = [];
+              cohortMap[cohort].push(cq);
+            });
 
-          const resourceNames = discoverResourceNames(clusterQueues);
-          if (resourceNames.length === 0) return null;
+            const resourceNames = discoverResourceNames(clusterQueues);
+            if (resourceNames.length === 0) return null;
 
-          const cohortNames = Object.keys(cohortMap).sort((a, b) => {
-            if (a === '') return 1;
-            if (b === '') return -1;
-            return a.localeCompare(b);
-          });
+            const cohortNames = Object.keys(cohortMap).sort((a, b) => {
+              if (a === "") return 1;
+              if (b === "") return -1;
+              return a.localeCompare(b);
+            });
 
-          return (
-            <>
-              <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
-                Resource Utilization by Cohort
-              </Typography>
-              <TableContainer component={Paper} className="tableContainerWithBorder">
-                <Table size="small">
-                  <TableHead>
-                    <TableRow>
-                      <TableCell>Cohort</TableCell>
-                      <TableCell>Queues</TableCell>
-                      {resourceNames.map(r => (
-                        <TableCell key={r} sx={{ minWidth: 160 }}>{r}</TableCell>
-                      ))}
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {cohortNames.map(cohortName => {
-                      const cqs = cohortMap[cohortName];
-                      return (
-                        <TableRow key={cohortName || '__standalone__'}>
-                          <TableCell>
-                            {cohortName ? <Link to={`/cohort/${cohortName}`}>{cohortName}</Link> : <em>Standalone</em>}
+            return (
+              <>
+                <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
+                  Resource Utilization by Cohort
+                </Typography>
+                <TableContainer component={Paper} className="tableContainerWithBorder">
+                  <Table size="small">
+                    <TableHead>
+                      <TableRow>
+                        <TableCell>Cohort</TableCell>
+                        <TableCell>Queues</TableCell>
+                        {resourceNames.map((r) => (
+                          <TableCell key={r} sx={{ minWidth: 160 }}>
+                            {r}
                           </TableCell>
-                          <TableCell>{cqs.length}</TableCell>
-                          {resourceNames.map(resName => {
-                            let usage = 0, quota = 0;
-                            cqs.forEach(cq => {
-                              const r = aggregateResourceForQueue(cq, resName);
-                              usage += r.usage; quota += r.quota;
-                            });
-                            return (
-                              <TableCell key={resName}>
-                                {quota > 0 || usage > 0 ? (
-                                  <UsageBar usage={usage} quota={quota} label={resName} compact />
-                                ) : '-'}
-                              </TableCell>
-                            );
-                          })}
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-            </>
-          );
-        })()}
+                        ))}
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {cohortNames.map((cohortName) => {
+                        const cqs = cohortMap[cohortName];
+                        return (
+                          <TableRow key={cohortName || "__standalone__"}>
+                            <TableCell>
+                              {cohortName ? (
+                                <Link to={`/cohort/${cohortName}`}>{cohortName}</Link>
+                              ) : (
+                                <em>Standalone</em>
+                              )}
+                            </TableCell>
+                            <TableCell>{cqs.length}</TableCell>
+                            {resourceNames.map((resName) => {
+                              let usage = 0,
+                                quota = 0;
+                              cqs.forEach((cq) => {
+                                const r = aggregateResourceForQueue(cq, resName);
+                                usage += r.usage;
+                                quota += r.quota;
+                              });
+                              return (
+                                <TableCell key={resName}>
+                                  {quota > 0 || usage > 0 ? (
+                                    <UsageBar usage={usage} quota={quota} label={resName} compact />
+                                  ) : (
+                                    "-"
+                                  )}
+                                </TableCell>
+                              );
+                            })}
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+              </>
+            );
+          })()}
 
-        <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+        <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
           Workloads
         </Typography>
 
@@ -254,7 +298,7 @@ const Dashboard = () => {
                   </IconButton>
                 </TableCell>
                 <TableCell className="name-column">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
                     <span>Namespace</span>
                     <FormControl variant="standard" size="small">
                       <Select
@@ -262,18 +306,21 @@ const Dashboard = () => {
                         onChange={(e) => setSelectedNamespace(e.target.value)}
                         displayEmpty
                         disableUnderline
-                        renderValue={() => ''}
+                        renderValue={() => ""}
                         style={{
-                          width: '20px',
-                          minWidth: '20px',
-                          '& .MuiSelect-select': {
-                            padding: '0px',
-                            paddingRight: '16px !important',
-                            minHeight: 'unset',
-                          }
+                          width: "20px",
+                          minWidth: "20px",
+                          "& .MuiSelect-select": {
+                            padding: "0px",
+                            paddingRight: "16px !important",
+                            minHeight: "unset",
+                          },
                         }}
                         IconComponent={(props) => (
-                          <KeyboardArrowDownIcon {...props} style={{ fontSize: '14px', right: '2px', position: 'absolute' }} />
+                          <KeyboardArrowDownIcon
+                            {...props}
+                            style={{ fontSize: "14px", right: "2px", position: "absolute" }}
+                          />
                         )}
                       >
                         <MenuItem value="">All</MenuItem>
@@ -303,12 +350,18 @@ const Dashboard = () => {
                 const isExpanded = expandedRows[workload.metadata.name];
                 const pods = workload.pods || [];
 
-                const preemptedCondition = workload.status?.conditions?.find(cond => cond.reason === "Preempted" && cond.status === "True");
+                const preemptedCondition = workload.status?.conditions?.find(
+                  (cond) => cond.reason === "Preempted" && cond.status === "True"
+                );
                 // Determine Finished status
                 const finishedCondition = workload.status?.conditions?.find(
-                  cond => cond.type === "Finished" && cond.status === "True"
+                  (cond) => cond.type === "Finished" && cond.status === "True"
                 );
-                const statusIcon = finishedCondition ? <CheckCircle style={{ color: "green" }} /> : <AccessTime style={{ color: "orange" }} />;
+                const statusIcon = finishedCondition ? (
+                  <CheckCircle style={{ color: "green" }} />
+                ) : (
+                  <AccessTime style={{ color: "orange" }} />
+                );
                 return (
                   <React.Fragment key={workload.metadata.name}>
                     <TableRow>
@@ -319,19 +372,30 @@ const Dashboard = () => {
                       </TableCell>
                       <TableCell className="name-column">{workload.metadata.namespace}</TableCell>
                       <TableCell className="name-column">
-                        <Link to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}>
+                        <Link
+                          to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}
+                        >
                           {workload.metadata.name}
                         </Link>
                       </TableCell>
                       <TableCell className="pods-count-column">{workloadPodCount}</TableCell>
                       <TableCell className="status-column">{statusIcon}</TableCell>
                       <TableCell className="queue-name-column">
-                        <Link to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}>{workload.spec.queueName}</Link>
+                        <Link
+                          to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}
+                        >
+                          {workload.spec.queueName}
+                        </Link>
                       </TableCell>
                       <TableCell className="admission-status-column">
                         {(() => {
-                          const admittedCondition = workload.status?.conditions?.find(cond => cond.type === "Admitted");
-                          const admissionStatus = admittedCondition && admittedCondition.status === "True" ? "" : "Not admitted:";
+                          const admittedCondition = workload.status?.conditions?.find(
+                            (cond) => cond.type === "Admitted"
+                          );
+                          const admissionStatus =
+                            admittedCondition && admittedCondition.status === "True"
+                              ? ""
+                              : "Not admitted:";
                           return `${admissionStatus} ${admittedCondition?.reason || "N/A"}`;
                         })()}
                       </TableCell>
@@ -340,13 +404,19 @@ const Dashboard = () => {
                           <Link to={`/cluster-queue/${workload.status.admission.clusterQueue}`}>
                             {workload.status.admission.clusterQueue}
                           </Link>
-                        ) : "N/A"}
+                        ) : (
+                          "N/A"
+                        )}
                       </TableCell>
                       <TableCell className="preempted-column">
                         {formatPreemptedTextWithTooltip(preemptedCondition)}
                       </TableCell>
-                      <TableCell className="priority-column">{workload.spec.priority || "N/A"}</TableCell>
-                      <TableCell className="priority-class-column">{workload.spec.priorityClassName || "N/A"}</TableCell>
+                      <TableCell className="priority-column">
+                        {workload.spec.priority || "N/A"}
+                      </TableCell>
+                      <TableCell className="priority-class-column">
+                        {workload.spec.priorityClassName || "N/A"}
+                      </TableCell>
                     </TableRow>
                     <TableRow>
                       <TableCell colSpan={12} style={{ paddingBottom: 0, paddingTop: 0 }}>
@@ -366,18 +436,24 @@ const Dashboard = () => {
                               {pods.map((pod) => {
                                 const podPhase = pod.status?.phase;
                                 const pendingCondition = pod.status?.conditions?.find(
-                                  cond => cond.type === "PodScheduled" && cond.status === "False"
+                                  (cond) => cond.type === "PodScheduled" && cond.status === "False"
                                 );
                                 return (
                                   <TableRow key={pod.name}>
                                     <TableCell className="icon-column"></TableCell>
-                                    <TableCell className="tree-indicator-column"><span style={{ color: '#888' }}>⎯</span></TableCell>
+                                    <TableCell className="tree-indicator-column">
+                                      <span style={{ color: "#888" }}>⎯</span>
+                                    </TableCell>
                                     <TableCell className="pod-name-column">{pod.name}</TableCell>
                                     <TableCell className="pod-status-column">{podPhase}</TableCell>
                                     <TableCell className="pod-reason-column">
                                       {podPhase === "Pending" && pendingCondition ? (
-                                        <Tooltip title={`${pendingCondition.reason}: ${pendingCondition.message}`}>
-                                          <Typography color="error">{pendingCondition.reason}</Typography>
+                                        <Tooltip
+                                          title={`${pendingCondition.reason}: ${pendingCondition.message}`}
+                                        >
+                                          <Typography color="error">
+                                            {pendingCondition.reason}
+                                          </Typography>
                                         </Tooltip>
                                       ) : (
                                         "N/A"
@@ -399,7 +475,8 @@ const Dashboard = () => {
               })}
             </TableBody>
           </Table>
-        </TableContainer></Paper>
+        </TableContainer>
+      </Paper>
     </>
   );
 };

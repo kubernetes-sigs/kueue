@@ -14,52 +14,77 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi } from "vitest";
 
-vi.mock('./useWebSocket', () => ({
+vi.mock("./useWebSocket", () => ({
   default: vi.fn(),
 }));
 
 // env.js reads window at load time, which the node environment lacks.
-vi.mock('./env', () => ({ env: {} }));
+vi.mock("./env", () => ({ env: {} }));
 
-import { buildCohortTree } from './Cohorts';
+import { buildCohortTree } from "./Cohorts";
 
 // names returns the tree as nested [name, children] pairs.
 const names = (nodes) => nodes.map((node) => [node.name, names(node.children)]);
 
-describe('buildCohortTree', () => {
-  it('nests cohorts under their parent', () => {
+describe("buildCohortTree", () => {
+  it("nests cohorts under their parent", () => {
     const tree = buildCohortTree([
-      { name: 'org' },
-      { name: 'team-a', parentName: 'org' },
-      { name: 'team-b', parentName: 'org' },
-    ]);
-    expect(names(tree)).toEqual([['org', [['team-a', []], ['team-b', []]]]]);
-  });
-
-  it('keeps a cohort whose parent is not listed as a root', () => {
-    expect(names(buildCohortTree([{ name: 'team', parentName: 'missing' }]))).toEqual([['team', []]]);
-  });
-
-  it('keeps children of a cycle under their parent', () => {
-    const tree = buildCohortTree([
-      { name: 'alpha-child', parentName: 'cycle-a' },
-      { name: 'cycle-a', parentName: 'cycle-b' },
-      { name: 'cycle-b', parentName: 'cycle-a' },
-      { name: 'zeta-child', parentName: 'cycle-a' },
+      { name: "org" },
+      { name: "team-a", parentName: "org" },
+      { name: "team-b", parentName: "org" },
     ]);
     expect(names(tree)).toEqual([
-      ['cycle-a', [['alpha-child', []], ['cycle-b', []], ['zeta-child', []]]],
+      [
+        "org",
+        [
+          ["team-a", []],
+          ["team-b", []],
+        ],
+      ],
     ]);
   });
 
-  it('keeps cohorts that form a parent cycle', () => {
-    const tree = buildCohortTree([
-      { name: 'a', parentName: 'b' },
-      { name: 'b', parentName: 'a' },
-      { name: 'c', parentName: 'a' },
+  it("keeps a cohort whose parent is not listed as a root", () => {
+    expect(names(buildCohortTree([{ name: "team", parentName: "missing" }]))).toEqual([
+      ["team", []],
     ]);
-    expect(names(tree)).toEqual([['a', [['b', []], ['c', []]]]]);
+  });
+
+  it("keeps children of a cycle under their parent", () => {
+    const tree = buildCohortTree([
+      { name: "alpha-child", parentName: "cycle-a" },
+      { name: "cycle-a", parentName: "cycle-b" },
+      { name: "cycle-b", parentName: "cycle-a" },
+      { name: "zeta-child", parentName: "cycle-a" },
+    ]);
+    expect(names(tree)).toEqual([
+      [
+        "cycle-a",
+        [
+          ["alpha-child", []],
+          ["cycle-b", []],
+          ["zeta-child", []],
+        ],
+      ],
+    ]);
+  });
+
+  it("keeps cohorts that form a parent cycle", () => {
+    const tree = buildCohortTree([
+      { name: "a", parentName: "b" },
+      { name: "b", parentName: "a" },
+      { name: "c", parentName: "a" },
+    ]);
+    expect(names(tree)).toEqual([
+      [
+        "a",
+        [
+          ["b", []],
+          ["c", []],
+        ],
+      ],
+    ]);
   });
 });
