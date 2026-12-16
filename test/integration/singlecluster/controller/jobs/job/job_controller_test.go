@@ -247,6 +247,8 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 	// A slice can be admitted after it was deactivated, for example when it took the deactivation of the slice it replaces.
 	// The workload controller evicts it later, and it does not run in this suite, so the test plays the eviction itself.
 	ginkgo.It("Should keep an elastic job suspended on its deactivated slice until the slice is evicted and reactivated", func() {
+		// The job reconciler maintains the PodsReady condition with this gate, which the observation barrier below relies on.
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadLevelWaitForPodsReady, true)
 		job := testingjob.MakeJob(jobName, ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			Queue("queue").
@@ -282,8 +284,29 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 				g.Expect(k8sClient.Status().Update(ctx, slice)).Should(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
+		// The suspension guard writes nothing, so the barrier replaces the PodsReady condition and waits for the job reconciler to restore it.
+		// The reconciler restores it only in a reconcile that read the slice at or after the replacement, so that reconcile saw the slice as the test left it.
+		// The job reconciler writes PodsReady and returns, so the next reconcile, which the write triggers, reaches the suspended job.
+		waitForTheJobReconcilerToSeeTheSlice := func() {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, sliceKey, slice)).Should(gomega.Succeed())
+				apimeta.SetStatusCondition(&slice.Status.Conditions, metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  "ObservationBarrier",
+					Message: "Set by the test",
+				})
+				g.Expect(k8sClient.Status().Update(ctx, slice)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, sliceKey, slice)).Should(gomega.Succeed())
+				g.Expect(slice.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadPodsReady, kueue.WorkloadWaitForStart))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
 		expectSuspended := func() {
 			ginkgo.GinkgoHelper()
+			waitForTheJobReconcilerToSeeTheSlice()
 			createdJob := &batchv1.Job{}
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
