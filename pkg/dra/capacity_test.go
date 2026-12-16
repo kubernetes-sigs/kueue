@@ -353,6 +353,15 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		}).
 		AllowMultipleAllocations(true).
 		Obj()
+	validValuesSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").
+		DeviceCapacity(pixel, "100", &resourcev1.CapacityRequestPolicy{
+			Default:     new(resource.MustParse("20")),
+			ValidValues: []resource.Quantity{resource.MustParse("20")},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
 
 	cases := map[string]struct {
 		slices  []client.Object
@@ -387,6 +396,11 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("1228800")},
 			},
+		},
+		"a device shortage is reported before a RequestPolicy refusal": {
+			slices:  []client.Object{validValuesSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
 		},
 		"a request that no device of any driver serves is refused": {
 			slices:  []client.Object{sliceA},
