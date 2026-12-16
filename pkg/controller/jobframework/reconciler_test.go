@@ -1472,11 +1472,11 @@ func TestReconcileGenericJob(t *testing.T) {
 			}
 
 			if tc.wantWorkloadNames != nil {
-				gotNames := sets.New[string]()
+				gotNames := make([]string, len(wls.Items))
 				for i := range wls.Items {
-					gotNames.Insert(wls.Items[i].Name)
+					gotNames[i] = wls.Items[i].Name
 				}
-				if diff := cmp.Diff(sets.New(tc.wantWorkloadNames...), gotNames); diff != "" {
+				if diff := cmp.Diff(tc.wantWorkloadNames, gotNames, cmpopts.SortSlices(strings.Compare)); diff != "" {
 					t.Errorf("Workload names mismatch (-want +got):\n%s", diff)
 				}
 			} else if diff := cmp.Diff(tc.wantWorkloads, wls.Items, cmpopts.IgnoreFields(corev1.ResourceRequirements{}, "Requests")); diff != "" {
