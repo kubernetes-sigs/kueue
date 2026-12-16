@@ -599,7 +599,7 @@ Kueue logs the error with the name of the object and counts it in `kueue_virtual
 - TAS reads the effective node labels wherever it reads node labels: to match nodes to a `ResourceFlavor`, to build the `Topology` levels, and to check the node selector and node affinity of a PodSet.
   Capacity, taints and readiness still come from the Node object.
 - A change of the effective node labels has the same effect as a label change of the Node object.
-  TAS reads the new labels in the next scheduling cycle, and Kueue requeues the inadmissible workloads of the ClusterQueues whose TAS flavors match the node.
+  TAS reads the new labels in the next scheduling cycle, and Kueue uses the effective node labels when matching nodes to TAS flavors to requeue inadmissible workloads on virtual-label changes, Node updates (such as readiness, taints, unschedulable state, or allocatable changes), and freed non-TAS or residual TAS Pod capacity.
 
 #### Flavor eligibility
 
@@ -684,9 +684,10 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
   The admin must keep the Node labels until these Pods are scheduled.
 - To roll back safely:
   1. Restore the Node labels on the Node objects.
+     If affected ClusterQueues run Pod-based integrations whose Workload is prebuilt (`statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, `disaggregatedset.x-k8s.io/disaggregatedset`), pause admission on those ClusterQueues (for example with `stopPolicy: Hold`) until after step 3, because their prebuilt Workloads do not carry `kueue.x-k8s.io/virtual-node-label-constraints` once `sources` is removed.
   2. Remove `virtualNodeLabels.sources` and roll out `kueue-controller-manager`, waiting for all replicas to restart so no replica strips new Pods.
      Disabling `TASVirtualNodeLabels` while `sources` is still non-empty prevents startup (see [Configuration validation](#configuration-validation)).
-  3. Delete any pending Pods of Pod-based integrations that still carry `kueue.x-k8s.io/virtual-node-label-constraints` so their controllers or users can recreate them with intact specs.
+  3. Delete any pending Pods of Pod-based integrations that still carry `kueue.x-k8s.io/virtual-node-label-constraints` so their controllers or users can recreate them with intact specs, then resume admission if paused in step 1.
      If you disable the feature gate first, Kueue ignores the annotation and skips flavor eligibility, so a pending stripped Pod can be admitted without its removed constraints (including to a flavor without TAS or onto a node whose restored Node label does not match).
   4. Disable `TASVirtualNodeLabels` in a second rollout.
   Other Pods are not affected: a Pod that TAS already pinned stays on its node, and a new Pod of a job gets the constraints of the Pod template.
@@ -705,7 +706,7 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
 ### Interactions
 
 - **Other TAS feature gates**, such as `TASRespectNodeAffinityPreferred`, `TASTopologySpreading` and `TASMultiLayerTopology`: they read the effective node labels.
-- **`TASResidualPodAccounting`, TAS preemption and `ElasticJobsViaWorkloadSlicesWithTAS`**: `TASResidualPodAccounting` and TAS preemption read the effective node labels from the same scheduler snapshot.
+- **`TASResidualPodAccounting`, TAS preemption and `ElasticJobsViaWorkloadSlicesWithTAS`**: `TASResidualPodAccounting` and TAS preemption read the effective node labels from the same scheduler snapshot, and the Pod-usage requeue path also matches freed nodes using the effective node labels.
   `ElasticJobsViaWorkloadSlicesWithTAS` does not evict an existing workload slice when a virtual node label changes, and checks new slices against the effective node labels.
 - **`TASFailedNodeReplacement`**: Kueue still detects a failed node from the conditions and taints of the Node object.
   A change of a virtual node label does not start a replacement, and Kueue checks a replacement node against the effective node labels.
@@ -749,6 +750,7 @@ None.
 - Discovery scope check: a source with `namespace` set for a cluster-scoped kind logs an error, starts no watch, and leaves `kueue_virtual_node_labels_source_synced` at `0`.
 - Evaluation: the accepted form and each rejected form of the result, label keys that match `managedKeys` and `managedKeyPrefixes`, and an evaluation that exceeds `costLimit`.
 - Effective node labels: both orders of arrival, a virtual node label replacing a Node label, the order of objects within a source, a deleted object, and a failed evaluation after a successful one.
+- Requeue paths: matching nodes with effective node labels on virtual-label updates, bare Node updates (such as readiness, taints, or allocatable changes), and freed non-TAS or residual TAS Pod capacity.
 - Flavor eligibility: each of the four conditions with an eligible flavor, a TAS flavor without a hostname level, a flavor without TAS, and a flavor without TAS that gives only quota, including a PodSet carrying `kueue.x-k8s.io/virtual-node-label-constraints` when `virtualNodeLabels.sources` is empty or lacks the matching source.
 - Removal of managed keys: the node selector, the required and the preferred node affinity, a term with no expression left, a second call of the webhook, an annotation that exists before the call, and the role hash of Pods that differ only in managed keys.
 - Pod validation: each rejected value of the annotation, and a change of the annotation after creation.
