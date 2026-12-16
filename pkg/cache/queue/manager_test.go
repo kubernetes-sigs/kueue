@@ -33,6 +33,7 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -47,6 +48,7 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	queuemocks "sigs.k8s.io/kueue/internal/mocks/cache/queue"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -3208,61 +3210,71 @@ func workloadNamesFromLQ(q *LocalQueue) sets.Set[workload.Reference] {
 	return names
 }
 
-type fakeStatusChecker struct {
-	// localQueues are the LocalQueues the checker knows, held ones included.
-	localQueues map[queue.LocalQueueReference]kueue.ClusterQueueReference
-}
+type fakeStatusChecker struct{}
 
 func (c *fakeStatusChecker) ClusterQueueActive(name kueue.ClusterQueueReference) bool {
 	return strings.Contains(string(name), "active-")
 }
 
-func (c *fakeStatusChecker) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
-	cq, ok := c.localQueues[lqKey]
-	return cq, ok
+func (c *fakeStatusChecker) ClusterQueueForLocalQueue(queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	return "", false
 }
 
 func TestDefaultLocalQueueExist(t *testing.T) {
 	cases := map[string]struct {
 		managerQueues []*kueue.LocalQueue
-		checker       StatusChecker
+		// checkerQueues are the LocalQueues the status checker knows, held ones included.
+		checkerQueues map[queue.LocalQueueReference]kueue.ClusterQueueReference
+		noChecker     bool
 		want          bool
 	}{
 		"default LocalQueue in the queue manager": {
 			managerQueues: []*kueue.LocalQueue{
 				utiltestingapi.MakeLocalQueue("default", "ns").ClusterQueue("cq").Obj(),
 			},
-			checker: &fakeStatusChecker{},
-			want:    true,
+			want: true,
 		},
 		"held default LocalQueue known only to the status checker": {
-			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
 				queue.NewLocalQueueReference("ns", "default"): "cq",
-			}},
+			},
 			want: true,
 		},
 		"default LocalQueue in another namespace": {
 			managerQueues: []*kueue.LocalQueue{
 				utiltestingapi.MakeLocalQueue("default", "other").ClusterQueue("cq").Obj(),
 			},
-			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
 				queue.NewLocalQueueReference("other", "default"): "cq",
-			}},
+			},
 		},
 		"only a non-default LocalQueue": {
 			managerQueues: []*kueue.LocalQueue{
 				utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			},
-			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
 				queue.NewLocalQueueReference("ns", "lq"): "cq",
-			}},
+			},
 		},
-		"no status checker": {},
+		"no status checker": {
+			noChecker: true,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), tc.checker)
+			var checker StatusChecker
+			if !tc.noChecker {
+				mockChecker := queuemocks.NewMockStatusChecker(gomock.NewController(t))
+				mockChecker.EXPECT().ClusterQueueActive(gomock.Any()).Return(true).AnyTimes()
+				mockChecker.EXPECT().ClusterQueueForLocalQueue(gomock.Any()).DoAndReturn(
+					func(key queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+						cq, ok := tc.checkerQueues[key]
+						return cq, ok
+					}).AnyTimes()
+				checker = mockChecker
+			}
+			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), checker)
 			for _, lq := range tc.managerQueues {
 				if err := manager.AddLocalQueue(ctx, lq); err != nil {
 					t.Fatalf("Adding LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
