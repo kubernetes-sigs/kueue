@@ -38,6 +38,7 @@ jobs:
       version: ${{ steps.parse.outputs.version }}
       branch: ${{ steps.parse.outputs.branch }}
       changelog: ${{ steps.parse.outputs.changelog }}
+      actor: ${{ steps.parse.outputs.actor }}
     steps:
       - name: Checkout repository
         id: checkout
@@ -47,6 +48,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            OWNERS_ALIASES
             .github
             hack/releasing
 
@@ -54,7 +56,7 @@ jobs:
         id: validate
         run: |
           REQUIRED_ITEMS=(
-            ".github/actions/authorize-release-actor/action.yml"
+            "OWNERS_ALIASES"
             ".github/actions/create-devel-tag/action.yml"
             ".github/actions/create-draft-release/action.yml"
             ".github/actions/create-release-tag/action.yml"
@@ -71,6 +73,7 @@ jobs:
             "hack/releasing/log_to_issue.py"
             "hack/releasing/mark_step_done.py"
             "hack/releasing/requirements.txt"
+            "hack/releasing/select_release_command.py"
           )
           MISSING=()
           for item in "${REQUIRED_ITEMS[@]}"; do
@@ -97,61 +100,70 @@ jobs:
           See the [failed workflow run](${RUN_URL}) for details."
           gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"
 
-      - name: Extract Command
-        id: extract_command
-        env:
-          BODY: ${{ github.event.comment.body }}
-        run: |
-          COMMAND="$(printf '%s' "$BODY" | python3 hack/releasing/chatops_commands.py || true)"
-          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
-
-      - name: Verify Actor Authorization
-        id: auth
-        uses: $/.github/actions/authorize-release-actor
+      - name: Set up Python for release command authorization
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          actor: ${{ github.actor }}
-          aliases: |
-            release-team
-            kueue-approvers
+          python-version: '3.12'
 
-      - name: Parse and Validate Command and Version
+      - name: Install release authorization dependencies
+        run: |
+          python3 -m pip install \
+            --no-deps \
+            --only-binary=:all: \
+            --require-hashes \
+            --requirement hack/releasing/requirements.txt
+
+      - name: Select and Parse Release Command
         id: parse
         env:
-          BODY: ${{ github.event.comment.body }}
-          COMMENT: ${{ github.event.comment.html_url }}
-          TITLE: ${{ github.event.issue.title }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
-          if [[ ! "$TITLE" =~ ^(📦\ )?Release\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "error_message=❌ Invalid issue title: \`$TITLE\`. Expected format: \`Release vX.Y.Z\`." >> "$GITHUB_OUTPUT"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          ISSUE_JSON="$TMP_DIR/issue.json"
+          COMMENTS_JSON="$TMP_DIR/comments.json"
+          UPDATED_BODY="$TMP_DIR/updated_body.md"
+          STEP_OUTPUTS="$TMP_DIR/outputs.txt"
+
+          if ! gh api "repos/${TARGET_REPO}/issues/${ISSUE_NUMBER}" > "$ISSUE_JSON" || \
+             ! gh api --paginate --slurp "repos/${TARGET_REPO}/issues/${ISSUE_NUMBER}/comments?per_page=100" > "$COMMENTS_JSON"; then
+            echo "error_message=❌ Failed to fetch issue #${ISSUE_NUMBER} details from GitHub." >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          VERSION="${BASH_REMATCH[2]}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          if [[ "$VERSION" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+ ]]; then
-            echo "branch=release-${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 hack/releasing/select_release_command.py \
+            --issue-file "$ISSUE_JSON" \
+            --comments-file "$COMMENTS_JSON" \
+            --event-file "$GITHUB_EVENT_PATH" \
+            --owners-file OWNERS_ALIASES \
+            --alias release-team \
+            --alias kueue-approvers \
+            --outputs-file "$STEP_OUTPUTS" \
+            --updated-body-file "$UPDATED_BODY"
+          SELECT_EXIT=$?
+          set -e
+
+          if [ -f "$UPDATED_BODY" ]; then
+            if ! gh issue edit "$ISSUE_NUMBER" --repo "$TARGET_REPO" --body-file "$UPDATED_BODY"; then
+              if [ -s "$STEP_OUTPUTS" ]; then
+                grep '^actor=' "$STEP_OUTPUTS" >> "$GITHUB_OUTPUT" || true
+              fi
+              echo "error_message=❌ Failed to mark selected command comment as processed on issue #${ISSUE_NUMBER}." >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
           fi
 
-          COMMAND="$(printf '%s' "$BODY" | python3 hack/releasing/chatops_commands.py || true)"
-          if [ -z "$COMMAND" ]; then
-            echo "error_message=❌ Invalid command format in comment: $COMMENT." >> "$GITHUB_OUTPUT"
-            exit 1
+          if [ -s "$STEP_OUTPUTS" ]; then
+            cat "$STEP_OUTPUTS" >> "$GITHUB_OUTPUT"
           fi
-          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
-
-          # Read the issue body from the event payload: it can exceed the 128 KiB
-          # limit for a single environment variable.
-          CHANGELOG="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH" | sed -n '/<!-- release-changelog-start -->/,/<!-- release-changelog-end -->/p' | sed -n '/^```markdown$/,/^```$/p' | sed '/^```markdown$/d;/^```$/d')"
-          EOF_DELIM="$(openssl rand -hex 16)"
-          {
-            echo "changelog<<${EOF_DELIM}"
-            printf '%s\n' "$CHANGELOG"
-            echo "${EOF_DELIM}"
-          } >> "$GITHUB_OUTPUT"
+          exit "$SELECT_EXIT"
 
       - name: Check if Release is Already Published
         id: check_published
-        if: ${{ steps.parse.outputs.command != 'pin-release-issue' && steps.parse.outputs.command != 'unpin-release-issue' }}
+        if: ${{ steps.parse.outputs.command != '' && steps.parse.outputs.command != 'pin-release-issue' && steps.parse.outputs.command != 'unpin-release-issue' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.parse.outputs.version }}
@@ -187,23 +199,26 @@ jobs:
         if: ${{ failure() && steps.validate.outcome == 'success' }}
         uses: $/.github/actions/report-result
         with:
-          command: ${{ steps.parse.outputs.command || steps.extract_command.outputs.command }}
+          command: ${{ steps.parse.outputs.command }}
           alias: "Authorization"
-          result: ${{ steps.auth.outputs.result == 'unauthorized' && 'unauthorized' || 'fail' }}
-          message: ${{ steps.parse.outputs.error_message || steps.auth.outputs.error_message || steps.check_published.outputs.error_message }}
+          actor: ${{ steps.parse.outputs.actor || github.actor }}
+          result: fail
+          message: ${{ steps.parse.outputs.error_message || steps.check_published.outputs.error_message || '❌ Failed to select the release command.' }}
 
       - name: Clear Authorization Log
-        if: ${{ success() }}
+        if: ${{ success() && steps.parse.outputs.command != '' }}
         uses: $/.github/actions/report-result
         with:
           alias: "Authorization"
+          actor: ${{ steps.parse.outputs.actor }}
           cleanup: true
 
       - name: Log command start
-        if: ${{ success() }}
+        if: ${{ success() && steps.parse.outputs.command != '' }}
         uses: $/.github/actions/report-result
         with:
           command: ${{ steps.parse.outputs.command }}
+          actor: ${{ steps.parse.outputs.actor }}
           message: "🔄 Authorization successful. Running command..."
           keep-history: false
 
@@ -241,6 +256,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: "✅ Release issue is ${{ needs.authorize.outputs.command == 'pin-release-issue' && 'pinned' || 'unpinned' }}."
           mark-done: ${{ needs.authorize.outputs.command == 'unpin-release-issue' }}
@@ -250,6 +266,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: "❌ Failed to update the release issue pin."
 
@@ -311,6 +328,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.sync.outputs.message || '✅ Release notes have been synced.' }}
           mark-done: true
@@ -320,6 +338,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.sync.outputs.message || '❌ Failed to sync release notes.' }}
 
@@ -397,6 +416,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
@@ -406,6 +426,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
           message: >-
             ${{ (steps.publish.outcome == 'failure' && (steps.publish.outputs.message || format('❌ Failed to publish release candidate `{0}`.', steps.rc-version.outputs.version)))
@@ -483,6 +504,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.push.outputs.message }}
           mark-done: true
@@ -492,6 +514,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.push.outputs.message || '❌ Command failed.' }}
 
@@ -523,6 +546,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.devel.outputs.message }}
           mark-done: true
@@ -532,6 +556,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.devel.outputs.message || '❌ Failed to create devel tag.' }}
 
@@ -614,6 +639,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.wait_images.outputs.message }}
           mark-done: true
@@ -623,6 +649,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.wait_images.outputs.message || '❌ Wait for images failed.' }}
 
@@ -667,6 +694,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.tag.outputs.message || '✅ Release tag created.' }}
           mark-done: true
@@ -676,6 +704,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.tag.outputs.message || '❌ Failed to create release tag.' }}
 
@@ -744,6 +773,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.draft.outputs.message || '✅ Draft release created.' }}
           mark-done: true
@@ -753,6 +783,7 @@ jobs:
         uses: ./.automation/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
           message: >-
             ${{ (steps.sbom.outcome == 'failure' && format('❌ Failed to generate or upload SBOM for `{0}`.', needs.authorize.outputs.version))
@@ -792,6 +823,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
@@ -801,6 +833,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.publish.outputs.message || '❌ Failed to publish release.' }}
 
@@ -833,6 +866,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.krew.outputs.message }}
           mark-done: true
@@ -842,6 +876,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: "❌ Failed to update krew-index for version `${{ needs.authorize.outputs.version }}`."
 
@@ -871,6 +906,7 @@ jobs:
         uses: ./.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.merge-main-into-website.outputs.message }}
           mark-done: true
@@ -880,6 +916,7 @@ jobs:
         uses: ./.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.merge-main-into-website.outputs.message || '❌ Failed to merge the main branch into the website branch.' }}
 
@@ -912,6 +949,7 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: success
           message: ${{ steps.milestone.outputs.message }}
           mark-done: true
@@ -921,5 +959,6 @@ jobs:
         uses: $/.github/actions/report-result
         with:
           command: ${{ needs.authorize.outputs.command }}
+          actor: ${{ needs.authorize.outputs.actor }}
           result: fail
           message: ${{ steps.milestone.outputs.message || '❌ Failed to create milestone.' }}

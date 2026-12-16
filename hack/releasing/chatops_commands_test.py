@@ -23,29 +23,28 @@ import subprocess
 import sys
 import unittest
 
-from chatops_commands import ALLOWED_COMMANDS, parse_chatops_command
+from chatops_commands import COMMANDS, parse_chatops_command, parse_commands
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "chatops_commands.py"
 
 
 class ChatOpsCommandsTest(unittest.TestCase):
     def test_parse_all_allowed_commands(self) -> None:
-        for command in ALLOWED_COMMANDS:
+        for command in COMMANDS:
             with self.subTest(command=command):
+                self.assertEqual(parse_commands(f"/{command}"), [command])
                 self.assertEqual(parse_chatops_command(f"/{command}"), command)
                 self.assertEqual(parse_chatops_command(f"/{command}   \t\r\n"), command)
                 self.assertEqual(parse_chatops_command(f"Notes\n/{command}\nMore text"), command)
 
-    def test_priority_order_when_multiple_commands_present(self) -> None:
-        # Earlier command in ALLOWED_COMMANDS wins regardless of comment line order.
+    def test_multiple_commands_return_ordered_list_and_are_rejected_as_single(self) -> None:
         self.assertEqual(
-            parse_chatops_command("/tag-release\n/sync-release-notes"),
-            "sync-release-notes",
+            parse_commands("/tag-release\n/sync-release-notes"),
+            ["tag-release", "sync-release-notes"],
         )
-        self.assertEqual(
-            parse_chatops_command("/unpin-release-issue\n/publish-release"),
-            "publish-release",
-        )
+        self.assertIsNone(parse_chatops_command("/tag-release\n/sync-release-notes"))
+        self.assertIsNone(parse_chatops_command("/unpin-release-issue\n/publish-release"))
+        self.assertIsNone(parse_chatops_command("/tag-release\n/tag-release"))
 
     def test_rejects_inline_arguments_and_unknown_commands(self) -> None:
         for body in (
@@ -58,6 +57,7 @@ class ChatOpsCommandsTest(unittest.TestCase):
             "/unknown-command",
         ):
             with self.subTest(body=body):
+                self.assertEqual(parse_commands(body), [])
                 self.assertIsNone(parse_chatops_command(body))
 
     def test_cli_exit_codes_and_stdout(self) -> None:
@@ -71,15 +71,17 @@ class ChatOpsCommandsTest(unittest.TestCase):
         self.assertEqual(ok.returncode, 0)
         self.assertEqual(ok.stdout, "wait-for-images\n")
 
-        miss = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH)],
-            input="just a regular comment\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(miss.returncode, 1)
-        self.assertEqual(miss.stdout, "")
+        for body in ("just a regular comment\n", "/tag-release\n/wait-for-images\n"):
+            with self.subTest(body=body):
+                miss = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH)],
+                    input=body,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(miss.returncode, 1)
+                self.assertEqual(miss.stdout, "")
 
 
 if __name__ == "__main__":

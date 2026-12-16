@@ -22,9 +22,7 @@ import re
 import sys
 from typing import Optional
 
-# Ordered by command-selection priority: when a comment contains multiple
-# standalone command lines, the first matching command in this tuple wins.
-ALLOWED_COMMANDS: tuple[str, ...] = (
+COMMANDS: tuple[str, ...] = (
     "sync-release-notes",
     "create-release-candidate",
     "create-release-branch",
@@ -41,14 +39,25 @@ ALLOWED_COMMANDS: tuple[str, ...] = (
     "unpin-release-issue",
 )
 
+COMMAND_LINE_RE = re.compile(rf"^/({'|'.join(COMMANDS)})[ \t]*$")
+
+
+def parse_commands(comment_body: str) -> list[str]:
+    """Return all standalone release commands in comment_body in line order."""
+    commands: list[str] = []
+    for line in comment_body.replace("\r", "").splitlines():
+        match = COMMAND_LINE_RE.match(line)
+        if match:
+            commands.append(match.group(1))
+    return commands
+
 
 def parse_chatops_command(body: str) -> Optional[str]:
-    """Return the ChatOps command selected by release-utils.yml for `body`, or None."""
-    normalized = body.replace("\r", "")
-    for command in ALLOWED_COMMANDS:
-        if re.search(rf"(?m)^/{re.escape(command)}[^\S\n]*$", normalized):
-            return command
-    return None
+    """Return the single ChatOps command selected by release-utils.yml for `body`, or None."""
+    commands = parse_commands(body)
+    if len(commands) != 1:
+        return None
+    return commands[0]
 
 
 def main() -> int:

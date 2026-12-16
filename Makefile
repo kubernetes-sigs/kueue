@@ -293,7 +293,7 @@ image-build:
 
 .PHONY: image-pushing-periodic
 image-pushing-periodic:
-	$(MAKE) -j3 debug-image-push importer-image-push ray-project-mini-image-build-push
+	$(MAKE) -j2 importer-image-push ray-project-mini-image-build-push
 
 .PHONY: image-pushing-postsubmit
 image-pushing-postsubmit:
@@ -483,19 +483,6 @@ update-security-insights: yq
 	$(YQ) e '.header.project-release = "$(shell echo "$(GIT_TAG)" | $(SED) 's/v//g')"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.distribution-points[0] = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/manifests.yaml"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.dependencies.sbom[0].sbom-file = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/kueue-$(GIT_TAG).spdx.json"' -i SECURITY-INSIGHTS.yaml
-
-
-##@ Debug
-
-# Build an image that can be used with kubectl debug
-# Developers don't need to build this image, as it will be available as us-central1-docker.pkg.dev/k8s-staging-images/kueue/debug
-.PHONY: debug-image-push
-debug-image-push: ## Build and push the debug image to the registry
-	$(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/debug:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/debug:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--push ./hack/debugpod
 
 # Build the importer binary
 .PHONY: importer-build
