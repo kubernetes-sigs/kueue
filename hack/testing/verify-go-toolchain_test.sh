@@ -107,6 +107,17 @@ run_check "GOMODCACHE with trailing slash fails on download" 1 true >/dev/null
 install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}/mod//"
 run_check "GOMODCACHE with repeated trailing slashes fails on download" 1 true >/dev/null
 
+# Go cleans the toolchain path, so GOMODCACHE with repeated separators or
+# dot components must still match it.
+install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}//mod"
+run_check "GOMODCACHE with repeated separators fails on download" 1 true >/dev/null
+install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}/mod/../mod"
+run_check "GOMODCACHE with .. fails on download" 1 true >/dev/null
+install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}/./mod/."
+run_check "GOMODCACHE with . fails on download" 1 true >/dev/null
+install_fake_go go1.27.3 "${local_root}" auto "${TEST_DIR}//mod/"
+run_check "GOMODCACHE with repeated separators passes for local toolchain" 0 true >/dev/null
+
 # GO_CMD paths with spaces must stay a single executable (see installers).
 spaced_go="${TEST_DIR}/Go SDK"
 mkdir -p "${spaced_go}"

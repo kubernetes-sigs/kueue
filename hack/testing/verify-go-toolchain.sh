@@ -44,6 +44,21 @@ go_minor() {
   awk -F. '{ print $1 "." $2 }' <<<"${v}"
 }
 
+# Lexically clean an absolute path: collapse repeated and trailing slashes and
+# resolve "." and ".." without touching the filesystem.
+clean_path() {
+  local part cleaned="" parts
+  IFS=/ read -ra parts <<<"$1"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "${part}" in
+    "" | .) ;;
+    ..) cleaned=${cleaned%/*} ;;
+    *) cleaned+="/${part}" ;;
+    esac
+  done
+  printf '%s\n' "${cleaned}"
+}
+
 GOVERSION=$("${GO_CMD}" env GOVERSION)
 GOTOOLCHAIN=$("${GO_CMD}" env GOTOOLCHAIN)
 GOROOT=$("${GO_CMD}" env GOROOT)
@@ -63,8 +78,9 @@ mod_minor=$(go_minor "${mod_version}")
 tool_minor=$(go_minor "${GOVERSION}")
 echo "go.mod: go ${mod_version} (minor ${mod_minor}); toolchain minor ${tool_minor}"
 
-# GOMODCACHE may keep trailing slashes, which would break the prefix match below.
-GOMODCACHE=${GOMODCACHE%"${GOMODCACHE##*[!/]}"}
+# cmd/go joins the toolchain path, which cleans it, while GOMODCACHE keeps the
+# raw environment value. Clean it the same way so the prefix match below holds.
+GOMODCACHE=$(clean_path "${GOMODCACHE}")
 toolchain_root="${GOMODCACHE}/golang.org/toolchain@"
 if ci_truthy && [[ "${GOROOT}" == "${toolchain_root}"* ]]; then
   cat >&2 <<EOF
