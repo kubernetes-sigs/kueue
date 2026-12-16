@@ -61,7 +61,7 @@ func (c *ClusterQueueSnapshot) TopologyFitIsEvidentlyMonotonic(
 		return false
 	}
 	// No declared hostname level, and DRA device feasibility.
-	if flavorSnapshot.virtualHostname || flavorSnapshot.checksDevices(request.PodSet, draChecker) {
+	if !flavorSnapshot.declaresHostnameLevel() || flavorSnapshot.checksDevices(request.PodSet, draChecker) {
 		return false
 	}
 	return hasEvidentlyMonotonicShape(request)

@@ -269,6 +269,14 @@ func TestTopologyFitIsEvidentlyMonotonic(t *testing.T) {
 			}},
 			want: false,
 		},
+		"topology without a hostname level, with TASNodeFeasibilityForAllLevels disabled": {
+			levels:       rackLevels,
+			featureGates: map[featuregate.Feature]bool{features.TASNodeFeasibilityForAllLevels: false},
+			requests: WorkloadTASRequests{monotonicityFlavor: {
+				monotonicityRequest(4, required(monotonicityRackLabel)),
+			}},
+			want: false,
+		},
 		"flavor missing from the snapshot": {
 			levels: hostnameLevels,
 			requests: WorkloadTASRequests{"other-flavor": {
