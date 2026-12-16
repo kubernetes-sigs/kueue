@@ -90,8 +90,9 @@ Actions.
   the same `make` targets and therefore use exactly the versions
   pinned in `hack/tools/go.mod`; there is no separate CI-only tool
   manifest.
-- **Go toolchain.** Unit, integration, fuzz, and performance Prow jobs
-  use the `golang:<minor>` image that matches `go.mod`. Those jobs run
+- **Go toolchain.** Unit, unit-coverage-merge, integration, fuzz,
+  performance, and CLI build Prow jobs use the `golang:<minor>` image
+  (`golang:<minor>-bookworm` for the CLI build) that matches `go.mod`. Those jobs run
   `make verify-go-toolchain` first so a lagging image (which would
   otherwise auto-download a toolchain under `GOTOOLCHAIN=auto`) fails
   loudly. Verify and e2e jobs on kubekins are not covered by that check.

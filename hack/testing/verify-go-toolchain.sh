@@ -63,6 +63,8 @@ mod_minor=$(go_minor "${mod_version}")
 tool_minor=$(go_minor "${GOVERSION}")
 echo "go.mod: go ${mod_version} (minor ${mod_minor}); toolchain minor ${tool_minor}"
 
+# GOMODCACHE may keep trailing slashes, which would break the prefix match below.
+GOMODCACHE=${GOMODCACHE%"${GOMODCACHE##*[!/]}"}
 toolchain_root="${GOMODCACHE}/golang.org/toolchain@"
 if ci_truthy && [[ "${GOROOT}" == "${toolchain_root}"* ]]; then
   cat >&2 <<EOF

@@ -30,9 +30,9 @@ module example.com/kueue-toolchain-test
 go 1.27.0
 EOF
 
-# Usage: install_fake_go GOVERSION GOROOT [GOTOOLCHAIN]
+# Usage: install_fake_go GOVERSION GOROOT [GOTOOLCHAIN] [GOMODCACHE]
 install_fake_go() {
-  local goversion=$1 goroot=$2 gotoolchain=${3:-auto}
+  local goversion=$1 goroot=$2 gotoolchain=${3:-auto} gomodcache=${4:-${TEST_DIR}/mod}
   cat >"${TEST_DIR}/go" <<EOF
 #!/usr/bin/env bash
 set -o errexit
@@ -49,7 +49,7 @@ env)
     GOVERSION) printf '%s\n' "${goversion}" ;;
     GOTOOLCHAIN) printf '%s\n' "${gotoolchain}" ;;
     GOROOT) printf '%s\n' "${goroot}" ;;
-    GOMODCACHE) printf '%s\n' "${TEST_DIR}/mod" ;;
+    GOMODCACHE) printf '%s\n' "${gomodcache}" ;;
     *) printf '\n' ;;
     esac
   done
@@ -100,6 +100,12 @@ grep -q "WARNING: toolchain minor 1.28 differs from go.mod minor 1.27" <<<"${out
 install_fake_go go1.27.0 "${downloaded_root}"
 run_check "CI=1 fails on download" 1 1 >/dev/null
 run_check "CI=YES fails on download" 1 YES >/dev/null
+
+# A trailing slash in GOMODCACHE must not hide an auto-downloaded toolchain.
+install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}/mod/"
+run_check "GOMODCACHE with trailing slash fails on download" 1 true >/dev/null
+install_fake_go go1.27.0 "${downloaded_root}" auto "${TEST_DIR}/mod//"
+run_check "GOMODCACHE with repeated trailing slashes fails on download" 1 true >/dev/null
 
 # GO_CMD paths with spaces must stay a single executable (see installers).
 spaced_go="${TEST_DIR}/Go SDK"

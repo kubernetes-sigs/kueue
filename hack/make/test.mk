@@ -119,7 +119,7 @@ else
 endif
 
 .PHONY: test
-test: gotestsum ## Run tests. Set UNIT_TOTAL_SHARDS and UNIT_SHARD_INDEX to run a specific shard.
+test: verify-go-toolchain gotestsum ## Run tests. Set UNIT_TOTAL_SHARDS and UNIT_SHARD_INDEX to run a specific shard.
 	mkdir -p $(ARTIFACTS)
 # GORACE log_path makes the race detector write each report to
 # $(ARTIFACTS)/race$(OPTIONAL_SHARD_SUFFIX).<pid> so it is archived as a CI artifact.
@@ -137,7 +137,7 @@ test: gotestsum ## Run tests. Set UNIT_TOTAL_SHARDS and UNIT_SHARD_INDEX to run 
 # post-kueue-test-unit-coverage-main; see hack/testing/merge-unit-coverage.sh.
 # The shard count lives in that script (UNIT_COVERAGE_SHARDS).
 .PHONY: test-unit-coverage-merge
-test-unit-coverage-merge: gopherage gojq ## Merge the coverage of the unit shards that Prow ran on this job's refs (Prow only).
+test-unit-coverage-merge: verify-go-toolchain gopherage gojq ## Merge the coverage of the unit shards that Prow ran on this job's refs (Prow only).
 	GOPHERAGE=$(GOPHERAGE) JQ=$(GOJQ) \
 		$(PROJECT_DIR)/hack/testing/merge-unit-coverage.sh
 
@@ -910,7 +910,7 @@ test-performance-scheduler-once: gotestsum run-performance-scheduler
 
 PERFORMANCE_RETRY_COUNT?=2
 .PHONY: test-performance-scheduler
-test-performance-scheduler:
+test-performance-scheduler: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-performance-scheduler-once
 
 .PHONY: run-performance-scheduler-in-cluster
@@ -952,7 +952,7 @@ test-performance-multikueue-once: test-performance-multikueue-runner run-perform
 		--expectations=$(MULTIKUEUE_PERFORMANCE_EXPECTATIONS)
 
 .PHONY: test-performance-multikueue
-test-performance-multikueue:
+test-performance-multikueue: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-performance-multikueue-once
 
 ##@ Scheduler Performance Testing with TAS
@@ -979,7 +979,7 @@ test-tas-performance-scheduler-once: gotestsum run-tas-performance-scheduler
 		--range=$(SCALABILITY_TAS_RANGE_FILE)
 
 .PHONY: test-tas-performance-scheduler
-test-tas-performance-scheduler:
+test-tas-performance-scheduler: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-tas-performance-scheduler-once
 
 .PHONY: run-tas-performance-scheduler-in-cluster
@@ -1016,7 +1016,7 @@ test-tas-dra-performance-scheduler-once: gotestsum run-tas-dra-performance-sched
 		--range=$(SCALABILITY_TAS_DRA_RANGE_FILE)
 
 .PHONY: test-tas-dra-performance-scheduler
-test-tas-dra-performance-scheduler:
+test-tas-dra-performance-scheduler: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-tas-dra-performance-scheduler-once
 
 ##@ Scheduler Performance Testing with TAS and DRA devices with attributes
@@ -1070,7 +1070,7 @@ test-afs-performance-scheduler-once: gotestsum run-afs-performance-scheduler
 		--range=$(SCALABILITY_AFS_RANGE_FILE)
 
 .PHONY: test-afs-performance-scheduler
-test-afs-performance-scheduler:
+test-afs-performance-scheduler: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-afs-performance-scheduler-once
 
 ##@ Scheduler Performance Testing - Large Scale
@@ -1097,7 +1097,7 @@ test-large-scale-performance-scheduler-once: gotestsum run-large-scale-performan
 		--range=$(SCALABILITY_LARGE_SCALE_RANGE_FILE)
 
 .PHONY: test-large-scale-performance-scheduler
-test-large-scale-performance-scheduler:
+test-large-scale-performance-scheduler: verify-go-toolchain
 	ARTIFACTS="$(ARTIFACTS)/$@" ./hack/testing/performance-test.sh $(PERFORMANCE_RETRY_COUNT) test-large-scale-performance-scheduler-once
 
 .PHONY: run-large-scale-performance-scheduler-in-cluster

@@ -359,7 +359,7 @@ verify-artifacts: \
 
 .PHONY: verify-cli-artifacts
 # Build after Go generation, module verification, and Git-tag verification finish.
-verify-cli-artifacts: verify-go-prereqs gomod-verify verify-git-tag ## Verify CLI builds and packaging for all configured platforms.
+verify-cli-artifacts: verify-go-toolchain verify-go-prereqs gomod-verify verify-git-tag ## Verify CLI builds and packaging for all configured platforms.
 	$(_cli_artifacts_recipe)
 
 .PHONY: verify-ci-lint
