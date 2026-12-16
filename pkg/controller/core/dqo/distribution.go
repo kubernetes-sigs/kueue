@@ -74,7 +74,7 @@ func (r *Reconciler) reconcileDistribution(ctx context.Context, orchestrator *ku
 		return time.Time{}, err
 	}
 
-	// The excluded ClusterQueues and Cohorts are not checked, because the orchestrator does not write to them.
+	// Excluded ClusterQueues and Cohorts are skipped because this orchestrator only clears its own effectiveQuotas on them.
 	conflictMsg, err = r.findOwnershipConflict(ctx, orchestrator, tree.clusterQueues, tree.cohorts, otherOrchestrators)
 	if err != nil {
 		return time.Time{}, err

@@ -205,10 +205,13 @@ For an excluded ClusterQueue or Cohort:
 - Kueue does not write `status.effectiveQuotas`. It removes the effective quotas
   that this orchestrator wrote before.
 - Kueue leaves the effective quotas that another controller wrote. They do not
-  cause `EffectiveQuotasConflict`.
-- For each pair of flavor and resource, Kueue subtracts the nominal quota of the
-  excluded objects from the effective capacity. Then it splits the rest across
-  the other ClusterQueues and Cohorts in the subtree.
+  cause `EffectiveQuotasConflict`. Another DynamicQuotaOrchestrator whose root
+  is in an excluded subtree still does not distribute, because the higher
+  orchestrator keeps precedence.
+- For each pair of flavor and resource, Kueue subtracts the nominal quota in
+  `spec.resourceGroups` of the excluded objects from the effective capacity,
+  even when another controller sets `status.effectiveQuotas`. Then it splits
+  the rest across the other ClusterQueues and Cohorts in the subtree.
 
 For example, the effective capacity is 15 GPUs. `critical` has a nominal quota
 of 10 GPUs and is excluded. `team-a` has 6 and `team-b` has 4. Then `critical`

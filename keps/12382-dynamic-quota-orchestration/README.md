@@ -303,7 +303,7 @@ provider last reported, Kueue can admit new workloads above that capacity.
 An excluded ClusterQueue or Cohort keeps its quota from `spec.resourceGroups`.
 When the aggregated capacity is lower than the sum of the excluded quotas, the
 sum of the quotas in the subtree stays above the capacity.
-Kueue can then admit workloads of the excluded ClusterQueues above the capacity.
+Kueue can then admit workloads of the excluded ClusterQueues, or of other ClusterQueues borrowing from excluded objects, above the capacity.
 
 **Mitigation tactics**:
 
