@@ -26,11 +26,12 @@ point to the pages and skills that already cover them.
    `BeforeEach`/`AfterEach`, suite helpers, wrapper calls, Ginkgo labels, and the
    casing of its `It` text. For a unit test, the neighbor is the existing table
    in the same package.
-3. **Check the diff for new test helpers.** List the functions and closures the
-   diff adds to test files:
+3. **Check the diff for new test helpers.** List the functions, closures, and
+   `func` fields of test cases that the diff adds to test files:
 
    ```shell
-   git diff <base> -- '*_test.go' | grep -nE '^\+(.*:= func\(|func [A-Za-z])' |
+   git diff <base> -- '*_test.go' |
+     grep -nE '^\+(.*:= func\(|.*[[:alnum:]_]: +func\(|func [A-Za-z])' |
      grep -vE ':\+func (Test|Benchmark|Example|Fuzz)'
    ```
 
