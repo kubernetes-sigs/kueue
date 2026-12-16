@@ -249,6 +249,7 @@ func (j *RayJob) Finished(ctx context.Context) (message string, success, finishe
 }
 
 // clusterRetained reports whether KubeRay still keeps the RayCluster of a finished RayJob.
+// TODO(#21309): replace the deadline check with the RayJob status from kuberay-project/kuberay#5455 and remove the RayJobRetainQuotaUntilClusterShutdown gate.
 func (j *RayJob) clusterRetained() bool {
 	if !features.Enabled(features.RayJobRetainQuotaUntilClusterShutdown) ||
 		!j.Spec.ShutdownAfterJobFinishes || j.Spec.TTLSecondsAfterFinished <= 0 || j.Status.EndTime == nil {
