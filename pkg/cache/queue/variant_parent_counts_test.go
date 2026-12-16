@@ -806,24 +806,79 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	}
 }
 
-// An untrack in a status the Variant was not tracked in does not keep its Parent counted once the Variant is untracked from the status it was tracked in.
-func TestParentCountsUntrackWithoutTrack(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-	_, log := utiltesting.ContextWithLog(t)
-	counts := newParentCounts(metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a").Obj(),
-	}), nil)
-	variant := workload.NewInfo(log, utiltestingapi.MakeWorkload("variant-0", defaultNamespace).
-		Queue("lq").
-		Creation(time.Now()).
-		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
-		Obj())
-	counts.track(true, variant)
-	counts.untrack(false, variant)
-	counts.untrack(true, variant)
-	if diff := cmp.Diff([]int{0, 0, 0}, []int{len(counts.parents), counts.activeParents.Total(), counts.inadmissibleParents.Total()}); diff != "" {
-		t.Errorf("Parent entries, active and inadmissible Parents (-want,+got):\n%s", diff)
+// Changes that leave a Parent without pending Variants leave no entry for it, and no Parent count other than the zero counts that clear its series.
+// The label set of an unknown Parent is the untracked value, because "" is not a tracked value.
+func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
+	type step struct {
+		// refresh recounts the Parent instead of tracking or untracking the Variant.
+		refresh bool
+		// untrack untracks the Variant instead of tracking it.
+		untrack bool
+		active  bool
 	}
+	cases := map[string]struct {
+		steps            []step
+		wantActive       map[string]int
+		wantInadmissible map[string]int
+	}{
+		"untrack without a track": {
+			steps: []step{{untrack: true, active: true}},
+		},
+		"refresh without a pending Variant": {
+			steps: []step{{refresh: true}},
+		},
+		"untrack in a status the Variant was not tracked in": {
+			steps: []step{
+				{active: true},
+				{untrack: true},
+				{untrack: true, active: true},
+			},
+			wantActive: map[string]int{config.UntrackedCustomLabelValue: 0},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+			_, log := utiltesting.ContextWithLog(t)
+			counts := newParentCounts(metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a").Obj(),
+			}), nil)
+			variant := workload.NewInfo(log, utiltestingapi.MakeWorkload("variant-0", defaultNamespace).
+				Queue("lq").
+				Label("team", "a").
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
+				Obj())
+			for _, s := range tc.steps {
+				switch {
+				case s.refresh:
+					counts.refresh(workload.NewReference(defaultNamespace, "parent"))
+				case s.untrack:
+					counts.untrack(s.active, variant)
+				default:
+					counts.track(s.active, variant)
+				}
+			}
+			if diff := cmp.Diff(0, len(counts.parents)); diff != "" {
+				t.Errorf("Parent entries (-want,+got):\n%s", diff)
+			}
+			// The zero counts are compared too, because a total does not show them.
+			if diff := cmp.Diff(tc.wantActive, allCounts(counts.activeParents), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Active Parents (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantInadmissible, allCounts(counts.inadmissibleParents), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Inadmissible Parents (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// allCounts returns the counts of tracker keyed by the label values joined with commas, zero counts included.
+func allCounts(tracker *metrics.LabelValsTracker) map[string]int {
+	result := make(map[string]int)
+	for vals, count := range tracker.Iter() {
+		result[strings.Join(vals.OrderedList(), ",")] = count
+	}
+	return result
 }
 
 // nonZeroCounts returns the counts of tracker keyed by the label values joined with commas, without the label values whose count is zero.
