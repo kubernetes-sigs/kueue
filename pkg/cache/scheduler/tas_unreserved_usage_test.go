@@ -29,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -909,7 +908,7 @@ func TestDeletedTASWorkloadIntentMatchesSliceReferences(t *testing.T) {
 }
 
 func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
-	jobGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
 	identified := testingpod.MakePod("bound", "ns").
 		NodeName("node-a").
 		Request(corev1.ResourceCPU, "1").
