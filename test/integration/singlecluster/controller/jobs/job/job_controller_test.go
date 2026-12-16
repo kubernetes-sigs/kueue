@@ -290,6 +290,26 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 				g.Expect(ptr.Deref(createdJob.Spec.Suspend, false)).Should(gomega.BeTrue())
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		}
+		// The event is recorded where the job reconciler decides not to start the job, so the checks after it follow that decision.
+		// The event names the waiting slice as its related object, so the wait on a later slice is not folded into the series of an earlier one.
+		expectWaitingEvent := func(waiting *kueue.Workload) {
+			ginkgo.GinkgoHelper()
+			note := fmt.Sprintf("Workload slice %s/%s is admitted but deactivated, the job stays suspended until the slice is evicted", waiting.Namespace, waiting.Name)
+			behavioral.ExpectEventAppeared(ctx, k8sClient, eventsv1.Event{
+				Reason: jobframework.ReasonWaitingForSliceEviction,
+				Type:   corev1.EventTypeNormal,
+				Note:   note,
+			})
+			events, err := behavioral.EventsForObject(ctx, k8sClient, client.ObjectKeyFromObject(job))
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			i := slices.IndexFunc(events, func(event eventsv1.Event) bool {
+				return event.Reason == jobframework.ReasonWaitingForSliceEviction && event.Note == note
+			})
+			gomega.Expect(i).ShouldNot(gomega.Equal(-1))
+			gomega.Expect(events[i].Related).ShouldNot(gomega.BeNil())
+			gomega.Expect(events[i].Related.Kind).Should(gomega.Equal("Workload"))
+			gomega.Expect(events[i].Related.Name).Should(gomega.Equal(waiting.Name))
+		}
 		admission := utiltestingapi.MakeAdmission("cq").Obj()
 
 		ginkgo.By("admitting the slice after it was deactivated", func() {
@@ -298,16 +318,51 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, slice)
 		})
 
-		// The event is recorded where the job reconciler decides not to start the job, so the check below follows that decision.
 		ginkgo.By("waiting for the job reconciler to keep the job suspended on the deactivated slice", func() {
-			behavioral.ExpectEventAppeared(ctx, k8sClient, eventsv1.Event{
-				Reason: jobframework.ReasonWaitingForSliceEviction,
-				Type:   corev1.EventTypeNormal,
-				Note:   fmt.Sprintf("Workload slice %s/%s is admitted but deactivated, the job stays suspended until the slice is evicted", ns.Name, slice.Name),
-			})
+			expectWaitingEvent(slice)
 		})
 
 		ginkgo.By("checking the job stays suspended while the slice waits for its eviction", expectSuspended)
+
+		ginkgo.By("scaling the job up, which adds a slice replacing the admitted one", func() {
+			createdJob := &batchv1.Job{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+				createdJob.Spec.Parallelism = new(int32(2))
+				g.Expect(k8sClient.Update(ctx, createdJob)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		replacement := &kueue.Workload{}
+		ginkgo.By("waiting for the replacement slice", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				workloads := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+				i := slices.IndexFunc(workloads.Items, func(wl kueue.Workload) bool {
+					key := workloadslicing.ReplacementForKey(&wl)
+					return key != nil && *key == workload.Key(slice)
+				})
+				g.Expect(i).ShouldNot(gomega.Equal(-1))
+				*replacement = workloads.Items[i]
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		// The replacement reserves quota while the slice it replaces is deactivated, so the job reconciler passes the deactivation on before it finishes that slice.
+		replacementAdmission := utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj()).Obj()
+		ginkgo.By("admitting the replacement slice", func() {
+			integration.SetQuotaReservation(ctx, k8sClient, client.ObjectKeyFromObject(replacement), replacementAdmission)
+			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, replacement)
+		})
+
+		ginkgo.By("waiting for the job reconciler to keep the job suspended on the replacement slice", func() {
+			expectWaitingEvent(replacement)
+		})
+
+		ginkgo.By("checking the job stays suspended while the replacement slice waits for its eviction", expectSuspended)
+
+		// The replacement is the job's workload from here on, so the eviction and the reactivation below act on it.
+		sliceKey = client.ObjectKeyFromObject(replacement)
+		admission = replacementAdmission
 
 		ginkgo.By("evicting the slice, as the workload controller does for a deactivated workload", func() {
 			setEvicted(metav1.ConditionTrue)
