@@ -404,6 +404,33 @@ func TestValidateCreate(t *testing.T) {
 					"must not be greater than pod set count 1"),
 			}.ToAggregate(),
 		},
+		"invalid submitter topology request - slice size is not a number": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetSliceRequiredTopologyAnnotation: "cloud.com/block",
+						kueue.PodSetSliceSizeAnnotation:             "abc",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations").Key(kueue.PodSetSliceSizeAnnotation), "abc",
+					"must be a numeric value"),
+			}.ToAggregate(),
+		},
+		"invalid submitter topology request is not validated when TopologyAwareScheduling is disabled": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation:  "cloud.com/block",
+						kueue.PodSetPreferredTopologyAnnotation: "cloud.com/rack",
+					},
+				}).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+		},
 		"submitter topology request with a slice is accepted": {
 			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
 				WithSubmissionMode(rayv1.K8sJobMode).
@@ -855,6 +882,10 @@ func TestValidateUpdate(t *testing.T) {
 	jobWithInvalidSubmitterTopology.Spec.SubmitterPodTemplate.Annotations[kueue.PodSetPreferredTopologyAnnotation] = "cloud.com/rack"
 	relabeledJobWithInvalidSubmitterTopology := jobWithInvalidSubmitterTopology.DeepCopy()
 	relabeledJobWithInvalidSubmitterTopology.Labels["test-label"] = "test-value"
+	annotatedJobWithInvalidSubmitterTopology := jobWithInvalidSubmitterTopology.DeepCopy()
+	annotatedJobWithInvalidSubmitterTopology.Spec.SubmitterPodTemplate.Annotations["example.com/other"] = "value"
+	jobWithoutSubmitterTemplate := jobWithSubmitterRequiredTopology.DeepCopy()
+	jobWithoutSubmitterTemplate.Spec.SubmitterPodTemplate = nil
 
 	testcases := map[string]struct {
 		oldJob               *rayv1.RayJob
@@ -873,6 +904,23 @@ func TestValidateUpdate(t *testing.T) {
 		"unchanged invalid submitter topology annotations are not re-validated on update": {
 			oldJob: jobWithInvalidSubmitterTopology,
 			newJob: relabeledJobWithInvalidSubmitterTopology,
+		},
+		"unchanged invalid submitter topology annotations with a new non-TAS annotation are accepted on update": {
+			oldJob: jobWithInvalidSubmitterTopology,
+			newJob: annotatedJobWithInvalidSubmitterTopology,
+		},
+		"newly added submitter template with valid topology annotations is accepted on update": {
+			oldJob: jobWithoutSubmitterTemplate,
+			newJob: jobWithSubmitterRequiredTopology,
+		},
+		"newly added submitter template with invalid topology annotations is rejected on update": {
+			oldJob: jobWithoutSubmitterTemplate,
+			newJob: jobWithInvalidSubmitterTopology,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "submitterPodTemplate", "metadata", "annotations"), field.OmitValueType{},
+					fmt.Sprintf("must not contain more than one topology annotation: [%q, %q, %q]",
+						kueue.PodSetRequiredTopologyAnnotation, kueue.PodSetPreferredTopologyAnnotation, kueue.PodSetUnconstrainedTopologyAnnotation)),
+			}.ToAggregate(),
 		},
 		"changed invalid submitter topology annotations are rejected on update": {
 			oldJob: jobWithSubmitterRequiredTopology,

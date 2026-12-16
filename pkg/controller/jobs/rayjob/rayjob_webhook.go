@@ -18,7 +18,7 @@ package rayjob
 
 import (
 	"context"
-	"maps"
+	"slices"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +43,20 @@ var (
 	headGroupMetaPath    = headGroupSpecsPath.Child("template", "metadata")
 	workerGroupSpecsPath = field.NewPath("spec", "rayClusterSpec", "workerGroupSpecs")
 	submitterMetaPath    = field.NewPath("spec", "submitterPodTemplate", "metadata")
+
+	// submitterTopologyAnnotations lists the submitter Pod template annotations
+	// that validateSubmitterTopologyRequest checks.
+	submitterTopologyAnnotations = []string{
+		kueue.PodSetRequiredTopologyAnnotation,
+		kueue.PodSetPreferredTopologyAnnotation,
+		kueue.PodSetUnconstrainedTopologyAnnotation,
+		kueue.PodSetSliceRequiredTopologyAnnotation,
+		kueue.PodSetSliceSizeAnnotation,
+		kueue.PodSetSliceRequiredTopologyConstraintsAnnotation,
+		kueue.PodSetGroupName,
+		kueue.PodSetTopologySpreadingAnnotation,
+		kueue.PodIndexOffsetAnnotation,
+	}
 )
 
 type RayJobWebhook struct {
@@ -110,7 +124,7 @@ var _ admission.Validator[*rayv1.RayJob] = &RayJobWebhook{}
 func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (admission.Warnings, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("rayjob-webhook")
 	log.V(5).Info("Validating create")
-	validationErrs, err := w.validateCreate(ctx, obj, w.maxTimeoutOnWorkload)
+	validationErrs, err := w.validateCreate(ctx, obj, w.maxTimeoutOnWorkload, true)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +134,6 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
 	if meta := submitterMeta(obj); meta != nil {
 		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, meta)...)
-		validationErrs = append(validationErrs, validateSubmitterTopologyRequest(meta)...)
 	}
 	return nil, validationErrs.ToAggregate()
 }
@@ -140,9 +153,6 @@ func submitterMeta(job *rayv1.RayJob) *metav1.ObjectMeta {
 // Otherwise an invalid value is only rejected when the Workload is created, and
 // the RayJob stays suspended.
 func validateSubmitterTopologyRequest(meta *metav1.ObjectMeta) field.ErrorList {
-	if !features.Enabled(features.TopologyAwareScheduling) {
-		return nil
-	}
 	allErrs := jobframeworktas.ValidateTASPodSetRequest(submitterMetaPath, meta)
 	if len(allErrs) > 0 {
 		return allErrs
@@ -151,7 +161,25 @@ func validateSubmitterTopologyRequest(meta *metav1.ObjectMeta) field.ErrorList {
 	return jobframeworktas.ValidateSliceSizeAnnotationUpperBound(submitterMetaPath, meta, &kueue.PodSet{Name: submitterJobPodSetName, Count: 1})
 }
 
-func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
+// submitterTopologyAnnotationsChanged reports whether the update adds the
+// submitter Pod template or changes its TAS annotations.
+func submitterTopologyAnnotationsChanged(oldJob, newJob *rayv1.RayJob) bool {
+	newMeta := submitterMeta(newJob)
+	if newMeta == nil {
+		return false
+	}
+	oldMeta := submitterMeta(oldJob)
+	if oldMeta == nil {
+		return true
+	}
+	return slices.ContainsFunc(submitterTopologyAnnotations, func(key string) bool {
+		oldValue, oldFound := oldMeta.Annotations[key]
+		newValue, newFound := newMeta.Annotations[key]
+		return oldFound != newFound || oldValue != newValue
+	})
+}
+
+func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, maxTimeoutOnWorkload *metav1.Duration, validateSubmitterTopology bool) (field.ErrorList, error) {
 	var allErrors field.ErrorList
 	kueueJob := (*RayJob)(job)
 
@@ -197,7 +225,7 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 
 	allErrors = append(allErrors, jobframework.ValidateJobOnCreate(kueueJob, maxTimeoutOnWorkload)...)
 	if features.Enabled(features.TopologyAwareScheduling) {
-		validationErrs, err := w.validateTopologyRequest(ctx, job)
+		validationErrs, err := w.validateTopologyRequest(ctx, job, validateSubmitterTopology)
 		if err != nil {
 			return nil, err
 		}
@@ -207,9 +235,21 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 	return allErrors, nil
 }
 
-func (w *RayJobWebhook) validateTopologyRequest(ctx context.Context, rayJob *rayv1.RayJob) (field.ErrorList, error) {
+// validateTopologyRequest checks the submitter annotations only when
+// validateSubmitterTopology is set, so that RayJobs created before this check
+// can still be updated.
+func (w *RayJobWebhook) validateTopologyRequest(ctx context.Context, rayJob *rayv1.RayJob, validateSubmitterTopology bool) (field.ErrorList, error) {
 	job := (*RayJob)(rayJob)
-	return raycluster.ValidateTopologyRequest(ctx, w.client, job, rayJob.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)
+	allErrs, err := raycluster.ValidateTopologyRequest(ctx, w.client, job, rayJob.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)
+	if meta := submitterMeta(rayJob); validateSubmitterTopology && meta != nil {
+		allErrs = append(allErrs, validateSubmitterTopologyRequest(meta)...)
+	}
+	// An invalid submitter annotation, such as a non-numeric slice size, also
+	// fails building the PodSets. Report the field errors instead of that error.
+	if len(allErrs) > 0 {
+		return allErrs, nil
+	}
+	return nil, err
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
@@ -228,18 +268,11 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 		maxTimeoutOnWorkload = nil
 	}
 	allErrors := jobframework.ValidateJobOnUpdate(oldJob, newJob, w.queues.DefaultLocalQueueExist, maxTimeoutOnWorkload)
-	validationErrs, err := w.validateCreate(ctx, newObj, nil)
+	validationErrs, err := w.validateCreate(ctx, newObj, nil, submitterTopologyAnnotationsChanged(oldObj, newObj))
 	if err != nil {
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
-	// Check the submitter annotations only when they change, so that RayJobs
-	// created before this check can still be updated.
-	if newMeta := submitterMeta(newObj); newMeta != nil {
-		if oldMeta := submitterMeta(oldObj); oldMeta == nil || !maps.Equal(oldMeta.Annotations, newMeta.Annotations) {
-			allErrors = append(allErrors, validateSubmitterTopologyRequest(newMeta)...)
-		}
-	}
 	return nil, allErrors.ToAggregate()
 }
 
