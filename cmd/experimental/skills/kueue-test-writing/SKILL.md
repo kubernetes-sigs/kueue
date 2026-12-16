@@ -40,7 +40,9 @@ point to the pages and skills that already cover them.
    guidelines describe. Move those that hold test steps or assertions back
    into the specs or cases that use them. The
    [inline-test-steps](../reviewer/inline-test-steps/SKILL.md) review skill
-   lists the exceptions.
+   lists the exceptions. The command does not list callbacks passed straight to
+   a shared runner, because they look like Ginkgo and Gomega function literals.
+   Read the diff for those.
 4. **Check and report.** Run [kueue-go-lint](../kueue-go-lint/SKILL.md) and
    [kueue-verify](../kueue-verify/SKILL.md). Run and report the tests as
    [Test intent in Useful notes](../kueue-pr-issue-workflow/SKILL.md#test-intent-in-useful-notes)
