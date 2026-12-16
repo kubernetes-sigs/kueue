@@ -818,6 +818,12 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 	}
 	// start the job if the workload has been admitted, and the job is still suspended
 	if workload.IsAdmitted(wl) {
+		// A deactivated slice keeps its admission until the workload controller evicts it.
+		// So a replacement that took the deactivation of the slice it replaces must not start the job in the meantime.
+		if WorkloadSliceEnabled(job) && !workload.IsActive(wl) {
+			log.V(3).Info("Job is suspended and its admitted workload slice is deactivated, waiting for the eviction", "workload", klog.KObj(wl))
+			return ctrl.Result{}, nil
+		}
 		log.V(4).Info("Job admitted, unsuspending")
 		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
 			// A composable job may have partially started before returning an error.
