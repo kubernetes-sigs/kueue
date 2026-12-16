@@ -2837,6 +2837,42 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		// Only a workload slice can take a deactivation from the slice it replaces, so the wait for the eviction is kept to slices.
+		// A job without slices keeps starting on its admitted workload, and the eviction suspends it again.
+		"suspended job starts on its admitted workload that is deactivated but not evicted yet": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: baseJobWrapper.DeepCopy(),
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+				PodLabel(constants.LocalQueueLabel, localQueueName).
+				PodLabel(constants.ClusterQueueLabel, clusterQueueName).
+				PodAnnotation(kueue.WorkloadAnnotation, "wl").
+				Obj(),
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Active(false).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Active(false).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "Started",
+					Message:   "Admitted by clusterQueue cq",
+				},
+			},
+		},
 		// The reconciler gets the pending probe, but the job starts on the slice the probe replaces.
 		// This is the state after a preempted slice's probe is readmitted partially and a new probe is created.
 		"suspended elastic job starts on the admitted slice while its scale-up probe is pending": {
@@ -3052,6 +3088,55 @@ func TestReconciler(t *testing.T) {
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).
 					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
+					Obj(),
+			},
+		},
+		// The slice was deactivated after the scheduler picked its replacement, and the replacement was admitted anyway.
+		// Finishing the slice makes the replacement the job's workload, so the replacement takes the deactivation first.
+		"suspended elastic job does not start on a replacement admitted after its slice was deactivated": {
+			job: baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*baseWorkloadWrapper.Clone().
+					Name("replacement").
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadFinished,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadSliceReplaced,
+						Message: "Replaced to accommodate a new workload slice",
+					}).
+					Obj(),
+				*baseWorkloadWrapper.Clone().
+					Name("replacement").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
+					AdmittedAt(true, now).
 					Obj(),
 			},
 		},

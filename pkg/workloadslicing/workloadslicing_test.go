@@ -19,6 +19,9 @@ package workloadslicing
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1928,6 +1931,667 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 				if diff := cmp.Diff(want.Status, got.Status, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("%s status changed unexpectedly (-want,+got): %s", got.Name, diff)
 				}
+			}
+		})
+	}
+}
+
+// TestFinishReplacedSliceCopiesDeactivation covers both places where the job controller finishes a slice as replaced.
+func TestFinishReplacedSliceCopiesDeactivation(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	slice := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-time.Minute)).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	replacement := utiltestingapi.MakeWorkload("new", "ns").Creation(now).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+
+	// Each finisher returns the copy of the replacement that its caller goes on with.
+	finishers := map[string]func(context.Context, client.Client, *testingclock.FakeClock, []kueue.Workload) (*kueue.Workload, error){
+		"FinishReplacedWorkloadSlices": func(ctx context.Context, cl client.Client, clk *testingclock.FakeClock, _ []kueue.Workload) (*kueue.Workload, error) {
+			wl := replacement.Obj().DeepCopy()
+			return wl, FinishReplacedWorkloadSlices(ctx, cl, clk, wl)
+		},
+		"normalizeActiveSlices": func(ctx context.Context, cl client.Client, clk *testingclock.FakeClock, wls []kueue.Workload) (*kueue.Workload, error) {
+			return normalizeActiveSlices(ctx, cl, clk, wls)
+		},
+	}
+	tests := map[string]struct {
+		sliceActive bool
+		// reactivateSlice reactivates the slice right after the replacement is deactivated, so the listed copy of the slice is stale.
+		reactivateSlice       bool
+		wantWrites            []string
+		wantReplacementActive bool
+		wantSliceFinished     bool
+		wantConflict          bool
+	}{
+		"the deactivation of the slice is copied to the replacement before the slice is finished": {
+			wantWrites:        []string{"deactivate new", "finish old"},
+			wantSliceFinished: true,
+		},
+		"the replacement of an active slice stays active": {
+			sliceActive:           true,
+			wantWrites:            []string{"finish old"},
+			wantReplacementActive: true,
+			wantSliceFinished:     true,
+		},
+		"a stale copy of the slice does not finish it": {
+			reactivateSlice: true,
+			wantWrites:      []string{"deactivate new"},
+			wantConflict:    true,
+		},
+	}
+	for finisherName, finish := range finishers {
+		for name, tc := range tests {
+			for _, useMergePatch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/WorkloadRequestUseMergePatch=%t", finisherName, name, useMergePatch), func(t *testing.T) {
+					features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+					ctx, _ := utiltesting.ContextWithLog(t)
+					var writes []string
+					cl := utiltesting.NewClientBuilder().
+						WithObjects(slice.Clone().Active(tc.sliceActive).Obj(), replacement.Obj().DeepCopy()).
+						WithStatusSubresource(&kueue.Workload{}).
+						WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+						WithInterceptorFuncs(interceptor.Funcs{
+							Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+								if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+									return err
+								}
+								writes = append(writes, "deactivate "+obj.GetName())
+								if !tc.reactivateSlice {
+									return nil
+								}
+								current := &kueue.Workload{}
+								if err := c.Get(ctx, client.ObjectKeyFromObject(slice.Obj()), current); err != nil {
+									return err
+								}
+								current.Spec.Active = new(true)
+								return c.Update(ctx, current)
+							},
+							SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+								if err := c.SubResource(subResource).Patch(ctx, obj, patch, opts...); err != nil {
+									return err
+								}
+								writes = append(writes, "finish "+obj.GetName())
+								return nil
+							},
+							SubResourceApply: func(ctx context.Context, c client.Client, subResource string, applyConfig runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+								applied := &kueue.Workload{}
+								if err := utiltesting.DecodeApplyConfiguration(applyConfig, applied); err != nil {
+									return err
+								}
+								if err := utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResource, applyConfig, opts...); err != nil {
+									return err
+								}
+								writes = append(writes, "finish "+applied.Name)
+								return nil
+							},
+						}).
+						Build()
+					listed := &kueue.WorkloadList{}
+					if err := cl.List(ctx, listed); err != nil {
+						t.Fatal(err)
+					}
+					slices.SortFunc(listed.Items, func(a, b kueue.Workload) int { return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) })
+
+					got, err := finish(ctx, cl, testingclock.NewFakeClock(now), listed.Items)
+					if tc.wantConflict != apierrors.IsConflict(err) || (!tc.wantConflict && err != nil) {
+						t.Fatalf("Unexpected error: %v, want a Conflict: %t", err, tc.wantConflict)
+					}
+					if diff := cmp.Diff(tc.wantWrites, writes); diff != "" {
+						t.Errorf("Unexpected writes (-want,+got):\n%s", diff)
+					}
+					if err == nil && workload.IsActive(got) != tc.wantReplacementActive {
+						t.Errorf("The caller's copy of the replacement is active: %t, want %t", workload.IsActive(got), tc.wantReplacementActive)
+					}
+					stored := &kueue.Workload{}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(replacement.Obj()), stored); err != nil {
+						t.Fatal(err)
+					}
+					if workload.IsActive(stored) != tc.wantReplacementActive {
+						t.Errorf("The stored replacement is active: %t, want %t", workload.IsActive(stored), tc.wantReplacementActive)
+					}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(slice.Obj()), stored); err != nil {
+						t.Fatal(err)
+					}
+					if IsReplaced(stored.Status) != tc.wantSliceFinished {
+						t.Errorf("The slice is finished as replaced: %t, want %t", IsReplaced(stored.Status), tc.wantSliceFinished)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestFinishReplacedSliceCopiesDeactivationDownAChain lists a chain of slices that reserved quota in reverse chain order.
+// The List of FinishReplacedWorkloadSlices is not sorted, and normalizeActiveSlices orders slices created in the same second by UID.
+func TestFinishReplacedSliceCopiesDeactivationDownAChain(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now).Active(false).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	mid := utiltestingapi.MakeWorkload("mid", "ns").Creation(now).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	last := mid.Clone().Name("last").Annotation(WorkloadSliceReplacementFor, "ns/mid")
+
+	finishers := map[string]func(context.Context, client.Client, *testingclock.FakeClock, []kueue.Workload) (*kueue.Workload, error){
+		"FinishReplacedWorkloadSlices": func(ctx context.Context, cl client.Client, clk *testingclock.FakeClock, _ []kueue.Workload) (*kueue.Workload, error) {
+			wl := last.Obj().DeepCopy()
+			return wl, FinishReplacedWorkloadSlices(ctx, cl, clk, wl)
+		},
+		"normalizeActiveSlices": func(ctx context.Context, cl client.Client, clk *testingclock.FakeClock, wls []kueue.Workload) (*kueue.Workload, error) {
+			return normalizeActiveSlices(ctx, cl, clk, wls)
+		},
+	}
+	for name, finish := range finishers {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var writes []string
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(old.Obj().DeepCopy(), mid.Obj().DeepCopy(), last.Obj().DeepCopy()).
+				WithStatusSubresource(&kueue.Workload{}).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if err := c.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						items := list.(*kueue.WorkloadList).Items
+						order := map[string]int{"mid": 0, "old": 1, "last": 2}
+						slices.SortFunc(items, func(a, b kueue.Workload) int { return order[a.Name] - order[b.Name] })
+						return nil
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						writes = append(writes, "deactivate "+obj.GetName())
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+					SubResourceApply: func(ctx context.Context, c client.Client, subResource string, applyConfig runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+						applied := &kueue.Workload{}
+						if err := utiltesting.DecodeApplyConfiguration(applyConfig, applied); err != nil {
+							return err
+						}
+						writes = append(writes, "finish "+applied.Name)
+						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResource, applyConfig, opts...)
+					},
+				}).
+				Build()
+			listed := &kueue.WorkloadList{}
+			if err := cl.List(ctx, listed); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := finish(ctx, cl, testingclock.NewFakeClock(now), listed.Items)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workload.IsActive(got) {
+				t.Error("The caller's copy of the last slice is active")
+			}
+			// Every slice of the chain is deactivated before any slice is finished, so no finished slice leaves an active replacement.
+			wantWrites := []string{"deactivate mid", "deactivate last", "finish old", "finish mid"}
+			if diff := cmp.Diff(wantWrites, writes, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("Unexpected writes (-want,+got):\n%s", diff)
+			}
+			firstFinish := slices.IndexFunc(writes, func(w string) bool { return strings.HasPrefix(w, "finish ") })
+			if firstFinish >= 0 && slices.ContainsFunc(writes[firstFinish:], func(w string) bool { return strings.HasPrefix(w, "deactivate ") }) {
+				t.Errorf("A slice was finished before the chain was deactivated: %v", writes)
+			}
+			for _, wl := range []*kueue.Workload{mid.Obj(), last.Obj()} {
+				stored := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), stored); err != nil {
+					t.Fatal(err)
+				}
+				if workload.IsActive(stored) {
+					t.Errorf("The stored slice %s is active", stored.Name)
+				}
+			}
+		})
+	}
+}
+
+// errInjectedWrite stands for an API server that refuses a write to a workload slice.
+var errInjectedWrite = errors.New("injected write failure")
+
+// newSliceWritesClient records each deactivation, finish and deletion of a workload slice in writes.
+// The write equal to *failWrite, such as "deactivate mid", fails, so a test can stop a reconcile at any write.
+func newSliceWritesClient(writes *[]string, failWrite *string, objs ...client.Object) client.Client {
+	record := func(write string) error {
+		if failWrite != nil && write == *failWrite {
+			return errInjectedWrite
+		}
+		*writes = append(*writes, write)
+		return nil
+	}
+	return utiltesting.NewClientBuilder().
+		WithObjects(objs...).
+		WithStatusSubresource(&kueue.Workload{}).
+		WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if err := record("deactivate " + obj.GetName()); err != nil {
+					return err
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if err := record("delete " + obj.GetName()); err != nil {
+					return err
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if err := record("finish " + obj.GetName()); err != nil {
+					return err
+				}
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+			SubResourceApply: func(ctx context.Context, c client.Client, subResource string, applyConfig runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				applied := &kueue.Workload{}
+				if err := utiltesting.DecodeApplyConfiguration(applyConfig, applied); err != nil {
+					return err
+				}
+				if err := record("finish " + applied.Name); err != nil {
+					return err
+				}
+				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResource, applyConfig, opts...)
+			},
+		}).
+		Build()
+}
+
+// listSortedSlices lists the workloads that are not finished in creation order, as FindNotFinishedWorkloads hands them to normalizeActiveSlices.
+func listSortedSlices(ctx context.Context, t *testing.T, cl client.Client) []kueue.Workload {
+	t.Helper()
+	listed := &kueue.WorkloadList{}
+	if err := cl.List(ctx, listed); err != nil {
+		t.Fatal(err)
+	}
+	notFinished := slices.DeleteFunc(listed.Items, func(wl kueue.Workload) bool { return workload.IsFinished(&wl) })
+	slices.SortFunc(notFinished, func(a, b kueue.Workload) int { return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) })
+	return notFinished
+}
+
+// sliceFinishers runs both places where the job controller finishes a slice as replaced.
+// Each returns the copy of caller that its caller goes on with.
+func sliceFinishers(caller *kueue.Workload) map[string]func(context.Context, *testing.T, client.Client, *testingclock.FakeClock) (*kueue.Workload, error) {
+	return map[string]func(context.Context, *testing.T, client.Client, *testingclock.FakeClock) (*kueue.Workload, error){
+		"FinishReplacedWorkloadSlices": func(ctx context.Context, _ *testing.T, cl client.Client, clk *testingclock.FakeClock) (*kueue.Workload, error) {
+			wl := caller.DeepCopy()
+			return wl, FinishReplacedWorkloadSlices(ctx, cl, clk, wl)
+		},
+		"normalizeActiveSlices": func(ctx context.Context, t *testing.T, cl client.Client, clk *testingclock.FakeClock) (*kueue.Workload, error) {
+			return normalizeActiveSlices(ctx, cl, clk, listSortedSlices(ctx, t, cl))
+		},
+	}
+}
+
+// TestFinishReplacedSliceCopiesDeactivationToEveryFork lists several slices that all replace a deactivated slice, a state a race can create.
+// normalizeActiveSlices keeps the later admitted fork, and FinishReplacedWorkloadSlices finishes none of them.
+// So every fork left unfinished must take the deactivation, because the scheduler can still admit a pending or evicted one.
+func TestFinishReplacedSliceCopiesDeactivationToEveryFork(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-2*time.Minute)).Active(false).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	a := utiltestingapi.MakeWorkload("a", "ns").Creation(now.Add(-time.Minute)).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	pending := utiltestingapi.MakeWorkload("pending", "ns").Creation(now.Add(-40*time.Second)).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old")
+	evicted := a.Clone().Name("evicted").Creation(now.Add(-20 * time.Second)).EvictedAt(now)
+	b := a.Clone().Name("b").Creation(now)
+	forks := []*kueue.Workload{a.Obj(), pending.Obj(), evicted.Obj(), b.Obj()}
+
+	for name, finish := range sliceFinishers(b.Obj()) {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var writes []string
+			objs := []client.Object{old.Obj().DeepCopy()}
+			for _, fork := range forks {
+				objs = append(objs, fork.DeepCopy())
+			}
+			cl := newSliceWritesClient(&writes, nil, objs...)
+
+			got, err := finish(ctx, t, cl, testingclock.NewFakeClock(now))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workload.IsActive(got) {
+				t.Errorf("The caller's copy of %s is active", got.Name)
+			}
+			firstFinish := slices.IndexFunc(writes, func(w string) bool { return strings.HasPrefix(w, "finish ") })
+			if firstFinish < 0 || slices.ContainsFunc(writes[firstFinish:], func(w string) bool { return strings.HasPrefix(w, "deactivate ") }) {
+				t.Errorf("Every fork must be deactivated before a slice is finished, writes: %v", writes)
+			}
+			for _, wl := range forks {
+				stored := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), stored); err != nil {
+					t.Fatal(err)
+				}
+				if !workload.IsFinished(stored) && workload.IsActive(stored) {
+					t.Errorf("The stored fork %s is active and not finished", stored.Name)
+				}
+			}
+			stored := &kueue.Workload{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(old.Obj()), stored); err != nil {
+				t.Fatal(err)
+			}
+			if !IsReplaced(stored.Status) {
+				t.Error("The deactivated slice is not finished as replaced")
+			}
+		})
+	}
+}
+
+// TestFinishReplacedSliceStopsWhenTheDeactivationFails injects a failed deactivation patch.
+// No slice may be finished then, because finishing it would hand the Job to a replacement that is still active.
+// A second reconcile without the failure must complete the propagation that the first one left partway.
+func TestFinishReplacedSliceStopsWhenTheDeactivationFails(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-2*time.Minute)).Active(false).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	mid := utiltestingapi.MakeWorkload("mid", "ns").Creation(now.Add(-time.Minute)).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	last := mid.Clone().Name("last").Creation(now).Annotation(WorkloadSliceReplacementFor, "ns/mid")
+
+	tests := map[string]struct {
+		slices     []*utiltestingapi.WorkloadWrapper
+		failOn     string
+		wantWrites []string
+		// wantInactive lists the replacements that are inactive after the failed reconcile.
+		wantInactive []string
+		// wantReplaced lists the slices finished as replaced after the second reconcile.
+		wantReplaced []string
+	}{
+		"the deactivation of the replacement fails": {
+			slices:       []*utiltestingapi.WorkloadWrapper{old, mid},
+			failOn:       "deactivate mid",
+			wantReplaced: []string{"old"},
+		},
+		"the deactivation fails partway down a chain": {
+			slices:       []*utiltestingapi.WorkloadWrapper{old, mid, last},
+			failOn:       "deactivate last",
+			wantWrites:   []string{"deactivate mid"},
+			wantInactive: []string{"mid"},
+			wantReplaced: []string{"old", "mid"},
+		},
+	}
+	for name, tc := range tests {
+		caller := tc.slices[len(tc.slices)-1].Obj()
+		for finisherName, finish := range sliceFinishers(caller) {
+			t.Run(name+"/"+finisherName, func(t *testing.T) {
+				ctx, _ := utiltesting.ContextWithLog(t)
+				var writes []string
+				failOn := tc.failOn
+				var objs []client.Object
+				for _, wl := range tc.slices {
+					objs = append(objs, wl.Obj().DeepCopy())
+				}
+				cl := newSliceWritesClient(&writes, &failOn, objs...)
+
+				if _, err := finish(ctx, t, cl, testingclock.NewFakeClock(now)); !errors.Is(err, errInjectedWrite) {
+					t.Fatalf("Unexpected error: %v, want %v", err, errInjectedWrite)
+				}
+				if diff := cmp.Diff(tc.wantWrites, writes); diff != "" {
+					t.Errorf("Unexpected writes after the failure (-want,+got):\n%s", diff)
+				}
+				for _, wl := range tc.slices {
+					stored := &kueue.Workload{}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(wl.Obj()), stored); err != nil {
+						t.Fatal(err)
+					}
+					if workload.IsFinished(stored) {
+						t.Errorf("The slice %s was finished although the propagation failed", stored.Name)
+					}
+					if wantInactive := stored.Name == "old" || slices.Contains(tc.wantInactive, stored.Name); workload.IsActive(stored) == wantInactive {
+						t.Errorf("The stored slice %s is active: %t, want %t", stored.Name, workload.IsActive(stored), !wantInactive)
+					}
+				}
+
+				failOn = ""
+				got, err := finish(ctx, t, cl, testingclock.NewFakeClock(now))
+				if err != nil {
+					t.Fatalf("The reconcile after the failure: %v", err)
+				}
+				if workload.IsActive(got) {
+					t.Errorf("The caller's copy of %s is active after the second reconcile", got.Name)
+				}
+				for _, wl := range tc.slices {
+					stored := &kueue.Workload{}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(wl.Obj()), stored); err != nil {
+						t.Fatal(err)
+					}
+					if workload.IsActive(stored) {
+						t.Errorf("The stored slice %s is active after the second reconcile", stored.Name)
+					}
+					if IsReplaced(stored.Status) != slices.Contains(tc.wantReplaced, stored.Name) {
+						t.Errorf("The slice %s is finished as replaced: %t, want %t", stored.Name, IsReplaced(stored.Status), !IsReplaced(stored.Status))
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestNormalizeActiveSlicesDeactivatesAnEvictedFork lists an evicted slice beside the admitted one that both replace a deactivated slice.
+// normalizeActiveSlices finishes the evicted fork after the deactivated slice, and that finish can fail.
+// The evicted fork is requeued while active, so it must take the deactivation before the slice it replaces is finished.
+func TestNormalizeActiveSlicesDeactivatesAnEvictedFork(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-2*time.Minute)).Active(false).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	evicted := utiltestingapi.MakeWorkload("evicted", "ns").Creation(now.Add(-time.Minute)).
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now).EvictedAt(now)
+	admitted := utiltestingapi.MakeWorkload("admitted", "ns").Creation(now).
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	var writes []string
+	failWrite := "finish evicted"
+	cl := newSliceWritesClient(&writes, &failWrite, old.Obj().DeepCopy(), evicted.Obj().DeepCopy(), admitted.Obj().DeepCopy())
+
+	if _, err := normalizeActiveSlices(ctx, cl, testingclock.NewFakeClock(now), listSortedSlices(ctx, t, cl)); !errors.Is(err, errInjectedWrite) {
+		t.Fatalf("Unexpected error: %v, want %v", err, errInjectedWrite)
+	}
+	stored := &kueue.Workload{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(old.Obj()), stored); err != nil {
+		t.Fatal(err)
+	}
+	if !IsReplaced(stored.Status) {
+		t.Fatalf("The deactivated slice is not finished as replaced, writes: %v", writes)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(evicted.Obj()), stored); err != nil {
+		t.Fatal(err)
+	}
+	if !workload.IsFinished(stored) && workload.IsActive(stored) {
+		t.Errorf("The evicted fork is active and not finished after the slice it replaces was finished, writes: %v", writes)
+	}
+}
+
+// TestFinishReplacedSliceConvergesAfterAFailedWrite fails each write of a fault-free reconcile in turn, on a chain with a pending fork.
+// The failed reconcile must return the error, and the next reconcile must reach the activation of the fault-free one.
+// A retry of FinishReplacedWorkloadSlices does not list a predecessor whose replacement is already finished, so a failed finish can leave that predecessor unfinished.
+// So a slice need not be finished after the retry, but one that is must be finished for the same reason as in the fault-free reconcile.
+func TestFinishReplacedSliceConvergesAfterAFailedWrite(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-3*time.Minute)).Active(false).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	mid := utiltestingapi.MakeWorkload("mid", "ns").Creation(now.Add(-2*time.Minute)).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	last := mid.Clone().Name("last").Creation(now.Add(-time.Minute)).Annotation(WorkloadSliceReplacementFor, "ns/mid")
+	pending := utiltestingapi.MakeWorkload("pending", "ns").Creation(now).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/mid")
+	all := []*kueue.Workload{old.Obj(), mid.Obj(), last.Obj(), pending.Obj()}
+
+	type sliceState struct {
+		Active   bool
+		Finished string
+	}
+	run := func(ctx context.Context, t *testing.T, finish func(context.Context, *testing.T, client.Client, *testingclock.FakeClock) (*kueue.Workload, error), failWrite string) ([]string, map[string]sliceState) {
+		t.Helper()
+		var writes []string
+		var objs []client.Object
+		for _, wl := range all {
+			objs = append(objs, wl.DeepCopy())
+		}
+		cl := newSliceWritesClient(&writes, &failWrite, objs...)
+		_, err := finish(ctx, t, cl, testingclock.NewFakeClock(now))
+		if failWrite != "" {
+			if !errors.Is(err, errInjectedWrite) {
+				t.Fatalf("Failing %q returned %v, want %v", failWrite, err, errInjectedWrite)
+			}
+			failWrite = ""
+			_, err = finish(ctx, t, cl, testingclock.NewFakeClock(now))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		states := make(map[string]sliceState)
+		for _, wl := range all {
+			stored := &kueue.Workload{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), stored); err != nil {
+				t.Fatal(err)
+			}
+			state := sliceState{Active: workload.IsActive(stored)}
+			if c := apimeta.FindStatusCondition(stored.Status.Conditions, kueue.WorkloadFinished); c != nil && c.Status == metav1.ConditionTrue {
+				state.Finished = c.Reason
+			}
+			states[stored.Name] = state
+		}
+		return writes, states
+	}
+	for name, finish := range sliceFinishers(last.Obj()) {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			writes, want := run(ctx, t, finish, "")
+			if len(writes) < 4 {
+				t.Fatalf("The fault-free reconcile made too few writes to fail each of them: %v", writes)
+			}
+			for _, failWrite := range writes {
+				t.Run(failWrite, func(t *testing.T) {
+					_, got := run(ctx, t, finish, failWrite)
+					for name, state := range got {
+						if state.Active != want[name].Active || (state.Finished != "" && state.Finished != want[name].Finished) {
+							t.Errorf("The state after failing %q and reconciling again differs from the fault-free one (-want,+got):\n%s", failWrite, cmp.Diff(want, got))
+							break
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestFinishReplacedWorkloadSlicesPassesNothingOnFromASliceItKeeps lists a deactivated slice whose only replacement holds no quota.
+// FinishReplacedWorkloadSlices does not finish the slice, so the slice still holds the Job and its replacement keeps its own activation.
+func TestFinishReplacedWorkloadSlicesPassesNothingOnFromASliceItKeeps(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-time.Minute)).Active(false).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now)
+	pending := utiltestingapi.MakeWorkload("pending", "ns").Creation(now).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old")
+	ctx, _ := utiltesting.ContextWithLog(t)
+	var writes []string
+	cl := newSliceWritesClient(&writes, nil, old.Obj().DeepCopy(), pending.Obj().DeepCopy())
+
+	if err := FinishReplacedWorkloadSlices(ctx, cl, testingclock.NewFakeClock(now), pending.Obj().DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 0 {
+		t.Errorf("Unexpected writes: %v", writes)
+	}
+}
+
+// TestNormalizeActiveSlicesPassesNothingOnFromAKeptSlice covers deactivated slices that normalizeActiveSlices does not finish as replaced.
+// Their replacements do not become the Job's workload through them, so they keep their own activation.
+func TestNormalizeActiveSlicesPassesNothingOnFromAKeptSlice(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	admitted := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-2*time.Minute)).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	pending := utiltestingapi.MakeWorkload("pending", "ns").Creation(now.Add(-time.Minute)).
+		Annotation(WorkloadSliceReplacementFor, "ns/old")
+	next := utiltestingapi.MakeWorkload("next", "ns").Creation(now).
+		Annotation(WorkloadSliceReplacementFor, "ns/pending")
+
+	reclaiming := admitted.Clone().Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).Obj()
+	reclaiming.Status.Admission.PodSetAssignments[0].Count = new(int32(3))
+	reclaiming.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(1))}
+
+	tests := map[string]struct {
+		partialPreemption bool
+		workloads         []*kueue.Workload
+		// keepsActive names the replacement of the deactivated slice.
+		keepsActive  string
+		wantSurvivor string
+		wantWrites   []string
+	}{
+		"a deactivated slice that holds quota is kept with its pending replacement": {
+			workloads:    []*kueue.Workload{admitted.Clone().Active(false).Obj(), pending.Obj()},
+			keepsActive:  "pending",
+			wantSurvivor: "pending",
+		},
+		"a deactivated pending replacement that is selected keeps its own replacement out of it": {
+			workloads:    []*kueue.Workload{admitted.Obj(), pending.Clone().Active(false).Obj(), next.Obj()},
+			keepsActive:  "next",
+			wantSurvivor: "pending",
+			wantWrites:   []string{"finish next"},
+		},
+		"a deactivated pending replacement that is withdrawn is deleted, not finished as replaced": {
+			partialPreemption: true,
+			workloads:         []*kueue.Workload{reclaiming, pending.Clone().Active(false).Obj(), next.Obj()},
+			keepsActive:       "next",
+			wantSurvivor:      "old",
+			wantWrites:        []string{"delete pending", "finish next"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var writes []string
+			var objs []client.Object
+			for _, wl := range tc.workloads {
+				objs = append(objs, wl.DeepCopy())
+			}
+			cl := newSliceWritesClient(&writes, nil, objs...)
+
+			survivor, err := normalizeActiveSlices(ctx, cl, testingclock.NewFakeClock(now), listSortedSlices(ctx, t, cl))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if survivor == nil {
+				t.Fatalf("No survivor, want %s", tc.wantSurvivor)
+			}
+			if survivor.Name != tc.wantSurvivor {
+				t.Errorf("Unexpected survivor %s, want %s", survivor.Name, tc.wantSurvivor)
+			}
+			if diff := cmp.Diff(tc.wantWrites, writes); diff != "" {
+				t.Errorf("Unexpected writes (-want,+got):\n%s", diff)
+			}
+			stored := &kueue.Workload{}
+			if err := cl.Get(ctx, types.NamespacedName{Namespace: "ns", Name: tc.keepsActive}, stored); err != nil {
+				t.Fatal(err)
+			}
+			if !workload.IsActive(stored) {
+				t.Errorf("The replacement %s was deactivated", tc.keepsActive)
 			}
 		})
 	}
