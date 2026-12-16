@@ -9,6 +9,10 @@ inputs:
     description: 'Command alias'
     required: false
     default: ''
+  actor:
+    description: 'GitHub login of the user who triggered the command'
+    required: false
+    default: ''
   message:
     description: 'The message/log content to post'
     required: false
@@ -26,7 +30,10 @@ inputs:
     required: false
     default: 'false'
   result:
-    description: 'Command outcome recorded in the issue comment marker: success, fail, or unauthorized.'
+    description: >-
+      Optional command outcome recorded in the issue comment marker: success or fail.
+      Appended only when both result and command are non-empty.
+      Consumers must only trust markers in comments authored by github-actions[bot].
     required: false
     default: ''
 
@@ -40,6 +47,7 @@ runs:
         ISSUE_NUMBER: ${{ github.event.issue.number }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_ALIAS: ${{ inputs.alias }}
+        INPUT_ACTOR: ${{ inputs.actor }}
         INPUT_MESSAGE: ${{ inputs.message }}
         INPUT_CLEANUP: ${{ inputs.cleanup }}
         INPUT_KEEP_HISTORY: ${{ inputs.keep-history }}
@@ -61,8 +69,8 @@ runs:
           exit 1
         fi
 
-        if [ -n "$INPUT_RESULT" ] && [[ "$INPUT_RESULT" != "success" && "$INPUT_RESULT" != "fail" && "$INPUT_RESULT" != "unauthorized" ]]; then
-          echo "Error: result parameter must be one of 'success', 'fail', 'unauthorized', or empty." >&2
+        if [ -n "$INPUT_RESULT" ] && [[ "$INPUT_RESULT" != "success" && "$INPUT_RESULT" != "fail" ]]; then
+          echo "Error: result parameter must be one of 'success', 'fail', or empty." >&2
           exit 1
         fi
 
@@ -111,6 +119,10 @@ runs:
         gh issue edit "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body-file "$NEW_BODY_FILE"
 
         if [ "$INPUT_CLEANUP" = "false" ] && [ "$INPUT_KEEP_HISTORY" = "true" ] && [ -n "$INPUT_MESSAGE" ]; then
-          RESULT_TAG="<!-- release-result command=\"${INPUT_COMMAND}\" result=\"${INPUT_RESULT}\" -->"
-          gh issue comment "$ISSUE_NUMBER" --body "$(printf '%s\n\n%s' "$INPUT_MESSAGE" "$RESULT_TAG")"
+          COMMENT_BODY="$INPUT_MESSAGE"
+          if [ -n "$INPUT_RESULT" ] && [ -n "$INPUT_COMMAND" ]; then
+            RESULT_TAG="<!-- release-result command=\"${INPUT_COMMAND}\" result=\"${INPUT_RESULT}\" -->"
+            COMMENT_BODY="$(printf '%s\n\n%s' "$INPUT_MESSAGE" "$RESULT_TAG")"
+          fi
+          gh issue comment "$ISSUE_NUMBER" --body "$COMMENT_BODY"
         fi

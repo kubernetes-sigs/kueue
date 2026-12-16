@@ -47,13 +47,13 @@ function make_pr() { gh pr create; }
 '''
         scripts = {
             "prepare all": ("prepare_pull.sh", 'if [[ "$TARGET" == "all"', "all",
-                            {"prepare-pull-release", "prepare-pull-main"}),
+                            {"prepare-pull-release", "prepare-pull-main"}, True),
             "prepare release": ("prepare_pull.sh", 'if [[ "$TARGET" == "all"', "release",
-                                {"prepare-pull-release"}),
+                                {"prepare-pull-release"}, True),
             "prepare main": ("prepare_pull.sh", 'if [[ "$TARGET" == "all"', "main",
-                             {"prepare-pull-main"}),
-            "promote": ("promote_pull.sh", 'K8S_IO_BRANCH="', "", {"promote-pull"}),
-            "CI": ("ci_pull.sh", 'CI_BRANCH="', "", {"ci-pull"}),
+                             {"prepare-pull-main"}, True),
+            "promote": ("promote_pull.sh", 'K8S_IO_BRANCH="', "", {"promote-pull"}, True),
+            "CI": ("ci_pull.sh", 'CI_BRANCH="', "", {"ci-pull"}, True),
         }
         prepared = ["prepare", "submit"]
         submitted = prepared + ["git push", "pr create", "pr list", "issue edit"]
@@ -147,7 +147,7 @@ function make_pr() { gh pr create; }
                 True,
             ),
         }
-        for script_case, (script_name, start, target, want_steps) in scripts.items():
+        for script_case, (script_name, start, target, want_steps, refreshes_body) in scripts.items():
             phases = 2 if target == "all" else 1
             source = (REPO_ROOT / "hack/releasing" / script_name).read_text()
             match = re.search(r"^function push_and_create_pr\(\) \{.*?^\}",
@@ -180,6 +180,8 @@ function make_pr() { gh pr create; }
                     helper.write_text((REPO_ROOT / "hack/releasing/mark_step_done.py").read_text())
                     calls = root / "calls.jsonl"
                     created_heads = root / "created_heads.txt"
+                    issue_body_file = root / "issue_body.md"
+                    issue_body_file.write_text(env.get("RELEASE_ISSUE_BODY", TEMPLATE))
                     gh = root / "gh.py"
                     gh.write_text('''
 import json
@@ -192,9 +194,12 @@ if args[:2] == ["issue", "edit"] and "--body-file" in args:
     index = args.index("--body-file") + 1
     if args[index] == "-":
         args[index] = sys.stdin.read()
+    Path(os.environ["ISSUE_BODY_FILE"]).write_text(args[index])
 with Path(os.environ["GH_CALLS"]).open("a") as calls:
     calls.write(json.dumps(args) + "\\n")
 created_path = Path(os.environ["GH_CREATED_HEADS"])
+if args[:2] == ["issue", "view"]:
+    print(json.dumps({"body": Path(os.environ["ISSUE_BODY_FILE"]).read_text()}))
 if args[:2] == ["pr", "create"]:
     status = int(os.environ["CREATE_STATUS"])
     if status == 0 and "--head" in args:
@@ -256,6 +261,7 @@ if args[:2] == ["pr", "list"]:
                         "NO_PR": "",
                         "EXISTING_PR": "",
                         "OTHER_PR_OWNER": "",
+                        "ISSUE_BODY_FILE": str(issue_body_file),
                         "GH_CALLS": str(calls),
                         "GH_CREATED_HEADS": str(created_heads),
                         "GH_STUB": str(gh),
@@ -283,7 +289,13 @@ if args[:2] == ["pr", "list"]:
                     if script_name == "prepare_pull.sh" and not test_env["DRY_RUN"] and not test_env["EXISTING_PR"]:
                         self.assertIn("git push origin -f ", result.stdout)
                     recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-                    expected_calls = case_calls * phases if want_status == 0 else case_calls
+                    phase_calls = list(case_calls)
+                    if refreshes_body and want_edit:
+                        edit_index = phase_calls.index("issue edit")
+                        phase_calls.insert(edit_index, "issue view")
+                    elif refreshes_body and name == "existing PR unchanged issue body skips edit":
+                        phase_calls.append("issue view")
+                    expected_calls = phase_calls * phases if want_status == 0 else phase_calls
                     self.assertEqual([" ".join(args[:2]) for args in recorded], expected_calls)
                     edits = [args for args in recorded if args[:2] == ["issue", "edit"]]
                     self.assertEqual(bool(edits), want_edit, recorded)
