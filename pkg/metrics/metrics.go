@@ -44,6 +44,7 @@ type LocalQueueReference struct {
 }
 
 type PreemptionTargetRecomputationResult string
+
 type AssignmentRecomputationReason string
 
 type TASNodeReplacementResult string
@@ -160,7 +161,7 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	PreemptionTargetRecomputationsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
-	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",before_mode="assignment mode before recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",after_mode="final assignment mode after recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",reason="one of `NoTAS`, `OverlappingPreemptionTargets`, or `PreemptionLimitsExceeded`",replica_role="one of `leader`, `follower`, or `standalone`"
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",before_mode="nominated assignment mode, either `Fit` or `Preempt`",after_mode="final assignment mode after recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",reason="one of `NoTAS`, `OverlappingPreemptionTargets`, or `PreemptionLimitsExceeded`",replica_role="one of `leader`, `follower`, or `standalone`"
 	SchedulingAssignmentRecomputationsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
