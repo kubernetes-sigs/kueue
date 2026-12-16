@@ -5,10 +5,8 @@ authors:
 status: provisional
 creation-date: 2026-12-09
 reviewers:
-  - TBD
   - "@kshalot"
 approvers:
-  - TBD
   - "@mimowo"
   - "@sohankunkerkar"
 
@@ -36,10 +34,9 @@ milestone:
 # The following PRR answers are required at alpha release
 # List the feature gate name and the components for which it must be enabled
 feature-gates:
-  - name: ElasticJobsViaWorkloadSlicesWithTAS
-    components:
-      - kueue-controller-manager
-  - name: ElasticJobsViaWorkloadSlicesForProvisioningRequests
+  # Parts 1 and 2. Part 3 ships under ElasticJobsViaWorkloadSlicesWithTAS,
+  # listed in KEP-77.
+  - name: ElasticJobsViaWorkloadSlicesReplaceAtAdmission
     components:
       - kueue-controller-manager
 disable-supported: true
