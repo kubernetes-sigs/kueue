@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -194,7 +193,6 @@ func TestResolveExtendedResourceQuota(t *testing.T) {
 		deviceClasses  []*resourceapi.DeviceClass
 		mapperMappings []configapi.DeviceClassMapping
 		excluded       []corev1.ResourceName
-		featureGates   map[featuregate.Feature]bool
 		want           map[kueue.PodSetReference]corev1.ResourceList
 		wantReplaced   map[kueue.PodSetReference]sets.Set[corev1.ResourceName]
 		wantErr        field.ErrorList
@@ -584,7 +582,6 @@ func TestResolveExtendedResourceQuota(t *testing.T) {
 			},
 		},
 		"extended resource with counters is rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).
 					Image("pause").
@@ -617,7 +614,6 @@ func TestResolveExtendedResourceQuota(t *testing.T) {
 			},
 		},
 		"extended resource with capacity sources is rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).
 					Image("pause").
@@ -704,7 +700,6 @@ func TestResolveExtendedResourceQuota(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.KueueDRAExcludeDeviceClasses, true)
-			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			mapper := NewResourceMapper()
 			if tt.mapperMappings != nil {
 				_ = mapper.PopulateFromConfiguration(tt.mapperMappings)
@@ -839,7 +834,6 @@ func TestNeedsDRAReconcile(t *testing.T) {
 // Limits-only and LimitRange inputs exercise the two sources of those requests;
 // this test covers the DRA helpers, without running a controller or scheduler.
 func TestDRADetectionAndQuotaUseEffectiveRequests(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	const gpu corev1.ResourceName = "example.com/gpu"
 	for name, useLimitRange := range map[string]bool{"limits only": false, "LimitRange defaults": true} {
 		t.Run(name, func(t *testing.T) {
@@ -863,7 +857,7 @@ func TestDRADetectionAndQuotaUseEffectiveRequests(t *testing.T) {
 				t.Fatal(errs)
 			}
 			qty := got["main"][gpu]
-			if qty.Cmp(resource.MustParse("2")) != 0 || !replaced["main"].Has(gpu) {
+			if !qty.Equal(resource.MustParse("2")) || !replaced["main"].Has(gpu) {
 				t.Errorf("effective DRA requests not charged: requests %v, replaced %v", got, replaced)
 			}
 			if diff := cmp.Diff(original, wl); diff != "" {

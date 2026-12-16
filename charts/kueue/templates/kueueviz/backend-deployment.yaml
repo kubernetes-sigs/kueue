@@ -67,7 +67,7 @@ spec:
           env:
             {{- toYaml $allEnv | nindent 12 }}
           {{- end }}
-          image: '{{ .Values.kueueViz.backend.image.repository }}:{{ .Values.kueueViz.backend.image.tag | default .Chart.AppVersion }}'
+          image: '{{ .Values.kueueViz.backend.image.repository }}:{{ .Values.kueueViz.backend.image.tag | cat | default .Chart.AppVersion }}'
           imagePullPolicy: '{{ .Values.kueueViz.backend.image.pullPolicy }}'
           resources:
             {{- toYaml .Values.kueueViz.backend.resources | nindent 12 }}

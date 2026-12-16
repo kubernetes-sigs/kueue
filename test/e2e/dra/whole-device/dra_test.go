@@ -287,7 +287,7 @@ var _ = ginkgo.Describe("DRA", func() {
 			ginkgo.By("Creating ResourceClaimTemplate with CEL selector filtering by driver name")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-gpu-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.driver == \"gpu.example.com\"").
+				WithCELSelectors(`device.driver == "gpu.example.com"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -332,7 +332,7 @@ var _ = ginkgo.Describe("DRA", func() {
 			ginkgo.By("Creating ResourceClaimTemplate with CEL selector that matches no devices")
 			rctUnmatchable := utiltesting.MakeResourceClaimTemplate("unmatchable-cel-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 2).
-				WithCELSelectors("device.driver == \"nonexistent-driver.example.com\"").
+				WithCELSelectors(`device.driver == "nonexistent-driver.example.com"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rctUnmatchable)
 

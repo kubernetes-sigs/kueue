@@ -94,6 +94,28 @@ func (iw inadmissibleWorkloads) hasKey(key workload.Reference) bool {
 	return ok
 }
 
+type namespaceLookup func(name string) (nsLabels labels.Set, ok bool)
+
+// Share labels and failures for one requeue pass, never selector decisions:
+// ClusterQueues in the same Cohort can have different namespace selectors.
+func newNamespaceLookup(ctx context.Context, reader client.Reader) namespaceLookup {
+	type result struct {
+		labels labels.Set
+		ok     bool
+	}
+	cache := make(map[string]result)
+	var ns corev1.Namespace
+	return func(name string) (labels.Set, bool) {
+		if cached, ok := cache[name]; ok {
+			return cached.labels, cached.ok
+		}
+		ns = corev1.Namespace{}
+		ok := reader.Get(ctx, types.NamespacedName{Name: name}, &ns) == nil
+		cache[name] = result{labels: ns.Labels, ok: ok}
+		return ns.Labels, ok
+	}
+}
+
 // requeueWorkloadsCQ moves all workloads in this ClusterQueue
 // from inadmissibleWorkloads to heap.
 // It expects to be passed a ClusterQueue without any Cohort.
@@ -110,7 +132,7 @@ func requeueWorkloadsCQWithRetry(ctx context.Context, m *Manager, clusterQueueNa
 	if cq == nil {
 		return 0, false
 	}
-	moved, retry := queueInadmissibleWorkloadsWithRetry(ctx, cq, m.client)
+	moved, retry := queueInadmissibleWorkloadsWithRetry(ctx, cq, newNamespaceLookup(ctx, m.client))
 	if moved > 0 {
 		log := ctrl.LoggerFrom(ctx)
 		log.V(3).Info("Moved workloads", "clusterQueue", klog.KRef("", string(cq.name)), "count", moved)
@@ -143,7 +165,7 @@ func requeueWorkloadsCohortWithRetry(ctx context.Context, m *Manager, rootCohort
 		return 0, false
 	}
 	log.V(4).Info("Attempting to move workloads", "rootCohort", klog.KRef("", string(cohort.Name)))
-	moved, retry := requeueWorkloadsCohortSubtreeWithRetry(ctx, m, cohort)
+	moved, retry := requeueWorkloadsCohortSubtreeWithRetry(ctx, m, cohort, newNamespaceLookup(ctx, m.client))
 	if moved > 0 {
 		log.V(3).Info("Moved inadmissible workloads in tree", "rootCohort", klog.KRef("", string(cohort.Name)), "count", moved)
 		m.Broadcast()
@@ -152,11 +174,11 @@ func requeueWorkloadsCohortWithRetry(ctx context.Context, m *Manager, rootCohort
 }
 
 // WARNING: must only be called (indirectly) by InadmissibleWorkloadRequeuer.
-func requeueWorkloadsCohortSubtreeWithRetry(ctx context.Context, m *Manager, cohort *cohort) (int, bool) {
+func requeueWorkloadsCohortSubtreeWithRetry(ctx context.Context, m *Manager, cohort *cohort, lookup namespaceLookup) (int, bool) {
 	total := 0
 	retry := false
 	for _, clusterQueue := range cohort.ChildCQs() {
-		moved, shouldRetry := queueInadmissibleWorkloadsWithRetry(ctx, clusterQueue, m.client)
+		moved, shouldRetry := queueInadmissibleWorkloadsWithRetry(ctx, clusterQueue, lookup)
 		if moved > 0 {
 			reportPendingWorkloads(m, clusterQueue.name)
 			total += moved
@@ -164,7 +186,7 @@ func requeueWorkloadsCohortSubtreeWithRetry(ctx context.Context, m *Manager, coh
 		retry = retry || shouldRetry
 	}
 	for _, childCohort := range cohort.ChildCohorts() {
-		moved, shouldRetry := requeueWorkloadsCohortSubtreeWithRetry(ctx, m, childCohort)
+		moved, shouldRetry := requeueWorkloadsCohortSubtreeWithRetry(ctx, m, childCohort, lookup)
 		total += moved
 		retry = retry || shouldRetry
 	}
@@ -175,12 +197,12 @@ func requeueWorkloadsCohortSubtreeWithRetry(ctx context.Context, m *Manager, coh
 // Returns the number of workloads moved.
 // WARNING: must only be called (indirectly) by InadmissibleWorkloadRequeuer.
 func queueInadmissibleWorkloads(ctx context.Context, c *ClusterQueue, k8sClient client.Client) int {
-	moved, _ := queueInadmissibleWorkloadsWithRetry(ctx, c, k8sClient)
+	moved, _ := queueInadmissibleWorkloadsWithRetry(ctx, c, newNamespaceLookup(ctx, k8sClient))
 	return moved
 }
 
 // Track Namespace read errors so the worker does not lose its only retry signal.
-func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, k8sClient client.Client) (int, bool) {
+func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, lookup namespaceLookup) (int, bool) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	log := ctrl.LoggerFrom(ctx)
@@ -198,9 +220,8 @@ func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, k
 		if !c.backoffWaitingTimeExpired(wInfo) {
 			continue
 		}
-		ns := corev1.Namespace{}
-		err := k8sClient.Get(ctx, types.NamespacedName{Name: wInfo.Obj.Namespace}, &ns)
-		if err != nil {
+		nsLabels, ok := lookup(wInfo.Obj.Namespace)
+		if !ok {
 			// A Namespace can be missing from the informer cache even when its
 			// Workload is present. Retry NotFound along with other read errors.
 			if ctx.Err() == nil {
@@ -208,7 +229,7 @@ func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, k
 			}
 			continue
 		}
-		if !c.namespaceSelector.Matches(labels.Set(ns.Labels)) {
+		if !c.namespaceSelector.Matches(nsLabels) {
 			continue
 		}
 		if c.workloads.MoveToActive(key, wInfo) {

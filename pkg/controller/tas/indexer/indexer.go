@@ -27,8 +27,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 const (
@@ -66,10 +64,8 @@ func indexPodNodeSelectorHostname(o client.Object) []string {
 	if !ok || !utiltas.IsTAS(pod) {
 		return nil
 	}
-	if pod.Spec.NodeSelector != nil {
-		if nodeName, ok := pod.Spec.NodeSelector[corev1.LabelHostname]; ok {
-			return []string{nodeName}
-		}
+	if hostname := utiltas.PodNodeSelectorHostname(pod); hostname != "" {
+		return []string{hostname}
 	}
 	return nil
 }
@@ -100,7 +96,7 @@ func indexResourceFlavorTopologyName(o client.Object) []string {
 
 func indexAdmittedWorkloadNodes(o client.Object) []string {
 	wl, ok := o.(*kueue.Workload)
-	if !ok || workloadfinish.IsFinished(wl) || workloadevict.IsEvicted(wl) {
+	if !ok || workload.IsFinished(wl) || workload.IsEvicted(wl) {
 		return nil
 	}
 

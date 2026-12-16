@@ -148,7 +148,7 @@ echo "+++ Updating remotes..."
 git remote update "${UPSTREAM_REMOTE}" "${FORK_REMOTE}"
 
 # Check if the branch exists on the remote
-if ! git ls-remote --heads "$UPSTREAM_REMOTE" "${RELEASE_BRANCH}" | grep -q "${RELEASE_BRANCH}"; then
+if ! grep -q "${RELEASE_BRANCH}" < <(git ls-remote --heads "$UPSTREAM_REMOTE" "${RELEASE_BRANCH}"); then
   echo "!!! '$UPSTREAM_REMOTE/${RELEASE_BRANCH}' not found. Please create branch first."
   exit 1
 fi
@@ -367,9 +367,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
     PREPARE_RELEASE_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${PREPARE_RELEASE_PR_NAME}" | awk '{print $1}' || true)
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
+      RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
       RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release)
-      gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${RELEASE_ISSUE_BODY}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+      printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
         echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
       }
     fi
@@ -396,9 +397,10 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
   PREPARE_MAIN_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${UPDATE_MAIN_WITH_LATEST_PR_NAME}" | awk '{print $1}' || true)
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
+    RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
     RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main)
-    gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${RELEASE_ISSUE_BODY}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+    printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
       echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
     }
   fi

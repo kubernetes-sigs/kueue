@@ -38,7 +38,6 @@ import (
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -206,7 +205,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 					lowWl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, wlKey, lowWl)).To(gomega.Succeed())
 					g.Expect(workload.IsAdmitted(lowWl)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(lowWl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(lowWl)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 			e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": lowJob1.Name})
@@ -285,7 +284,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, lowestB1WlKey, lowestWl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(lowestWl)).To(gomega.BeTrue())
-				g.Expect(workloadevict.IsEvicted(lowestWl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(lowestWl)).To(gomega.BeFalse())
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 			e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": lowestJobB1.Name})
 		})
@@ -339,7 +338,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				}
 				midB1Wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, midB1WlKey, midB1Wl)).To(gomega.Succeed())
@@ -422,12 +421,12 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 				g.Expect(k8sClient.Get(ctx, low1WlKey, wl1)).To(gomega.Succeed())
 				g.Expect(k8sClient.Get(ctx, low2WlKey, wl2)).To(gomega.Succeed())
 				evictedCount := 0
-				if workloadevict.IsEvicted(wl1) {
+				if workload.IsEvicted(wl1) {
 					evictedCount++
 				} else {
 					survivorKey = low1WlKey
 				}
-				if workloadevict.IsEvicted(wl2) {
+				if workload.IsEvicted(wl2) {
 					evictedCount++
 				} else {
 					survivorKey = low2WlKey
@@ -447,7 +446,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, survivorKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
@@ -556,7 +555,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, lowWlKey, wl)).To(gomega.Succeed())
 					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": lowJob.Name})
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": highJob.Name})
@@ -673,7 +672,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, lowB1WlKey, wl)).To(gomega.Succeed())
 					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": lowJobB1.Name})
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": highJobB2.Name})
@@ -780,7 +779,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 						wl := &kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 						g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
-						g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+						g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 					}
 				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": aSmallJob.Name})

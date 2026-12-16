@@ -107,7 +107,7 @@ func (w *SparkApplicationWebhook) Default(ctx context.Context, obj *sparkv1beta2
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 
@@ -141,6 +141,13 @@ func (w *SparkApplicationWebhook) ValidateCreate(ctx context.Context, obj *spark
 	if workloadslicing.Enabled(obj) && !features.Enabled(features.ElasticJobsViaWorkloadSlicesForSparkApplication) {
 		validationErrs = append(validationErrs, field.Forbidden(elasticJobAnnotationPath,
 			"an elastic SparkApplication requires the ElasticJobsViaWorkloadSlicesForSparkApplication feature gate"))
+	}
+	// MultiKueue does not sync the executor count of an elastic SparkApplication
+	// between the manager and the worker cluster. This is checked on create only,
+	// as spec.managedBy and the elastic annotation are immutable.
+	if isAnElasticJob(obj) && fromObject(obj).managedByMultiKueue() {
+		validationErrs = append(validationErrs, field.Forbidden(elasticJobAnnotationPath,
+			"an elastic SparkApplication is not supported with MultiKueue"))
 	}
 	// Validated only on create so that existing elastic SparkApplications with
 	// required or preferred topology remain updatable (e.g. by Kueue) after an

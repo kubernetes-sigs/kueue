@@ -18,6 +18,7 @@ package limits
 
 import (
 	"cmp"
+	"errors"
 	"maps"
 	"slices"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -41,6 +43,9 @@ import (
 
 func TestNewPreemptionLimiter(t *testing.T) {
 	config := utiltestingalpha.MakePreemptionConfig("config").Label("tier", "gold").Obj()
+	invalidSelector := &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "tier", Operator: "invalid"}},
+	}
 
 	cases := map[string]struct {
 		preemptionLimits []kueuealpha.PreemptionLimit
@@ -51,20 +56,43 @@ func TestNewPreemptionLimiter(t *testing.T) {
 		"limits applying to the config are kept by name, the others are dropped": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("any-config", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("gold", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
+					ConfigSelector(metav1.LabelSelector{MatchLabels: map[string]string{"tier": "gold"}}).Obj(),
 				*utiltestingalpha.MakePreemptionLimit("silver", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
 					ConfigSelector(metav1.LabelSelector{MatchLabels: map[string]string{"tier": "silver"}}).Obj(),
 			},
-			want: []policy.PreemptionLimitReference{"any-config"},
+			want: []policy.PreemptionLimitReference{"any-config", "gold"},
 		},
-		"invalid limit is an error": {
+		"invalid configSelector is an error": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("any-config", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).Obj(),
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
-					ConfigSelector(metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "tier", Operator: "invalid"}},
-					}).Obj(),
+					ConfigSelector(*invalidSelector).Obj(),
 			},
 			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "configSelector"},
+		},
+		"invalid preemptorClusterQueueSelector of a limit applying to the config is an error": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
+					PreemptorClusterQueueSelector(invalidSelector).Obj(),
+			},
+			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "preemptorClusterQueueSelector"},
+		},
+		"invalid preempteeClusterQueueSelector of a limit applying to the config is an error": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
+					PreempteeClusterQueueSelector(invalidSelector).Obj(),
+			},
+			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "preempteeClusterQueueSelector"},
+		},
+		"invalid ClusterQueue selectors of a limit not applying to the config are ignored": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("silver", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
+					ConfigSelector(metav1.LabelSelector{MatchLabels: map[string]string{"tier": "silver"}}).
+					PreemptorClusterQueueSelector(invalidSelector).
+					PreempteeClusterQueueSelector(invalidSelector).
+					Obj(),
+			},
 		},
 		"recorded events for an unknown limit are ignored": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
@@ -82,14 +110,18 @@ func TestNewPreemptionLimiter(t *testing.T) {
 				// initialized before additional preemptions are recorded in the snapshot.
 				snapshot.record("unknown", policy.GlobalAggregationKey, 1, time.Now())
 			}
-			limiter, err := NewPreemptionLimiter(logr.Discard(), snapshot, config, preemptexpectations.New())
-			if diff := diffSelectorError(tc.wantErr, err); diff != "" {
-				t.Fatalf("NewPreemptionLimiter() unexpected error (-want,+got):\n%s", diff)
+			_, logger := utiltesting.ContextWithLog(t)
+			limiter, err := NewPreemptionLimiter(logger, snapshot, config, preemptexpectations.New())
+			var gotErr *selectorError
+			if err != nil && !errors.As(err, &gotErr) {
+				t.Errorf("unexpected error type: %v", err)
+			} else if diff := gocmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(selectorError{}, "Err")); diff != "" {
+				t.Errorf("NewPreemptionLimiter() unexpected error (-want,+got):\n%s", diff)
 			}
-			if err != nil {
-				return
+			var got []policy.PreemptionLimitReference
+			if limiter != nil {
+				got = slices.Sorted(maps.Keys(limiter.limits))
 			}
-			got := slices.Sorted(maps.Keys(limiter.matchers))
 			if diff := gocmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected limits (-want,+got):\n%s", diff)
 			}
@@ -104,6 +136,10 @@ func TestPreemptionLimiterConsumedLimits(t *testing.T) {
 	target := &workload.Info{Obj: utiltestingapi.MakeWorkload("target", "ns").UID("target").Obj(), ClusterQueue: "preempted-cq"}
 	globalLimit := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).Obj()
 	preempteeWorkloadLimit := utiltestingalpha.MakePreemptionLimit("preemptee-workload", kueuealpha.ByPreempteeWorkloadLimitAggregation).WindowSeconds(60).Obj()
+	preemptorCQLimit := utiltestingalpha.MakePreemptionLimit("preemptor-cq", kueuealpha.ByPreemptorCQLimitAggregation).WindowSeconds(60).
+		PreemptorClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "preempting"}}).Obj()
+	preempteeCQLimit := utiltestingalpha.MakePreemptionLimit("preemptee-cq", kueuealpha.ByPreempteeCQLimitAggregation).WindowSeconds(60).
+		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "preempted"}}).Obj()
 
 	cases := map[string]struct {
 		preemptionLimits []kueuealpha.PreemptionLimit
@@ -121,10 +157,21 @@ func TestPreemptionLimiterConsumedLimits(t *testing.T) {
 				*preempteeWorkloadLimit,
 				*utiltestingalpha.MakePreemptionLimit("other-cqs", kueuealpha.ByPreempteeCQLimitAggregation).WindowSeconds(60).
 					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "other"}}).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("other-preemptor-cqs", kueuealpha.ByPreemptorCQLimitAggregation).WindowSeconds(60).
+					PreemptorClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "other"}}).Obj(),
 			},
 			want: policy.ConsumedLimits{
 				"global":             policy.NewConsumedLimit(globalLimit, policy.GlobalAggregationKey),
 				"preemptee-workload": policy.NewConsumedLimit(preempteeWorkloadLimit, "ns/target"),
+			},
+		},
+		"aggregation keys are selected by the aggregation of each limit": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{*globalLimit, *preempteeWorkloadLimit, *preemptorCQLimit, *preempteeCQLimit},
+			want: policy.ConsumedLimits{
+				"global":             policy.NewConsumedLimit(globalLimit, policy.GlobalAggregationKey),
+				"preemptee-workload": policy.NewConsumedLimit(preempteeWorkloadLimit, "ns/target"),
+				"preemptor-cq":       policy.NewConsumedLimit(preemptorCQLimit, "preempting-cq"),
+				"preemptee-cq":       policy.NewConsumedLimit(preempteeCQLimit, "preempted-cq"),
 			},
 		},
 		"evicted target consumes nothing": {

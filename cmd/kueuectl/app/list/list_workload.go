@@ -18,12 +18,12 @@ package list
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -119,7 +119,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	flags.AddAllNamespacesFlagVar(cmd, &o.AllNamespaces)
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
@@ -132,6 +132,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("localqueue", completion.LocalQueueNameFunc(clientGetter, nil)))
 
 	cmd.Flags().StringArray("status", nil, `Filter workloads by status. Must be "all", "pending", "quotareserved", "admitted" or "finished"`)
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("status", cobra.FixedCompletions([]string{"all", "pending", "quotareserved", "admitted", "finished"}, cobra.ShellCompDirectiveNoFileComp)))
 
 	return cmd
 }
@@ -199,7 +200,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 			return err
 		}
 		if !found {
-			return errors.New("--for must be in resource/name form")
+			return fmt.Errorf("invalid value '%s' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME", o.UserSpecifiedForObject)
 		}
 
 		r := clientGetter.NewResourceBuilder().
@@ -232,8 +233,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 
 		job, ok := infos[0].Object.(*unstructured.Unstructured)
 		if !ok {
-			fmt.Fprintf(o.ErrOut, "Invalid object %+v. Unexpected type %T", job, infos[0].Object)
-			return nil
+			return fmt.Errorf("unexpected type %T", infos[0].Object)
 		}
 		o.forObject = job
 	}
@@ -389,7 +389,7 @@ func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.U
 	if len(list.Items) == 0 {
 		return
 	}
-	filteredItems := make([]kueue.Workload, 0, len(o.LocalQueueFilter))
+	filteredItems := make([]kueue.Workload, 0, len(list.Items))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
 			o.filterByOwnerReference(&wl, ownerUID) {
@@ -499,10 +499,16 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 			var err error
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
-			if client.IgnoreNotFound(err) != nil {
-				return err
-			}
+			// Users without ClusterQueue visibility access still get the list, just with empty positions.
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					if !resources.warnedForbiddenVisibility {
+						fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
+						resources.warnedForbiddenVisibility = true
+					}
+				} else if !apierrors.IsNotFound(err) {
+					return err
+				}
 				pendingWorkloadsSummary = nil
 			}
 			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary

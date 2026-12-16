@@ -60,12 +60,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -120,6 +119,11 @@ type wlReconciler struct {
 	// The sets are replaced, never modified in place, so a reader can range over one
 	// without holding the lock.
 	previousClusterNames *utilmaps.SyncMap[string, sets.Set[string]]
+
+	// nominationRounds counts how many times the nominated worker clusters of a
+	// workload changed since it was last admitted. It is filled from update events
+	// rather than in the dispatchers, so it also covers external dispatchers.
+	nominationRounds *utilmaps.SyncMap[workload.Reference, int]
 }
 
 var _ reconcile.Reconciler = (*wlReconciler)(nil)
@@ -143,9 +147,35 @@ func WithClock(_ testing.TB, c clock.Clock) Option {
 	}
 }
 
+// mayHaveUnreadRemotes reports whether some worker cluster could not be read,
+// so remote objects of the workload may still exist there.
+// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
+// and check only those clusters instead of requiring every cluster to be available.
+func (g *wlGroup) mayHaveUnreadRemotes() bool {
+	return len(g.unavailableClusters) > 0
+}
+
 // IsFinished returns true if the local workload is finished.
 func (g *wlGroup) IsFinished() bool {
-	return workloadfinish.IsFinished(g.local)
+	return workload.IsFinished(g.local)
+}
+
+// localStatusResetter returns the job adapter as a MultiKueueLocalStatusResetter
+// when the status copied from a remote object onto the local job can be reset.
+//
+// All slices of an elastic workload share one job. A remote job may still run
+// while a slice has no admitted remote, for example when a new slice waits for
+// admission or is evicted, so keep the status of an elastic job.
+// Currently, no integration that supports MultiKueue autoscaling, such as
+// RayCluster, implements MultiKueueLocalStatusResetter.
+//
+// TODO(kevin85421): Revisit this if such an integration adds support for it.
+func (g *wlGroup) localStatusResetter() (jobframework.MultiKueueLocalStatusResetter, bool) {
+	resetter, ok := g.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
+	if !ok || g.IsElasticWorkload() {
+		return nil, false
+	}
+	return resetter, true
 }
 
 // IsElasticWorkload returns true if the workload is considered elastic,
@@ -162,7 +192,7 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 	scaleUpInProgress := !g.IsFinished() &&
 		!workload.HasQuotaReservation(g.local) &&
 		workloadslicing.ScaledUp(g.local) &&
-		!workloadevict.IsEvicted(g.local)
+		!workload.IsEvicted(g.local)
 	return g.IsElasticWorkload() &&
 		((g.IsFinished() && workloadslicing.IsReplaced(g.local.Status)) ||
 			scaleUpInProgress)
@@ -306,7 +336,7 @@ func (g *wlGroup) hasOtherWorkloadsOnCluster(ctx context.Context, cluster string
 	for i := range componentWorkloads.Items {
 		member := &componentWorkloads.Items[i]
 		if member.Name == g.local.Name || !member.DeletionTimestamp.IsZero() ||
-			workloadfinish.IsFinished(member) || !workload.HasQuotaReservation(member) {
+			workload.IsFinished(member) || !workload.HasQuotaReservation(member) {
 			continue
 		}
 		if workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster) {
@@ -363,7 +393,7 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 
 	// A deleted or finished workload only needs its remote objects removed. Its owner might
 	// already be gone, e.g. when the job was deleted with the orphan propagation policy.
-	cleanupOnly := isDeleted || workloadfinish.IsFinished(wl)
+	cleanupOnly := isDeleted || workload.IsFinished(wl)
 
 	adapter, owner := w.adapter(wl)
 	if adapter == nil && !cleanupOnly {
@@ -448,7 +478,7 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 // jobs there, and they would keep running after the workload is dispatched again.
 // The clusters come from the evictions seen by this process, and from the garbage collector,
 // which finds the remote objects left by the evictions that an earlier process saw.
-// It returns how long to wait before retrying when any of those clusters is disconnected.
+// It returns how long to wait before retrying the cleanup.
 func (w *wlReconciler) removeObjectsOnPreviousClusters(ctx context.Context, group *wlGroup, key string) (time.Duration, error) {
 	clusterNames, _ := w.previousClusterNames.Get(key)
 	var retryAfter time.Duration
@@ -480,7 +510,7 @@ func (w *wlReconciler) removeObjectsOnPreviousClusters(ctx context.Context, grou
 // removeObjectsOnPreviousCluster deletes the remote objects on clusterName that no other workload
 // of the job uses, unless the group still reads that worker cluster, under this name or through
 // another MultiKueueCluster, or it has no MultiKueueCluster.
-// It returns true when clusterName is disconnected, so the cleanup has to be retried.
+// It returns true if the cleanup needs another attempt.
 func (w *wlReconciler) removeObjectsOnPreviousCluster(ctx context.Context, group *wlGroup, clusterName string) (bool, error) {
 	if _, inGroup := group.remoteClients[clusterName]; inGroup || slices.Contains(group.unavailableClusters, clusterName) {
 		// The group reads this cluster, so the regular flow removes its remote objects.
@@ -514,6 +544,13 @@ func (w *wlReconciler) removeObjectsOnPreviousCluster(ctx context.Context, group
 					"workerCluster", clusterName, "readThrough", groupCluster)
 				return false, nil
 			}
+		}
+		if admitting := workload.ClusterName(group.local); admitting != "" && !group.IsFinished() && slices.Contains(group.unavailableClusters, admitting) {
+			// clusterName may point at the same worker, so the cleanup could delete a running job.
+			// Unrelated cleanup waits too, until the workload is evicted.
+			ctrl.LoggerFrom(ctx).V(3).Info("Deferring removal of remote objects while the cluster of the workload is disconnected",
+				"workerCluster", clusterName, "admittingWorkerCluster", admitting)
+			return true, nil
 		}
 	}
 	if err := group.removeUnsharedObjects(ctx, clusterName, rc, remWl); err != nil {
@@ -728,8 +765,8 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 			}
 
 			if err := client.IgnoreNotFound(group.RemoveRemoteObjects(ctx, rem)); err != nil {
-				log.Error(err, "Failed to remove out of sync remote objects", "workerCluster", rem)
-				return reconcile.Result{}, fmt.Errorf("removing out of sync remote objects on worker cluster %q: %w", rem, err)
+				err = fmt.Errorf("removing out of sync remote objects on worker cluster %q: %w", rem, err)
+				return reconcile.Result{}, utillogging.ErrorWithValues(err, "workerCluster", rem)
 			}
 			group.remotes[rem] = nil
 		}
@@ -749,19 +786,25 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
 	}
 
-	// 6c. No remote is admitted, so any status copied from an earlier remote is stale.
-	// Reset it here too: if quota is reserved again before a reconcile sees the
-	// workload without one, step 2 never runs. A failed reset does not block the
-	// nomination; its error is returned so that the reconcile is retried.
-	resetErr := w.resetLocalStatus(ctx, group)
-	if resetErr != nil {
-		log.Error(resetErr, "Failed to reset local job status")
+	// 6c. No reachable remote is admitted, so the copied status is stale.
+	// Eviction clears status.clusterName, so while any worker is unreachable a
+	// remote there may still run: keep the status, and retry an evicted workload later.
+	var resetErr error
+	if _, canReset := group.localStatusResetter(); canReset {
+		if group.mayHaveUnreadRemotes() {
+			if workload.IsEvicted(group.local) {
+				log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
+				return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
+			}
+		} else if err := w.resetLocalStatus(ctx, group); err != nil {
+			resetErr = fmt.Errorf("resetting local job status: %w", err)
+		}
 	}
 
 	// 7. Open the preemption gate if applicable
 	requeueAfterSynchronize, err := w.openNextPreemptionGate(ctx, group)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, errors.Join(resetErr, err)
 	}
 
 	// 8. Skip nomination while eviction is still in progress or the
@@ -792,8 +835,8 @@ func (w *wlReconciler) deleteRemoteWorkloads(ctx context.Context, log klog.Logge
 	var errs []error
 	for rem := range group.remotes {
 		if err := group.removeUnsharedRemoteObjects(ctx, rem); err != nil {
-			log.Error(err, "Failed to remove remote objects", "workerCluster", rem)
-			errs = append(errs, fmt.Errorf("removing remote objects on worker cluster %q: %w", rem, err))
+			err = fmt.Errorf("removing remote objects on worker cluster %q: %w", rem, err)
+			errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
 		}
 	}
 	if !group.IsFinished() {
@@ -801,7 +844,7 @@ func (w *wlReconciler) deleteRemoteWorkloads(ctx context.Context, log klog.Logge
 			errs = append(errs, fmt.Errorf("resetting local job status: %w", err))
 		}
 	}
-	if len(group.unavailableClusters) > 0 {
+	if group.mayHaveUnreadRemotes() {
 		log.V(3).Info("Retrying remote workload cleanup, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
 		return reconcile.Result{RequeueAfter: w.workerLostTimeout}, errors.Join(errs...)
 	}
@@ -818,7 +861,11 @@ func (w *wlReconciler) reconcileRemoteFinished(
 	acs *kueue.AdmissionCheckState,
 	remote string,
 	remoteFinishedCond *metav1.Condition,
-) (reconcile.Result, error) {
+) (result reconcile.Result, retErr error) {
+	defer func() {
+		retErr = utillogging.ErrorWithValues(retErr, "workerCluster", remote)
+	}()
+
 	// A remote OutOfSync or OwnerNotFound finish is a sync failure, not a job completion:
 	// reset to Retry to re-dispatch rather than finishing (which would strand the manager
 	// Job/Pod). Always return so it never falls through to Finish; patch only while still
@@ -833,8 +880,8 @@ func (w *wlReconciler) reconcileRemoteFinished(
 		}
 		msg := fmt.Sprintf("Remote workload on worker cluster %q is out of sync with its user job, resetting for re-dispatch", remote)
 		if err := w.updateACS(ctx, group.local, acs, kueue.CheckStateRetry, msg); err != nil {
-			log.Error(err, "Failed to reset admission check after remote sync failure", "workerCluster", remote, "reason", remoteFinishedCond.Reason)
-			return reconcile.Result{}, fmt.Errorf("resetting admission check after sync failure on worker cluster %q: %w", remote, err)
+			err = fmt.Errorf("resetting admission check after sync failure on worker cluster %q: %w", remote, err)
+			return reconcile.Result{}, utillogging.ErrorWithValues(err, "reason", remoteFinishedCond.Reason)
 		}
 		w.recorder.Eventf(group.local, nil, corev1.EventTypeWarning, "MultiKueue", "MultiKueue", api.TruncateEventMessage(acs.Message))
 		return reconcile.Result{}, nil
@@ -846,14 +893,12 @@ func (w *wlReconciler) reconcileRemoteFinished(
 	if group.jobAdapter != nil {
 		remoteCl := group.remoteClients[remote].getClient()
 		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
-			log.Error(err, "Failed to validate remote controller object", "workerCluster", remote)
 			return reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", remote, err)
 		}
 
 		// The deferred flag is irrelevant here: the remote workload is
 		// Finished, so determineStatusUpdate always syncs (never defers).
 		if _, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin); err != nil {
-			log.Error(err, "Failed to copy remote controller status", "workerCluster", remote)
 			// we should retry this
 			return reconcile.Result{}, fmt.Errorf("copying remote controller status from worker cluster %q: %w", remote, err)
 		}
@@ -862,7 +907,7 @@ func (w *wlReconciler) reconcileRemoteFinished(
 	}
 
 	// finish workload and copy the status to the local one
-	return reconcile.Result{}, workloadfinish.Finish(ctx, w.client, group.local, remoteFinishedCond.Reason, remoteFinishedCond.Message, w.clock)
+	return reconcile.Result{}, workload.Finish(ctx, w.client, group.local, remoteFinishedCond.Reason, remoteFinishedCond.Message, w.clock)
 }
 
 // reconcileRemoteEviction handles a workload whose remote workload is evicted.
@@ -877,19 +922,21 @@ func (w *wlReconciler) reconcileRemoteEviction(
 	acs *kueue.AdmissionCheckState,
 	evictedRemote string,
 	remoteEvictCond *metav1.Condition,
-) (done bool, result reconcile.Result, err error) {
+) (done bool, result reconcile.Result, retErr error) {
 	remoteCl := group.remoteClients[evictedRemote].getClient()
+	remoteWl := group.remotes[evictedRemote]
+	defer func() {
+		retErr = utillogging.ErrorWithValues(retErr, "workerCluster", evictedRemote, "remoteWorkload", klog.KObj(remoteWl))
+	}()
 
 	// workload evicted on manager cluster
-	if workloadevict.IsEvicted(group.local) {
+	if workload.IsEvicted(group.local) {
 		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
-			log.Error(err, "Failed to validate remote controller object")
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
 		}
 
 		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
 		if err != nil {
-			log.Error(err, "Failed to sync remote controller object")
 			// We'll retry this in the next reconciling.
 			return true, reconcile.Result{}, fmt.Errorf("syncing remote controller object on worker cluster %q: %w", evictedRemote, err)
 		}
@@ -910,7 +957,6 @@ func (w *wlReconciler) reconcileRemoteEviction(
 			acs.LastTransitionTime = metav1.NewTime(w.clock.Now())
 			return workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, *acs, w.clock), nil
 		}); err != nil {
-			log.Error(err, "Failed to reset admission check after eviction on the remote")
 			return true, reconcile.Result{}, fmt.Errorf("resetting admission check after eviction on worker cluster %q: %w", evictedRemote, err)
 		}
 
@@ -962,13 +1008,13 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 	group *wlGroup,
 	acs *kueue.AdmissionCheckState,
 	admittingRemote string,
-) (reconcile.Result, error) {
+) (result reconcile.Result, retErr error) {
 	// remove the non-selected worker workloads
 	for rem, remWl := range group.remotes {
 		if remWl != nil && rem != admittingRemote {
 			if err := client.IgnoreNotFound(group.RemoveRemoteObjects(ctx, rem)); err != nil {
-				log.Error(err, "Failed to remove remote objects from a non-admitting worker cluster", "workerCluster", rem)
-				return reconcile.Result{}, fmt.Errorf("removing remote objects on non-admitting worker cluster %q: %w", rem, err)
+				err = fmt.Errorf("removing remote objects on non-admitting worker cluster %q: %w", rem, err)
+				return reconcile.Result{}, utillogging.ErrorWithValues(err, "workerCluster", rem)
 			}
 			group.remotes[rem] = nil
 		}
@@ -979,6 +1025,9 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 
 	log = log.WithValues("remote", admittingRemote, "remoteWorkload", klog.KObj(remoteWl))
 	ctx = ctrl.LoggerInto(ctx, log)
+	defer func() {
+		retErr = utillogging.ErrorWithValues(retErr, "workerCluster", admittingRemote, "remoteWorkload", klog.KObj(remoteWl))
+	}()
 
 	evictedCond := apimeta.FindStatusCondition(group.local.Status.Conditions, kueue.WorkloadEvicted)
 	if workload.HasQuotaReservation(group.local) && evictedCond != nil && evictedCond.Status == metav1.ConditionTrue {
@@ -986,24 +1035,21 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 			return workload.SetDeactivationTarget(
 				remoteWl,
 				kueue.WorkloadEvictedOnManagerCluster,
-				api.TruncateConditionMessage(fmt.Sprintf("Evicted on manager: %s", evictedCond.Message)),
+				fmt.Sprintf("Evicted on manager: %s", evictedCond.Message),
 			), nil
 		})
 		if err != nil {
-			log.Error(err, "Failed to set the deactivation target on the remote Workload")
 			return reconcile.Result{}, fmt.Errorf("setting deactivation target on remote workload on worker cluster %q: %w", admittingRemote, err)
 		}
 		return reconcile.Result{}, nil
 	}
 
 	if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
-		log.Error(err, "Failed to validate remote controller object")
 		return reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", admittingRemote, err)
 	}
 
 	syncDeferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
 	if err != nil {
-		log.Error(err, "Failed to sync remote controller object")
 		// We'll retry this in the next reconciling.
 		return reconcile.Result{}, fmt.Errorf("syncing remote controller object on worker cluster %q: %w", admittingRemote, err)
 	}
@@ -1017,6 +1063,7 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 	}
 	if !wasReady && acs.State == kueue.CheckStateReady {
 		metrics.ReportMultiKueueWorkloadAdmitted(admittedClusterQueue(group.local), admittingRemote, w.roleTracker)
+		w.reportNominationRounds(group.local)
 	}
 	if syncDeferred {
 		// The local Job is still suspended; requeue short so the next SyncJob
@@ -1073,7 +1120,7 @@ func (w *wlReconciler) syncQuotaReservationFailures(ctx context.Context, group *
 // resetLocalStatus resets the status copied from a remote object onto the local
 // job, for adapters that support it.
 func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) error {
-	resetter, ok := group.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
+	resetter, ok := group.localStatusResetter()
 	if !ok {
 		return nil
 	}
@@ -1218,7 +1265,7 @@ func listComponentWorkloads(ctx context.Context, c client.Client, wl *kueue.Work
 	return componentWorkloads, nil
 }
 
-func (w *wlReconciler) getComponentWorkloadsClusterName(ctx context.Context, wl *kueue.Workload, componentWorkloads *kueue.WorkloadList) (string, error) {
+func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, componentWorkloads *kueue.WorkloadList) (string, error) {
 	if componentWorkloads == nil {
 		return "", nil
 	}
@@ -1232,10 +1279,9 @@ func (w *wlReconciler) getComponentWorkloadsClusterName(ctx context.Context, wl 
 
 		if memberCluster := workload.ClusterName(member); memberCluster != "" {
 			if clusterName != "" && clusterName != memberCluster {
-				err := fmt.Errorf("component workloads assigned to different clusters: %q and %q", clusterName, memberCluster)
-				ctrl.LoggerFrom(ctx).Error(err, "Component workloads assigned to different clusters",
+				err := fmt.Errorf("component workloads assigned to different clusters: %q and %q (workload %s)", clusterName, memberCluster, klog.KObj(member))
+				return "", utillogging.ErrorWithValues(err,
 					"workerCluster", clusterName, "otherWorkerCluster", memberCluster, "componentWorkload", klog.KObj(member))
-				return "", err
 			}
 			clusterName = memberCluster
 		}
@@ -1321,7 +1367,7 @@ func admittedClusterQueue(wl *kueue.Workload) kueue.ClusterQueueReference {
 	return wl.Status.Admission.ClusterQueue
 }
 
-func (w *wlReconciler) syncToSingleCluster(ctx context.Context, log klog.Logger, group *wlGroup, targetCluster string) error {
+func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, targetCluster string) error {
 	var errs []error
 
 	for clusterName, remoteWl := range group.remotes {
@@ -1329,8 +1375,8 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, log klog.Logger,
 			if remoteWl == nil {
 				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, false)
 				if err := group.remoteClients[clusterName].getClient().Create(ctx, clone); err != nil {
-					log.Error(err, "Failed to create remote Workload", "workerCluster", clusterName)
-					errs = append(errs, fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err))
+					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err)
+					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", clusterName))
 				} else {
 					metrics.ReportMultiKueueWorkloadDispatched(admittedClusterQueue(group.local), clusterName, w.roleTracker)
 				}
@@ -1340,8 +1386,8 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, log klog.Logger,
 
 		if remoteWl != nil {
 			if err := client.IgnoreNotFound(group.RemoveRemoteObjects(ctx, clusterName)); err != nil {
-				log.Error(err, "Failed to remove remote objects", "workerCluster", clusterName)
-				errs = append(errs, fmt.Errorf("removing remote objects on worker cluster %q: %w", clusterName, err))
+				err = fmt.Errorf("removing remote objects on worker cluster %q: %w", clusterName, err)
+				errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", clusterName))
 			}
 			group.remotes[clusterName] = nil
 		}
@@ -1377,7 +1423,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 		w.enqueueComponentWorkloads(ctx, group.local)
 	}
 
-	assignedWorkerCluster, err := w.getComponentWorkloadsClusterName(ctx, group.local, componentWorkloads)
+	assignedWorkerCluster, err := w.getComponentWorkloadsClusterName(group.local, componentWorkloads)
 	if err != nil {
 		return fmt.Errorf("checking component workloads: %w", err)
 	}
@@ -1394,7 +1440,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 					return err
 				}
 			}
-			return w.syncToSingleCluster(ctx, log, group, assignedWorkerCluster)
+			return w.syncToSingleCluster(ctx, group, assignedWorkerCluster)
 		}
 		log.V(3).Info("Worker cluster not available", "workerCluster", assignedWorkerCluster)
 		return fmt.Errorf("assigned worker cluster %q is not available", assignedWorkerCluster)
@@ -1453,16 +1499,16 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 			if remoteWl == nil {
 				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, true)
 				if err := group.remoteClients[rem].getClient().Create(ctx, clone); err != nil {
-					log.Error(err, "Failed to create remote Workload", "workerCluster", rem)
-					errs = append(errs, fmt.Errorf("creating remote workload on worker cluster %q: %w", rem, err))
+					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", rem, err)
+					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
 				} else {
 					metrics.ReportMultiKueueWorkloadDispatched(admittedClusterQueue(group.local), rem, w.roleTracker)
 				}
 			}
 		} else if remoteWl != nil {
 			if err := client.IgnoreNotFound(group.RemoveRemoteObjects(ctx, rem)); err != nil {
-				log.Error(err, "Failed to remove remote objects from a non-nominated worker cluster", "workerCluster", rem)
-				errs = append(errs, fmt.Errorf("removing remote objects on non-nominated worker cluster %q: %w", rem, err))
+				err = fmt.Errorf("removing remote objects on non-nominated worker cluster %q: %w", rem, err)
+				errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
 			}
 			group.remotes[rem] = nil
 		}
@@ -1480,6 +1526,7 @@ func (w *wlReconciler) Delete(de event.DeleteEvent) bool {
 		// Dropped here rather than in Reconcile, which can return early for a deleted workload.
 		// The garbage collector removes the remote objects of a deleted workload.
 		w.previousClusterNames.Delete(key)
+		w.nominationRounds.Delete(workload.Key(wl))
 		if !de.DeleteStateUnknown {
 			w.deletedWlCache.Add(key, wl)
 		}
@@ -1494,6 +1541,7 @@ func (w *wlReconciler) Update(e event.UpdateEvent) bool {
 		if clusterName := workload.ClusterName(oldWl); clusterName != "" && workload.ClusterName(newWl) == "" {
 			w.addPreviousClusterName(client.ObjectKeyFromObject(newWl).String(), clusterName)
 		}
+		w.trackNominationRounds(oldWl, newWl)
 	}
 	return true
 }
@@ -1504,6 +1552,41 @@ func (w *wlReconciler) addPreviousClusterName(key, clusterName string) {
 	w.previousClusterNames.Update(key, func(clusterNames sets.Set[string], _ bool) sets.Set[string] {
 		return sets.New(clusterName).Union(clusterNames)
 	})
+}
+
+// trackNominationRounds counts a nomination round, for the
+// multikueue_workload_nomination_rounds metric, each time the nominated worker
+// clusters of the workload change to a nonempty set.
+func (w *wlReconciler) trackNominationRounds(oldWl, newWl *kueue.Workload) {
+	key := workload.Key(newWl)
+	// The informer can report a workload that was deleted and created again under
+	// the same name as one update, with no delete event. The new workload must not
+	// inherit the rounds of the old one.
+	recreated := oldWl.UID != newWl.UID
+	if recreated {
+		w.nominationRounds.Delete(key)
+	}
+	// Clearing the nominations, for example after admission, does not open a round.
+	newNominated := sets.New(newWl.Status.NominatedClusterNames...)
+	if newNominated.Len() > 0 && (recreated || !newNominated.Equal(sets.New(oldWl.Status.NominatedClusterNames...))) {
+		w.nominationRounds.Update(key, func(rounds int, _ bool) int {
+			return rounds + 1
+		})
+	}
+}
+
+// reportNominationRounds observes the rounds the workload needed for this
+// admission and resets its count, so a re-admission after eviction starts from 0.
+// Only the rounds since the last manager restart are known.
+func (w *wlReconciler) reportNominationRounds(wl *kueue.Workload) {
+	var rounds int
+	w.nominationRounds.UpdateOrDelete(workload.Key(wl), func(existing int) (int, bool) {
+		rounds = existing
+		return 0, true
+	})
+	if rounds > 0 {
+		metrics.ReportMultiKueueWorkloadNominationRounds(admittedClusterQueue(wl), w.dispatcherName, rounds, w.roleTracker)
+	}
 }
 
 func (w *wlReconciler) Generic(_ event.GenericEvent) bool {
@@ -1530,6 +1613,7 @@ func newWlReconciler(c client.Client, helper *admissioncheck.MultiKueueStoreHelp
 		roleTracker:       roleTracker,
 
 		previousClusterNames: utilmaps.NewSyncMap[string, sets.Set[string]](0),
+		nominationRounds:     utilmaps.NewSyncMap[workload.Reference, int](0),
 	}
 	for _, option := range options {
 		option(r)
@@ -1639,8 +1723,8 @@ func multiKueueConfigName(ac *kueue.AdmissionCheck) string {
 	return ac.Spec.Parameters.Name
 }
 
-// localJobHandler enqueues the workload(s) owned by a manager-side job when the
-// job's spec changes.
+// localJobHandler enqueues one workload per worker cluster among those owned by a
+// manager-side job when the job's spec changes.
 //
 // Normally a job spec edit makes the job controller update the workload, which in
 // turn reconciles this admission-check controller. But a spec change that does not
@@ -1685,8 +1769,22 @@ func (h *localJobHandler) queue(ctx context.Context, obj client.Object, q workqu
 		ctrl.LoggerFrom(ctx).Error(err, "Failed to list Workloads for manager job", "job", klog.KObj(obj))
 		return
 	}
+	// SyncJob syncs the whole job to the worker that the workload runs on, so one
+	// workload per worker is enough. A job with many workloads, such as a
+	// LeaderWorkerSet with one per group, would otherwise read the worker once
+	// for each of them. Workloads that are not on a worker yet have no remote
+	// job to sync. Evicted and deleted workloads do not reach SyncJob, so they
+	// must not stand in for the other workloads on their worker.
+	clusters := sets.New[string]()
 	for i := range wls.Items {
-		q.AddAfter(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&wls.Items[i])}, h.eventsBatchPeriod)
+		wl := &wls.Items[i]
+		cluster := workload.ClusterName(wl)
+		if cluster == "" || clusters.Has(cluster) || workload.IsFinished(wl) ||
+			workload.IsEvicted(wl) || !wl.DeletionTimestamp.IsZero() {
+			continue
+		}
+		clusters.Insert(cluster)
+		q.AddAfter(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}, h.eventsBatchPeriod)
 	}
 }
 
@@ -1806,8 +1904,6 @@ func needsDelayedTopologyUpdate(local, remote *kueue.Workload) bool {
 }
 
 func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGroup, admittingRemote string, acs *kueue.AdmissionCheckState) error {
-	log := ctrl.LoggerFrom(ctx)
-
 	needsTopologyUpdate := needsDelayedTopologyUpdate(group.local, group.remotes[admittingRemote])
 	wasReady := acs.State == kueue.CheckStateReady
 	needsACUpdate := acs.State == kueue.CheckStatePending ||
@@ -1841,7 +1937,6 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 
 		return true, nil
 	}); err != nil {
-		log.Error(err, "Failed to patch Workload admission status from the admitting remote")
 		return fmt.Errorf("patching admission status from admitting worker cluster %q: %w", admittingRemote, err)
 	}
 

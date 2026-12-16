@@ -159,7 +159,9 @@ def release_binary(name, version, goos, goarch):
             raise NoReleaseBinary(f"Upstream checksum manifest has no {filename}")
         content = download(base + filename)
     except HTTPError as error:
-        if error.code not in (404, 408, 429) and not 500 <= error.code < 600:
+        # 618 (jwt:expired) is a non-standard transient error returned by
+        # GitHub's release CDN for expired signed download URLs.
+        if error.code not in (404, 408, 429, 618) and not 500 <= error.code < 600:
             raise
         # The pinned Go module can remain available while GitHub releases are unavailable.
         raise NoReleaseBinary(f"Upstream release {repo}@{tag} is unavailable: {error}") from error

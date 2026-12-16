@@ -82,11 +82,11 @@ runs:
           PRERELEASE_FLAG="--prerelease"
         fi
 
-        gh release create "$VERSION" \
+        printf '%s' "$CHANGELOG" | gh release create "$VERSION" \
           --verify-tag \
           --repo "$TARGET_REPO" \
           --title "$VERSION" \
-          --notes "$CHANGELOG" \
+          --notes-file - \
           --draft \
           $PRERELEASE_FLAG \
           release-artifacts/*

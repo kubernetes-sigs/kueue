@@ -183,9 +183,6 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 
 	cases := map[string]tasScheduleTestCase{
 		"no cross-ClusterQueue target is kept and the fallback preempts the own workload": {
-			featureGates: map[featuregate.Feature]bool{
-				features.FairSharingPreemptWithinClusterQueueFallback: true,
-			},
 			enableFairSharing:     true,
 			fairSharingStrategies: []config.PreemptionStrategy{config.LessThanInitialShare},
 			nodes:                 nodes,
@@ -241,10 +238,9 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 		},
 		"with SchedulerLibraryDeepIntegration the fallback preempts the own workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.FairSharingPreemptWithinClusterQueueFallback: true,
-				kubefeatures.GenericWorkload:                          true,
-				features.SchedulerLibraryIntegration:                  true,
-				features.SchedulerLibraryDeepIntegration:              true,
+				kubefeatures.GenericWorkload:             true,
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
 			},
 			enableFairSharing:     true,
 			fairSharingStrategies: []config.PreemptionStrategy{config.LessThanInitialShare},
@@ -304,10 +300,9 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 		},
 		"with SchedulerLibraryDeepIntegration a ClusterQueue without the planner annotation falls back with the native planner": {
 			featureGates: map[featuregate.Feature]bool{
-				features.FairSharingPreemptWithinClusterQueueFallback: true,
-				kubefeatures.GenericWorkload:                          true,
-				features.SchedulerLibraryIntegration:                  true,
-				features.SchedulerLibraryDeepIntegration:              true,
+				kubefeatures.GenericWorkload:             true,
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
 			},
 			enableFairSharing:     true,
 			fairSharingStrategies: []config.PreemptionStrategy{config.LessThanInitialShare},
@@ -327,8 +322,6 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 				*x3.Obj(),
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
-			// The shallow scheduler-library integration is on, so the native preemption path reports the victim to it too.
-			wantSimulatorPreemptions: []workload.Reference{"default/p_low"},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),

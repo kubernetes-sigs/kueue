@@ -11,6 +11,7 @@ labels: area/release
 <!--
 Please do not remove items from the checklist
 -->
+> **Note:** To retry a command, post it again as a new comment (`Re-run all jobs` skips already-processed comments; `Re-run failed jobs` still works for failed downstream jobs).
 - [ ] Verify that the changelog in this issue is up-to-date by running `/sync-release-notes` (or locally `GITHUB_USER=<your-user> ./hack/releasing/sync-notes.sh $VERSION`). <!-- step:sync-release-notes -->
 - [ ] (Optional) For major and minor releases, run ChatOps command `/create-release-candidate` on this issue to publish a pre-release build for community testing. <!-- step:create-release-candidate -->
 - [ ] [OWNERS](https://github.com/kubernetes-sigs/kueue/blob/main/OWNERS) must LGTM the release proposal.

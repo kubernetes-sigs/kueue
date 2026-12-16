@@ -20,7 +20,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -88,7 +88,7 @@ var _ = ginkgo.Describe("Scheduler requests past int64", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 			g.Expect(wl.Status.Admission).To(gomega.BeNil())
-			cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 			g.Expect(cond).NotTo(gomega.BeNil())
 			g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonExceedsMaxQuota))
@@ -191,7 +191,7 @@ var _ = ginkgo.Describe("Scheduler requests past a Quantity", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 			g.Expect(wl.Status.Admission).To(gomega.BeNil())
-			cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 			g.Expect(cond).NotTo(gomega.BeNil())
 			g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonUnrecordableResourceUsage))
@@ -201,7 +201,7 @@ var _ = ginkgo.Describe("Scheduler requests past a Quantity", func() {
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 			g.Expect(wl.Status.Admission).To(gomega.BeNil())
-			cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 			g.Expect(cond).NotTo(gomega.BeNil())
 			g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonUnrecordableResourceUsage))
 		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())

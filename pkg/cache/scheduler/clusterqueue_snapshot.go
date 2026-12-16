@@ -57,7 +57,13 @@ type ClusterQueueSnapshot struct {
 	Labels map[string]string
 	// AssignmentPlanner configures which assignment planner
 	// the ClusterQueue's Workloads prefer to use.
-	// Defaults to KueueNative when the annotation is not set.
+	// Set to:
+	//  - KueueNative when SchedulerLibraryIntegration disabled.
+	//  - KubeSchedulerShallowIntegration when SchedulerLibraryIntegration enabled
+	//    but SchedulerLibraryDeepIntegration disabled,
+	//  - the value of the ClusterQueue's PreferredAssignmentPlannerAnnotation
+	//    when SchedulerLibraryDeepIntegration enabled.
+	//
 	AssignmentPlanner  kueue.AssignmentPlannerName
 	draBackedResources *dra.ExtendedResourceCache
 	ResourceGroups     []resourcegroups.ResourceGroup

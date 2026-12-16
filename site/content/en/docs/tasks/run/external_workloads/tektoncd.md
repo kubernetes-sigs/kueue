@@ -34,7 +34,7 @@ A PipelineRun runs the pipeline.
 
 A TaskRun runs a single task. PipelineRuns will reuse TaskRuns to run each task in a pipeline.
 
-### Tekton Defintions
+### Tekton Definitions
 
 As a simple example, we will define two tasks named sleep and hello:
 

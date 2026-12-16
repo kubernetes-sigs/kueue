@@ -14,60 +14,52 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, it, expect } from 'vitest';
-import { getWorkloadStatus, podCount } from './workloadStatus';
+import { describe, it, expect } from "vitest";
+import { getWorkloadStatus, podCount } from "./workloadStatus";
 
 const withConditions = (...conditions) => ({ status: { conditions } });
 const condition = (type, status) => ({ type, status });
 
-describe('getWorkloadStatus', () => {
+describe("getWorkloadStatus", () => {
   it.each([
-    ['no status', {}, 'Pending'],
-    ['no conditions', withConditions(), 'Pending'],
+    ["no status", {}, "Pending"],
+    ["no conditions", withConditions(), "Pending"],
+    ["quota not reserved yet", withConditions(condition("QuotaReserved", "False")), "Pending"],
+    ["quota reserved", withConditions(condition("QuotaReserved", "True")), "QuotaReserved"],
     [
-      'quota not reserved yet',
-      withConditions(condition('QuotaReserved', 'False')),
-      'Pending',
+      "admitted",
+      withConditions(condition("QuotaReserved", "True"), condition("Admitted", "True")),
+      "Admitted",
     ],
     [
-      'quota reserved',
-      withConditions(condition('QuotaReserved', 'True')),
-      'QuotaReserved',
-    ],
-    [
-      'admitted',
-      withConditions(condition('QuotaReserved', 'True'), condition('Admitted', 'True')),
-      'Admitted',
-    ],
-    [
-      'finished after admission',
+      "finished after admission",
       withConditions(
-        condition('QuotaReserved', 'True'),
-        condition('Admitted', 'True'),
-        condition('Finished', 'True')
+        condition("QuotaReserved", "True"),
+        condition("Admitted", "True"),
+        condition("Finished", "True")
       ),
-      'Finished',
+      "Finished",
     ],
     [
-      'evicted and back to pending',
+      "evicted and back to pending",
       withConditions(
-        condition('QuotaReserved', 'False'),
-        condition('Admitted', 'False'),
-        condition('Evicted', 'True')
+        condition("QuotaReserved", "False"),
+        condition("Admitted", "False"),
+        condition("Evicted", "True")
       ),
-      'Pending',
+      "Pending",
     ],
-  ])('%s', (_, workload, want) => {
+  ])("%s", (_, workload, want) => {
     expect(getWorkloadStatus(workload)).toBe(want);
   });
 });
 
-describe('podCount', () => {
+describe("podCount", () => {
   it.each([
-    ['no pod sets', { spec: {} }, undefined],
-    ['one pod set', { spec: { podSets: [{ count: 3 }] } }, 3],
-    ['several pod sets', { spec: { podSets: [{ count: 1 }, { count: 4 }] } }, 5],
-  ])('%s', (_description, workload, want) => {
+    ["no pod sets", { spec: {} }, undefined],
+    ["one pod set", { spec: { podSets: [{ count: 3 }] } }, 3],
+    ["several pod sets", { spec: { podSets: [{ count: 1 }, { count: 4 }] } }, 5],
+  ])("%s", (_description, workload, want) => {
     expect(podCount(workload)).toBe(want);
   });
 });

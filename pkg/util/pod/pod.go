@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -217,13 +218,26 @@ func RecordPodSchedulingGateRemovalSeconds(cl clock.Clock, name string, wl *kueu
 // enabled it first reads the GroupNameAnnotation and then falls back to the label.
 func GetPodGroupName(p *corev1.Pod) string {
 	if features.Enabled(features.WorkloadIdentifierAnnotations) {
-		if name := p.Annotations[podconstants.GroupNameAnnotation]; name != "" {
-			return name
-		}
+		return PodGroupNameFromMeta(p.Annotations, p.Labels)
 	}
 	return p.Labels[podconstants.GroupNameLabel]
 }
 
+// PodGroupNameFromMeta reads the group-name annotation first, then falls back to
+// the label, independently of the WorkloadIdentifierAnnotations feature gate.
+func PodGroupNameFromMeta(annotations, labels map[string]string) string {
+	if name := annotations[podconstants.GroupNameAnnotation]; name != "" {
+		return name
+	}
+	return labels[podconstants.GroupNameLabel]
+}
+
 func IsPodGroup(p *corev1.Pod) bool {
 	return GetPodGroupName(p) != ""
+}
+
+// PodSetName returns the name of the PodSet recorded in the Pod's
+// kueue.x-k8s.io/podset label, or "" if the label is not set.
+func PodSetName(p *corev1.Pod) kueue.PodSetReference {
+	return kueue.PodSetReference(p.Labels[constants.PodSetLabel])
 }

@@ -48,7 +48,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // shrinkable builds a victim of the "standalone" ClusterQueue with count Pods
@@ -74,7 +73,7 @@ func fixed(name string, count int32) *utiltestingapi.WorkloadWrapper {
 
 // beingEvicted marks the victim as already being evicted.
 func beingEvicted(wl *utiltestingapi.WorkloadWrapper) *utiltestingapi.WorkloadWrapper {
-	workloadevict.SetEvictedCondition(wl.Obj(), time.Now(), kueue.WorkloadEvictedByPreemption, "already evicted")
+	workload.SetEvictedCondition(wl.Obj(), time.Now(), kueue.WorkloadEvictedByPreemption, "already evicted")
 	return wl
 }
 
@@ -241,12 +240,12 @@ func (f planFixture) issue(t *testing.T, targets []*Target, deleted ...string) {
 		}
 		pp := target.PartialPreemption
 		if pp == nil {
-			if !workloadevict.IsEvicted(got) {
+			if !workload.IsEvicted(got) {
 				t.Errorf("Victim %q is not evicted", before.Name)
 			}
 			continue
 		}
-		if workloadevict.IsEvicted(got) {
+		if workload.IsEvicted(got) {
 			t.Errorf("Victim %q is evicted, want it to stay admitted", before.Name)
 		}
 		if retained, found := workload.PreemptionRetainedCount(got, pp.PodSet); !found || retained != pp.RetainedCount {

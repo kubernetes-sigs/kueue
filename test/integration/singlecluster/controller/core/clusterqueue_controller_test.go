@@ -305,7 +305,7 @@ var _ = ginkgo.Describe("ClusterQueue controller", ginkgo.Label("controller:clus
 			behavioral.ExpectLQPendingWorkloadsMetric(localQueue, 1, 0)
 			behavioral.ExpectLQReservingActiveWorkloadsMetric(localQueue, 4)
 
-			ginkgo.By("Checking the resource pending metrics reflect only the remaining pending workload (\"six\": cpu=1, gpu=1)", func() {
+			ginkgo.By(`Checking the resource pending metrics reflect only the remaining pending workload ("six": cpu=1, gpu=1)`, func() {
 				behavioral.ExpectCQResourcePendingMetric(clusterQueue, string(corev1.ResourceCPU), gomega.Equal(1.0))
 				behavioral.ExpectCQResourcePendingMetric(clusterQueue, string(resourceGPU), gomega.Equal(1.0))
 			})

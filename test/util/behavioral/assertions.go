@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/format"
 	"go.uber.org/zap/zaptest/observer"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -95,4 +98,28 @@ func AssertMsgObjList(message string, list client.ObjectList) func() string {
 func IsLoggedEntryAConcurrentModification(le observer.LoggedEntry) bool {
 	errLog, ok := le.ContextMap()["error"].(string)
 	return ok && utillogging.IsWriteConflictError(errLog)
+}
+
+// ExpectNextRetryAfterTimeout waits until the namespace/name request has failed,
+// with an error that mentions errSubstring, often enough that its next retry is
+// more than twice Timeout away. A check of up to Timeout that starts after this
+// returns then ends before the retry. Every reconcile of the request must fail,
+// since a success resets the backoff.
+func ExpectNextRetryAfterTimeout(logs *observer.ObservedLogs, namespace, name, errSubstring string) {
+	ginkgo.GinkgoHelper()
+	// The controller's default rate limiter waits 5ms after the first failure
+	// and doubles the wait after each further one.
+	n := 1
+	for wait := 5 * time.Millisecond; wait <= 2*Timeout; wait *= 2 {
+		n++
+	}
+	gomega.Eventually(func(g gomega.Gomega) {
+		failed := logs.Filter(func(le observer.LoggedEntry) bool {
+			m := le.ContextMap()
+			errLog, ok := m["error"].(string)
+			return ok && le.Message == "Reconciler error" && m["namespace"] == namespace && m["name"] == name &&
+				strings.Contains(errLog, errSubstring)
+		}).Len()
+		g.Expect(failed).To(gomega.BeNumerically(">=", n))
+	}, MediumTimeout, Interval).Should(gomega.Succeed())
 }

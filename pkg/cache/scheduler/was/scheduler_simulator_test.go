@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,29 +42,25 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
-	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/scheduler-library/pkg/framework"
-	schedLibPreemption "sigs.k8s.io/scheduler-library/pkg/preemption"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
-	schedLibSnapshot "sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -270,6 +267,7 @@ func TestNodePortsFeasibility(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CreateSnapshot failed: %v", err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 			stats := &simulator.NodeExclusionStats{}
 			podTemplate := &corev1.PodTemplateSpec{Spec: tc.candidateSpec}
@@ -291,14 +289,8 @@ func TestNodePortsFeasibility(t *testing.T) {
 				gotNames[r.GetNode().Name] = true
 			}
 
-			if len(gotNames) != len(tc.wantFeasible) {
-				t.Errorf("got feasible nodes %v, want %v", gotNames, tc.wantFeasible)
-				return
-			}
-			for n := range tc.wantFeasible {
-				if !gotNames[n] {
-					t.Errorf("expected node %s to be feasible, got %v", n, gotNames)
-				}
+			if diff := cmp.Diff(tc.wantFeasible, gotNames); diff != "" {
+				t.Errorf("Unexpected feasible nodes (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -330,6 +322,7 @@ func TestNodeUnschedulableFeasibility(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Snapshot failed: %v", err)
 		}
+		schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 		candidates := func(yield func(simulator.Candidate) bool) {
 			for _, n := range nodes {
@@ -402,6 +395,7 @@ func TestProfileSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidates := func(yield func(simulator.Candidate) bool) {
 		for _, n := range nodes {
@@ -443,14 +437,7 @@ func TestProfileSelection(t *testing.T) {
 
 	// On the same simulator, ScheduleWorkload must still enforce NodeResourcesFit
 	// via placementProfileScheduler.
-	pg := &schedulingv1beta1.PodGroup{
-		ObjectMeta: testingpod.MakePod("pg", "default").Obj().ObjectMeta,
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", "default").GangMinCount(1).Obj()
 	if err := schedulerSimulator.AddPodGroup(ctx, pg); err != nil {
 		t.Fatalf("AddPodGroup failed: %v", err)
 	}
@@ -591,6 +578,7 @@ func TestPreemptWorkload(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Snapshot failed: %v", err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 			if checkFeasible(schedulerSimulator) {
 				t.Errorf("expected non-feasible before preemption")
@@ -639,7 +627,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating WAS snapshot: %v", err)
 	}
-	podSimulator := sim.(simulator.PodPreemptingSimulator)
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 	feasible := func(port int32) bool {
 		candidate := corev1.PodTemplateSpec{Spec: *first.Spec.DeepCopy()}
 		candidate.Spec.Containers[0].Ports[0].HostPort = port
@@ -659,7 +647,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	replacement := first.DeepCopy()
 	replacement.UID = "replaced-uid"
 	podTracker.Track(replacement)
-	wrongRevert, err := podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: "replaced-uid"}})
+	wrongRevert, err := sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: "replaced-uid"}})
 	if err != nil {
 		t.Fatalf("probing a replaced Pod: %v", err)
 	}
@@ -669,7 +657,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err := wrongRevert(); err != nil {
 		t.Fatalf("restoring replaced-Pod probe: %v", err)
 	}
-	revert, err := podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
+	revert, err := sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
 	if err != nil {
 		t.Fatalf("removing selected Pod: %v", err)
 	}
@@ -686,8 +674,8 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating replacement snapshot: %v", err)
 	}
-	podSimulator = sim.(simulator.PodPreemptingSimulator)
-	wrongRevert, err = podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
+	sim, _ = simulatortesting.WrapForTest(t, sim)
+	wrongRevert, err = sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
 	if err != nil {
 		t.Fatalf("probing the old UID in the next snapshot: %v", err)
 	}
@@ -697,7 +685,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err := wrongRevert(); err != nil {
 		t.Fatalf("restoring old-UID probe: %v", err)
 	}
-	revert, err = podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(replacement), UID: replacement.UID}})
+	revert, err = sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(replacement), UID: replacement.UID}})
 	if err != nil {
 		t.Fatalf("probing the new UID in the next snapshot: %v", err)
 	}
@@ -762,6 +750,7 @@ func TestSimulate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	if checkFeasible(schedulerSimulator) {
 		t.Errorf("Expected node1 to be unfeasible before simulation")
@@ -844,6 +833,7 @@ func TestSnapshotWithVirtualPods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidateSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -1018,6 +1008,7 @@ func TestPreemptVirtualPods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 
 	candidateSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -1106,6 +1097,7 @@ func TestPreemptWorkloadReleasesPodsOnEveryNode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 			probe := testingpod.MakePod("probe", ns).Obj()
 			probe.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080, Protocol: corev1.ProtocolTCP}}
 			feasible := func() []string {
@@ -1181,6 +1173,7 @@ func withPreFilterErrorPlugin(profile *schedulerconfig.KubeSchedulerProfile, reg
 // newTestSimulatorWithPodGroups builds a wasSimulator the same way the factory
 // does, but seeds the snapshot with PodGroups, which ScheduleWorkload resolves the
 // workload's Pods against and the factory has no way to provide yet.
+// The returned simulator checks the SchedulerSimulator contract on every call.
 func newTestSimulatorWithPodGroups(
 	ctx context.Context,
 	t *testing.T,
@@ -1188,75 +1181,48 @@ func newTestSimulatorWithPodGroups(
 	existingPods []*corev1.Pod,
 	podGroups []*schedulingv1beta1.PodGroup,
 	opts ...testSimulatorOption,
-) *wasSimulator {
+) simulator.SchedulerSimulator {
 	t.Helper()
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg, err := framework.UpdateSimulatorConfig(newWASSchedulerConfig())
-	if err != nil {
-		t.Fatalf("UpdateSimulatorConfig failed: %v", err)
-	}
-	registry, err := framework.SimulatorRegistry()
-	if err != nil {
-		t.Fatalf("SimulatorRegistry failed: %v", err)
-	}
+	cfg := newWASSchedulerConfig()
+	registry := frameworkruntime.Registry{}
 	for _, opt := range opts {
 		for i := range cfg.Profiles {
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...),
-		upstreamsync.WithFrameworkOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
 	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
-	informerFactory.StartWithContext(ctx)
-	if err := informerFactory.WaitForCacheSyncWithContext(ctx).AsError(); err != nil {
-		t.Fatalf("WaitForCacheSync failed: %v", err)
-	}
-	if err := comps.WaitForHandlersSync(ctx); err != nil {
-		t.Fatalf("WaitForHandlersSync failed: %v", err)
-	}
-
-	snap := cache.NewTestSnapshotWithPodGroups(existingPods, nodes, podGroups)
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, snap,
-		upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
+	clusterSnap, err := factory.newSnapshot(ctx, existingPods, nodes, podGroups)
 	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
+		t.Fatalf("newSnapshot failed: %v", err)
 	}
-	framework.ApplySimulationNeutralizers(profiles)
 
 	tracker := &podtracker.Tracker{}
 	for _, pod := range existingPods {
 		tracker.Track(pod)
 	}
 	sim := &wasSimulator{
-		wasSnapshot:        schedLibSnapshot.New(snap, profiles),
+		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
-	sim.emptyCluster.build = func(ctx context.Context) (*schedLibSnapshot.ClusterSnapshot, error) {
-		emptySnap := cache.NewTestSnapshotWithPodGroups(podsNotManagedByKueue(existingPods), nodes, podGroups)
-		emptyProfiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, emptySnap,
-			upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
-		if err != nil {
-			return nil, err
-		}
-		framework.ApplySimulationNeutralizers(emptyProfiles)
-		return schedLibSnapshot.New(emptySnap, emptyProfiles), nil
+	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
+		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
 	}
-	return sim
+	wrapped, _ := simulatortesting.WrapForTest(t, sim)
+	return wrapped
 }
 
 // cmpErrorMessage compares errors by message, as the scheduler-library returns
 // plain fmt.Errorf errors that cannot be matched with errors.Is.
 var cmpErrorMessage = cmp.Comparer(func(a, b error) bool {
 	if a == nil || b == nil {
-		return a == b
+		// At least one is nil, so they are equal only when both are nil.
+		// errorlint rejects a == b on errors.
+		return a == nil && b == nil
 	}
 	return a.Error() == b.Error()
 })
@@ -1300,17 +1266,17 @@ func (f *fakePreemptionFilter) MayFit() bool {
 func TestScheduleWorkload(t *testing.T) {
 	const ns = "default"
 
-	makeNode := func(name, cpu string) *corev1.Node {
-		return testingnode.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse(cpu),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready().
-			Obj()
+	baseNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourcePods: resource.MustParse("10")}).
+		Ready()
+	nodes := []*corev1.Node{
+		baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+			Obj(),
+		baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+			Obj(),
 	}
-	nodes := []*corev1.Node{makeNode("node1", "4"), makeNode("node2", "4")}
 
 	// node1Blocker holds host port 8080 on node1, so a Pod asking for that port can
 	// only go to node2.
@@ -1321,39 +1287,18 @@ func TestScheduleWorkload(t *testing.T) {
 		Port(8080, 8080, corev1.ProtocolTCP).
 		Obj()
 
-	gangPodGroup := func(name string, minCount int32) *schedulingv1beta1.PodGroup {
-		return &schedulingv1beta1.PodGroup{
-			Name: name, Namespace: ns,
-			Spec: schedulingv1beta1.PodGroupSpec{
-				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: minCount},
-				},
-			},
-		}
-	}
-	// workloadPod returns a Pod of the scheduled workload, asking for host port
-	// 8080 and belonging to the given PodGroup (none when podGroup is empty).
-	workloadPod := func(name, podGroup string) *testingpod.PodWrapper {
-		w := testingpod.MakePod(name, ns).
-			UID(name+"-uid").
-			Port(8080, 8080, corev1.ProtocolTCP)
-		if podGroup != "" {
-			w.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new(podGroup)}
-		}
-		return w
-	}
+	// portPod is a workload Pod asking for host port 8080. Clone it before setting
+	// the name, UID, and PodGroup.
+	portPod := testingpod.MakePod("", ns).Port(8080, 8080, corev1.ProtocolTCP)
 	key := func(name string) client.ObjectKey {
 		return client.ObjectKey{Namespace: ns, Name: name}
-	}
-	failedPlacement := func(reason string) *simulator.PodPlacement {
-		return &simulator.PodPlacement{Reasons: []string{reason}}
 	}
 	wlRef := func(name string) workload.Reference {
 		return workload.NewReference(ns, name)
 	}
 
 	// otherSchedulerPod is a workload Pod naming a scheduler the simulator does not build.
-	otherSchedulerPod := workloadPod("p", "pg").Obj()
+	otherSchedulerPod := portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()
 	otherSchedulerPod.Spec.SchedulerName = "secondary-scheduler"
 
 	cases := map[string]struct {
@@ -1374,21 +1319,21 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{},
 		},
 		"pod outside any PodGroup: the result reports the error": {
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("in-group", "pg").Obj(),
-				workloadPod("no-group", "").Obj(),
+				portPod.Clone().Name("in-group").UID("in-group-uid").SchedulingGroup("pg").Obj(),
+				portPod.Clone().Name("no-group").UID("no-group-uid").Obj(),
 			},
 			wantError: errors.New(`failed to build pod group hierarchy: validation failed: pod "no-group" does not belong to any PodGroup`),
 		},
 		"PodGroup missing from the snapshot: the result reports the error": {
-			pods:      []*corev1.Pod{workloadPod("p", "missing").Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("missing").Obj()},
 			wantError: errors.New("failed to build pod group hierarchy: failed to get pod group default/missing from snapshot: pod group state not found for pod group podgroup/default/missing"),
 		},
 		"pod is placed on the only feasible node": {
 			existingPods: []*corev1.Pod{node1Blocker},
-			podGroups:    []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:         []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			podGroups:    []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:         []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node2"},
 			},
@@ -1397,7 +1342,7 @@ func TestScheduleWorkload(t *testing.T) {
 		// not build is judged by that profile rather than failing to schedule.
 		"pod naming another scheduler is placed on the only feasible node": {
 			existingPods: []*corev1.Pod{node1Blocker},
-			podGroups:    []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			podGroups:    []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods:         []*corev1.Pod{otherSchedulerPod},
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node2"},
@@ -1405,17 +1350,19 @@ func TestScheduleWorkload(t *testing.T) {
 		},
 		"pod with no feasible node fails": {
 			existingPods: []*corev1.Pod{node1Blocker},
-			podGroups:    []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:         []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			podGroups:    []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:         []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			wantPlacements: simulator.PodPlacements{
-				key("p"): failedPlacement("0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."),
+				key("p"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 		"pods of the workload are each placed on their feasible node": {
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("p1", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
-				workloadPod("p2", "pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
+				portPod.Clone().Name("p1").UID("p1-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
+				portPod.Clone().Name("p2").UID("p2-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): {Node: "node1"},
@@ -1426,14 +1373,16 @@ func TestScheduleWorkload(t *testing.T) {
 		// there. The library fails the whole workload when any of its Pods does
 		// not fit, so none of them is placed, not even the one that would fit.
 		"one pod of the workload cannot be placed: none of its pods is placed": {
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("p1", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
-				workloadPod("p2", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
+				portPod.Clone().Name("p1").UID("p1-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
+				portPod.Clone().Name("p2").UID("p2-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"),
-				key("p2"): failedPlacement("0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."),
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"}},
+				key("p2"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 		// The library tries the Pods in order and stops as soon as gang quorum
@@ -1442,35 +1391,42 @@ func TestScheduleWorkload(t *testing.T) {
 		//   - "rejected" fails with its own node-affinity status;
 		//   - "skipped1" and "skipped2" are not tried and also get the PodGroup's status.
 		"pods placed, rejected and skipped by the library": {
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 4)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(4).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("fits", "pg").Obj(),
-				workloadPod("rejected", "pg").NodeSelector(corev1.LabelHostname, "missing").Obj(),
-				workloadPod("skipped1", "pg").Obj(),
-				workloadPod("skipped2", "pg").Obj(),
+				portPod.Clone().Name("fits").UID("fits-uid").SchedulingGroup("pg").Obj(),
+				portPod.Clone().Name("rejected").UID("rejected-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "missing").Obj(),
+				portPod.Clone().Name("skipped1").UID("skipped1-uid").SchedulingGroup("pg").Obj(),
+				portPod.Clone().Name("skipped2").UID("skipped2-uid").SchedulingGroup("pg").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("fits"):     failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
-				key("rejected"): failedPlacement("0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."),
-				key("skipped1"): failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
-				key("skipped2"): failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
+				key("fits"):     &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
+				key("rejected"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."}},
+				key("skipped1"): &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
+				key("skipped2"): &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
 			},
 		},
 		// A plugin error fails the whole call rather than a single Pod.
 		"PreFilter plugin error surfaces as SchedulingResult.Error": {
-			podGroups:     []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 4)},
+			podGroups:     []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(4).Obj()},
 			simulatorOpts: []testSimulatorOption{withPreFilterErrorPlugin},
 			pods: []*corev1.Pod{
-				workloadPod("fits", "pg").Obj(),
-				workloadPod("errors", "pg").Label(preFilterErrorPodLabel, "true").Obj(),
-				workloadPod("skipped1", "pg").Obj(),
-				workloadPod("skipped2", "pg").Obj(),
+				portPod.Clone().Name("fits").UID("fits-uid").SchedulingGroup("pg").Obj(),
+				portPod.Clone().Name("errors").UID("errors-uid").SchedulingGroup("pg").Label(preFilterErrorPodLabel, "true").Obj(),
+				portPod.Clone().Name("skipped1").UID("skipped1-uid").SchedulingGroup("pg").Obj(),
+				portPod.Clone().Name("skipped2").UID("skipped2-uid").SchedulingGroup("pg").Obj(),
 			},
 			wantError: errors.New(`failed to schedule other pod from a pod group: running PreFilter plugin "TestPreFilterError": injected PreFilter error for pod errors`),
 		},
 		"node resources: only one of two pods fits: the workload fails": {
-			nodes:     []*corev1.Node{makeNode("node1", "4"), makeNode("node2", "8")},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					Obj(),
+				baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1484,14 +1440,21 @@ func TestScheduleWorkload(t *testing.T) {
 					Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"),
-				key("p2"): failedPlacement("0/2 nodes are available: 2 Insufficient cpu."),
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"}},
+				key("p2"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 2 Insufficient cpu."}},
 			},
 		},
 		// Ensure 6cpu pod ends up on the 8cpu node, and 3cpu pod on the 4cpu node.
 		"node resources: pods are assigned to nodes that can fit them": {
-			nodes:     []*corev1.Node{makeNode("node1", "4"), makeNode("node2", "8")},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					Obj(),
+				baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1510,7 +1473,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 		},
 		"node resources: pods filling a node each are placed on different nodes": {
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1546,10 +1509,10 @@ func TestScheduleWorkload(t *testing.T) {
 					Port(8080, 8080, corev1.ProtocolTCP).
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("p1", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
-				workloadPod("p2", "pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
+				portPod.Clone().Name("p1").UID("p1-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
+				portPod.Clone().Name("p2").UID("p2-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
 			},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithCommittedPreemptionVictims([]workload.Reference{wlRef("victim1"), wlRef("victim2"), wlRef("no-pod-workload")}),
@@ -1576,10 +1539,10 @@ func TestScheduleWorkload(t *testing.T) {
 					Port(8080, 8080, corev1.ProtocolTCP).
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
-				workloadPod("p1", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
-				workloadPod("p2", "pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
+				portPod.Clone().Name("p1").UID("p1-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
+				portPod.Clone().Name("p2").UID("p2-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node2").Obj(),
 			},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithCommittedPreemptionVictims([]workload.Reference{wlRef("victim1"), wlRef("victim2"), wlRef("victim2"), wlRef("victim1"), wlRef("no-pod-workload")}),
@@ -1638,7 +1601,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "3").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1680,7 +1643,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "3").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1699,8 +1662,8 @@ func TestScheduleWorkload(t *testing.T) {
 				simulator.WithCommittedPreemptionVictims([]workload.Reference{wlRef("victim1"), wlRef("victim2"), wlRef("no-pod-workload")}),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector."),
-				key("p2"): failedPlacement("minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"),
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector."}},
+				key("p2"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
 			},
 		},
 		"preemption: pod fits on node after preempting candidate workload": {
@@ -1713,8 +1676,8 @@ func TestScheduleWorkload(t *testing.T) {
 					Port(8080, 8080, corev1.ProtocolTCP).
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:      []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("victim-wl")})),
 			},
@@ -1733,8 +1696,8 @@ func TestScheduleWorkload(t *testing.T) {
 					Port(8080, 8080, corev1.ProtocolTCP).
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:      []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("podless-victim"), wlRef("victim-wl")})),
 			},
@@ -1744,7 +1707,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-wl")},
 		},
 		"preemption: workload fits after preempting ordered candidate workloads": {
-			nodes: []*corev1.Node{makeNode("node1", "10")},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1768,7 +1735,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "4").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1791,7 +1758,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-2")},
 		},
 		"preemption: fails when candidate workloads do not free enough resources": {
-			nodes: []*corev1.Node{makeNode("node1", "6")},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1808,7 +1779,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "4").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1825,8 +1796,8 @@ func TestScheduleWorkload(t *testing.T) {
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("victim-1")})),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("0/1 nodes are available: 1 Insufficient cpu."),
-				key("p2"): failedPlacement("minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"),
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"0/1 nodes are available: 1 Insufficient cpu."}},
+				key("p2"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
 			},
 		},
 		"preemption with filter: pod fits on free node, filter selects minimal initial segment of victims and reprieves unneeded ones": {
@@ -1854,8 +1825,8 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "1").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:      []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("victim-1"), wlRef("victim-2"), wlRef("victim-3")})),
 				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(preempted sets.Set[workload.Reference]) bool {
@@ -1868,7 +1839,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-2")},
 		},
 		"preemption with filter: node-level fit needs one victim, filter requires both victims": {
-			nodes: []*corev1.Node{makeNode("node1", "6")},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1885,7 +1860,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Request(corev1.ResourceCPU, "4").
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 2)},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
 					UID("p1-uid").
@@ -1911,9 +1886,13 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
 		},
 		"preemption with filter: preempts candidate workload without pods to free quota": {
-			nodes:     []*corev1.Node{makeNode("node1", "6")},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:      []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("podless-victim")})),
 				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(preempted sets.Set[workload.Reference]) bool {
@@ -1926,9 +1905,13 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("podless-victim")},
 		},
 		"preemption with filter: fails when preempting candidate workload without pods does not satisfy filter": {
-			nodes:     []*corev1.Node{makeNode("node1", "6")},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			pods:      []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("podless-victim")})),
 				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(sets.Set[workload.Reference]) bool {
@@ -1936,7 +1919,7 @@ func TestScheduleWorkload(t *testing.T) {
 				})),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p"): failedPlacement(FailedReasonSkipped),
+				key("p"): &simulator.PodPlacement{Reasons: []string{FailedReasonSkipped}},
 			},
 			wantPreemptCalls: map[workload.Reference]int{
 				wlRef("podless-victim"): 1,
@@ -1953,9 +1936,9 @@ func TestScheduleWorkload(t *testing.T) {
 					Port(8080, 8080, corev1.ProtocolTCP).
 					Obj(),
 			},
-			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			// workloadPod also requests port 8080.
-			pods: []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			podGroups: []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			// portPod also requests port 8080.
+			pods: []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithSimulateEmpty(true),
 			},
@@ -1965,14 +1948,16 @@ func TestScheduleWorkload(t *testing.T) {
 		},
 		"simulate empty: keeps pods not managed by Kueue": {
 			existingPods: []*corev1.Pod{node1Blocker},
-			podGroups:    []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
-			// workloadPod also requests port 8080.
-			pods: []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			podGroups:    []*schedulingv1beta1.PodGroup{utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
+			// portPod also requests port 8080.
+			pods: []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithSimulateEmpty(true),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p"): failedPlacement("0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."),
+				key("p"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 	}
@@ -2057,16 +2042,9 @@ func TestAddPodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	pg := &schedulingv1beta1.PodGroup{
-		Name:      "pg",
-		Namespace: "default",
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", "default").GangMinCount(1).Obj()
 	if err := sim.AddPodGroup(ctx, pg); err != nil {
 		t.Fatalf("AddPodGroup failed: %v", err)
 	}
@@ -2105,16 +2083,9 @@ func TestRemovePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	pg := &schedulingv1beta1.PodGroup{
-		Name:      "pg",
-		Namespace: "default",
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", "default").GangMinCount(1).Obj()
 	if err := sim.AddPodGroup(ctx, pg); err != nil {
 		t.Fatalf("AddPodGroup failed: %v", err)
 	}
@@ -2173,30 +2144,17 @@ func TestAddCompositePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	cpg := &schedulingv1alpha3.CompositePodGroup{
-		Name:      "cpg",
-		Namespace: "default",
-		Spec: schedulingv1alpha3.CompositePodGroupSpec{
-			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: 1},
-			},
-		},
-	}
+	cpg := utiltesting.MakeCompositePodGroup("cpg", "default").GangMinGroupCount(1).Obj()
 	if err := sim.AddCompositePodGroup(ctx, cpg); err != nil {
 		t.Fatalf("AddCompositePodGroup failed: %v", err)
 	}
 
-	pg := &schedulingv1beta1.PodGroup{
-		Name:      "pg",
-		Namespace: "default",
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-			ParentCompositePodGroupName: new("cpg"),
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", "default").
+		GangMinCount(1).
+		ParentCompositePodGroupName("cpg").
+		Obj()
 	if err := sim.AddPodGroup(ctx, pg); err != nil {
 		t.Fatalf("AddPodGroup failed: %v", err)
 	}
@@ -2239,30 +2197,17 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSimulator failed: %v", err)
 	}
+	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	cpg := &schedulingv1alpha3.CompositePodGroup{
-		Name:      "cpg",
-		Namespace: "default",
-		Spec: schedulingv1alpha3.CompositePodGroupSpec{
-			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: 1},
-			},
-		},
-	}
+	cpg := utiltesting.MakeCompositePodGroup("cpg", "default").GangMinGroupCount(1).Obj()
 	if err := sim.AddCompositePodGroup(ctx, cpg); err != nil {
 		t.Fatalf("AddCompositePodGroup failed: %v", err)
 	}
 
-	pg := &schedulingv1beta1.PodGroup{
-		Name:      "pg",
-		Namespace: "default",
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-			ParentCompositePodGroupName: new("cpg"),
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", "default").
+		GangMinCount(1).
+		ParentCompositePodGroupName("cpg").
+		Obj()
 	if err := sim.AddPodGroup(ctx, pg); err != nil {
 		t.Fatalf("AddPodGroup failed: %v", err)
 	}
@@ -2294,49 +2239,69 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	}
 }
 
-func Test_newWASSchedulerConfig_GangSchedulingPluginEnabled(t *testing.T) {
+func TestScheduleWorkload_GangScheduling(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
-	ctx := klog.NewContext(t.Context(), logr.Discard())
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
 
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg := newWASSchedulerConfig()
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...))
-	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
-	}
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, cache.NewEmptySnapshot())
-	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
-	}
-
-	pod := testingpod.MakePod("p1", "default").UID("p1-uid").Obj()
-	pod.Spec.SchedulerName = placementProfileScheduler
-	schedFwk, err := profiles.FrameworkForPod(pod)
-	if err != nil {
-		t.Fatalf("FrameworkForPod failed: %v", err)
-	}
-
-	pgInfo := &k8sframework.PodGroupInfo{
-		PodGroup: &schedulingv1beta1.PodGroup{
-			Spec: schedulingv1beta1.PodGroupSpec{
-				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
-				},
+	testCases := map[string]struct {
+		pods           []*corev1.Pod
+		wantPlacements simulator.PodPlacements
+	}{
+		"fewer pods than minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+			},
+		},
+		"pods satisfy minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+				testingpod.MakePod("p2", "default").UID("p2-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Node: "node1"},
+				{Namespace: "default", Name: "p2"}: {Node: "node1"},
 			},
 		},
 	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			nodes := []*corev1.Node{
+				testingnode.MakeNode("node1").
+					Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			}
+			factory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			sim, err := factory.NewSimulator(ctx, nodes, &podtracker.Tracker{})
+			if err != nil {
+				t.Fatalf("NewSimulator failed: %v", err)
+			}
+			sim, _ = simulatortesting.WrapForTest(t, sim)
+			pg := utiltesting.MakePodGroup("pg", "default").GangMinCount(2).Obj()
+			if err := sim.AddPodGroup(ctx, pg); err != nil {
+				t.Fatalf("AddPodGroup failed: %v", err)
+			}
 
-	// Fewer pods than MinCount (1 < 2) must be rejected
-	status := schedFwk.RunPlacementFeasiblePlugins(ctx, k8sframework.NewCycleState(), pgInfo, k8sframework.PlacementProgress{
-		Remaining: 1,
-		Scheduled: 0,
-	})
-	if status.Code() != fwk.Unschedulable {
-		t.Errorf("RunPlacementFeasiblePlugins status = %v, want %v", status.Code(), fwk.Unschedulable)
+			got := sim.ScheduleWorkload(ctx, tc.pods)
+			if diff := cmp.Diff(tc.wantPlacements, got.PodPlacements, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected placements (-want,+got):\n%s", diff)
+			}
+			var wantErr error
+			if diff := cmp.Diff(&wantErr, &got.Error, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected error (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -2373,14 +2338,7 @@ func TestScheduleWorkload_PreemptionCandidateOrdering(t *testing.T) {
 		candidates[i] = workload.NewReference(ns, fmt.Sprintf("victim-%d", idx))
 	}
 
-	pg := &schedulingv1beta1.PodGroup{
-		Name: "pg", Namespace: ns,
-		Spec: schedulingv1beta1.PodGroupSpec{
-			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-			},
-		},
-	}
+	pg := utiltesting.MakePodGroup("pg", ns).GangMinCount(1).Obj()
 
 	for k := 1; k <= 9; k++ {
 		t.Run(fmt.Sprintf("K=%d", k), func(t *testing.T) {
@@ -2480,15 +2438,8 @@ func TestWASLoggerName(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSimulator failed: %v", err)
 		}
-		pg := &schedulingv1beta1.PodGroup{
-			Name:      "pg",
-			Namespace: "default",
-			Spec: schedulingv1beta1.PodGroupSpec{
-				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
-				},
-			},
-		}
+		sim, _ = simulatortesting.WrapForTest(t, sim)
+		pg := utiltesting.MakePodGroup("pg", "default").GangMinCount(1).Obj()
 		if err := sim.AddPodGroup(discardCtx, pg); err != nil {
 			t.Fatalf("AddPodGroup failed: %v", err)
 		}
@@ -2508,11 +2459,22 @@ func TestWASLoggerName(t *testing.T) {
 	})
 }
 
+func TestNewWASSimulatorFactory_NilFactoryOnError(t *testing.T) {
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	factory, err := NewWASSimulatorFactory(ctx, &rest.Config{Host: "["})
+	if _, ok := errors.AsType[*url.Error](err); !ok {
+		t.Fatalf("NewWASSimulatorFactory() error = %v, want *url.Error", err)
+	}
+	if factory != nil {
+		t.Fatalf("NewWASSimulatorFactory returned a non-nil factory on error: %v", factory)
+	}
+}
+
 func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	factory, err := NewWASSimulatorFactory(ctx, nil)
+	factory, err := newWASSimulatorFactory(ctx, nil, newWASSchedulerConfig())
 	if err != nil {
-		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
 
 	podTracker := &podtracker.Tracker{}
@@ -2624,5 +2586,108 @@ func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	cacheLen := factory.virtualPods.len()
 	if cacheLen != 0 {
 		t.Errorf("expected virtualPods to be pruned to 0, got %d", cacheLen)
+	}
+}
+
+func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		kubefeatures.GenericWorkload:                 true,
+		kubefeatures.TopologyAwareWorkloadScheduling: true,
+	})
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+	const (
+		ns            = "default"
+		blockLabel    = "cloud.com/block"
+		podIndexLabel = "batch.kubernetes.io/job-completion-index"
+	)
+
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	baseNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourcePods: resource.MustParse("10")}).
+		Ready()
+	blockA := baseNode.Clone().
+		Label(blockLabel, "block-a").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
+	blockB := baseNode.Clone().
+		Label(blockLabel, "block-b").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
+	// block-a only has 2 nodes with 2 CPU each (cannot fit 3 pods), while block-b has 3 nodes with 4 CPU each
+	nodes := []*corev1.Node{
+		blockA.Clone().Name("a-0").Label(corev1.LabelHostname, "a-0").Obj(),
+		blockA.Clone().Name("a-1").Label(corev1.LabelHostname, "a-1").Obj(),
+		blockB.Clone().Name("b-0").Label(corev1.LabelHostname, "b-0").Obj(),
+		blockB.Clone().Name("b-1").Label(corev1.LabelHostname, "b-1").Obj(),
+		blockB.Clone().Name("b-2").Label(corev1.LabelHostname, "b-2").Obj(),
+	}
+
+	sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, nil)
+
+	wl := utiltestingapi.MakeWorkload("wl-group", ns).
+		UID("wl-group-uid").
+		PodSets(
+			*utiltestingapi.MakePodSet("leader", 1).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+			*utiltestingapi.MakePodSet("worker", 2).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+		).
+		Obj()
+
+	vpgs, err := BuildVirtualPodGroups(wl)
+	if err != nil {
+		t.Fatalf("BuildVirtualPodGroups failed: %v", err)
+	}
+	if len(vpgs.CompositePodGroups) != 0 {
+		t.Fatalf("expected 0 CompositePodGroups, got %d", len(vpgs.CompositePodGroups))
+	}
+	if len(vpgs.PodGroups) != 1 {
+		t.Fatalf("expected 1 shared PodGroup, got %d", len(vpgs.PodGroups))
+	}
+	if err := sim.AddPodGroup(ctx, vpgs.PodGroups[0]); err != nil {
+		t.Fatalf("AddPodGroup failed: %v", err)
+	}
+
+	var pods []*corev1.Pod
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		psPods, err := CandidateVirtualPodsForPodSet(wl, ps, ps.Count, CandidatePodOptions{
+			LeafPGForPod: func(replicaIdx int) string {
+				return vpgs.LeafPGForPod(ps.Name, replicaIdx)
+			},
+			PodIndexOffset: vpgs.PodIndexOffset(ps.Name),
+		})
+		if err != nil {
+			t.Fatalf("CandidateVirtualPodsForPodSet(%s) failed: %v", ps.Name, err)
+		}
+		pods = append(pods, psPods.Pods()...)
+	}
+
+	wantIndexes := []string{"0", "1", "2"}
+	for i, pod := range pods {
+		if got := pod.Labels[podIndexLabel]; got != wantIndexes[i] {
+			t.Errorf("pod[%d].Labels[%q] = %q, want %q", i, podIndexLabel, got, wantIndexes[i])
+		}
+	}
+
+	res := sim.ScheduleWorkload(ctx, pods)
+	if res.Error != nil {
+		t.Fatalf("ScheduleWorkload failed: %v", res.Error)
+	}
+	for _, pod := range pods {
+		pl := res.PodPlacements[client.ObjectKeyFromObject(pod)]
+		if pl == nil || !pl.IsSuccess() {
+			t.Fatalf("pod %s was not placed: %+v", pod.Name, pl)
+		}
+		if !strings.HasPrefix(string(pl.Node), "b-") {
+			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
+		}
 	}
 }

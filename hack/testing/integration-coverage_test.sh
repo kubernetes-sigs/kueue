@@ -68,6 +68,7 @@ GINKGO := $work/bin/ginkgo
 GO_CMD := $work/bin/go
 INTEGRATION_TARGET := ./test/integration/singlecluster/...
 INTEGRATION_TARGET_MULTIKUEUE := ./test/integration/multikueue/...
+INTEGRATION_COMPILERS_MULTIKUEUE := 2
 include $project/hack/make/test.mk
 .PHONY: compile-crd-manifests envtest ginkgo dep-crds ginkgo-top kueuectl
 compile-crd-manifests envtest ginkgo dep-crds ginkgo-top kueuectl:
@@ -84,6 +85,9 @@ for target in test-integration-run test-multikueue-integration; do
   : > "$MOCK_CALLS"
   run_make "$target" 1
   grep -F -- '--cover --coverpkg=sigs.k8s.io/kueue/... --coverprofile=integration-cover.out' "$MOCK_CALLS" >/dev/null
+  if [[ "$target" == test-multikueue-integration ]]; then
+    grep -F -- '-compilers=2' "$MOCK_CALLS" >/dev/null
+  fi
   grep -F 'go tool cover' "$MOCK_CALLS" >/dev/null
   grep -qx 'sigs.k8s.io/kueue/pkg/controller/x.go:1.1,2.1 1 3' "$work/artifacts/filtered.cov"
   [[ -s "$work/artifacts/filtered.html" ]]

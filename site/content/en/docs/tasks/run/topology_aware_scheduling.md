@@ -275,7 +275,8 @@ additional placement behavior:
 - **Multi-layer topology** - express slice constraints at up to three
   topology layers in one annotation using
   `kueue.x-k8s.io/podset-slice-required-topology-constraints`. This is
-  controlled by the alpha `TASMultiLayerTopology` feature gate; see the
+  controlled by the `TASMultiLayerTopology` feature gate (beta, enabled by
+  default since v0.19); see the
   [Multi-Layer Topology](/docs/concepts/topology_aware_scheduling#multi-layer-topology)
   section of the concepts page.
 

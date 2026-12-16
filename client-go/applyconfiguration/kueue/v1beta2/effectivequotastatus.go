@@ -40,13 +40,11 @@ type EffectiveQuotaStatusApplyConfiguration struct {
 	// to the new nominalQuota.
 	// An empty list is valid. The scheduler uses it without falling back to
 	// spec.resourceGroups.
-	//
 	ResourceGroups []ResourceGroupApplyConfiguration `json:"resourceGroups,omitempty"`
 	// expirationTime is the time after which the effective quota expires. Kueue
 	// then ignores resourceGroups and uses spec.resourceGroups. The component
 	// managing the effective quota extends it while it keeps managing it.
 	// When omitted, the effective quota does not expire.
-	//
 	ExpirationTime *v1.Time `json:"expirationTime,omitempty"`
 }
 

@@ -19,6 +19,7 @@ package dqo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -105,12 +107,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&kueue.Cohort{},
 			handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(participantUpdatePredicate),
 		).
 		Watches(
 			&kueue.ClusterQueue{},
 			handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(participantUpdatePredicate),
 		).
 		Watches(
 			&kueuealpha.DynamicQuotaOrchestrator{},
@@ -138,6 +140,36 @@ var otherDQOUpdatePredicate = predicate.Funcs{
 		newDQO, newOK := e.ObjectNew.(*kueuealpha.DynamicQuotaOrchestrator)
 		return oldOK && newOK && isDistributedFalse(oldDQO) != isDistributedFalse(newDQO)
 	},
+}
+
+// participantUpdatePredicate filters ClusterQueue and Cohort updates that can affect orchestrators.
+// Besides spec changes, it passes updates where status.effectiveQuotas appears, disappears or
+// changes its orchestratorRef, because releasing an effective quota can resolve an ownership conflict.
+var participantUpdatePredicate = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		if e.ObjectOld == nil || e.ObjectNew == nil {
+			return false
+		}
+		if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+			return true
+		}
+		return !ptr.Equal(effectiveQuotasOrchestratorRef(e.ObjectOld), effectiveQuotasOrchestratorRef(e.ObjectNew))
+	},
+}
+
+// effectiveQuotasOrchestratorRef returns the orchestratorRef of a ClusterQueue or Cohort status.effectiveQuotas, or nil if unset.
+func effectiveQuotasOrchestratorRef(obj client.Object) *kueue.EffectiveQuotaStatusOrchestratorRef {
+	var quotas *kueue.EffectiveQuotaStatus
+	switch o := obj.(type) {
+	case *kueue.ClusterQueue:
+		quotas = o.Status.EffectiveQuotas
+	case *kueue.Cohort:
+		quotas = o.Status.EffectiveQuotas
+	}
+	if quotas == nil {
+		return nil
+	}
+	return &quotas.OrchestratorRef
 }
 
 // mapCapacityProviderToDQOs maps a CapacityProvider event to reconcile requests for all DynamicQuotaOrchestrators referencing it.
@@ -247,13 +279,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	default:
 		var err error
 		if renewAt, err = r.reconcileDistribution(ctx, &orchestrator, orchestrator.Status.EffectiveCapacity); err != nil {
-			log.Error(err, "Failed to distribute quotas")
-			distributionErr = err
+			distributionErr = fmt.Errorf("distributing quotas: %w", err)
 		}
 	}
 
 	if err := r.updateStatus(ctx, &orchestrator, oldStatus); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(distributionErr, err)
 	}
 	if distributionErr != nil {
 		return ctrl.Result{}, distributionErr

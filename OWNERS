@@ -50,6 +50,16 @@ filters:
     approvers:
       - release-team
 
+  # Any directory depth: values.yaml
+  "values\\.yaml$":
+    approvers:
+      - release-team
+
+  # Any directory depth: kustomization.yaml
+  "kustomization\\.yaml$":
+    approvers:
+      - release-team
+
   "^SECURITY-INSIGHTS\\.yaml$":
     approvers:
       - release-team
@@ -99,6 +109,16 @@ filters:
     emeritus_approvers:
       - test-emeritus-approvers
 
+  # Generated test mocks. The filter lives here because
+  # `make generate-mocks` removes internal/mocks before regenerating it.
+  "^internal/mocks/":
+    approvers:
+      - test-approvers
+    reviewers:
+      - test-reviewers
+    emeritus_approvers:
+      - test-emeritus-approvers
+
   # Agent instructions and experimental agent
   "^AGENTS\\.md$":
     approvers:
@@ -131,3 +151,8 @@ filters:
       - infra-approvers
     reviewers:
       - infra-reviewers
+
+  # Any directory depth: visibility*_test.go
+  "/visibility(_.*)?_test\\.go$":
+    approvers:
+      - visibility-approvers

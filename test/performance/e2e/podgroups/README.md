@@ -32,7 +32,7 @@ resources are created in the kueue-pod-performance-1 namespace.
 | -----------       | ----------- |
 | PODS_TOTAL_QUOTA  | Total number of pods Kueue will admit at a single time |
 | QUEUES            | Number of ClusterQueues. `PODS_TOTAL_QUOTA` is evenly divided between these queues |
-| COHORTS           | Number of Cohorts. ClusterQueues are evenly divided between theese cohorts |
+| COHORTS           | Number of Cohorts. ClusterQueues are evenly divided between these cohorts |
 | BORROW_RATIO      | Fraction of nominal quota a ClusterQueue may borrow from its Cohort |
 | PODS              | Number of pods to create during the test |
 | WORKLOADS         | Number of workloads; pods are divided evenly between workloads |

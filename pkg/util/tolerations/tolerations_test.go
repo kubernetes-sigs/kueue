@@ -21,6 +21,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
 func TestEqual(t *testing.T) {
@@ -281,9 +283,8 @@ func TestCopyIfOnlyAdded(t *testing.T) {
 func TestCopyAddedByName(t *testing.T) {
 	first := corev1.Toleration{Key: "first", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
 	second := corev1.Toleration{Key: "second", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
-	template := func(tolerations ...corev1.Toleration) *corev1.PodTemplateSpec {
-		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Tolerations: tolerations}}
-	}
+	firstOnly := utiltesting.MakePodTemplate("pod", "ns").Toleration(first)
+	firstAndSecond := firstOnly.Clone().Toleration(second)
 
 	cases := map[string]struct {
 		dst         map[string]*corev1.PodTemplateSpec
@@ -292,27 +293,27 @@ func TestCopyAddedByName(t *testing.T) {
 		wantUpdated bool
 	}{
 		"equal": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": template(first)},
-			src:         map[string]*corev1.PodTemplateSpec{"a": template(first)},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": template(first)},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
 			wantUpdated: false,
 		},
 		"added toleration to one template": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": template(first), "b": template(first)},
-			src:         map[string]*corev1.PodTemplateSpec{"a": template(first, second), "b": template(first)},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": template(first, second), "b": template(first)},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template, "b": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template, "b": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template, "b": &firstOnly.Clone().Template},
 			wantUpdated: true,
 		},
 		"removed toleration": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": template(first, second)},
-			src:         map[string]*corev1.PodTemplateSpec{"a": template(first)},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": template(first, second)},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template},
 			wantUpdated: false,
 		},
 		"no template with the same name": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": template(first)},
-			src:         map[string]*corev1.PodTemplateSpec{"b": template(first, second)},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": template(first)},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"b": &firstAndSecond.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
 			wantUpdated: false,
 		},
 	}

@@ -883,7 +883,6 @@ func TestCompactTopologyAssignmentEncodingWithHostnamePrefixRuns_preservesDomain
 }
 
 func TestV1Beta2FromInternal_largeHostnameAssignmentWithManyPools(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASAssignmentsEncodingByHostnamePrefix, true)
 	const (
 		poolCount    = 2_000
 		nodesPerPool = 100
@@ -1213,6 +1212,57 @@ func TestTotalDomainCount_forNil(t *testing.T) {
 	got := TotalDomainCount(nil)
 	if got != 0 {
 		t.Errorf("unexpected result for nil: %d", got)
+	}
+}
+
+func TestTotalPodCount(t *testing.T) {
+	cases := map[string]struct {
+		ta   *kueue.TopologyAssignment
+		want int32
+	}{
+		"nil assignment": {
+			want: 0,
+		},
+		"universal pod count": {
+			ta: &kueue.TopologyAssignment{Slices: []kueue.TopologyAssignmentSlice{
+				{DomainCount: 3, PodCounts: kueue.TopologyAssignmentSlicePodCounts{Universal: new(int32(2))}},
+			}},
+			want: 6,
+		},
+		"individual pod counts": {
+			ta: &kueue.TopologyAssignment{Slices: []kueue.TopologyAssignmentSlice{
+				{DomainCount: 3, PodCounts: kueue.TopologyAssignmentSlicePodCounts{Individual: []int32{1, 2, 4}}},
+			}},
+			want: 7,
+		},
+		"universal and individual slices": {
+			ta: &kueue.TopologyAssignment{Slices: []kueue.TopologyAssignmentSlice{
+				{DomainCount: 2, PodCounts: kueue.TopologyAssignmentSlicePodCounts{Universal: new(int32(3))}},
+				{DomainCount: 2, PodCounts: kueue.TopologyAssignmentSlicePodCounts{Individual: []int32{1, 5}}},
+			}},
+			want: 12,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := TotalPodCount(tc.ta); got != tc.want {
+				t.Errorf("TotalPodCount() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTotalPodCountMatchesPodCounts(t *testing.T) {
+	for name, tc := range allTestCases() {
+		t.Run(name, func(t *testing.T) {
+			var want int32
+			for count := range PodCounts(tc.v1beta2) {
+				want += count
+			}
+			if got := TotalPodCount(tc.v1beta2); got != want {
+				t.Errorf("TotalPodCount() = %d, want %d", got, want)
+			}
+		})
 	}
 }
 

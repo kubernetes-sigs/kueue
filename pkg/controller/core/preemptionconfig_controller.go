@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"maps"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -32,12 +33,13 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
 // PreemptionConfigReconciler retries the inadmissible Workloads of the
 // ClusterQueues that reference a PreemptionConfig when that PreemptionConfig
-// is created, deleted, or its rules change.
+// is created, deleted, or its rules or labels change.
 type PreemptionConfigReconciler struct {
 	qManager    *qcache.Manager
 	cache       *schdcache.Cache
@@ -68,10 +70,17 @@ func (r *PreemptionConfigReconciler) Create(event.TypedCreateEvent[*kueuealpha.P
 	return true
 }
 
-// Update only lets through spec changes. PreemptionConfig has no status
-// subresource, so the generation changes only when the rules change.
+// Update lets through spec changes and, with ConfigurablePreemptionLimits,
+// label changes. PreemptionConfig has no status subresource, so the generation
+// changes only when the rules change. Labels don't bump the generation, but
+// PreemptionLimits select PreemptionConfigs by label, so a label change can
+// stop or start a limit from applying to the PreemptionConfig.
 func (r *PreemptionConfigReconciler) Update(e event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]) bool {
-	return e.ObjectOld.Generation != e.ObjectNew.Generation
+	if e.ObjectOld.Generation != e.ObjectNew.Generation {
+		return true
+	}
+	return features.Enabled(features.ConfigurablePreemptionLimits) &&
+		!maps.Equal(e.ObjectOld.Labels, e.ObjectNew.Labels)
 }
 
 func (r *PreemptionConfigReconciler) Delete(event.TypedDeleteEvent[*kueuealpha.PreemptionConfig]) bool {

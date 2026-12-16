@@ -23,7 +23,9 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -36,13 +38,15 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 const multikueueTestFlavor kueue.ResourceFlavorReference = "default"
+
+const externalDispatcherName = "example.com/custom-mk-dispatcher"
 
 var _ = ginkgo.Describe("MultiKueueDispatcherIncremental", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
 	var (
@@ -145,6 +149,7 @@ var _ = ginkgo.Describe("MultiKueueDispatcherIncremental", ginkgo.Label("area:mu
 	})
 
 	ginkgo.It("Should run a job on worker if admitted (ManagedBy)", func() {
+		roundsCountBefore, roundsSumBefore := behavioral.GetMultiKueueWorkloadNominationRounds(managerCq, config.MultiKueueDispatcherModeIncremental)
 		job := testingjob.MakeJob("job", managerNs.Name).
 			ManagedBy(kueue.MultiKueueControllerName).
 			Queue(kueue.LocalQueueName(managerLq.Name)).
@@ -193,6 +198,10 @@ var _ = ginkgo.Describe("MultiKueueDispatcherIncremental", ginkgo.Label("area:mu
 				g.Expect(createdWorkload.Status.ClusterName).To(gomega.HaveValue(gomega.Equal(workerCluster1.Name)))
 				g.Expect(createdWorkload.Status.NominatedClusterNames).To(gomega.BeEmpty())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("checking a single nomination round is reported, as the step size covers both workers", func() {
+			behavioral.ExpectMultiKueueWorkloadNominationRoundsMetric(managerCq, config.MultiKueueDispatcherModeIncremental, roundsCountBefore+1, roundsSumBefore+1)
 		})
 
 		ginkgo.By("setting the check conditions for eviction", func() {
@@ -244,7 +253,7 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 
 	ginkgo.BeforeAll(func() {
 		managerTestCluster.fwk.StartManagerForSpec(managerTestCluster.ctx, managerTestCluster.cfg, func(ctx context.Context, mgr manager.Manager) {
-			managerAndMultiKueueSetup(ctx, mgr, 2*time.Second, defaultEnabledIntegrations, "example.com/custom-mk-dispatcher")
+			managerAndMultiKueueSetup(ctx, mgr, 2*time.Second, defaultEnabledIntegrations, externalDispatcherName)
 		})
 	})
 
@@ -320,6 +329,7 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 	})
 
 	ginkgo.It("Should run a job on worker if admitted (ManagedBy)", func() {
+		roundsCountBefore, roundsSumBefore := behavioral.GetMultiKueueWorkloadNominationRounds(managerCq, externalDispatcherName)
 		job := testingjob.MakeJob("job", managerNs.Name).
 			ManagedBy(kueue.MultiKueueControllerName).
 			Queue(kueue.LocalQueueName(managerLq.Name)).
@@ -376,6 +386,12 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("checking the first nomination round is not reported before the workload is admitted", func() {
+			count, sum := behavioral.GetMultiKueueWorkloadNominationRounds(managerCq, externalDispatcherName)
+			gomega.Expect(count).To(gomega.Equal(roundsCountBefore))
+			gomega.Expect(sum).To(gomega.Equal(roundsSumBefore))
+		})
+
 		ginkgo.By("updating workload nomination by cluster1 and cluster2", func() {
 			managerWl := &kueue.Workload{}
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -419,6 +435,12 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 				g.Expect(createdWorkload.Status.ClusterName).To(gomega.HaveValue(gomega.Equal(workerCluster2.Name)))
 				g.Expect(createdWorkload.Status.NominatedClusterNames).To(gomega.BeEmpty())
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("checking both nomination rounds of the external dispatcher are reported", func() {
+			// The admission is observed once (count +1), and its value is the two nomination
+			// rounds above, worker2 and then worker1 with worker2 (sum +2).
+			behavioral.ExpectMultiKueueWorkloadNominationRoundsMetric(managerCq, externalDispatcherName, roundsCountBefore+1, roundsSumBefore+2)
 		})
 
 		ginkgo.By("setting the check conditions for eviction", func() {
@@ -516,14 +538,14 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 		),
 		ginkgo.Entry("when Evicted condition is set to True",
 			func(wl *kueue.Workload) {
-				workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
+				workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
 			},
 			true,
 		),
 		ginkgo.Entry("when clusterName and Evicted condition are both set",
 			func(wl *kueue.Workload) {
 				wl.Status.ClusterName = &workerCluster1.Name
-				workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
+				workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
 			},
 			true,
 		),
@@ -745,6 +767,77 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 				))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, multiKueueAC.Name, kueue.CheckStateReady)
+		})
+	})
+
+	ginkgo.It("Should not nominate workers while the workload is evicted and still holds quota", func() {
+		job := testingjob.MakeJob("job", managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(kueue.LocalQueueName(managerLq.Name)).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: managerNs.Name}
+		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(managerCq.Name)).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+			Obj()
+
+		ginkgo.By("reserving quota in the manager, so both workers are nominated", func() {
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+				g.Expect(createdWorkload.Status.NominatedClusterNames).To(gomega.ConsistOf(workerCluster1.Name, workerCluster2.Name))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("reserving quota in worker1, so the workload is admitted there", func() {
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, multiKueueAC.Name, kueue.CheckStateReady)
+		})
+
+		// envtest has no Job controller, so the test reports the running Pods of the
+		// remote Job. MultiKueue copies this status to the manager Job, which keeps the
+		// manager quota after an eviction until the remote Pods terminate.
+		ginkgo.By("reporting an active Pod for the remote job in worker1", func() {
+			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteJob := &batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), remoteJob)).To(gomega.Succeed())
+				remoteJob.Status.StartTime = &startTime
+				remoteJob.Status.Active = 1
+				remoteJob.Status.Ready = new(int32(1))
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remoteJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerJob := &batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), managerJob)).To(gomega.Succeed())
+				g.Expect(managerJob.Status.Active).To(gomega.Equal(int32(1)))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		// worker1 is lost while its Pod runs. The manager cannot learn that the Pod
+		// stopped, so the evicted workload keeps its quota.
+		// The BeforeEach recreates workerCluster1 and its kubeconfig Secret for every
+		// spec, so the connection is not restored.
+		behavioral.BreakConnection(managerTestCluster.ctx, managerTestCluster.client, workerCluster1, managersConfigNamespace.Name)
+
+		ginkgo.By("checking the workload is evicted, still holds quota and has no ClusterName", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+				g.Expect(workload.IsEvicted(createdWorkload)).To(gomega.BeTrue())
+				g.Expect(createdWorkload.Status.ClusterName).To(gomega.BeNil())
+				g.Expect(apimeta.IsStatusConditionTrue(createdWorkload.Status.Conditions, kueue.WorkloadQuotaReserved)).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("checking no worker is nominated while the workload is evicted", func() {
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(createdWorkload.Status.Conditions, kueue.WorkloadQuotaReserved)).To(gomega.BeTrue())
+				g.Expect(createdWorkload.Status.NominatedClusterNames).To(gomega.BeEmpty())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 })

@@ -40,7 +40,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingds "sigs.k8s.io/kueue/pkg/util/testingjobs/disaggregatedset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -157,7 +156,7 @@ var _ = ginkgo.Describe("DisaggregatedSet lifecycle", ginkgo.Label("area:singlec
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, key, wl)).To(gomega.Succeed())
 			g.Expect(wl.UID).To(gomega.Equal(uid))
-			g.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+			g.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 			g.Expect(wl.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadAdmitted))
 		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	}

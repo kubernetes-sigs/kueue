@@ -1,2 +1,0 @@
-FROM debian:stable@sha256:3f0347f4b50e7a54a91d1beaf6ce6fa5aec392347da6a9184b5bfe4e1b814538
-USER 65532:65532

@@ -18,6 +18,7 @@ package dra
 
 import (
 	"context"
+	"iter"
 	"slices"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	kueuedra "sigs.k8s.io/kueue/pkg/dra"
@@ -48,7 +50,6 @@ import (
 )
 
 func TestCheckerDeviceState(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = resourceapi.AddToScheme(scheme)
@@ -204,6 +205,11 @@ func TestCheckerDeviceState(t *testing.T) {
 		Name: "c", Image: "busybox",
 		Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}},
 	}}}
+	// Admitted onto gpu-node with two Pods that each take one GPU through example.com/gpu.
+	admittedExtended := utiltestingapi.MakeWorkload("admitted-extended", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).PodSpec(*extendedPodSpec).Obj()).
+		ReserveQuotaAt(admitted.Status.Admission, time.Now()).
+		Obj()
 
 	type reservation struct {
 		nodeCounts map[string]int32
@@ -399,6 +405,29 @@ func TestCheckerDeviceState(t *testing.T) {
 			podCount:   6,
 			wantLimits: map[string]int32{"gpu-node": 1},
 		},
+		// A StatefulSet can recreate a Pod before the claim of the old Pod is freed. The new
+		// Pod takes its GPU through extended resources and has no claim yet, so only the UID
+		// tells it from a Pod being bound.
+		"a new Pod with the name of the Pod a claim is reserved for keeps its promise": {
+			objects: []runtime.Object{extendedClass, gpuSlice,
+				utiltesting.MakeResourceClaim("admitted-extended-0-extended-resources", "default").
+					DeviceRequest("gpu", "gpu.example.com", 1).
+					Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-0").
+					AllocatedOnNode("gpu-node").
+					ReservedFor("admitted-extended-0").
+					Obj(),
+				testingpod.MakePod("admitted-extended-0", "default").
+					UID("admitted-extended-0-replacement").
+					Annotation(kueue.WorkloadAnnotation, "admitted-extended").
+					Label(constants.PodSetLabel, "main").
+					Request("example.com/gpu", "1").
+					Obj(),
+			},
+			assumed:    []*kueue.Workload{admittedExtended},
+			podSpec:    extendedPodSpec,
+			podCount:   6,
+			wantLimits: map[string]int32{"gpu-node": 1},
+		},
 		// Pods and claims come from different informers. Until the claim is seen allocated,
 		// the bound Pod keeps its promise, so that its device is not counted free.
 		"a Pod seen bound before its claim is seen allocated keeps its promise": {
@@ -446,6 +475,24 @@ func TestCheckerDeviceState(t *testing.T) {
 		"a removed Workload gives back its devices, and restoring it takes them again": {
 			objects:               []runtime.Object{gpuDeviceClass, gpuSlice, gpuTemplate, boundPodClaim, foreignClaim},
 			pods:                  []*corev1.Pod{boundPod, foreignPod},
+			assumed:               []*kueue.Workload{admitted},
+			preempt:               "default/admitted",
+			podCount:              6,
+			wantLimits:            map[string]int32{"gpu-node": 3},
+			wantLimitsAfterRevert: map[string]int32{"gpu-node": 1},
+		},
+		// The claim lists the replaced Pod, so removing admitted does not give it back,
+		// though the new Pod with the same name belongs to admitted.
+		"a removed Workload does not give back the claim of a Pod replaced by a new Pod with the same name": {
+			objects: []runtime.Object{gpuDeviceClass, gpuSlice, gpuTemplate, boundPodClaim},
+			pods: []*corev1.Pod{testingpod.MakePod("admitted-0", "default").
+				UID("admitted-0-replacement").
+				Annotation(kueue.WorkloadAnnotation, "admitted").
+				Label(constants.PodSetLabel, "main").
+				ResourceClaimTemplate("gpu", "gpu-template").
+				ResourceClaimStatus("gpu", "admitted-0-replacement-gpu").
+				NodeName("gpu-node").
+				Obj()},
 			assumed:               []*kueue.Workload{admitted},
 			preempt:               "default/admitted",
 			podCount:              6,
@@ -536,7 +583,8 @@ func TestCheckerDeviceState(t *testing.T) {
 			for _, pod := range tc.pods {
 				pods.Track(pod)
 			}
-			checker := NewChecker(&passthroughChecker{}, cl, &CELCache{}, true, SnapshotState{Nodes: []*corev1.Node{gpuNode}, Pods: pods, AssumedWorkloads: tc.assumed})
+			checker := NewChecker(cl, &CELCache{}, true, SnapshotState{Nodes: []*corev1.Node{gpuNode}, Pods: pods, AssumedWorkloads: tc.assumed})
+			eval := checker.WrapNodeFeasibilityEvaluator(&passthroughChecker{})
 			template := podTemplate
 			if tc.podSpec != nil {
 				template = &corev1.PodTemplateSpec{Namespace: "default", Spec: *tc.podSpec}
@@ -549,18 +597,14 @@ func TestCheckerDeviceState(t *testing.T) {
 			if tc.preempt != "" {
 				checker.RemoveWorkload(tc.preempt)
 			}
-			var revertPreemptPods func() error
+			var revertPreemptPods func()
 			if tc.preemptPods != nil {
 				// PreemptPods gives back only devices already built. SimulateResidualTASPodRelease
 				// builds them first through ReleaseFreeingDevices.
 				if _, err := checker.devices.get(t.Context()); err != nil {
 					t.Fatalf("Building the device state returned error: %v", err)
 				}
-				var err error
-				revertPreemptPods, err = checker.PreemptPods(t.Context(), tc.preemptPods)
-				if err != nil {
-					t.Fatalf("PreemptPods returned error: %v", err)
-				}
+				revertPreemptPods = checker.PreemptPods(tc.preemptPods)
 				if gotNoRevert := revertPreemptPods == nil; gotNoRevert != tc.wantNoPreemptPodsRevert {
 					t.Errorf("PreemptPods returned no revert = %v, want %v", gotNoRevert, tc.wantNoPreemptPodsRevert)
 				}
@@ -579,7 +623,7 @@ func TestCheckerDeviceState(t *testing.T) {
 			}
 
 			candidates := []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			feasible, err := checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
+			feasible, err := eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
 			if err != nil {
 				t.Fatalf("FindFeasibleNodes returned error: %v", err)
 			}
@@ -610,16 +654,14 @@ func TestCheckerDeviceState(t *testing.T) {
 				checker.AddWorkload(tc.preempt)
 			}
 			if revertPreemptPods != nil {
-				if err := revertPreemptPods(); err != nil {
-					t.Fatalf("PreemptPods revert returned error: %v", err)
-				}
+				revertPreemptPods()
 			}
 			if revertReserve != nil {
 				revertReserve()
 			}
 			requirements.SimulateEmpty = false
 			candidates = []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			feasible, err = checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
+			feasible, err = eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
 			if err != nil {
 				t.Fatalf("FindFeasibleNodes after revert returned error: %v", err)
 			}
@@ -819,9 +861,10 @@ func TestCheckerReplacePods(t *testing.T) {
 			for _, pod := range tc.boundPods {
 				pods.Track(pod)
 			}
-			checker := NewChecker(&passthroughChecker{}, cl, &CELCache{}, true, SnapshotState{
+			checker := NewChecker(cl, &CELCache{}, true, SnapshotState{
 				Nodes: []*corev1.Node{gpuNode}, Pods: pods, AssumedWorkloads: tc.assumed, Ownership: tc.ownership,
 			})
+			eval := checker.WrapNodeFeasibilityEvaluator(&passthroughChecker{})
 			requirements := &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 4, SimulateEmpty: tc.simulateEmpty}
 			placement := NewDevicePlacement(&tc.assumed[0].Spec.PodSets[0], "default", map[string]int32{"gpu-node": tc.pods})
 			revert, ok, err := checker.ReplacePods(t.Context(), tc.wlKey, tc.replaced, []DevicePlacement{placement})
@@ -834,7 +877,7 @@ func TestCheckerReplacePods(t *testing.T) {
 			if tc.removeAfter {
 				checker.RemoveWorkload(tc.wlKey)
 				candidates := []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-				if _, err := checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
+				if _, err := eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
 					t.Fatalf("FindFeasibleNodes returned error: %v", err)
 				}
 				if got := candidates[0].devicePodLimit.Pods; got != tc.wantLimitAfterRemove {
@@ -843,7 +886,7 @@ func TestCheckerReplacePods(t *testing.T) {
 				checker.AddWorkload(tc.wlKey)
 			}
 			candidates := []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			if _, err := checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
+			if _, err := eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
 				t.Fatalf("FindFeasibleNodes returned error: %v", err)
 			}
 			if got := candidates[0].devicePodLimit.Pods; got != tc.wantLimit {
@@ -854,7 +897,7 @@ func TestCheckerReplacePods(t *testing.T) {
 				revert()
 			}
 			candidates = []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			if _, err := checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
+			if _, err := eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{}); err != nil {
 				t.Fatalf("FindFeasibleNodes after revert returned error: %v", err)
 			}
 			if got := candidates[0].devicePodLimit.Pods; got != tc.wantLimitAfterRevert {
@@ -888,7 +931,6 @@ func TestCheckerSkipsWorkloadsWithoutDevices(t *testing.T) {
 		"an extended resource that a DeviceClass backs": {
 			requests:           corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
 			draBackedResources: gpuBacked,
-			featureGates:       map[featuregate.Feature]bool{features.KueueDRAIntegrationExtendedResource: true},
 			wantListed:         true,
 		},
 		"an extended resource that a DeviceClass backs, with the extended resource gate off": {
@@ -924,7 +966,7 @@ func TestCheckerSkipsWorkloadsWithoutDevices(t *testing.T) {
 							return c.List(ctx, list, opts...)
 						},
 					}).Build()
-				checker := NewChecker(&passthroughChecker{}, cl, &CELCache{}, true, SnapshotState{DRABackedResources: tc.draBackedResources})
+				checker := NewChecker(cl, &CELCache{}, true, SnapshotState{DRABackedResources: tc.draBackedResources})
 				wantListed := tc.wantListed
 				switch operation {
 				case "ReservePods":
@@ -971,6 +1013,7 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 		PodSets(*utiltestingapi.MakePodSet("main", 1).PodSpec(podSpec).Obj()).
 		Obj()
 	runningPod := testingpod.MakePod("running", "default").UID("running").NodeName("gpu-node").Obj()
+	replacementPod := testingpod.MakePod("replaced", "default").UID("replacement").NodeName("gpu-node").Obj()
 	// One GPU on the node, which the claim of each case holds.
 	gpuNode := testingnode.MakeNode("gpu-node").Obj()
 	objects := []runtime.Object{
@@ -1006,6 +1049,15 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 				ReservedFor("binding").
 				Obj(),
 			apiPods: []runtime.Object{testingpod.MakePod("binding", "default").UID("binding").Obj()},
+		},
+		"a claim of a Pod replaced by a new Pod with the same name is being freed while the new Pod runs": {
+			claim: utiltesting.MakeResourceClaim("replaced-gpu", "default").
+				Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-0").
+				ReservedFor("replaced").
+				Obj(),
+			pods:         []*corev1.Pod{replacementPod},
+			apiPods:      []runtime.Object{replacementPod.DeepCopy()},
+			wantReleased: true,
 		},
 		"a claim reserved for a finished Pod is being freed": {
 			claim: utiltesting.MakeResourceClaim("done-gpu", "default").
@@ -1063,7 +1115,8 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 			for _, pod := range tc.pods {
 				pods.Track(pod)
 			}
-			checker := NewChecker(&passthroughChecker{}, cl, &CELCache{}, true, SnapshotState{Nodes: []*corev1.Node{gpuNode}, Pods: pods})
+			checker := NewChecker(cl, &CELCache{}, true, SnapshotState{Nodes: []*corev1.Node{gpuNode}, Pods: pods})
+			eval := checker.WrapNodeFeasibilityEvaluator(&passthroughChecker{})
 			revert, released, err := checker.ReleaseFreeingDevices(t.Context(), preemptor)
 			if err != nil {
 				t.Fatalf("ReleaseFreeingDevices returned error: %v", err)
@@ -1074,7 +1127,7 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 			// The node's one GPU is free for a Pod only once the claim is released.
 			requirements := &simulator.PodRequirements{PodTemplate: &corev1.PodTemplateSpec{Namespace: "default", Spec: podSpec}, PodCount: 1}
 			candidates := []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			feasible, err := checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
+			feasible, err := eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
 			if err != nil {
 				t.Fatalf("FindFeasibleNodes returned error: %v", err)
 			}
@@ -1084,7 +1137,7 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 			// The revert takes the GPU again.
 			revert()
 			candidates = []*testCandidate{{node: gpuNode, id: "gpu-node"}}
-			feasible, err = checker.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
+			feasible, err = eval.FindFeasibleNodes(t.Context(), simulator.AsCandidates(slices.Values(candidates)), requirements, &simulator.NodeExclusionStats{})
 			if err != nil {
 				t.Fatalf("FindFeasibleNodes after revert returned error: %v", err)
 			}
@@ -1093,4 +1146,263 @@ func TestCheckerReleaseFreeingDevices(t *testing.T) {
 			}
 		})
 	}
+}
+
+type passthroughSimulator struct {
+	simulator.SchedulerSimulator
+}
+
+func (p *passthroughSimulator) FindFeasibleNodes(
+	ctx context.Context,
+	candidates iter.Seq[simulator.Candidate],
+	requirements *simulator.PodRequirements,
+	stats *simulator.NodeExclusionStats,
+) ([]simulator.MatchedCandidate, error) {
+	return (&passthroughChecker{}).FindFeasibleNodes(ctx, candidates, requirements, stats)
+}
+
+func TestCheckerSharedAcrossEvaluatorAndSimulator(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = resourceapi.AddToScheme(scheme)
+
+	gpuNode := testingnode.MakeNode("gpu-node").Obj()
+	cpuNode := testingnode.MakeNode("cpu-node").Obj()
+	gpuDeviceClass := testingdra.MakeDeviceClass("gpu.example.com").Obj()
+	gpuSlice := testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+		NodeName("gpu-node").
+		Pool("gpu-pool", 1, 1).
+		Device("gpu-0").
+		Device("gpu-1").
+		Device("gpu-2").
+		Device("gpu-3").
+		Obj()
+	gpuTemplate := utiltesting.MakeResourceClaimTemplate("gpu-template", "default").
+		DeviceRequest("gpu", "gpu.example.com", 1).
+		Obj()
+	podSpec := corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
+		ResourceClaims: []corev1.PodResourceClaim{
+			{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")},
+		},
+	}
+	podTemplate := &corev1.PodTemplateSpec{Namespace: "default", Spec: podSpec}
+
+	admittedOnePod := utiltestingapi.MakeWorkload("admitted-one", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).PodSpec(podSpec).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("main").Count(1).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"gpu-node"}, 1).Obj()).
+					Obj()).
+				Obj(),
+		).Obj(), time.Now()).
+		Obj()
+	admittedTwoPods := utiltestingapi.MakeWorkload("admitted-two", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).PodSpec(podSpec).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("main").Count(2).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"gpu-node"}, 2).Obj()).
+					Obj()).
+				Obj(),
+		).Obj(), time.Now()).
+		Obj()
+	boundPod := testingpod.MakePod("admitted-two-0", "default").
+		UID("admitted-two-0").
+		Annotation(kueue.WorkloadAnnotation, "admitted-two").
+		Label(constants.PodSetLabel, "main").
+		ResourceClaimTemplate("gpu", "gpu-template").
+		ResourceClaimStatus("gpu", "admitted-two-0-gpu").
+		NodeName("gpu-node").
+		Obj()
+	boundPodClaim := utiltesting.MakeResourceClaim("admitted-two-0-gpu", "default").
+		DeviceRequest("gpu", "gpu.example.com", 1).
+		Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-0").
+		ReservedFor("admitted-two-0").
+		Obj()
+
+	newShared := func(t *testing.T, extraObjects []runtime.Object, trackedPods []*corev1.Pod, assumed []*kueue.Workload) (
+		*Checker, simulator.NodeFeasibilityEvaluator, simulator.SchedulerSimulator,
+	) {
+		t.Helper()
+		objs := append([]runtime.Object{gpuDeviceClass, gpuSlice, gpuTemplate}, extraObjects...)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).
+			WithIndex(&resourceapi.DeviceClass{}, indexer.DeviceClassExtendedResourceNameIndex,
+				indexer.IndexDeviceClassExtendedResourceName).
+			Build()
+		pods := &podtracker.Tracker{}
+		for _, pod := range trackedPods {
+			pods.Track(pod)
+		}
+		checker := NewChecker(cl, &CELCache{}, true, SnapshotState{
+			Nodes:            []*corev1.Node{gpuNode, cpuNode},
+			Pods:             pods,
+			AssumedWorkloads: assumed,
+		})
+		eval := checker.WrapNodeFeasibilityEvaluator(&passthroughChecker{})
+		sim, _ := simulatortesting.WrapForTest(t, checker.WrapSchedulerSimulator(&passthroughSimulator{}))
+		return checker, eval, sim
+	}
+
+	assertBoth := func(
+		t *testing.T,
+		step string,
+		eval simulator.NodeFeasibilityEvaluator,
+		sim simulator.SchedulerSimulator,
+		req *simulator.PodRequirements,
+		wantLimits map[string]simulator.DevicePodLimit,
+		wantDRANoFit int,
+	) {
+		t.Helper()
+		for _, target := range []struct {
+			name string
+			fn   func(context.Context, iter.Seq[simulator.Candidate], *simulator.PodRequirements, *simulator.NodeExclusionStats) ([]simulator.MatchedCandidate, error)
+		}{
+			{name: "evaluator", fn: eval.FindFeasibleNodes},
+			{name: "simulator", fn: sim.FindFeasibleNodes},
+		} {
+			candidates := []*testCandidate{
+				{node: gpuNode, id: "gpu-node"},
+				{node: cpuNode, id: "cpu-node"},
+			}
+			stats := &simulator.NodeExclusionStats{}
+			feasible, err := target.fn(t.Context(), simulator.AsCandidates(slices.Values(candidates)), req, stats)
+			if err != nil {
+				t.Fatalf("%s (%s): FindFeasibleNodes returned error: %v", step, target.name, err)
+			}
+			gotLimits := make(map[string]simulator.DevicePodLimit, len(feasible))
+			for _, mc := range feasible {
+				gotLimits[mc.GetNode().Name] = mc.(*testCandidate).devicePodLimit
+			}
+			if diff := cmp.Diff(wantLimits, gotLimits); diff != "" {
+				t.Errorf("%s (%s): device Pod limits mismatch (-want +got):\n%s", step, target.name, diff)
+			}
+			if stats.DRANoFit != wantDRANoFit {
+				t.Errorf("%s (%s): stats.DRANoFit = %d, want %d", step, target.name, stats.DRANoFit, wantDRANoFit)
+			}
+		}
+	}
+
+	t.Run("FindFeasibleNodes applies DRA filtering and limits identically on evaluator and simulator", func(t *testing.T) {
+		cases := map[string]struct {
+			req          *simulator.PodRequirements
+			wantLimits   map[string]simulator.DevicePodLimit
+			wantDRANoFit int
+		}{
+			"workers only": {
+				req:          &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6},
+				wantLimits:   map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}},
+				wantDRANoFit: 1,
+			},
+			"workers with leader": {
+				req:          &simulator.PodRequirements{PodTemplate: podTemplate, LeaderPodTemplate: podTemplate, PodCount: 6},
+				wantLimits:   map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 3}},
+				wantDRANoFit: 1,
+			},
+		}
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				_, eval, sim := newShared(t, nil, nil, nil)
+				assertBoth(t, name, eval, sim, tc.req, tc.wantLimits, tc.wantDRANoFit)
+			})
+		}
+	})
+
+	t.Run("ReservePods and revert reflected on both evaluator and simulator", func(t *testing.T) {
+		checker, eval, sim := newShared(t, nil, nil, nil)
+		req := &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6}
+
+		assertBoth(t, "initial", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}}, 1)
+
+		revert3, ok, err := checker.ReservePods(t.Context(), DevicePlacement{
+			PodTemplate: podTemplate,
+			NodeCounts:  map[string]int32{"gpu-node": 3},
+		})
+		if err != nil || !ok {
+			t.Fatalf("ReservePods(3) = ok %v, err %v; want ok", ok, err)
+		}
+		assertBoth(t, "after reserving 3", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 1, PodsWithLeader: 1}}, 1)
+
+		revert1, ok, err := checker.ReservePods(t.Context(), DevicePlacement{
+			PodTemplate: podTemplate,
+			NodeCounts:  map[string]int32{"gpu-node": 1},
+		})
+		if err != nil || !ok {
+			t.Fatalf("ReservePods(1) = ok %v, err %v; want ok", ok, err)
+		}
+		assertBoth(t, "after reserving all 4", eval, sim, req,
+			map[string]simulator.DevicePodLimit{}, 2)
+
+		revert1()
+		assertBoth(t, "after reverting last 1", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 1, PodsWithLeader: 1}}, 1)
+
+		revert3()
+		assertBoth(t, "after reverting all", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}}, 1)
+	})
+
+	t.Run("ReplacePods and revert reflected on both evaluator and simulator", func(t *testing.T) {
+		checker, eval, sim := newShared(t, nil, nil, []*kueue.Workload{admittedOnePod})
+		req := &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6}
+
+		assertBoth(t, "initial with 1 promised", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 3, PodsWithLeader: 3}}, 1)
+
+		placement := NewDevicePlacement(&admittedOnePod.Spec.PodSets[0], "default", map[string]int32{"gpu-node": 3})
+		revert, ok, err := checker.ReplacePods(t.Context(), "default/admitted-one", nil, []DevicePlacement{placement})
+		if err != nil || !ok {
+			t.Fatalf("ReplacePods(3) = ok %v, err %v; want ok", ok, err)
+		}
+		assertBoth(t, "after ReplacePods(3)", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 1, PodsWithLeader: 1}}, 1)
+
+		revert()
+		assertBoth(t, "after ReplacePods revert", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 3, PodsWithLeader: 3}}, 1)
+	})
+
+	t.Run("RemoveWorkload and AddWorkload reflected on both evaluator and simulator", func(t *testing.T) {
+		checker, eval, sim := newShared(t, []runtime.Object{boundPodClaim}, []*corev1.Pod{boundPod}, []*kueue.Workload{admittedTwoPods})
+		req := &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6}
+
+		assertBoth(t, "initial with 2 pods held", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 2, PodsWithLeader: 2}}, 1)
+
+		if !checker.RemoveWorkload("default/admitted-two") {
+			t.Fatal("RemoveWorkload returned false, want true")
+		}
+		assertBoth(t, "after RemoveWorkload", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}}, 1)
+
+		if !checker.AddWorkload("default/admitted-two") {
+			t.Fatal("AddWorkload returned false, want true")
+		}
+		assertBoth(t, "after AddWorkload", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 2, PodsWithLeader: 2}}, 1)
+	})
+
+	t.Run("PreemptPods and revert reflected on both evaluator and simulator", func(t *testing.T) {
+		checker, eval, sim := newShared(t, []runtime.Object{boundPodClaim}, []*corev1.Pod{boundPod}, []*kueue.Workload{admittedTwoPods})
+		req := &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6}
+
+		// Evaluating first builds the lazy device state, matching production usage.
+		assertBoth(t, "initial with 2 pods held", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 2, PodsWithLeader: 2}}, 1)
+
+		revert := checker.PreemptPods([]simulator.PodRef{{Key: client.ObjectKeyFromObject(boundPod), UID: boundPod.UID}})
+		if revert == nil {
+			t.Fatal("PreemptPods returned nil revert, want non-nil")
+		}
+		assertBoth(t, "after PreemptPods", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 3, PodsWithLeader: 3}}, 1)
+
+		revert()
+		assertBoth(t, "after PreemptPods revert", eval, sim, req,
+			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 2, PodsWithLeader: 2}}, 1)
+	})
 }

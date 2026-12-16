@@ -52,12 +52,11 @@ import (
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -190,7 +189,7 @@ func (r *variantReconciler) parentsForClusterQueue(ctx context.Context, cq *kueu
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=localqueues,verbs=get;list;watch
 
-func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(3).Info("Reconcile Workload")
 
@@ -214,7 +213,11 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	variants = sortVariantsByFlavorOrder(variants, flavorOrder)
 
-	log = log.WithValues("clusterQueue", klog.KRef("", cq.Name))
+	cqRef := klog.KRef("", cq.Name)
+	log = log.WithValues("clusterQueue", cqRef)
+	defer func() {
+		retErr = utillogging.ErrorWithValues(retErr, "clusterQueue", cqRef)
+	}()
 	if logV := log.V(4); logV.Enabled() {
 		// klog.KObjSlice needs pointers; a slice of Workload values does not implement KMetadata.
 		variantRefs := make([]klog.ObjectRef, len(variants))
@@ -227,7 +230,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if cq.Spec.ConcurrentAdmissionPolicy == nil {
 		return r.cleanupParentAndVariants(ctx, log, parent, variants, flavorOrder)
 	}
-	if workloadfinish.IsFinished(parent) {
+	if workload.IsFinished(parent) {
 		return ctrl.Result{}, r.syncFinished(ctx, parent, variants)
 	}
 	// The garbage collector deletes the variants of a deleting parent, so recreating them only races it.
@@ -380,16 +383,16 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {
-			log.Error(err, "Failed to set owner reference for variant", "variant", klog.KObj(variant))
-			return fmt.Errorf("setting owner reference on variant %s: %w", klog.KObj(variant), err)
+			err = fmt.Errorf("setting owner reference on variant %s: %w", klog.KObj(variant), err)
+			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
 		if err := r.client.Create(ctx, variant); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				log.V(5).Info("Variant already exists", "variant", klog.KObj(variant))
 				continue
 			}
-			log.Error(err, "Failed to create variant", "variant", klog.KObj(variant))
-			return fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
+			err = fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
+			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
 		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavorQuota.Name)
 		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonCreatedVariant, ReasonCreatedVariant, "Variant Workload %q created", klog.KObj(variant))
@@ -494,10 +497,10 @@ func (r *variantReconciler) syncVariantEvictionStatus(ctx context.Context, paren
 		evCond := apimeta.FindStatusCondition(v.Status.Conditions, kueue.WorkloadEvicted)
 		if evCond != nil && evCond.Status == metav1.ConditionTrue && workload.HasQuotaReservation(v) {
 			if workload.HasQuotaReservation(parent) {
-				if !workloadevict.IsEvicted(parent) {
+				if !workload.IsEvicted(parent) {
 					var evicted bool
 					err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(w *kueue.Workload) (bool, error) {
-						evicted = workloadevict.SetEvictedCondition(w, r.clock.Now(), "VariantEvicted", "Admitted variant was evicted")
+						evicted = workload.SetEvictedCondition(w, r.clock.Now(), "VariantEvicted", "Admitted variant was evicted")
 						return evicted, nil
 					})
 					if err != nil {
@@ -722,7 +725,7 @@ func (r *variantReconciler) syncFinished(ctx context.Context, parent *kueue.Work
 	finishCond := apimeta.FindStatusCondition(parent.Status.Conditions, kueue.WorkloadFinished)
 	for i := range variants {
 		v := &variants[i]
-		if err := workloadfinish.Finish(ctx, r.client, v, finishCond.Reason, finishCond.Message, r.clock); err != nil && !apierrors.IsNotFound(err) {
+		if err := workload.Finish(ctx, r.client, v, finishCond.Reason, finishCond.Message, r.clock); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
@@ -762,7 +765,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	evictReason, evictMessage string,
 ) error {
 	log := ctrl.LoggerFrom(ctx)
-	if workloadfinish.IsFinished(parent) {
+	if workload.IsFinished(parent) {
 		return r.syncFinished(ctx, parent, variants)
 	}
 
@@ -771,7 +774,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	case admittedVariant == nil && workload.IsAdmitted(parent):
 		var evicted bool
 		err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			evicted = workloadevict.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
+			evicted = workload.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
 			return evicted, nil
 		})
 		if err != nil {
@@ -782,13 +785,13 @@ func (r *variantReconciler) syncAdmissionStatus(
 		}
 	case admittedVariant != nil && workload.IsAdmitted(parent) && hasRemovedAdmissionFlavor(parent, flavorOrder):
 		// Preserve an existing eviction while waiting for the parent to release quota.
-		if workloadevict.IsEvicted(parent) {
+		if workload.IsEvicted(parent) {
 			return nil
 		}
 
 		var evicted bool
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			evicted = workloadevict.SetEvictedCondition(
+			evicted = workload.SetEvictedCondition(
 				wl,
 				r.clock.Now(),
 				"ConcurrentAdmission",
@@ -861,7 +864,7 @@ func (r *variantReconciler) resetParentChecks(ctx context.Context, parent *kueue
 		return nil
 	}
 	return workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-		workloadevict.ResetChecksOnEviction(wl, r.clock.Now())
+		workload.ResetChecksOnEviction(wl, r.clock.Now())
 		return true, nil
 	})
 }

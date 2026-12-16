@@ -24,7 +24,7 @@ import (
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // LocalQueuesWebSocketHandler streams all local queues
@@ -52,7 +52,7 @@ func (h *Handlers) LocalQueueDetailsWebSocketHandler() gin.HandlerFunc {
 
 // Fetch all local queues
 func (h *Handlers) fetchLocalQueues(ctx context.Context, namespace string, identity middleware.Identity) (any, error) {
-	lql := &kueueapi.LocalQueueList{}
+	lql := &kueue.LocalQueueList{}
 	var err error
 	if namespace != "" {
 		err = h.client.List(ctx, lql, ctrlclient.InNamespace(namespace))
@@ -60,7 +60,7 @@ func (h *Handlers) fetchLocalQueues(ctx context.Context, namespace string, ident
 		err = h.client.List(ctx, lql)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("error fetching local queues: %v", err)
+		return nil, fmt.Errorf("error fetching local queues: %w", err)
 	}
 
 	items := lql.Items
@@ -88,10 +88,10 @@ func (h *Handlers) fetchLocalQueues(ctx context.Context, namespace string, ident
 
 // Fetch details for a specific local queue
 func (h *Handlers) fetchLocalQueueDetails(ctx context.Context, namespace, queueName string) (any, error) {
-	lq := &kueueapi.LocalQueue{}
+	lq := &kueue.LocalQueue{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: queueName}, lq)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching details for local queue %s: %v", queueName, err)
+		return nil, fmt.Errorf("error fetching details for local queue %s: %w", queueName, err)
 	}
 	return lq, nil
 }

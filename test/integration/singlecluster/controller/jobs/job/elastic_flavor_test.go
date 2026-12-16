@@ -21,7 +21,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,7 +30,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -126,7 +125,7 @@ var _ = ginkgo.Describe("Elastic Job flavor selection at zero parallelism", func
 			for i := range workloads.Items {
 				wl := &workloads.Items[i]
 				if wl.Name == rootWorkloadName {
-					g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeTrue())
+					g.Expect(workload.IsFinished(wl)).Should(gomega.BeTrue())
 					continue
 				}
 				g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeTrue())
@@ -234,14 +233,14 @@ var _ = ginkgo.Describe("Elastic Job flavor selection at zero parallelism", func
 				wl := &workloads.Items[i]
 				if wl.Name == rootWorkloadName {
 					g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeTrue())
-					g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 					continue
 				}
 				g.Expect(wl.Spec.PodSets).Should(gomega.HaveLen(1))
 				g.Expect(wl.Spec.PodSets[0].Count).Should(gomega.Equal(int32(2)))
 				g.Expect(wl.Status.Admission).Should(gomega.BeNil())
 				g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeFalse())
-				condition := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				condition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(condition).ShouldNot(gomega.BeNil())
 				g.Expect(condition.Status).Should(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(condition.Message).Should(gomega.ContainSubstring("insufficient quota for example.com/gpu in flavor cpu"))
@@ -255,14 +254,14 @@ var _ = ginkgo.Describe("Elastic Job flavor selection at zero parallelism", func
 				wl := &workloads.Items[i]
 				if wl.Name == rootWorkloadName {
 					g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeTrue())
-					g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 					continue
 				}
 				g.Expect(wl.Spec.PodSets).Should(gomega.HaveLen(1))
 				g.Expect(wl.Spec.PodSets[0].Count).Should(gomega.Equal(int32(2)))
 				g.Expect(wl.Status.Admission).Should(gomega.BeNil())
 				g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeFalse())
-				condition := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				condition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(condition).ShouldNot(gomega.BeNil())
 				g.Expect(condition.Status).Should(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(condition.Message).Should(gomega.ContainSubstring("insufficient quota for example.com/gpu in flavor cpu"))

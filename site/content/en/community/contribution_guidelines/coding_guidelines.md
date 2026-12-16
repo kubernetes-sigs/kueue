@@ -487,6 +487,10 @@ Use custom matchers from `pkg/util/testing/`:
   webhook returns Forbidden, and the API server's schema and CEL validation
   return Invalid.
 
+To check an Invalid error and its message, use
+`BeInvalidErrorWithMessage(message)` from `test/util/behavioral/integration/`.
+Don't pair `BeInvalidError()` with a separate `ContainSubstring` check.
+
 Start every helper that calls Ginkgo or Gomega with `ginkgo.GinkgoHelper()`,
 so that failures point at the caller. Don't use the `*WithOffset` variants.
 

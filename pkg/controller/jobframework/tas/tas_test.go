@@ -221,9 +221,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			wantErr: strconv.ErrSyntax,
 		},
 		"multi-layer: zero constraint layers with feature gate": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
@@ -233,9 +230,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			wantErr: errTopologyConstraintsLayerCount,
 		},
 		"multi-layer: four constraint layers with feature gate": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
@@ -245,9 +239,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			wantErr: errTopologyConstraintsLayerCount,
 		},
 		"multi-layer: three constraint layers with feature gate": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
@@ -264,9 +255,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			},
 		},
 		"multi-layer: two constraint layers with feature gate": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
@@ -296,9 +284,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			},
 		},
 		"multi-layer: invalid JSON in constraints annotation": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
@@ -308,9 +293,6 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			wantErr: errParseTopologyConstraints,
 		},
 		"multi-layer: invalid JSON in constraints annotation - expect size as integer": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			meta: &metav1.ObjectMeta{
 				Annotations: map[string]string{
 					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",

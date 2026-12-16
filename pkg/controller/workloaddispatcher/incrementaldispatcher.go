@@ -41,7 +41,6 @@ import (
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -117,6 +116,9 @@ func (r *IncrementalDispatcherReconciler) Reconcile(ctx context.Context, req ctr
 
 	if workload.ShouldSkipClusterNomination(mkAc, wl, workloadslicing.IsElasticWorkload(wl)) {
 		log.V(3).Info("Skipping cluster nomination phase")
+		// A round left over from before an eviction would otherwise delay the
+		// nomination once quota is reserved again.
+		r.clearRoundStartTime(req.NamespacedName)
 		return reconcile.Result{}, nil
 	}
 
@@ -125,7 +127,7 @@ func (r *IncrementalDispatcherReconciler) Reconcile(ctx context.Context, req ctr
 		return reconcile.Result{}, fmt.Errorf("getting remote clusters: %w", err)
 	}
 
-	if workloadfinish.IsFinished(wl) || !workload.HasQuotaReservation(wl) {
+	if workload.IsFinished(wl) || !workload.HasQuotaReservation(wl) {
 		log.V(3).Info("Workload is already finished or has no quota reserved, skip the reconciliation")
 		r.clearRoundStartTime(req.NamespacedName)
 		return reconcile.Result{}, nil
