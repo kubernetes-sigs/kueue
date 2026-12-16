@@ -444,6 +444,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
     PREPARE_RELEASE_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")}"
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
+      RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
       ORIG_BODY="${RELEASE_ISSUE_BODY}"
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
       if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release && printf x); then
@@ -483,6 +484,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
   PREPARE_MAIN_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")}"
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
+    RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
     ORIG_BODY="${RELEASE_ISSUE_BODY}"
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
     if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main && printf x); then

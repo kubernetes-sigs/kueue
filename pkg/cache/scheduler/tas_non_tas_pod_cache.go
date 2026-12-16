@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"iter"
 	"maps"
 	"sync"
 
@@ -141,11 +142,9 @@ func (n *nonTasUsageCache) deleteWorkload(ref workload.Reference, uid types.UID)
 	// than attributing a future same-name Workload's Pods to this intent.
 	entry.pods = make(map[client.ObjectKey]types.UID)
 	for _, alias := range append([]workload.Reference{ref}, entry.aliases...) {
-		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[alias], n.tasPodsBySliceWorkload[alias]} {
-			for _, pod := range pods {
-				if entry.owners.covers(pod) {
-					entry.pods[pod.podKey] = pod.podUID
-				}
+		for pod := range n.tasPodsReferencing(alias) {
+			if entry.owners.covers(pod) {
+				entry.pods[pod.podKey] = pod.podUID
 			}
 		}
 	}
@@ -287,6 +286,21 @@ func (n *nonTasUsageCache) removeTASPodIndexes(pod *tasPodUsageValue) {
 	delete(n.tasPodsBySliceWorkload[pod.sliceWorkload], pod.podKey)
 	if len(n.tasPodsBySliceWorkload[pod.sliceWorkload]) == 0 {
 		delete(n.tasPodsBySliceWorkload, pod.sliceWorkload)
+	}
+}
+
+// tasPodsReferencing returns the tracked Pods that carry ref as their Workload
+// or slice reference. A Pod that carries ref as both is returned twice. The
+// caller must hold the lock while it ranges over the Pods.
+func (n *nonTasUsageCache) tasPodsReferencing(ref workload.Reference) iter.Seq[*tasPodUsageValue] {
+	return func(yield func(*tasPodUsageValue) bool) {
+		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[ref], n.tasPodsBySliceWorkload[ref]} {
+			for _, pod := range pods {
+				if !yield(pod) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -596,26 +610,43 @@ func (n *nonTasUsageCache) forEachNodeUsage(fn func(node string, usage resources
 // addNodeUsage increments the pre-aggregated per-node usage.
 // Must be called under write lock.
 func (n *nonTasUsageCache) addNodeUsage(node string, usage resources.Requests) {
-	if _, found := n.nodeUsage[node]; !found {
-		n.nodeUsage[node] = resources.NewRequests()
-	}
-	n.nodeUsage[node].Add(usage)
-	n.nodeUsage[node].Add(resources.OnePodRequest)
+	addPodNodeUsage(n.nodeUsage, node, usage)
 }
 
 // removeNodeUsage decrements the pre-aggregated per-node usage.
 // Must be called under write lock.
 func (n *nonTasUsageCache) removeNodeUsage(node string, usage resources.Requests, log logr.Logger) {
-	existing, found := n.nodeUsage[node]
+	if pods := subtractPodNodeUsage(n.nodeUsage, node, usage); pods.Sign() < 0 {
+		log.V(1).Info("Unexpected negative pod count in nodeUsage", "node", klog.KRef("", node), "podCount", pods)
+	}
+}
+
+// addPodNodeUsage adds the usage of one Pod on the node, and its Pod slot, to
+// the per-node usage.
+func addPodNodeUsage(nodeUsage map[string]resources.Requests, node string, usage resources.Requests) {
+	total, found := nodeUsage[node]
 	if !found {
-		return
+		total = resources.NewRequests()
+		nodeUsage[node] = total
 	}
-	existing.Sub(usage)
-	existing.Sub(resources.OnePodRequest)
-	if pods := existing.ResourceValue(corev1.ResourcePods); pods.Sign() <= 0 {
-		if pods.Sign() < 0 {
-			log.V(1).Info("Unexpected negative pod count in nodeUsage", "node", klog.KRef("", node), "podCount", pods)
-		}
-		delete(n.nodeUsage, node)
+	total.Add(usage)
+	total.Add(resources.OnePodRequest)
+}
+
+// subtractPodNodeUsage subtracts the usage of one Pod on the node, and its Pod
+// slot, from the per-node usage, and drops the node when no Pod is left on it.
+// It returns the Pod count left on the node, which is negative only if the
+// per-node usage is out of sync.
+func subtractPodNodeUsage(nodeUsage map[string]resources.Requests, node string, usage resources.Requests) resources.Amount {
+	total, found := nodeUsage[node]
+	if !found {
+		return resources.Amount{}
 	}
+	total.Sub(usage)
+	total.Sub(resources.OnePodRequest)
+	pods := total.ResourceValue(corev1.ResourcePods)
+	if pods.Sign() <= 0 {
+		delete(nodeUsage, node)
+	}
+	return pods
 }
