@@ -318,11 +318,13 @@ class StepTests(unittest.TestCase):
                 "create-draft-release",
                 "✅ Created draft release `v0.20.8`, but failed to report success. "
                 "See the [failed workflow run](https://github.com/kubernetes-sigs/kueue/actions/runs/888) for details.",
+                result="fail",
                 created_at=t0 + timedelta(seconds=30),
             )
         )
-        status, _ = handle.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=35))
-        self.assertEqual(status, "done")
+        status, detail = handle.check(ctx=ctx, api=api, cli=cli, now=t0 + timedelta(seconds=35))
+        self.assertEqual(status, "failed")
+        self.assertIn("failed to report success", detail or "")
 
     def test_step_execute_varargs_validation_and_parent_pr_lookup(self) -> None:
         ctx = self._make_context()
