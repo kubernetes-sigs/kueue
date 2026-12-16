@@ -379,13 +379,12 @@ class StepTests(unittest.TestCase):
         self.assertFalse(step.validate_author("untrusted-user", allow_bot=True, allow_human=True))
 
         # Sync check: AUTHORIZED_RELEASE_ALIASES matches release-utils.yml bidirectionally.
+        import re
         import yaml
 
         workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release-utils.yml").read_text(encoding="utf-8"))
-        auth_step = next(s for s in workflow["jobs"]["authorize"]["steps"] if s.get("id") == "auth")
-        workflow_aliases = tuple(
-            line.strip() for line in auth_step["with"]["aliases"].splitlines() if line.strip()
-        )
+        parse_step = next(s for s in workflow["jobs"]["authorize"]["steps"] if s.get("id") == "parse")
+        workflow_aliases = tuple(re.findall(r"--alias\s+([A-Za-z0-9_-]+)", parse_step["run"]))
         self.assertEqual(set(step.AUTHORIZED_RELEASE_ALIASES), set(workflow_aliases))
 
         ctx = self._make_context()

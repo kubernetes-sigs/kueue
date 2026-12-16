@@ -25,10 +25,6 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from authorize_release_actor import get_authorized_actors
-
 COMMANDS = (
     "sync-release-notes",
     "create-release-candidate",
@@ -380,6 +376,10 @@ def main() -> int:
             raw_comment = event_payload.get("comment")
             if isinstance(raw_comment, dict):
                 event_comment = raw_comment
+
+    import yaml
+
+    from authorize_release_actor import get_authorized_actors
 
     try:
         owners_aliases = args.owners_file.read_text(encoding="utf-8")

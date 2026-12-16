@@ -42,8 +42,8 @@ from api import (
     Version,
     is_valid_repo_slug,
 )
-from chatops_commands import parse_chatops_command
 from cli import CLIHandler
+from select_release_command import parse_commands
 
 VALID_APPLIES_TO = frozenset({"all", "patch", "major_minor"})
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -155,7 +155,7 @@ class ParsedResultComment:
 
 def comment_triggers_command(body: str, command: str) -> bool:
     """Return True if an issue comment body selects `/<command>` under release-utils.yml rules."""
-    return parse_chatops_command(body) == command
+    return parse_commands(body) == [command]
 
 
 def parse_result_comment(comment: IssueComment) -> Optional[ParsedResultComment]:
