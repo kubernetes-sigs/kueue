@@ -1415,6 +1415,11 @@ func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 				otherParentKey: {"ns/parent-0"},
 			},
 		},
+		"Variant updated under the same Parent": {
+			labelSourceKind: config.SourceKindWorkload,
+			update:          []*kueue.Workload{variant.Clone().Name("parent-0").Queue("lq").Label("team", "b").Obj()},
+			want:            map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-0", "ns/parent-1"}},
+		},
 		"Variant moved to another Parent and forgotten": {
 			labelSourceKind: config.SourceKindWorkload,
 			update: []*kueue.Workload{
