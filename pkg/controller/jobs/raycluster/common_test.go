@@ -1686,12 +1686,12 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 			rayClusterSpec: &rayv1.RayClusterSpec{
 				HeadGroupSpec: validHeadGroupSpec,
 				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
-					{GroupName: "GPU"},
 					{GroupName: "gpu"},
+					{GroupName: "GPU"},
 				},
 			},
 			wantErrors: field.ErrorList{
-				field.Duplicate(field.NewPath("spec", "workerGroupSpecs").Index(1).Child("groupName"), kueue.NewPodSetReference("gpu")),
+				field.Invalid(field.NewPath("spec", "workerGroupSpecs").Index(1).Child("groupName"), "GPU", `conflicts with another worker group: both map to PodSet "gpu"`),
 			},
 		},
 		"multiple errors": {
@@ -1721,7 +1721,7 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			gotErrors := ValidateCreate(tc.object, tc.rayClusterSpec, field.NewPath("spec"))
 
-			if diff := cmp.Diff(tc.wantErrors, gotErrors, cmpopts.IgnoreFields(field.Error{}, "BadValue")); diff != "" {
+			if diff := cmp.Diff(tc.wantErrors, gotErrors); diff != "" {
 				t.Errorf("Unexpected errors (-want +got):\n%s", diff)
 			}
 

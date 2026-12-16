@@ -470,7 +470,7 @@ func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, 
 			)
 		}
 		if _, found := workerGroupNames[podSetName]; found {
-			allErrors = append(allErrors, field.Duplicate(groupNamePath, podSetName))
+			allErrors = append(allErrors, field.Invalid(groupNamePath, groupName, fmt.Sprintf("conflicts with another worker group: both map to PodSet %q", podSetName)))
 		} else {
 			workerGroupNames[podSetName] = struct{}{}
 		}
