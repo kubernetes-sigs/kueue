@@ -316,8 +316,8 @@ Kueue also limits the result of each watched object to 4096 nodes and 64 labels 
 These limits do not apply across all objects of a source or across the cluster.
 `kueue-controller-manager` keeps the watched objects in memory, so a kind with many large objects increases its memory use.
 Use `namespace` and `labelSelector` when only a subset of objects belongs to a source, so other objects are not cached.
-When an evaluation fails or exceeds `costLimit`, Kueue retains the last successful labels for that object until a later evaluation succeeds or the object is deleted (see [Evaluation of the expression](#evaluation-of-the-expression)).
-If a partition becomes unhealthy while evaluations fail, stale labels (such as `Healthy`) can still be used for admission; monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
+When an evaluation fails or exceeds `costLimit`, Kueue removes the virtual labels that the object previously set, as for a deleted object (see [Evaluation of the expression](#evaluation-of-the-expression)).
+That avoids stale labels (such as `Healthy`) and keeps all replicas consistent regardless of restart timing, though a failing evaluation removes the object's topology levels, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors; monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
 
 #### A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it
 
@@ -445,8 +445,8 @@ type VirtualNodeLabelSource struct {
 	SyncPolicy *VirtualNodeLabelSyncPolicy `json:"syncPolicy,omitempty"`
 
 	// CostLimit is the highest CEL cost of one evaluation of Expression.
-	// Kueue stops an evaluation that exceeds it and keeps the labels from
-	// the last successful evaluation of the object.
+	// Kueue stops an evaluation that exceeds it and removes the virtual
+	// labels that the object previously set, as for a deleted object.
 	// It must be between 1 and 10000000.
 	// Defaults to 1000000.
 	// +optional
@@ -588,10 +588,10 @@ They bound the memory and work of one evaluation alongside `costLimit`.
 Kueue enforces no global limit on the total number of nodes or virtual labels.
 A cluster with more than 4096 nodes works when each watched object covers at most 4096 nodes, such as one object per rack or partition.
 
-When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue keeps the labels from the last successful evaluation of the object until a later evaluation succeeds or the object is deleted.
+When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue removes the virtual labels that the object previously set, as for a deleted object, until a later evaluation succeeds.
 Kueue logs the error with the name of the object and counts it in `kueue_virtual_node_labels_evaluations_total` with `result="error"`.
-Alpha retains rather than clears those labels because clearing removes topology levels on transient errors, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors.
-Consequently, a sustained evaluation failure can leave stale labels (such as a `Healthy` state) in memory for new admissions; a configurable failure policy (for example, retain versus clear) is reviewed for Beta.
+Clearing instead of retaining avoids admitting workloads on stale labels (such as `Healthy`) and ensures every replica derives the same effective node labels from current cluster state regardless of restart timing.
+Because clearing drops topology levels on transient errors, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors, a configurable failure policy (and a gauge for objects currently failing evaluation) is reviewed for Beta.
 
 #### Effective node labels
 
@@ -684,8 +684,10 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
   While replicas have different `sources` during a rollout, creation of a Pod with managed keys can also fail when the mutating and validating webhooks hit different replicas, and the caller must retry.
 - Kueue removes a managed key from Pods whether or not Node objects still have a label with that key.
   An admin can therefore enable a source while the Node labels are still present, compare the placement, and remove the Node labels later.
-- A Pod that was created before the source was enabled keeps the managed keys in its spec.
-  The admin must keep the Node labels until these Pods are scheduled.
+- Kueue checks flavor eligibility only when it assigns flavors.
+  Before adding a source, wait for or evict (for example with `stopPolicy: HoldAndDrain`) already-admitted Workloads that use its managed keys on a flavor that is not eligible (such as a `StatefulSet`, `LeaderWorkerSet`, or `DisaggregatedSet` admitted to a flavor without TAS, or a `Job` admitted to a TAS flavor without a hostname level), because Kueue removes the managed keys from any newly created gated Pods of those Workloads without enforcing them.
+- A Pod without the `kueue.x-k8s.io/topology` scheduling gate keeps the managed keys in its spec: a Pod created before the source was enabled, or a new Pod of a job admitted earlier to a flavor without TAS.
+  The admin must keep the Node labels until these Workloads finish.
 - To roll back safely:
   1. Restore continuous syncing of the source data to Node labels, wait until all Node objects are current, and keep that syncing active during and after the rollback.
      If affected ClusterQueues run Pod-based integrations whose Workload is prebuilt (`statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, `disaggregatedset.x-k8s.io/disaggregatedset`), pause admission on those ClusterQueues (for example with `stopPolicy: Hold`) until after step 3, because their prebuilt Workloads do not carry `kueue.x-k8s.io/virtual-node-label-constraints` once `sources` is removed.
@@ -754,7 +756,7 @@ None.
 - Configuration validation: one case for each row of the table and for each rejected value in [Configuration validation](#configuration-validation), including overlapping `managedKeys` and `managedKeyPrefixes` across sources.
 - Discovery scope check: a source with `namespace` set for a cluster-scoped kind logs an error, starts no watch, and leaves `kueue_virtual_node_labels_source_synced` at `0`.
 - Evaluation: the accepted form and each rejected form of the result, label keys that match `managedKeys` and `managedKeyPrefixes`, and an evaluation that exceeds `costLimit`.
-- Effective node labels: both orders of arrival, a virtual node label replacing a Node label, the order of objects within a source, a deleted object, and a failed evaluation after a successful one.
+- Effective node labels: both orders of arrival, a virtual node label replacing a Node label, the order of objects within a source, a deleted object, and a failed evaluation after a successful one (verifying the object's virtual labels are removed).
 - Requeue paths: matching nodes with effective node labels on virtual-label updates, bare Node updates (such as readiness, taints, or allocatable changes), and freed non-TAS or residual TAS Pod capacity.
 - Flavor eligibility: each of the four conditions with an eligible flavor, a TAS flavor without a hostname level, a flavor without TAS, and a flavor without TAS that gives only quota, including a PodSet carrying `kueue.x-k8s.io/virtual-node-label-constraints` when `virtualNodeLabels.sources` is empty or lacks the matching source.
 - Removal of managed keys: the node selector, the required and the preferred node affinity, a term with no expression left, a second call of the webhook, an annotation that exists before the call, and the role hash of Pods that differ only in managed keys.
@@ -798,7 +800,8 @@ The test also checks that the metrics are exposed.
   - A required source that blocks only the flavors that use its managed keys.
   - A rejection, at admission, of a Workload whose Pods Kueue's Pod mutating webhook does not handle.
   - Allowing multiple sources to manage overlapping keys with a precedence rule (see [Alternatives](#alternatives)).
-  - A configurable evaluation-failure policy (for example, retaining versus clearing an object's virtual labels on error).
+  - A configurable evaluation-failure policy (for example, clearing versus retaining an object's virtual labels on error) and a gauge for objects currently failing evaluation.
+  - A change of `sources` that needs no pause or drain of admission.
 
 #### Stable
 
