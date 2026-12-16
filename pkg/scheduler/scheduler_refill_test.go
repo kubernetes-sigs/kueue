@@ -1608,8 +1608,8 @@ func TestRefillDeferralKeepsPreemptorStatus(t *testing.T) {
 			for _, head := range qManager.Heads(ctx) {
 				gotPreemptors[workload.Key(head.Obj)] = head.IsPreemptor
 				// Heads pops the workload; give it back without touching its
-				// preemptor record, which RefillDeferred neither sets nor clears.
-				qManager.RequeueWorkload(ctx, &head.Info, qcache.RequeueReasonRefillDeferred, "")
+				// preemptor record, which DeferredMidCycle neither sets nor clears.
+				qManager.RequeueWorkload(ctx, &head.Info, qcache.RequeueReasonDeferredMidCycle, "")
 			}
 			if diff := cmp.Diff(wantPreemptors, gotPreemptors); diff != "" {
 				t.Errorf("Unexpected preemptor status of the heads after the second cycle (-want,+got):\n%s", diff)

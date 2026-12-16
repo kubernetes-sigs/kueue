@@ -902,10 +902,10 @@ func TestClusterQueueIsPreemptor(t *testing.T) {
 		t.Errorf("IsPreemptor(otherInfo) = true, want false for non-preemptor workload")
 	}
 
-	cq.RequeueIfNotPresent(ctx, wInfo, RequeueReasonRefillDeferred, "")
+	cq.RequeueIfNotPresent(ctx, wInfo, RequeueReasonDeferredMidCycle, "")
 
 	if !cq.IsPreemptor(wInfo) {
-		t.Errorf("IsPreemptor(wInfo) = false, want true after RequeueReasonRefillDeferred")
+		t.Errorf("IsPreemptor(wInfo) = false, want true after RequeueReasonDeferredMidCycle")
 	}
 
 	wlModified := wl.DeepCopy()
@@ -1671,7 +1671,7 @@ func TestBestEffortFIFORequeueIfNotPresent(t *testing.T) {
 			wantInadmissible: false,
 		},
 		"refill deferred": {
-			reason:           RequeueReasonRefillDeferred,
+			reason:           RequeueReasonDeferredMidCycle,
 			wantInadmissible: false,
 		},
 		"pending preemption": {
