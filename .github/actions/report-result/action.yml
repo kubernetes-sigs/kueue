@@ -124,5 +124,5 @@ runs:
             RESULT_TAG="<!-- release-result command=\"${INPUT_COMMAND}\" result=\"${INPUT_RESULT}\" -->"
             COMMENT_BODY="$(printf '%s\n\n%s' "$INPUT_MESSAGE" "$RESULT_TAG")"
           fi
-          gh issue comment "$ISSUE_NUMBER" --body "$COMMENT_BODY"
+          gh issue comment "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body "$COMMENT_BODY"
         fi

@@ -63,6 +63,22 @@ def write_fake_gh_for_parse(directory: Path) -> None:
     cli.chmod(0o755)
 
 
+def write_fake_gh_for_report_result(directory: Path) -> None:
+    cli = directory / "gh"
+    cli.write_text(
+        '#!/bin/sh\n'
+        'case "$1 $2" in\n'
+        '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
+        '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
+        '  "issue comment")\n'
+        '    [ "$4" = "--repo" ] && [ "$5" = "$GITHUB_REPOSITORY" ] && [ "$6" = "--body" ] || exit 1\n'
+        '    printf "%s" "$7" > "$GH_DIR/comment.md" ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n'
+    )
+    cli.chmod(0o755)
+
+
 class WorkflowTest(unittest.TestCase):
     def test_release_pin_command_parsing(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
@@ -229,17 +245,7 @@ class WorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "issue.md").write_text(issue_body)
-            cli = root / "gh"
-            cli.write_text(
-                '#!/bin/sh\n'
-                'case "$1 $2" in\n'
-                '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
-                '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
-                '  "issue comment") printf "%s" "$5" > "$GH_DIR/comment.md" ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n'
-            )
-            cli.chmod(0o755)
+            write_fake_gh_for_report_result(root)
             test_path = directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", script],
@@ -260,78 +266,75 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("Command: /publish-release", updated)
             self.assertIn("Triggered by: @release-manager", updated)
             self.assertEqual(1, len(checked_lines(updated)))
-            comment = (root / "comment.md").read_text()
-            self.assertIn("✅ Release published.", comment)
-            self.assertIn('<!-- release-result command="publish-release" result="success" -->', comment)
 
-            # Invalid INPUT_RESULT values (including unsupported ones) are rejected with exit 1 before touching gh.
-            for invalid_result in ("bogus", "unauthorized"):
-                with self.subTest(invalid_result=invalid_result):
-                    bad = subprocess.run(
+    def test_report_result_comment_marker(self) -> None:
+        action = yaml.safe_load(REPORT_RESULT_PATH.read_text())
+        script = action["runs"]["steps"][0]["run"].replace("${{ github.workspace }}", str(REPO_ROOT))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "issue.md").write_text(TEMPLATE_PATH.read_text())
+            write_fake_gh_for_report_result(root)
+            base_env = {
+                **os.environ,
+                "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
+                "GH_DIR": directory,
+                "ISSUE_NUMBER": "42",
+                "GITHUB_REPOSITORY": "kubernetes-sigs/kueue",
+                "GITHUB_ACTOR": "release-manager",
+                "GITHUB_RUN_ID": "1",
+                "INPUT_COMMAND": "publish-release",
+                "INPUT_ALIAS": "",
+                "INPUT_MESSAGE": "msg",
+                "INPUT_CLEANUP": "false",
+                "INPUT_KEEP_HISTORY": "true",
+                "INPUT_MARK_DONE": "false",
+                "INPUT_RESULT": "",
+            }
+            cases = [
+                (
+                    "success",
+                    {"INPUT_MESSAGE": "✅ Release published.", "INPUT_RESULT": "success"},
+                    0,
+                    '✅ Release published.\n\n<!-- release-result command="publish-release" result="success" -->',
+                ),
+                (
+                    "fail",
+                    {"INPUT_COMMAND": "tag-release", "INPUT_MESSAGE": "❌ Failed.", "INPUT_RESULT": "fail"},
+                    0,
+                    '❌ Failed.\n\n<!-- release-result command="tag-release" result="fail" -->',
+                ),
+                (
+                    "empty result omits marker",
+                    {"INPUT_MESSAGE": "Plain status update.", "INPUT_RESULT": ""},
+                    0,
+                    "Plain status update.",
+                ),
+                (
+                    "empty command omits marker",
+                    {"INPUT_COMMAND": "", "INPUT_ALIAS": "Authorization",
+                     "INPUT_MESSAGE": "❌ Invalid command.", "INPUT_RESULT": "fail"},
+                    0,
+                    "❌ Invalid command.",
+                ),
+                ("bogus result rejected", {"INPUT_RESULT": "bogus"}, 1, None),
+                ("unauthorized result rejected", {"INPUT_RESULT": "unauthorized"}, 1, None),
+            ]
+            for label, overrides, want_rc, want_comment in cases:
+                with self.subTest(case=label):
+                    comment_path = root / "comment.md"
+                    comment_path.unlink(missing_ok=True)
+                    res = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", script],
-                        env={**os.environ, "PATH": test_path,
-                             "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
-                             "GH_DIR": directory, "ISSUE_NUMBER": "42",
-                             "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
-                             "GITHUB_RUN_ID": "1", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
-                             "INPUT_MESSAGE": "msg", "INPUT_CLEANUP": "false",
-                             "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "false",
-                             "INPUT_RESULT": invalid_result},
+                        env={**base_env, **overrides},
                         text=True, capture_output=True,
                     )
-                    self.assertEqual(1, bad.returncode)
-                    self.assertIn("result parameter must be one of", bad.stderr)
-
-            # INPUT_RESULT=fail succeeds and emits result="fail" comment marker.
-            failed = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", script],
-                env={**os.environ, "PATH": test_path,
-                     "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
-                     "GH_DIR": directory, "ISSUE_NUMBER": "42",
-                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
-                     "GITHUB_RUN_ID": "2", "INPUT_COMMAND": "tag-release", "INPUT_ALIAS": "",
-                     "INPUT_MESSAGE": "❌ Failed to create release tag.", "INPUT_CLEANUP": "false",
-                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "false",
-                     "INPUT_RESULT": "fail"},
-                text=True, capture_output=True,
-            )
-            self.assertEqual(0, failed.returncode, failed.stderr)
-            self.assertIn(
-                '<!-- release-result command="tag-release" result="fail" -->',
-                (root / "comment.md").read_text(),
-            )
-
-            # Empty INPUT_RESULT omits the marker even when command is set.
-            no_result = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", script],
-                env={**os.environ, "PATH": test_path,
-                     "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
-                     "GH_DIR": directory, "ISSUE_NUMBER": "42",
-                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
-                     "GITHUB_RUN_ID": "3", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
-                     "INPUT_MESSAGE": "Plain status update.", "INPUT_CLEANUP": "false",
-                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "false",
-                     "INPUT_RESULT": ""},
-                text=True, capture_output=True,
-            )
-            self.assertEqual(0, no_result.returncode, no_result.stderr)
-            self.assertEqual("Plain status update.", (root / "comment.md").read_text())
-
-            # Empty INPUT_COMMAND (alias-only report) omits the marker even when result is set.
-            no_command = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", script],
-                env={**os.environ, "PATH": test_path,
-                     "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
-                     "GH_DIR": directory, "ISSUE_NUMBER": "42",
-                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
-                     "GITHUB_RUN_ID": "4", "INPUT_COMMAND": "", "INPUT_ALIAS": "Authorization",
-                     "INPUT_MESSAGE": "❌ Invalid command.", "INPUT_CLEANUP": "false",
-                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "false",
-                     "INPUT_RESULT": "fail"},
-                text=True, capture_output=True,
-            )
-            self.assertEqual(0, no_command.returncode, no_command.stderr)
-            self.assertEqual("❌ Invalid command.", (root / "comment.md").read_text())
+                    self.assertEqual(want_rc, res.returncode, res.stderr)
+                    if want_comment is None:
+                        self.assertIn("result parameter must be one of", res.stderr)
+                        self.assertFalse(comment_path.exists())
+                    else:
+                        self.assertEqual(want_comment, comment_path.read_text())
 
     def test_release_pin_cli_arguments_and_failures(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
