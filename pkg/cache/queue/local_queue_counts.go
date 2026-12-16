@@ -129,7 +129,7 @@ func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
 	}
 	if counts := c.parentCounts[lqRef]; counts != nil {
 		counts.untrack(active, wInfo)
-		if len(counts.counted) == 0 {
+		if len(counts.parents) == 0 {
 			delete(c.parentCounts, lqRef)
 		}
 	}
