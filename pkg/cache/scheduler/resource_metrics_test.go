@@ -161,7 +161,7 @@ func TestClusterQueueDRADevicesReservedMetrics(t *testing.T) {
 	defer kueuemetrics.InitMetricVectors(nil)
 
 	ctx, log := utiltesting.ContextWithLog(t)
-	cache := New(utiltesting.NewFakeClient())
+	cache := New(utiltesting.NewFakeClient(), WithResourceMetrics(true))
 	now := time.Now()
 	setupRecordMetricsHierarchy(ctx, t, log, cache,
 		[]*kueue.ResourceFlavor{

@@ -109,7 +109,7 @@ func reportCQPendingWorkloads(m *Manager, cq *ClusterQueue) {
 		}
 	}
 
-	if features.Enabled(features.KueueDRAIntegration) {
+	if m.resourceMetricsEnabled && features.Enabled(features.KueueDRAIntegration) {
 		pendingDRADevices := cq.pendingDRADevices()
 		for deviceClass, count := range pendingDRADevices {
 			metrics.ReportClusterQueueDRADevicesPending(string(cq.name), deviceClass, count.AsApproximateFloat64("devices"), cqCustomLabels, m.roleTracker)

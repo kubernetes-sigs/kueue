@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -678,14 +679,14 @@ func TestResyncClusterQueueAdmittedActiveWorkloadsAfterRemovalBeforeRebuild(t *t
 	}
 }
 
-func TestResyncClusterQueueDRADevicesReservedMetricsWhenResourceMetricsDisabled(t *testing.T) {
+func TestResyncClusterQueueDRADevicesReservedMetrics(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
 	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
 
 	customLabels := metrics.NewCustomLabels([]configapi.ControllerMetricsCustomLabel{{Name: "team"}})
-	cache := New(utiltesting.NewFakeClient(), WithCustomLabels(customLabels), WithResourceMetrics(false))
+	cache := New(utiltesting.NewFakeClient(), WithCustomLabels(customLabels), WithResourceMetrics(true))
 
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 
@@ -783,5 +784,54 @@ func TestResyncClusterQueueDRADevicesReservedMetricsWhenResourceMetricsDisabled(
 	}); len(points) != 0 {
 		t.Fatalf("Retired flavor came back after resync: %v", points)
 	}
+}
 
+func TestClusterQueueRestoresDRADeviceMetricsAfterWorkloadEvent(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	defer metrics.InitMetricVectors(nil)
+	ctx, log := utiltesting.ContextWithLog(t)
+	const logical corev1.ResourceName = "example.com/gpu"
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("device", "template").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(logical, "default", "2").Obj()).
+			Obj(), time.Now()).Obj()
+	cache := New(utiltesting.NewFakeClient(wl), WithResourceMetrics(true))
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+	if cache.AddOrUpdateWorkload(ctx, log, wl) {
+		t.Fatal("workload event should precede the ClusterQueue in this test")
+	}
+	cache.SetDRADeviceRequestLoader(func(_ context.Context, candidate *kueue.Workload) ([]workload.DRADeviceRequest, error) {
+		// Taking a read lock here verifies the current loader runs after the
+		// ClusterQueue write lock has been released.
+		if cache.ClusterQueueEmpty("cq1") || candidate.Name != "wl" {
+			t.Fatalf("unexpected workload passed to restore: %v", candidate.Name)
+		}
+		staleRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: "stale-class", LogicalResource: logical, CountPerPod: 1}}
+		staleVersion := candidate.DeepCopy()
+		staleVersion.ResourceVersion += "1"
+		cache.RestoreDRADeviceRequests(log, staleVersion, staleRequests)
+		replaced := candidate.DeepCopy()
+		replaced.UID += "other"
+		cache.RestoreDRADeviceRequests(log, replaced, staleRequests)
+		if !cache.DRADeviceRequestsMissing(log, candidate) {
+			t.Fatal("stale resource version or different workload UID populated metrics")
+		}
+		return []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: "class", LogicalResource: logical, CountPerPod: 2}}, nil
+	})
+	cq := utiltestingapi.MakeClusterQueue("cq1").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "5").Obj()).Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+	labels := map[string]string{"cluster_queue": "cq1", "device_class": "class", "flavor": "default", "replica_role": roletracker.RoleStandalone}
+	if got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels); len(got) != 1 || got[0].Value != 2 {
+		t.Fatalf("Expected 2 devices after recovering workload metrics, got %v", got)
+	}
+	if !cache.AddOrUpdateWorkload(ctx, log, wl) {
+		t.Fatal("expected metadata-only workload update to succeed")
+	}
+	if got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels); len(got) != 1 || got[0].Value != 2 {
+		t.Fatalf("Expected unchanged reservation after workload update, got %v", got)
+	}
 }

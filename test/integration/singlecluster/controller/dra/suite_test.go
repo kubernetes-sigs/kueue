@@ -150,13 +150,14 @@ func managerSetup(modifyConfig func(*config.Configuration)) framework.ManagerSet
 			resourceFormatter.RegisterBinaryFormattedResource(resourceName)
 		}
 
-		cCache := schdcache.New(mgr.GetClient(), schdcache.WithResourceFormatter(resourceFormatter))
+		cCache := schdcache.New(mgr.GetClient(), schdcache.WithResourceFormatter(resourceFormatter), schdcache.WithResourceMetrics(controllersCfg.Metrics.EnableClusterQueueResources))
 		preemptionExpectations := preemptexpectations.New()
 		draBackedResources := dra.NewExtendedResourceCache()
 		queueOptions := []qcache.Option{
 			qcache.WithPreemptionExpectations(preemptionExpectations),
 			qcache.WithDRABackedResources(draBackedResources),
 			qcache.WithResourceFormatter(resourceFormatter),
+			qcache.WithResourceMetrics(controllersCfg.Metrics.EnableClusterQueueResources),
 		}
 		queues := integration.NewManager(ctx, mgr.GetClient(), cCache, queueOptions...)
 

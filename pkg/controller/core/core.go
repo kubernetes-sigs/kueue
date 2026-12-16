@@ -140,6 +140,9 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 	)
 	if features.Enabled(features.KueueDRAIntegration) {
 		qManager.SetDRAReconcileChannel(workloadRec.GetDRAReconcileChannel())
+		if cfg.Metrics.EnableClusterQueueResources {
+			cc.SetDRADeviceRequestLoader(workloadRec.getDRADeviceRequests)
+		}
 	}
 
 	if err := workloadRec.SetupWithManager(mgr, cfg); err != nil {

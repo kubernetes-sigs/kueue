@@ -1090,7 +1090,7 @@ For a LocalQueue, the metric only reports a value of 1 for one of the statuses.`
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
 			Name:      "cluster_queue_dra_devices_reserved",
-			Help:      `Reports the number of DRA devices currently reserved per flavor for workloads with quota reservations. Excludes firstAvailable alternatives and consumable capacity/counter-backed requests. This metric is only emitted when KueueDRAIntegration feature gate is enabled.`,
+			Help:      `Reports currently reserved DRA devices per flavor whose device counts are known. Restart recovery assumes unchanged DRA configuration and requires a matching claim template older than the workload. Excludes firstAvailable alternatives and consumable capacity/counter-backed requests. Requires KueueDRAIntegration and metrics.enableClusterQueueResources.`,
 		}, append([]string{"cluster_queue", "device_class", "flavor", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 	trackGaugeVec(ClusterQueueDRADevicesReserved, gaugeCleanupScopeClusterQueue, gaugeCleanupScopeClusterQueueResource)
@@ -1099,7 +1099,7 @@ For a LocalQueue, the metric only reports a value of 1 for one of the statuses.`
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
 			Name:      "cluster_queue_dra_devices_pending",
-			Help:      `Reports the number of DRA devices requested by pending workloads in the queue. Excludes firstAvailable alternatives and consumable capacity/counter-backed requests. This metric is only emitted when KueueDRAIntegration feature gate is enabled.`,
+			Help:      `Reports the number of DRA devices requested by pending workloads in the queue. Excludes firstAvailable alternatives and consumable capacity/counter-backed requests. Requires KueueDRAIntegration and metrics.enableClusterQueueResources.`,
 		}, append([]string{"cluster_queue", "device_class", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 	trackGaugeVec(ClusterQueueDRADevicesPending, gaugeCleanupScopeClusterQueue)

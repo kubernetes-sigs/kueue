@@ -299,7 +299,6 @@ func addRequests(total map[corev1.ResourceName]resources.Amount, wInfo *workload
 			})
 		}
 	}
-
 }
 
 func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *workload.Info) {
@@ -310,7 +309,6 @@ func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *wor
 			})
 		}
 	}
-
 }
 
 func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {

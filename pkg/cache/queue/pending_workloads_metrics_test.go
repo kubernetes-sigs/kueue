@@ -249,7 +249,7 @@ func TestPendingDRADevicesMetrics(t *testing.T) {
 		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).Obj()
 	cl := utiltesting.NewFakeClient(utiltesting.MakeNamespace("ns"), wl)
 	checker := &pendingWorkloadsStatusChecker{active: true}
-	m := NewManagerForUnitTests(cl, checker, WithPreemptionExpectations(preemptexpectations.New()))
+	m := NewManagerForUnitTests(cl, checker, WithPreemptionExpectations(preemptexpectations.New()), WithResourceMetrics(true))
 
 	if err := m.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("Adding ClusterQueue: %v", err)

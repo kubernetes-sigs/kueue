@@ -169,6 +169,7 @@ type Cache struct {
 	podsReadyTracking      bool
 	admissionChecks        map[kueue.AdmissionCheckReference]AdmissionCheck
 	workloadInfoOptions    []workload.InfoOption
+	draDeviceRequestLoader func(context.Context, *kueue.Workload) ([]workload.DRADeviceRequest, error)
 	fairSharingEnabled     bool
 	admissionFairSharing   *config.AdmissionFairSharing
 	resourceMetricsEnabled bool
@@ -504,9 +505,32 @@ func (c *Cache) ClusterQueueEmpty(name kueue.ClusterQueueReference) bool {
 	return len(cq.Workloads) == 0
 }
 
-func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) error {
+// SetDRADeviceRequestLoader registers the metrics-only loader used when adding a ClusterQueue.
+func (c *Cache) SetDRADeviceRequestLoader(load func(context.Context, *kueue.Workload) ([]workload.DRADeviceRequest, error)) {
 	c.Lock()
 	defer c.Unlock()
+	c.draDeviceRequestLoader = load
+}
+
+func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) error {
+	c.Lock()
+	load := c.draDeviceRequestLoader
+	var restore []*kueue.Workload
+	defer func() {
+		c.Unlock()
+		for _, w := range restore {
+			log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(w))
+			if !c.DRADeviceRequestsMissing(log, w) {
+				continue
+			}
+			reqs, err := load(ctx, w)
+			if err != nil {
+				log.V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+			} else if len(reqs) > 0 {
+				c.RestoreDRADeviceRequests(log, w, reqs)
+			}
+		}
+	}()
 
 	if oldCq := c.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)); oldCq != nil {
 		return errors.New("ClusterQueue already exists")
@@ -548,9 +572,13 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 		if !workload.HasActiveQuotaReservation(&w) {
 			continue
 		}
-		if _, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, &workloads.Items[i]); err != nil {
+		updated, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, &workloads.Items[i])
+		if err != nil {
 			err = fmt.Errorf("adding matching workload %s to ClusterQueue: %w", klog.KObj(&w), err)
 			return utillogging.ErrorWithValues(err, "workload", klog.KObj(&w))
+		}
+		if updated && c.resourceMetricsEnabled && load != nil && workload.HasResourceClaimTemplates(&w) {
+			restore = append(restore, &workloads.Items[i])
 		}
 	}
 
@@ -601,8 +629,8 @@ func (c *Cache) resyncClusterQueueGaugeMetricsLocked(cq *clusterQueue) {
 	cq.resyncLocalQueueAdmittedActiveWorkloads(sets.KeySet(cq.localQueues))
 	if c.resourceMetricsEnabled {
 		cq.reportResourceMetrics(c.fairSharingEnabled)
+		cq.reportDRAResourceMetrics()
 	}
-	cq.reportDRAResourceMetrics()
 	for _, lq := range cq.localQueues {
 		c.resyncLocalQueueGaugeMetricsLocked(cq, lq)
 	}
@@ -1029,13 +1057,69 @@ func (c *Cache) addOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.Log
 	infoOptions := append(slices.Clone(c.workloadInfoOptions), workload.WithSkipSchedulingHash())
 	wi := workload.NewInfoFromClient(ctrl.LoggerInto(ctx, log), c.client, wl, append(infoOptions, opts...)...)
 	cq.addOrUpdateWorkload(log, wi)
+	c.finalizeDRAResourceMetrics(cq)
 
 	return true, nil
+}
+
+// finalizeDRAResourceMetrics publishes the final aggregate, after any subtract/add pair.
+func (c *Cache) finalizeDRAResourceMetrics(cq *clusterQueue) {
+	if !c.resourceMetricsEnabled || !features.Enabled(features.KueueDRAIntegration) || len(cq.dirtyDRAFlavors) == 0 {
+		return
+	}
+	customLabels := cq.GetCustomLabelValues()
+	for key := range cq.dirtyDRAFlavors {
+		count := cq.draUsage[key]
+		if count.Sign() == 0 && !cq.hasDRAFlavor(key.Flavor) {
+			cq.pruneDRAFlavorSeries(key)
+		} else {
+			metrics.ReportClusterQueueDRADevicesReserved(string(cq.Name), key.DeviceClass, key.Flavor, count.AsApproximateFloat64("devices"), customLabels, cq.roleTracker)
+		}
+	}
+	clear(cq.dirtyDRAFlavors)
+}
+
+// ResourceMetricsEnabled reports whether optional resource metrics are exposed.
+func (c *Cache) ResourceMetricsEnabled() bool {
+	return c.resourceMetricsEnabled
+}
+
+// DRADeviceRequestsMissing reports whether this exact cached workload still needs metric data.
+func (c *Cache) DRADeviceRequestsMissing(log logr.Logger, w *kueue.Workload) bool {
+	if !c.resourceMetricsEnabled || !features.Enabled(features.KueueDRAIntegration) {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	cq := c.clusterQueueForUnchangedWorkloadWithoutLock(log, w)
+	if cq == nil {
+		return false
+	}
+	wi := cq.Workloads[workload.Key(w)]
+	return wi != nil && wi.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0
+}
+
+// RestoreDRADeviceRequests updates metrics only, without changing cached quota or scheduling state.
+func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, reqs []workload.DRADeviceRequest) {
+	c.Lock()
+	defer c.Unlock()
+	cq := c.clusterQueueForUnchangedWorkloadWithoutLock(log, w)
+	if cq == nil {
+		return
+	}
+	wi := cq.Workloads[workload.Key(w)]
+	if wi == nil || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 {
+		return
+	}
+	wi.SetDRADeviceRequests(reqs)
+	cq.updateWorkloadDRAUsage(wi, add)
+	c.finalizeDRAResourceMetrics(cq)
 }
 
 func (c *Cache) deleteFromQueueIfPresent(log logr.Logger, wlKey workload.Reference, cqName kueue.ClusterQueueReference) {
 	if cq := c.hm.ClusterQueue(cqName); cq != nil {
 		cq.deleteWorkload(log, wlKey)
+		c.finalizeDRAResourceMetrics(cq)
 	}
 }
 
@@ -1043,6 +1127,7 @@ func (c *Cache) deleteFromQueueIfPresent(log logr.Logger, wlKey workload.Referen
 func (c *Cache) removeWorkloadWithoutLock(log logr.Logger, wlKey workload.Reference, cq *clusterQueue) {
 	if cq != nil {
 		cq.forgetWorkload(log, wlKey)
+		c.finalizeDRAResourceMetrics(cq)
 	}
 	delete(c.workloadAssignedQueues, wlKey)
 	if c.podsReadyTracking {

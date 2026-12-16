@@ -79,7 +79,11 @@ const deviceClassNotFoundError = "deviceClassNotFound"
 // request features (AllocationMode All, FirstAvailable unless the prioritized-list
 // gate is on, or unmapped DeviceClasses). AdminAccess requests and requests for
 // excluded, counter-configured, or capacity-configured DeviceClasses are skipped.
-func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper, reportDevice ...func(corev1.ResourceName, corev1.ResourceName, int64)) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
+func chargesForClaimSpec(
+	claimSpec *resourcev1.ResourceClaimSpec,
+	mapper *ResourceMapper,
+	reportDevice ...func(corev1.ResourceName, corev1.ResourceName, int64),
+) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
 	charges := map[corev1.ResourceName]resources.Amount{}
 	if claimSpec == nil {
 		return charges, nil

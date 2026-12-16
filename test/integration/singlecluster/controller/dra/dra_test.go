@@ -19,6 +19,7 @@ package dra
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -32,7 +33,9 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -307,6 +310,47 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 				g.Expect(assignment.ResourceUsage).To(gomega.HaveKey(corev1.ResourceName("foo")))
 				g.Expect(assignment.ResourceUsage["foo"]).To(gomega.Equal(resource.MustParse("2")))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("restores reserved devices from unchanged templates and skips replacements", func() {
+			rct := utiltesting.MakeResourceClaimTemplate("restart-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 2).Obj()
+			gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now().Truncate(time.Second)).To(gomega.BeTemporally(">", rct.CreationTimestamp.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			wl := utiltestingapi.MakeWorkload("restart-workload", ns.Name).Queue("test-lq").Obj()
+			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{Name: "device", ResourceClaimTemplateName: new("restart-template")},
+			}
+			wl.Spec.PodSets[0].Template.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "device"}}
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl)
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+			var pods corev1.PodList
+			gomega.Expect(k8sClient.List(ctx, &pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			gomega.Expect(pods.Items).To(gomega.BeEmpty())
+
+			fwk.StopManager(ctx)
+			metrics.ClusterQueueDRADevicesReserved.Reset()
+			fwk.StartManager(ctx, cfg, managerSetup(nil))
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+
+			fwk.StopManager(ctx)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rct, true)
+			replacement := utiltesting.MakeResourceClaimTemplate("restart-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 3).Obj()
+			gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
+			gomega.Expect(replacement.UID).NotTo(gomega.Equal(rct.UID))
+			metrics.ClusterQueueDRADevicesReserved.Reset()
+			metrics.ReservingActiveWorkloads.Reset()
+			fwk.StartManager(ctx, cfg, managerSetup(nil))
+			behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, map[string]string{
+					"cluster_queue": clusterQueue.Name, "device_class": "foo.example.com", "flavor": resourceFlavor.Name,
+				})).To(gomega.BeEmpty())
+			}, time.Second, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should report DRA device reserved and pending metrics for ClusterQueue", func() {

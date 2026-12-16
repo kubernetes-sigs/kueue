@@ -141,6 +141,7 @@ type clusterQueue struct {
 	// admittedActiveResync does the same for the ClusterQueue series.
 	admittedActiveResync sync.Mutex
 	draUsage             map[workload.DRADeviceFlavorKey]resources.Amount
+	dirtyDRAFlavors      sets.Set[workload.DRADeviceFlavorKey]
 }
 
 func (c *clusterQueue) GetName() kueue.ClusterQueueReference {
@@ -914,9 +915,11 @@ func (c *clusterQueue) updateWorkloadDRAUsage(wi *workload.Info, op usageOp) {
 	if c.draUsage == nil {
 		c.draUsage = make(map[workload.DRADeviceFlavorKey]resources.Amount)
 	}
-	cqName := string(c.Name)
-	clVals := c.GetCustomLabelValues()
 	for key, count := range wi.DRADeviceReservedCounts() {
+		if c.dirtyDRAFlavors == nil {
+			c.dirtyDRAFlavors = sets.New[workload.DRADeviceFlavorKey]()
+		}
+		c.dirtyDRAFlavors.Insert(key)
 		if op == add {
 			c.draUsage[key] = c.draUsage[key].Add(count)
 		} else {
@@ -925,11 +928,6 @@ func (c *clusterQueue) updateWorkloadDRAUsage(wi *workload.Info, op usageOp) {
 				c.draUsage[key] = resources.Amount{}
 			}
 		}
-		if c.draUsage[key].Sign() == 0 && !c.hasDRAFlavor(key.Flavor) {
-			c.pruneDRAFlavorSeries(key)
-			continue
-		}
-		metrics.ReportClusterQueueDRADevicesReserved(cqName, key.DeviceClass, key.Flavor, c.draUsage[key].AsApproximateFloat64("devices"), clVals, c.roleTracker)
 	}
 }
 
