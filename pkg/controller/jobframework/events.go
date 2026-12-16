@@ -35,6 +35,10 @@ const (
 	ReasonUpdatedAdmissionCheck = "UpdatedAdmissionCheck"
 	ReasonJobNestingTooDeep     = "JobNestingTooDeep"
 
+	// ReasonWaitingForSliceEviction tells why a suspended job is not started on its admitted workload slice.
+	// The slice took a deactivation, and the job waits until the workload controller evicts it.
+	ReasonWaitingForSliceEviction = "WaitingForSliceEviction"
+
 	ReasonPrebuiltWorkloadHasAnotherController = "PrebuiltWorkloadHasAnotherController"
 	ReasonPrebuiltWorkloadFinished             = "PrebuiltWorkloadFinished"
 

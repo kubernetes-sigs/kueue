@@ -3139,6 +3139,14 @@ func TestReconciler(t *testing.T) {
 					AdmittedAt(true, now).
 					Obj(),
 			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    jobframework.ReasonWaitingForSliceEviction,
+					Message:   "Workload slice ns/replacement is admitted but deactivated, the job stays suspended until the slice is evicted",
+				},
+			},
 		},
 		"non-matching admitted workload is deleted": {
 			reconcilerOptions: []jobframework.Option{

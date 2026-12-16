@@ -822,6 +822,10 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 		// So a replacement that took the deactivation of the slice it replaces must not start the job in the meantime.
 		if WorkloadSliceEnabled(job) && !workload.IsActive(wl) {
 			log.V(3).Info("Job is suspended and its admitted workload slice is deactivated, waiting for the eviction", "workload", klog.KObj(wl))
+			// Without an event, a user sees an admitted slice and a suspended job with no reason for the wait.
+			// Each reconcile until the eviction records the same event, which the event broadcaster folds into one series.
+			r.record.Eventf(job.Object(), nil, corev1.EventTypeNormal, ReasonWaitingForSliceEviction, ReasonWaitingForSliceEviction,
+				"Workload slice %s is admitted but deactivated, the job stays suspended until the slice is evicted", klog.KObj(wl))
 			return ctrl.Result{}, nil
 		}
 		log.V(4).Info("Job admitted, unsuspending")
