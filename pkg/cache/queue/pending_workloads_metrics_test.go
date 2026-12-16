@@ -640,6 +640,31 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 				wantLQ:       map[string]float64{"active/" + untracked: 1},
 			},
 		},
+		"Variant left another LocalQueue of the ClusterQueue": {
+			{
+				name: "Variants pending",
+				apply: []*kueue.Workload{
+					parent.Clone().Label("team", "c").Obj(),
+					variant.Clone().Name("parent-0").Queue("lq-b").Label("team", "a").Creation(now).Obj(),
+					variant.Clone().Name("parent-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
+				},
+				wantCQ: map[string]float64{"active/c": 1},
+				wantLQ: map[string]float64{"active/c": 1},
+			},
+			{
+				// The Variant stays assigned to "lq-b", which then has no Parent counts, while the ClusterQueue still counts the other Variant.
+				name:           "Variant in lq-b left",
+				deleteVariants: []string{"parent-0"},
+				wantCQ:         map[string]float64{"active/c": 1},
+				wantLQ:         map[string]float64{"active/c": 1},
+			},
+			{
+				name:   "Parent label changed",
+				apply:  []*kueue.Workload{parent.Clone().Label("team", "b").Obj()},
+				wantCQ: map[string]float64{"active/b": 1},
+				wantLQ: map[string]float64{"active/b": 1},
+			},
+		},
 		"LocalQueue of the Variants deleted": {
 			{
 				name: "Variants pending",
@@ -1405,5 +1430,73 @@ func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 				t.Errorf("Parents indexed for their Variants (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// The Variants that exist before their LocalQueue is added are listed with it, and their Parent label changes and deletion still reach their series.
+func TestPendingWorkloadsMetricsParentSeriesOfVariantsListedWithTheirLocalQueue(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
+	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+	ctx, log := utiltesting.ContextWithLog(t)
+	customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
+	})
+	parent := utiltestingapi.MakeWorkload("parent", "ns").
+		Queue("lq").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1")
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+	variant := utiltestingapi.MakeWorkload("parent-0", "ns").
+		Queue("lq").
+		Label("team", "a").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq, variant).
+		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
+	m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+	if err := m.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		name string
+		// parent records the label values of the Parent, unless deleteParent is set.
+		parent       *kueue.Workload
+		deleteParent bool
+		want         map[string]float64
+	}{
+		{
+			name:   "Parent seen",
+			parent: parent.Clone().Label("team", "c").Obj(),
+			want:   map[string]float64{"active/c": 1},
+		},
+		{
+			name:   "Parent label changed",
+			parent: parent.Clone().Label("team", "b").Obj(),
+			want:   map[string]float64{"active/b": 1},
+		},
+		{
+			name:         "Parent deleted",
+			deleteParent: true,
+			want:         map[string]float64{"active/" + config.UntrackedCustomLabelValue: 1},
+		},
+	}
+	for _, s := range steps {
+		if s.deleteParent {
+			m.DeleteAndForgetWorkload(log, workload.NewReference("ns", "parent"))
+		} else {
+			m.UpdateConcurrentAdmissionParentLabels(s.parent)
+		}
+		if diff := cmp.Diff(s.want, pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name})); diff != "" {
+			t.Errorf("%s: ClusterQueue series (-want,+got):\n%s", s.name, diff)
+		}
+		if diff := cmp.Diff(s.want, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace})); diff != "" {
+			t.Errorf("%s: LocalQueue series (-want,+got):\n%s", s.name, diff)
+		}
 	}
 }
