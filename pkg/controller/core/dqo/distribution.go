@@ -299,23 +299,23 @@ func calculateAllocations(
 //
 // The scheduler can run between two status updates. If DQO decreases a nominal quota before it writes the
 // increase that compensates for it, the total quota can drop below the usage. The scheduler then preempts more
-// workloads than necessary. So the updates run in two passes:
-//  1. Increase nominal quotas. If a target also decreases a nominal quota that another target increases, the
-//     target keeps the current quota of that flavor and resource for now.
-//  2. Decrease nominal quotas, and update the targets that only renew expirationTime.
+// workloads than necessary. To keep each object's status update atomic (at most one write per reconcile), DQO
+// writes targets in three categories:
+//  1. Increases only (nominal quota only goes up).
+//  2. Mixed changes (at least one increase and at least one decrease or removed pair).
+//  3. Decreases only and unchanged targets (for expirationTime renewal).
 //
-// Between the passes, and until a failed update succeeds in a later reconcile, the total quota can be above the
-// distributed capacity. When an increase fails, Pass 2 keeps the current quota of the failed flavor and resource
-// while still writing other decreases and expirationTime renewals on the same target. If the failed flavor or
-// resource is no longer listed in spec.resourceGroups and the target had no increase in Pass 1, Pass 2 skips
-// updating that target instead.
+// Between updates, and until a failed update succeeds in a later reconcile, the total quota can be above the
+// distributed capacity. When an increase fails (or is skipped), later mixed and decrease targets keep the
+// current quota of the failed flavor and resource while still writing other changes and expirationTime renewals.
+// If the failed flavor or resource is no longer listed in spec.resourceGroups, DQO skips updating that target
+// and treats its own increases as failed for the rest of the reconcile.
 //
-// The order does not help in three cases. effectiveQuotas cannot keep the quota of a flavor or resource that
-// spec.resourceGroups no longer lists, so a target that also increases a nominal quota loses that quota in the
-// first pass. An expired effective quota is used again only after the ClusterQueue or Cohort controller
-// observes the new expirationTime, which can happen in any order. And the scheduler cache gets ClusterQueue
-// and Cohort updates from two separate watches, so it can apply the decrease of one kind before the increase
-// of the other kind.
+// The order does not protect three cases. Multiple mixed targets (including cyclic exchanges and un-ordered
+// chains) are each written once in list order, so total quota can still drop briefly between their updates. An
+// expired effective quota is used again only after the ClusterQueue or Cohort controller observes the new
+// expirationTime, which can happen in any order. And the scheduler cache gets ClusterQueue and Cohort updates
+// from two separate watches, so it can apply the decrease of one kind before the increase of the other kind.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -324,19 +324,17 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) (time.Time, error) {
-	updates, increasedKeys := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
+	updates := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
 
 	var errs []error
 	var earliest time.Time
 	// The clock is read per update, so a long pass does not write an
 	// expirationTime that has already passed.
-	update := func(target *updatePlan, effectiveQuotas *kueue.EffectiveQuotaStatus, isFinal bool) bool {
+	update := func(target *updatePlan, effectiveQuotas *kueue.EffectiveQuotaStatus) bool {
 		old := target.effectiveQuotas()
 		if ttl > 0 {
 			effectiveQuotas.ExpirationTime = nextExpirationTime(old, effectiveQuotas, ttl, r.clock.Now())
-			// Only the final quotas count. A target that keeps a current quota in
-			// the first pass gets a later expirationTime in the second pass.
-			if isFinal && (earliest.IsZero() || effectiveQuotas.ExpirationTime.Time.Before(earliest)) {
+			if earliest.IsZero() || effectiveQuotas.ExpirationTime.Time.Before(earliest) {
 				earliest = effectiveQuotas.ExpirationTime.Time
 			}
 		}
@@ -351,37 +349,30 @@ func (r *Reconciler) applyEffectiveQuotas(
 		return true
 	}
 
-	// Pass 1: increase nominal quotas.
-	failedIncreaseKeys := sets.New[quotaKey]()
-	var secondPass []*updatePlan
+	var increases, mixed, rest []*updatePlan
 	for i := range updates {
-		target := &updates[i]
-		if len(target.increased) == 0 {
-			secondPass = append(secondPass, target)
-			continue
-		}
-		// A decrease has to wait for the second pass only if another target
-		// compensates for it with an increase.
-		effectiveQuotas, deferred := target.withKeptDecreases(increasedKeys)
-		if !update(target, effectiveQuotas, !deferred) {
-			failedIncreaseKeys.Insert(target.increased...)
-			continue
-		}
-		if deferred {
-			secondPass = append(secondPass, target)
+		p := &updates[i]
+		switch {
+		case len(p.increased) == 0:
+			rest = append(rest, p)
+		case len(p.decreased)+len(p.removed) > 0:
+			mixed = append(mixed, p)
+		default:
+			increases = append(increases, p)
 		}
 	}
 
-	// Pass 2: decrease nominal quotas, and renew expirationTime of the unchanged targets.
-	for _, target := range secondPass {
+	failed := sets.New[quotaKey]()
+	for _, p := range slices.Concat(increases, mixed, rest) {
 		// A removed flavor or resource cannot be listed in effectiveQuotas, so skip
-		// a single-pass target while a compensating increase of that pair failed.
-		// A two-pass target already dropped the removed pair in Pass 1.
-		if len(target.increased) == 0 && slices.ContainsFunc(target.removed, failedIncreaseKeys.Has) {
+		// the target while a compensating increase of that pair failed.
+		if slices.ContainsFunc(p.removed, failed.Has) {
+			failed.Insert(p.increased...)
 			continue
 		}
-		effectiveQuotas, deferred := target.withKeptDecreases(failedIncreaseKeys)
-		update(target, effectiveQuotas, !deferred)
+		if !update(p, p.withKeptDecreases(failed)) {
+			failed.Insert(p.increased...)
+		}
 	}
 
 	if len(errs) > 0 || earliest.IsZero() {
