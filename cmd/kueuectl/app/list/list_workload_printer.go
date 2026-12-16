@@ -205,17 +205,11 @@ func (p *listWorkloadPrinter) crdNames(wl *kueue.Workload) []string {
 }
 
 func (p *listWorkloadPrinter) apiResourceType(singularName, group string) string {
-	crdTypeParts := make([]string, 0, 2)
-
-	if len(singularName) > 0 {
-		crdTypeParts = append(crdTypeParts, singularName)
+	crdType := singularName
+	if group != "" {
+		crdType += "." + group
 	}
 
-	if len(group) > 0 {
-		crdTypeParts = append(crdTypeParts, group)
-	}
-
-	crdType := strings.Join(crdTypeParts, ".")
 	if len(crdType) > crdTypeMaxLength {
 		crdType = fmt.Sprintf("%s...", crdType[:crdTypeMaxLength])
 	}
