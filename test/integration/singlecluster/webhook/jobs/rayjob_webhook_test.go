@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/rayjob"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -141,6 +142,28 @@ var _ = ginkgo.Describe("RayJob Webhook", func() {
 			ginkgo.Entry("required topology", kueue.PodSetRequiredTopologyAnnotation),
 			ginkgo.Entry("preferred topology", kueue.PodSetPreferredTopologyAnnotation),
 		)
+
+		ginkgo.It("should reject the partial scale-up min start count on the submitter with the default submission mode", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
+			job := testingjob.MakeJob("rayjob", ns.Name).
+				Queue("queue-name").
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name:  "ray-job-submitter",
+							Image: "rayproject/ray:latest",
+						}},
+						RestartPolicy: corev1.RestartPolicyNever,
+					},
+				}).
+				Obj()
+
+			gomega.Expect(k8sClient.Create(ctx, job)).Should(integration.BeForbiddenErrorWithMessage(
+				"spec.submitterPodTemplate.metadata.annotations[" + kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation + "]: Forbidden: partial scale-up is not supported for the submitter"))
+		})
 
 		ginkgo.It("should reject removing the queue name from an unsuspended RayJob", func() {
 			job := testingjob.MakeJob("rayjob-queue-removal", ns.Name).Queue("queue-name").Obj()

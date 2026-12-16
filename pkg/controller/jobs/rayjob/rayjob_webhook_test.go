@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -742,6 +743,37 @@ func TestValidateCreate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("wl1").
 				Obj(),
 		},
+		"partial scale-up min start count is forbidden on the submitter": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(submitterMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the submitter"),
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"partial scale-up min start count on the submitter is accepted outside K8sJobMode": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.HTTPMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
@@ -984,6 +1016,170 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"changing the partial scale-up min start count of a worker group is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").Obj(),
+				).
+				Obj(),
+		},
+		"adding the partial scale-up min start count to the submitter on update is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(submitterMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the submitter"),
+			}.ToAggregate(),
+		},
+		"pre-existing forbidden submitter and invalid worker partial scale-up min start counts remain updatable on unrelated updates": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(true).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(false).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+		},
+		"switching submission mode from HTTPMode to K8sJobMode with an annotated submitter is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.HTTPMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(submitterMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the submitter"),
+			}.ToAggregate(),
+		},
+		"materializing an unannotated submitterPodTemplate on update is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(true).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(false).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
+				Obj(),
+		},
+		"setting an annotated submitterPodTemplate from nil on update is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(submitterMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the submitter"),
+			}.ToAggregate(),
+		},
+		"switching from clusterSelector to rayClusterSpec with an invalid partial scale-up min start count is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(true).
+				RayClusterSpec(nil).
+				ClusterSelector(map[string]string{"ray.io/cluster": "existing-cluster"}).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				Suspend(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"unmanaged RayJob with invalid partial scale-up min start counts is rejected when gaining a queue": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Suspend(true).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Suspend(true).
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Annotations: map[string]string{
+						kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation: "1",
+					},
+				}).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(submitterMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the submitter"),
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
 		},
 	}
 

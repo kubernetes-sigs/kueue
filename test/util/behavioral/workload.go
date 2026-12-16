@@ -818,22 +818,8 @@ func ExpectPodSetAdmittedCountWithTimeout(ctx context.Context, k8sClient client.
 	}, timeout, Interval).Should(gomega.Succeed())
 }
 
-// ExpectWorkloadPodSet waits until the Workload requests the given count and optional minCount on the named PodSet.
-func ExpectWorkloadPodSet(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, podSetName kueue.PodSetReference, wantCount int32, wantMinCount *int32) *kueue.PodSet {
-	ginkgo.GinkgoHelper()
-	return ExpectWorkloadPodSetWithTimeout(ctx, k8sClient, wlKey, podSetName, wantCount, wantMinCount, LongTimeout)
-}
-
-// ExpectWorkloadPodSetWithTimeout waits until the Workload requests the given count and optional minCount on the named PodSet within the given timeout.
-func ExpectWorkloadPodSetWithTimeout(
-	ctx context.Context,
-	k8sClient client.Client,
-	wlKey client.ObjectKey,
-	podSetName kueue.PodSetReference,
-	wantCount int32,
-	wantMinCount *int32,
-	timeout time.Duration,
-) *kueue.PodSet {
+// ExpectWorkloadPodSetCount waits until the Workload requests the given count on the named PodSet.
+func ExpectWorkloadPodSetCount(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, podSetName kueue.PodSetReference, wantCount int32) *kueue.PodSet {
 	ginkgo.GinkgoHelper()
 	workers := &kueue.PodSet{}
 	wl := &kueue.Workload{}
@@ -842,19 +828,10 @@ func ExpectWorkloadPodSetWithTimeout(
 		found := utilpodset.FindPodSetByName(wl.Spec.PodSets, podSetName)
 		g.Expect(found).NotTo(gomega.BeNil(), "workload has no %q PodSet", podSetName)
 		g.Expect(found.Count).To(gomega.Equal(wantCount))
-		if wantMinCount != nil {
-			g.Expect(found.MinCount).To(gomega.Equal(wantMinCount))
-		}
 		*workers = *found
-	}, timeout, Interval).Should(gomega.Succeed(),
+	}, LongTimeout, Interval).Should(gomega.Succeed(),
 		AssertMsg(fmt.Sprintf("Workload did not request %d pods for %q", wantCount, podSetName), wl))
 	return workers
-}
-
-// ExpectWorkloadPodSetCount waits until the Workload requests the given count on the named PodSet.
-func ExpectWorkloadPodSetCount(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, podSetName kueue.PodSetReference, wantCount int32) *kueue.PodSet {
-	ginkgo.GinkgoHelper()
-	return ExpectWorkloadPodSet(ctx, k8sClient, wlKey, podSetName, wantCount, nil)
 }
 
 // ExpectWorkloadPodSetTolerations waits until the named PodSet of the Workload has exactly the given tolerations.

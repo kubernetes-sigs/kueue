@@ -401,7 +401,7 @@ func TestBuildPodSets(t *testing.T) {
 					Obj(),
 			},
 		},
-		"partial scale up enabled with feature gate and annotation sets minCount to the worker group's own count": {
+		"partial scale up enabled with feature gate and annotation does not set minCount": {
 			enablePartialScaleUpFeature: true,
 			annotations: map[string]string{
 				constants.ElasticJobScaleUpStrategyAnnotationKey: constants.ElasticJobScaleUpStrategyPartial,
@@ -419,83 +419,6 @@ func TestBuildPodSets(t *testing.T) {
 						GroupName: "workers",
 						// An absent MinReplicas does not constrain the count.
 						Replicas: new(int32(3)),
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "worker"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSets: []kueue.PodSet{
-				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "head"}},
-					}).
-					Obj(),
-				*utiltestingapi.MakePodSet("workers", 3).
-					SetMinimumCount(3).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "worker"}},
-					}).
-					Obj(),
-			},
-		},
-		"partial scale up disabled when feature gate is disabled": {
-			enablePartialScaleUpFeature: false,
-			annotations: map[string]string{
-				constants.ElasticJobScaleUpStrategyAnnotationKey: constants.ElasticJobScaleUpStrategyPartial,
-			},
-			rayClusterSpec: &rayv1.RayClusterSpec{
-				HeadGroupSpec: rayv1.HeadGroupSpec{
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "head"}},
-						},
-					},
-				},
-				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
-					{
-						GroupName:   "workers",
-						Replicas:    new(int32(3)),
-						MinReplicas: new(int32(1)),
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "worker"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSets: []kueue.PodSet{
-				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "head"}},
-					}).
-					Obj(),
-				*utiltestingapi.MakePodSet("workers", 3).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "worker"}},
-					}).
-					Obj(),
-			},
-		},
-		"partial scale up disabled when annotation is not present": {
-			enablePartialScaleUpFeature: true,
-			annotations:                 nil,
-			rayClusterSpec: &rayv1.RayClusterSpec{
-				HeadGroupSpec: rayv1.HeadGroupSpec{
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "head"}},
-						},
-					},
-				},
-				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
-					{
-						GroupName:   "workers",
-						Replicas:    new(int32(3)),
-						MinReplicas: new(int32(1)),
 						Template: corev1.PodTemplateSpec{
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{Name: "worker"}},

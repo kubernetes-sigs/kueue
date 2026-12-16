@@ -368,7 +368,7 @@ func (j *Job) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, err
 		Name:     kueue.DefaultPodSetName,
 		Template: *cleanLabels(j.Spec.Template.DeepCopy()),
 		Count:    j.podsCount(),
-		MinCount: j.podSetMinCount(),
+		MinCount: j.minPodsCount(),
 	}
 	if minCount := j.podSetPreemptionMinRetainedCount(); minCount != nil {
 		podSet.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: minCount}
@@ -492,13 +492,6 @@ func (j *Job) minPodsCount() *int32 {
 		return nil
 	}
 	return new(int32(minCount))
-}
-
-func (j *Job) podSetMinCount() *int32 {
-	if jobframework.ElasticPartialScaleUpEnabled(j) {
-		return new(j.podsCount())
-	}
-	return j.minPodsCount()
 }
 
 // podSetPreemptionMinRetainedCount returns the partial-preemption scale-down floor read from the

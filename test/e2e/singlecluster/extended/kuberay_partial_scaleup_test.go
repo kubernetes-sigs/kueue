@@ -113,15 +113,14 @@ func expectPartialAdmission(
 	initialSlice *kueue.Workload,
 	wantCounts map[kueue.PodSetReference]int32,
 	wantGranted map[kueue.PodSetReference]int32,
-	wantBaseline map[kueue.PodSetReference]int32,
 ) (partialSlice, probe *kueue.Workload) {
 	ginkgo.GinkgoHelper()
 	partialSlice = behavioral.ExpectNewWorkloadSliceWithTimeout(ctx, k8sClient, initialSlice, behavioral.LongTimeout)
 	var totalGranted, totalRequested int
 	for group, count := range wantCounts {
 		granted := wantGranted[group]
-		baseline := wantBaseline[group]
-		behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice), group, count, new(baseline))
+		ps := behavioral.ExpectWorkloadPodSetCount(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice), group, count)
+		gomega.Expect(ps.MinCount).To(gomega.BeNil())
 		behavioral.ExpectPodSetAdmittedCountWithTimeout(ctx, k8sClient, partialSlice, group, granted, behavioral.LongTimeout)
 		totalGranted += int(granted)
 		totalRequested += int(count)
@@ -281,10 +280,6 @@ var _ = ginkgo.Describe("KubeRay partial replica scale-up", ginkgo.Label("area:s
 					partialScaleUpWorkerGroup0: 2,
 					partialScaleUpWorkerGroup1: 2,
 				},
-				map[kueue.PodSetReference]int32{
-					partialScaleUpWorkerGroup0: 1,
-					partialScaleUpWorkerGroup1: 1,
-				},
 			)
 		})
 
@@ -406,10 +401,6 @@ var _ = ginkgo.Describe("KubeRay partial replica scale-up", ginkgo.Label("area:s
 				map[kueue.PodSetReference]int32{
 					partialScaleUpWorkerGroup0: 2,
 					partialScaleUpWorkerGroup1: 2,
-				},
-				map[kueue.PodSetReference]int32{
-					partialScaleUpWorkerGroup0: 1,
-					partialScaleUpWorkerGroup1: 1,
 				},
 			)
 		})
@@ -561,10 +552,6 @@ app = HelloWorld.bind()`,
 				map[kueue.PodSetReference]int32{
 					partialScaleUpWorkerGroup0: 2,
 					partialScaleUpWorkerGroup1: 2,
-				},
-				map[kueue.PodSetReference]int32{
-					partialScaleUpWorkerGroup0: 1,
-					partialScaleUpWorkerGroup1: 1,
 				},
 			)
 		})

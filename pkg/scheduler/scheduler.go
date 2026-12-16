@@ -1934,7 +1934,20 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
 	assignmentPlan := planner.Plan(ctx, &initialAssignment)
 
-	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
+	partialScaleUp := workload.IsElasticPartialScaleUp(wl.Obj)
+	// A result left at an admitted predecessor's grant is no progress.
+	// A predecessor that only holds quota may still be waiting for admission checks, so the slice
+	// may be admitted at its floor without growing.
+	mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
+	// A reserved replacement slice's grant may already cover running Pods of the slice it replaced.
+	preservePredecessorGrant := mustGrow || (replaceableWorkloadSlice != nil &&
+		workload.HasQuotaReservation(replaceableWorkloadSlice.Obj) &&
+		workloadslicing.ScaledUp(replaceableWorkloadSlice.Obj))
+	// A replacement slice without the partial strategy, created before Kueue copied the strategy to
+	// the Workload, waits for its full counts while its predecessor is admitted or is a reserved
+	// replacement slice, because its stored MinCount can be below the Pods that may already run.
+	// TODO(#20996): remove the !preservePredecessorGrant && MinCountsUsable branch in v0.24.
+	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && (partialScaleUp || (!preservePredecessorGrant && workload.MinCountsUsable(wl.Obj))) {
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
 		// the counts Reduce returns.
 		var bestPartialPlan *assignment.Plan
@@ -1952,10 +1965,11 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 			}
 			return false
 		}
-		// Only an admitted predecessor can already be running these PodSets. A predecessor
-		// that only holds quota may still be waiting for admission checks and needs the baseline back.
-		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
-		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), fitsFn)
+		podSets := wl.Obj.Spec.PodSets
+		if partialScaleUp {
+			podSets = partialScaleUpReducerPodSets(log, wl.Obj, replaceableWorkloadSlice, preservePredecessorGrant)
+		}
+		reducer := flavorassigner.NewOrderedPodSetReducer(podSets, fitsFn)
 		if _, found := reducer.Reduce(mustGrow); found {
 			assignmentPlan = *bestPartialPlan
 		}
@@ -1970,25 +1984,25 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	return assignmentPlan, assignmentPlan.Error
 }
 
-// effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the
-// baseline, capped at the new count, while that predecessor is around.
-func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *workload.Info, mustGrow bool) []kueue.PodSet {
-	if !mustGrow {
-		return podSets
+// partialScaleUpReducerPodSets sets each PodSet's MinCount to its partial scale-up floor.
+// Without preservePredecessorGrant, a grant can only come from an initial slice that holds quota
+// but is not admitted, and that grant caps the minimum start count.
+func partialScaleUpReducerPodSets(log logr.Logger, wl *kueue.Workload, replaceable *workload.Info, preservePredecessorGrant bool) []kueue.PodSet {
+	var liveGrants workload.PodSetsCounts
+	if replaceable != nil && workload.HasQuotaReservation(replaceable.Obj) {
+		liveGrants = workload.ExtractGrantedPodSetCounts(replaceable.Obj)
 	}
-	liveGrants := workload.ExtractGrantedPodSetCounts(replaceableWorkloadSlice.Obj)
-	if len(liveGrants) == 0 {
-		return podSets
-	}
-	effective := slices.Clone(podSets)
+	effective := slices.Clone(wl.Spec.PodSets)
 	for i := range effective {
-		if effective[i].MinCount == nil {
-			continue
-		}
+		floor := workload.PartialScaleUpMinStartCount(log, wl, &effective[i])
 		if grant, ok := liveGrants[effective[i].Name]; ok {
-			grant = min(grant, effective[i].Count)
-			effective[i].MinCount = &grant
+			if preservePredecessorGrant {
+				floor = min(grant, effective[i].Count)
+			} else {
+				floor = min(grant, floor)
+			}
 		}
+		effective[i].MinCount = &floor
 	}
 	return effective
 }

@@ -34,6 +34,7 @@ type ComparePodSetsOptions struct {
 	ignoreContainerImages     bool
 	ignoreInitContainers      bool
 	ignoreRuntimeClassName    bool
+	ignoreMinCount            bool
 }
 
 type ComparePodSetsOption func(*ComparePodSetsOptions)
@@ -71,6 +72,13 @@ func WithIgnoreInitContainers() ComparePodSetsOption {
 func WithIgnoreRuntimeClassName() ComparePodSetsOption {
 	return func(options *ComparePodSetsOptions) {
 		options.ignoreRuntimeClassName = true
+	}
+}
+
+// TODO(#20996): remove in v0.24 alongside the EquivalentToWorkload minCount shim.
+func WithIgnoreMinCount() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreMinCount = true
 	}
 }
 
@@ -201,7 +209,7 @@ func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	if a.Count != b.Count {
 		return false
 	}
-	if ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
+	if !opts.ignoreMinCount && ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
 		return false
 	}
 	if !opts.ignoreTopologyRequest &&
