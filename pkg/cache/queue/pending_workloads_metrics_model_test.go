@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -481,7 +483,7 @@ func TestPendingWorkloadsMetricsMatchWalkAfterRandomOperations(t *testing.T) {
 }
 
 // Parent label changes and deletions that race with Variant changes, scheduler checkouts and a LocalQueue deleted and added again leave the series equal to a walk once they stop.
-// A Parent label change stores the values before it takes the manager lock, so a recount in between may publish the old values, and the recount under the lock that follows replaces them.
+// The check runs on the state the goroutines leave, without any change after them that could recount the Parents.
 func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
@@ -512,6 +514,7 @@ func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *tes
 	parent := utiltestingapi.MakeWorkload("p0", "ns").
 		Queue("lq0").
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+	final := parent.Clone().Label("team", "c").Obj()
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -522,6 +525,8 @@ func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *tes
 			}
 			m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", modelTeams[i%len(modelTeams)]).Obj())
 		}
+		// The last change is known, so the walk can take its label values.
+		m.UpdateConcurrentAdmissionParentLabels(final)
 	})
 	wg.Go(func() {
 		rng := rand.New(rand.NewPCG(1, 0))
@@ -579,12 +584,8 @@ func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *tes
 	})
 	wg.Wait()
 
-	// The last change of the Parent runs alone, and the walk takes the same label values.
-	final := parent.Clone().Label("team", "c").Obj()
 	parents := newParentLabels()
 	parents.store(customLabels, final)
-	m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj())
-	m.UpdateConcurrentAdmissionParentLabels(final)
 	var list kueue.WorkloadList
 	if err := cl.List(ctx, &list); err != nil {
 		t.Fatal(err)
@@ -597,4 +598,184 @@ func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *tes
 	if err := checkModel(m, customLabels, parents, workloads, all, all); err != nil {
 		t.Error(err)
 	}
+}
+
+// newModelManager returns a manager with the ClusterQueues and LocalQueues of the model, and its client.
+func newModelManager(ctx context.Context, t *testing.T) (*Manager, client.Client, *metrics.CustomLabels) {
+	t.Helper()
+	customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues(modelTeams...).Obj(),
+	})
+	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns")).
+		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
+	m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+	for _, name := range modelClusterQueues {
+		if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(name).Obj()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range modelLocalQueues {
+		if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue(name, "ns").ClusterQueue(modelInitialQueueCQ[name]).Obj()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return m, cl, customLabels
+}
+
+// apiWorkloads returns the Workloads in cl by name.
+func apiWorkloads(ctx context.Context, t *testing.T, cl client.Client) map[string]*kueue.Workload {
+	t.Helper()
+	var list kueue.WorkloadList
+	if err := cl.List(ctx, &list); err != nil {
+		t.Fatal(err)
+	}
+	workloads := make(map[string]*kueue.Workload, len(list.Items))
+	for i := range list.Items {
+		workloads[list.Items[i].Name] = &list.Items[i]
+	}
+	return workloads
+}
+
+// waitForStoredLabels returns once m holds team as the label value of the Parent p0, which a Parent label change stores before it takes the manager lock.
+func waitForStoredLabels(t *testing.T, m *Manager, team string) {
+	t.Helper()
+	deadline := time.Now().Add(wait.ForeverTestTimeout)
+	for {
+		if vals, _ := m.parentLabels.get(workload.NewReference("ns", "p0")); slices.Equal(vals, []string{team}) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the label value %q of the Parent was not stored", team)
+		}
+		runtime.Gosched()
+	}
+}
+
+// newInterleavingFixture returns a model manager with the Parent of parent labeled "a", and the Variants w0 in lq0 and w1 in lq1 built from variant.
+func newInterleavingFixture(t *testing.T, parent, variant *utiltestingapi.WorkloadWrapper) (context.Context, *Manager, client.Client, *metrics.CustomLabels) {
+	t.Helper()
+	ctx := t.Context()
+	m, cl, customLabels := newModelManager(ctx, t)
+	m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "a").Obj())
+	for _, wl := range []*kueue.Workload{
+		variant.Clone().Name("w0").Queue("lq0").Creation(time.Unix(0, 0)).Obj(),
+		variant.Clone().Name("w1").Queue("lq1").Creation(time.Unix(1, 0)).Obj(),
+	} {
+		if err := cl.Create(ctx, wl); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddOrUpdateWorkload(ctx, logr.Discard(), wl.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ctx, m, cl, customLabels
+}
+
+// A Parent label change reaches the series when it runs in the windows that a race can only hit by chance.
+// Each case starts with the Parent p0 labeled "a", and its Variant w0 pending in lq0 and its Variant w1 pending in lq1, both of cq0.
+// The manager lock is held by the test to hold a label change between storing the values and taking the lock.
+func TestPendingWorkloadsMetricsParentLabelChangeInterleavings(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
+	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
+	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+	parent := utiltestingapi.MakeWorkload("p0", "ns").
+		Queue("lq0").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+	variant := utiltestingapi.MakeWorkload("", "ns").
+		Label("team", "a").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "p0", "p0-uid").
+		Request(corev1.ResourceCPU, "1")
+	all := map[string]bool{"cq0": true, "cq1": true, "lq0": true, "lq1": true, "lq2": true}
+	t.Run("label change while all pending Variants are checked out", func(t *testing.T) {
+		ctx, m, cl, customLabels := newInterleavingFixture(t, parent, variant)
+		doneCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		// cq0 hands out one head per call.
+		heads := append(m.Heads(doneCtx), m.Heads(doneCtx)...)
+		if len(heads) != 2 {
+			t.Fatalf("got %d heads, want 2", len(heads))
+		}
+		m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj())
+		parents := newParentLabels()
+		parents.store(customLabels, parent.Clone().Label("team", "b").Obj())
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), all, all); err != nil {
+			t.Errorf("while checked out: %v", err)
+		}
+		for _, head := range heads {
+			m.RequeueWorkload(ctx, &head.Info, RequeueReasonGeneric, "")
+		}
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), all, all); err != nil {
+			t.Errorf("after the requeue: %v", err)
+		}
+	})
+
+	t.Run("label change while the LocalQueue of a Variant is deleted", func(t *testing.T) {
+		ctx, m, cl, customLabels := newInterleavingFixture(t, parent, variant)
+		lq1 := utiltestingapi.MakeLocalQueue("lq1", "ns").ClusterQueue("cq0").Obj()
+		m.DeleteLocalQueue(logr.Discard(), lq1)
+		m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj())
+		parents := newParentLabels()
+		parents.store(customLabels, parent.Clone().Label("team", "b").Obj())
+		withoutLQ1 := map[string]bool{"cq0": true, "cq1": true, "lq0": true, "lq2": true}
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), withoutLQ1, withoutLQ1); err != nil {
+			t.Errorf("while lq1 is deleted: %v", err)
+		}
+		// Adding lq1 again lists w1 from the client.
+		if err := m.AddLocalQueue(ctx, lq1); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), all, all); err != nil {
+			t.Errorf("after lq1 is added again: %v", err)
+		}
+	})
+
+	t.Run("recount with the old values before the label change stores the new ones", func(t *testing.T) {
+		ctx, m, cl, customLabels := newInterleavingFixture(t, parent, variant)
+		w2 := variant.Clone().Name("w2").Queue("lq0").Creation(time.Unix(2, 0)).Obj()
+		if err := cl.Create(ctx, w2); err != nil {
+			t.Fatal(err)
+		}
+		m.Lock()
+		// Adding w2 recounts p0 with the stored value "a" and reports it.
+		if err := m.AddOrUpdateWorkloadWithoutLock(ctx, logr.Discard(), w2.DeepCopy()); err != nil {
+			m.Unlock()
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj()) })
+		waitForStoredLabels(t, m, "b")
+		m.Unlock()
+		wg.Wait()
+		parents := newParentLabels()
+		parents.store(customLabels, parent.Clone().Label("team", "b").Obj())
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), all, all); err != nil {
+			t.Error(err)
+		}
+	})
+
+	t.Run("recount after the label change stored the new values and before it takes the lock", func(t *testing.T) {
+		ctx, m, cl, customLabels := newInterleavingFixture(t, parent, variant)
+		w2 := variant.Clone().Name("w2").Queue("lq0").Creation(time.Unix(2, 0)).Obj()
+		if err := cl.Create(ctx, w2); err != nil {
+			t.Fatal(err)
+		}
+		m.Lock()
+		var wg sync.WaitGroup
+		wg.Go(func() { m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj()) })
+		waitForStoredLabels(t, m, "b")
+		// Adding w2 recounts p0 with the stored value "b" while the label change waits for the lock.
+		if err := m.AddOrUpdateWorkloadWithoutLock(ctx, logr.Discard(), w2.DeepCopy()); err != nil {
+			m.Unlock()
+			t.Fatal(err)
+		}
+		// lq1 still reports "a" here, until the label change recounts it under the lock.
+		m.Unlock()
+		wg.Wait()
+		parents := newParentLabels()
+		parents.store(customLabels, parent.Clone().Label("team", "b").Obj())
+		if err := checkModel(m, customLabels, parents, apiWorkloads(ctx, t, cl), all, all); err != nil {
+			t.Error(err)
+		}
+	})
 }
