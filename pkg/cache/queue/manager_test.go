@@ -4833,7 +4833,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 		"namespace mismatch stays inadmissible after preemption gate opens while inflight": {
 			openGate:            true,
 			requeueReason:       RequeueReasonNamespaceMismatch,
-			quotaReservedReason: "",
+			quotaReservedReason: QuotaReservedReason(kueue.WorkloadQuotaReservedReasonMisconfigured),
 			wantActive:          false,
 		},
 	}
