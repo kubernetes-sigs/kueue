@@ -42,9 +42,7 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
-				pod.Status.Phase = corev1.PodSucceeded
-				return cache.update(pod, log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").StatusPhase(corev1.PodSucceeded).Obj(), log)
 			},
 			wantNode: "node-a",
 		},
@@ -53,17 +51,13 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
-				pod.Status.Phase = corev1.PodFailed
-				return cache.update(pod, log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").StatusPhase(corev1.PodFailed).Obj(), log)
 			},
 			wantNode: "node-a",
 		},
 		"update with terminated pod not in cache returns empty": {
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
-				pod.Status.Phase = corev1.PodSucceeded
-				return cache.update(pod, log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").StatusPhase(corev1.PodSucceeded).Obj(), log)
 			},
 		},
 		"update with new running pod returns empty": {

@@ -49,6 +49,9 @@ func totalCPURequest(wInfo *workload.Info) resources.Amount {
 
 func TestSchedulingHashCounts(t *testing.T) {
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	tests := map[string]struct {
 		activeHashes       []workload.EquivalenceHash
 		inadmissibleHashes []workload.EquivalenceHash
@@ -109,20 +112,14 @@ func TestSchedulingHashCounts(t *testing.T) {
 			counts := newSchedulingHashCounts()
 			activeInfos := make([]*workload.Info, 0, len(tc.activeHashes))
 			for i, hash := range tc.activeHashes {
-				info := workload.NewInfo(log, utiltestingapi.MakeWorkload(fmt.Sprintf("active-%d", i), defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				info := workload.NewInfo(log, pending.Clone().Name(fmt.Sprintf("active-%d", i)).Obj())
 				info.SchedulingHash = hash
 				activeInfos = append(activeInfos, info)
 				counts.addActive(info)
 			}
 			inadmissibleInfos := make([]*workload.Info, 0, len(tc.inadmissibleHashes))
 			for i, hash := range tc.inadmissibleHashes {
-				info := workload.NewInfo(log, utiltestingapi.MakeWorkload(fmt.Sprintf("inadmissible-%d", i), defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				info := workload.NewInfo(log, pending.Clone().Name(fmt.Sprintf("inadmissible-%d", i)).Obj())
 				info.SchedulingHash = hash
 				inadmissibleInfos = append(inadmissibleInfos, info)
 				counts.addInadmissible(info)
@@ -131,10 +128,7 @@ func TestSchedulingHashCounts(t *testing.T) {
 			if tc.hasInflight {
 				// Mirror the Pop flow: the inflight workload leaves the
 				// active bucket and its hash is recorded as inflight.
-				inflight := workload.NewInfo(log, utiltestingapi.MakeWorkload("inflight", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				inflight := workload.NewInfo(log, pending.Clone().Name("inflight").Obj())
 				inflight.SchedulingHash = tc.inflightHash
 				counts.addActive(inflight)
 				counts.moveActiveToInflight(inflight)
@@ -167,30 +161,21 @@ func TestSchedulingHashCounts(t *testing.T) {
 func TestPendingSchedulingHashes(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
 
-	activeA := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-a", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeA := workload.NewInfo(log, pending.Clone().Name("active-a").Obj())
 	activeA.SchedulingHash = "hash-a"
 	cq.PushOrUpdate(activeA)
-	activeB := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-b", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeB := workload.NewInfo(log, pending.Clone().Name("active-b").Obj())
 	activeB.SchedulingHash = "hash-b"
 	cq.PushOrUpdate(activeB)
-	activeUnknown := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-unknown", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeUnknown := workload.NewInfo(log, pending.Clone().Name("active-unknown").Obj())
 	activeUnknown.SchedulingHash = workload.SchedulingHashUnknown
 	cq.PushOrUpdate(activeUnknown)
-	activeEmpty := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-empty", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeEmpty := workload.NewInfo(log, pending.Clone().Name("active-empty").Obj())
 	activeEmpty.SchedulingHash = ""
 	cq.PushOrUpdate(activeEmpty)
 
@@ -198,22 +183,13 @@ func TestPendingSchedulingHashes(t *testing.T) {
 		t.Fatal("expected one workload to be inflight")
 	}
 
-	inadmissibleDuplicate := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible-b", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	inadmissibleDuplicate := workload.NewInfo(log, pending.Clone().Name("inadmissible-b").Obj())
 	inadmissibleDuplicate.SchedulingHash = "hash-b"
 	cq.workloads.InsertInadmissible(workloadKey(inadmissibleDuplicate), inadmissibleDuplicate)
-	inadmissibleC := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible-c", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	inadmissibleC := workload.NewInfo(log, pending.Clone().Name("inadmissible-c").Obj())
 	inadmissibleC.SchedulingHash = "hash-c"
 	cq.workloads.InsertInadmissible(workloadKey(inadmissibleC), inadmissibleC)
-	inadmissibleUnknown := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible-unknown", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	inadmissibleUnknown := workload.NewInfo(log, pending.Clone().Name("inadmissible-unknown").Obj())
 	inadmissibleUnknown.SchedulingHash = workload.SchedulingHashUnknown
 	cq.workloads.InsertInadmissible(workloadKey(inadmissibleUnknown), inadmissibleUnknown)
 
@@ -228,14 +204,14 @@ func TestPendingSchedulingHashesFeatureGateDisabled(t *testing.T) {
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
 	// With the gate disabled, NewInfo computes SchedulingHashUnknown, so the
 	// hash is never recorded and the counts stay empty without any explicit
 	// gate check in the read path.
-	cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("active", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj()))
+	cq.PushOrUpdate(workload.NewInfo(log, pending.Clone().Name("active").Obj()))
 
 	active, inadmissible := cq.PendingSchedulingHashes()
 	if active != 0 || inadmissible != 0 {
@@ -250,6 +226,9 @@ func TestPendingSchedulingHashesFeatureGateDisabled(t *testing.T) {
 func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	tests := map[string]struct {
 		mutate                 func(t *testing.T, log logr.Logger, cq *ClusterQueue)
 		wantActiveCounts       map[workload.EquivalenceHash]int
@@ -260,16 +239,10 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 	}{
 		"updates active hash counts when heap workload hash changes": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
-				activeOldHash := workload.NewInfo(log, utiltestingapi.MakeWorkload("active", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeOldHash := workload.NewInfo(log, pending.Clone().Name("active").Obj())
 				activeOldHash.SchedulingHash = "old-hash"
 				cq.PushOrUpdate(activeOldHash)
-				activeNewHash := workload.NewInfo(log, utiltestingapi.MakeWorkload("active", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeNewHash := workload.NewInfo(log, pending.Clone().Name("active").Obj())
 				activeNewHash.SchedulingHash = "new-hash"
 				cq.PushOrUpdate(activeNewHash)
 			},
@@ -279,16 +252,10 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 		},
 		"updates inadmissible hash counts when workload hash changes in place": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
-				oldInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				oldInfo := workload.NewInfo(log, pending.Clone().Name("inadmissible").Obj())
 				oldInfo.SchedulingHash = "old-hash"
 				cq.workloads.InsertInadmissible(workloadKey(oldInfo), oldInfo)
-				inadmissibleNewHash := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				inadmissibleNewHash := workload.NewInfo(log, pending.Clone().Name("inadmissible").Obj())
 				inadmissibleNewHash.SchedulingHash = "new-hash"
 				cq.PushOrUpdate(inadmissibleNewHash)
 			},
@@ -298,22 +265,13 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 		},
 		"deletes hashes after the last workload leaves": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
-				activeA := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-a", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeA := workload.NewInfo(log, pending.Clone().Name("active-a").Obj())
 				activeA.SchedulingHash = "shared-hash"
 				cq.PushOrUpdate(activeA)
-				activeB := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-b", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeB := workload.NewInfo(log, pending.Clone().Name("active-b").Obj())
 				activeB.SchedulingHash = "shared-hash"
 				cq.PushOrUpdate(activeB)
-				activeC := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-c", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeC := workload.NewInfo(log, pending.Clone().Name("active-c").Obj())
 				activeC.SchedulingHash = "other-hash"
 				cq.PushOrUpdate(activeC)
 				cq.Delete(log, "default/active-a")
@@ -329,22 +287,13 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 		"moves hash counts when equivalent workloads bulk move to inadmissible": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
 				cq.queueingStrategy = kueue.BestEffortFIFO
-				activeA := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-a", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeA := workload.NewInfo(log, pending.Clone().Name("active-a").Obj())
 				activeA.SchedulingHash = "blocked-hash"
 				cq.PushOrUpdate(activeA)
-				activeB := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-b", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeB := workload.NewInfo(log, pending.Clone().Name("active-b").Obj())
 				activeB.SchedulingHash = "blocked-hash"
 				cq.PushOrUpdate(activeB)
-				activeC := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-c", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				activeC := workload.NewInfo(log, pending.Clone().Name("active-c").Obj())
 				activeC.SchedulingHash = "other-hash"
 				cq.PushOrUpdate(activeC)
 				if moved := cq.handleInadmissibleHash("blocked-hash", "dummy-reason"); moved != 2 {
@@ -359,19 +308,13 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 		},
 		"counts inflight hash shared with an inadmissible workload once in the union": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
-				poppedWorkload := workload.NewInfo(log, utiltestingapi.MakeWorkload("popped", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				poppedWorkload := workload.NewInfo(log, pending.Clone().Name("popped").Obj())
 				poppedWorkload.SchedulingHash = "shared-hash"
 				cq.PushOrUpdate(poppedWorkload)
 				if popped := cq.Pop(); popped == nil {
 					t.Fatal("expected one workload to be inflight")
 				}
-				inadmissibleWl := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				inadmissibleWl := workload.NewInfo(log, pending.Clone().Name("inadmissible").Obj())
 				inadmissibleWl.SchedulingHash = "shared-hash"
 				cq.workloads.InsertInadmissible(workloadKey(inadmissibleWl), inadmissibleWl)
 			},
@@ -382,10 +325,7 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 		},
 		"clears inflight hash when admitted workload is deleted": {
 			mutate: func(t *testing.T, log logr.Logger, cq *ClusterQueue) {
-				onlyWorkload := workload.NewInfo(log, utiltestingapi.MakeWorkload("only", defaultNamespace).
-					Creation(now).
-					Request(corev1.ResourceCPU, "1").
-					Obj())
+				onlyWorkload := workload.NewInfo(log, pending.Clone().Name("only").Obj())
 				onlyWorkload.SchedulingHash = "hash-a"
 				cq.PushOrUpdate(onlyWorkload)
 				popped := cq.Pop()
@@ -423,34 +363,25 @@ func TestPendingSchedulingHashesTracksMutations(t *testing.T) {
 func TestReportCQPendingSchedulingHashesInactiveClusterQueue(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
 	cq.name = "stopped-cq"
 
-	activeShared := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-shared", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeShared := workload.NewInfo(log, pending.Clone().Name("active-shared").Obj())
 	activeShared.SchedulingHash = "shared-hash"
 	cq.PushOrUpdate(activeShared)
 	if popped := cq.Pop(); popped == nil {
 		t.Fatal("expected one workload to be inflight")
 	}
-	activeOnly := workload.NewInfo(log, utiltestingapi.MakeWorkload("active-only", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	activeOnly := workload.NewInfo(log, pending.Clone().Name("active-only").Obj())
 	activeOnly.SchedulingHash = "active-hash"
 	cq.PushOrUpdate(activeOnly)
-	inadmissibleShared := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible-shared", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	inadmissibleShared := workload.NewInfo(log, pending.Clone().Name("inadmissible-shared").Obj())
 	inadmissibleShared.SchedulingHash = "shared-hash"
 	cq.workloads.InsertInadmissible(workloadKey(inadmissibleShared), inadmissibleShared)
-	inadmissibleOnly := workload.NewInfo(log, utiltestingapi.MakeWorkload("inadmissible-only", defaultNamespace).
-		Creation(now).
-		Request(corev1.ResourceCPU, "1").
-		Obj())
+	inadmissibleOnly := workload.NewInfo(log, pending.Clone().Name("inadmissible-only").Obj())
 	inadmissibleOnly.SchedulingHash = "inadmissible-hash"
 	cq.workloads.InsertInadmissible(workloadKey(inadmissibleOnly), inadmissibleOnly)
 
@@ -479,6 +410,9 @@ func TestReportCQPendingSchedulingHashesInactiveClusterQueue(t *testing.T) {
 func TestSchedulingHashCountsInadmissibleTransitions(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	tests := map[string]struct {
 		transition             func(t *testing.T, cq *ClusterQueue, storedInfo, resyncInfo *workload.Info)
 		wantActive             int
@@ -520,15 +454,9 @@ func TestSchedulingHashCountsInadmissibleTransitions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
-			storedInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("workload", defaultNamespace).
-				Creation(now).
-				Request(corev1.ResourceCPU, "1").
-				Obj())
+			storedInfo := workload.NewInfo(log, pending.Clone().Name("workload").Obj())
 			storedInfo.SchedulingHash = "stored-hash"
-			resyncInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("workload", defaultNamespace).
-				Creation(now).
-				Request(corev1.ResourceCPU, "2").
-				Obj())
+			resyncInfo := workload.NewInfo(log, pending.Clone().Name("workload").Request(corev1.ResourceCPU, "2").Obj())
 			resyncInfo.SchedulingHash = "resync-hash"
 			cq.workloads.InsertInadmissible(workloadKey(storedInfo), storedInfo)
 			lq := &LocalQueue{items: map[workload.Reference]*workload.Info{
@@ -575,11 +503,11 @@ func TestSchedulingHashCountsInadmissibleTransitions(t *testing.T) {
 func TestSchedulingHashCountsMultiInflight(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
+	pending := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Creation(now).
+		Request(corev1.ResourceCPU, "1")
 	popped := func(counts *schedulingHashCounts, name string, hash workload.EquivalenceHash) *workload.Info {
-		info := workload.NewInfo(log, utiltestingapi.MakeWorkload(name, defaultNamespace).
-			Creation(now).
-			Request(corev1.ResourceCPU, "1").
-			Obj())
+		info := workload.NewInfo(log, pending.Clone().Name(name).Obj())
 		info.SchedulingHash = hash
 		counts.addActive(info)
 		counts.moveActiveToInflight(info)
@@ -621,10 +549,7 @@ func TestSchedulingHashCountsMultiInflight(t *testing.T) {
 		counts := newSchedulingHashCounts()
 		// hash-a is pending in the heap and held inflight at the same time;
 		// hash-b is inflight only; the unknown hash must not be recorded.
-		active := workload.NewInfo(log, utiltestingapi.MakeWorkload("active", defaultNamespace).
-			Creation(now).
-			Request(corev1.ResourceCPU, "1").
-			Obj())
+		active := workload.NewInfo(log, pending.Clone().Name("active").Obj())
 		active.SchedulingHash = "hash-a"
 		counts.addActive(active)
 		popped(counts, "first", "hash-a")

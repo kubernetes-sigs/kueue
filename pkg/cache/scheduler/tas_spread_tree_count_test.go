@@ -115,8 +115,6 @@ func TestTopologySpreadCounts(t *testing.T) {
 	groupA := utiltestingapi.MakeWorkload("", "ns").
 		Label("app", "main").
 		PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj())
-	otherNS := groupA.Clone().Name("other-ns")
-	otherNS.Namespace = "other-ns"
 	existing := []*kueue.Workload{
 		utiltestingapi.MakeWorkload("wl-1", "ns").
 			Label("app", "main").
@@ -169,7 +167,9 @@ func TestTopologySpreadCounts(t *testing.T) {
 						Obj(),
 				).Obj()).
 			Obj(),
-		otherNS.
+		utiltestingapi.MakeWorkload("other-ns", "other-ns").
+			Label("app", "main").
+			PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj()).
 			Admission(utiltestingapi.MakeAdmission("cq").
 				PodSets(
 					utiltestingapi.MakePodSetAssignment("a").
@@ -608,7 +608,8 @@ func TestTopologySpreadCountsSkipped(t *testing.T) {
 		// A PodSet of a different group is not counted towards this one.
 		"existing Workload belongs to another PodSet group": {
 			existing: []*kueue.Workload{
-				groupA.Clone().Name("wl-1").
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
 					PodSets(*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-b").Obj()).
 					Admission(utiltestingapi.MakeAdmission("cq").
 						PodSets(
