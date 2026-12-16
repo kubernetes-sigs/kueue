@@ -305,7 +305,7 @@ if args[:2] == ["pr", "list"]:
                             checked = set(re.findall(r"- \[x\][^\n]*<!-- step:([a-z-]+) -->", body))
                             steps = {"prepare-pull-release"} if phases == 2 and index == 0 else want_steps
                             self.assertEqual(checked, steps)
-                            self.assertNotIn("- [x] Wait for", body)
+                            self.assertIsNone(re.search(r"- \[x\] (?:\*\*\[[0-9.]+\]\*\* )?Wait for", body))
                             if name == "other contributor PR not reused":
                                 self.assertIn("#42", body)
                                 self.assertNotIn("#99", body)
@@ -388,7 +388,7 @@ function gh() { "$TEST_PYTHON" "$GH_STUB" "$@"; }
                         checked = set(re.findall(r"- \[x\][^\n]*<!-- step:([a-z-]+) -->", updated))
                         self.assertEqual(checked, {command} if want_checked else set())
                         self.assertTrue(updated.endswith(log.rstrip("\n")))
-                        self.assertNotIn("- [x] Wait for", updated)
+                        self.assertIsNone(re.search(r"- \[x\] (?:\*\*\[[0-9.]+\]\*\* )?Wait for", updated))
                         if command == "sync-release-notes":
                             self.assertIn("- New release note", updated)
 
