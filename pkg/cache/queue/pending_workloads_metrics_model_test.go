@@ -469,7 +469,9 @@ func TestPendingWorkloadsMetricsMatchWalkAfterRandomOperations(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-	for seed := range uint64(2000) {
+	// CI runs unit tests with -race, where each sequence is slow, so the count stays small.
+	// Seed 156 found the Parent change during checkout, so the range keeps it.
+	for seed := range uint64(200) {
 		ops := generateModelOps(rand.New(rand.NewPCG(seed, 0)), 40)
 		if err := runModelOps(ops); err != nil {
 			minimal := shrinkModelOps(ops)
