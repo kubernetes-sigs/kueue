@@ -135,12 +135,12 @@ func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
 	}
 }
 
-// refreshParent recounts the Parent key in every LocalQueue after its label values changed.
-// A refresh keeps a Parent counted while it has pending Variants, so no LocalQueue loses all its Parents here.
-func (c *localQueueCounts) refreshParent(key workload.Reference) {
+// refreshParent recounts the Parent key in the LocalQueue lqRef after its label values changed.
+// A refresh keeps a Parent counted while it has pending Variants, so the LocalQueue does not lose all its Parents here.
+func (c *localQueueCounts) refreshParent(key workload.Reference, lqRef utilqueue.LocalQueueReference) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	for _, counts := range c.parentCounts {
+	if counts := c.parentCounts[lqRef]; counts != nil {
 		counts.refresh(key)
 	}
 }

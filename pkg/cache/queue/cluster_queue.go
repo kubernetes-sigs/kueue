@@ -690,10 +690,10 @@ func (c *ClusterQueue) PendingBreakdown() (*metrics.LabelValsTracker, *metrics.L
 	return c.workloads.PendingBreakdown()
 }
 
-// refreshParent recounts the Parent key in the pending breakdown after its label values changed.
-func (c *ClusterQueue) refreshParent(key workload.Reference) {
+// refreshParent recounts the Parent key in the pending breakdown of the ClusterQueue and of the LocalQueue lqRef after its label values changed.
+func (c *ClusterQueue) refreshParent(key workload.Reference, lqRef utilqueue.LocalQueueReference) {
 	c.workloads.variantParents.refreshParent(key)
-	c.workloads.localQueueCounts.refreshParent(key)
+	c.workloads.localQueueCounts.refreshParent(key, lqRef)
 }
 
 // hasPendingVariantsOf returns whether the ClusterQueue counts a pending Variant of the Parent key, inflight Variants included.

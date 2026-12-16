@@ -782,7 +782,7 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range iterations {
-			cq.refreshParent(parentKey)
+			cq.refreshParent(parentKey, lqRef)
 		}
 	})
 	wg.Go(func() {

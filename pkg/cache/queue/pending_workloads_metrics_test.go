@@ -718,6 +718,15 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 			cq := m.getClusterQueueLockless(kueue.ClusterQueueReference(cqAPI.Name))
 			rng := rand.New(rand.NewPCG(seed, 0))
 			now := time.Now()
+			// The ConcurrentAdmission controller creates the Variants in the LocalQueue of their Parent, and they keep it.
+			// A Parent can move to another LocalQueue once it has been seen.
+			// A deleted Parent comes back only once all its Variants are gone, as the garbage collector deletes them with it.
+			parentQueue := make(map[string]string, len(parentNames))
+			for _, parent := range parentNames {
+				parentQueue[parent] = lqNames[rng.IntN(len(lqNames))]
+			}
+			variantQueue := make(map[string]string)
+			seenParents, deletedParents := sets.New[string](), sets.New[string]()
 
 			for step := range 300 {
 				parent := parentNames[rng.IntN(len(parentNames))]
@@ -725,10 +734,17 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 				var op string
 				switch rng.IntN(10) {
 				case 0, 1:
+					if deletedParents.Has(parent) {
+						op = "skip adding " + variant + " of a deleted Parent"
+						break
+					}
 					// A new request also moves an inadmissible Variant back to the heap.
 					op = "add or update " + variant
+					if _, found := variantQueue[variant]; !found {
+						variantQueue[variant] = parentQueue[parent]
+					}
 					wl := utiltestingapi.MakeWorkload(variant, "ns").
-						Queue(kueue.LocalQueueName(lqNames[rng.IntN(len(lqNames))])).
+						Queue(kueue.LocalQueueName(variantQueue[variant])).
 						Label("team", teams[rng.IntN(len(teams))]).
 						Creation(now.Add(time.Duration(step)*time.Millisecond)).
 						ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, parent+"-uid").
@@ -739,6 +755,7 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 					}
 				case 2:
 					op = "delete " + variant
+					delete(variantQueue, variant)
 					m.DeleteWorkload(log, workload.NewReference("ns", variant))
 				case 3:
 					op = "pop"
@@ -757,15 +774,28 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 					op = "forget inflight " + variant
 					cq.forgetInflight(workload.NewReference("ns", variant))
 				case 5, 6:
+					if deletedParents.Has(parent) {
+						if slices.ContainsFunc(slices.Collect(maps.Keys(variantQueue)), func(v string) bool { return strings.HasPrefix(v, parent+"-") }) {
+							op = "skip recreating Parent " + parent + " while its Variants are left"
+							break
+						}
+						deletedParents.Delete(parent)
+					}
+					if seenParents.Has(parent) && rng.IntN(2) == 0 {
+						parentQueue[parent] = lqNames[rng.IntN(len(lqNames))]
+					}
+					seenParents.Insert(parent)
 					team := teams[rng.IntN(len(teams))]
-					op = "label Parent " + parent + " with team " + team
+					op = "label Parent " + parent + " with team " + team + " in " + parentQueue[parent]
 					m.UpdateConcurrentAdmissionParentLabels(utiltestingapi.MakeWorkload(parent, "ns").
-						Queue(kueue.LocalQueueName(lqNames[rng.IntN(len(lqNames))])).
+						Queue(kueue.LocalQueueName(parentQueue[parent])).
 						Label("team", team).
 						Label(constants.ConcurrentAdmissionParentLabelKey, "true").
 						Obj())
 				case 7:
 					op = "delete Parent " + parent
+					seenParents.Delete(parent)
+					deletedParents.Insert(parent)
 					m.DeleteAndForgetWorkload(log, workload.NewReference("ns", parent))
 				case 8:
 					op = "move the inadmissible workloads to the heap"
@@ -925,10 +955,13 @@ func pendingSeries(gauge prometheus.Collector, filter map[string]string) map[str
 	return got
 }
 
-// The Parent label updates and deletions that change nothing neither record label values nor report the pending workloads.
-// Each case starts with a pending Variant with label "a" of the Parent "parent" in "lq".
+// The Parent label updates and deletions that change nothing, and the first sight of a Parent without pending Variants, report no pending workloads.
+// Each case starts with a pending Variant with label "a" of the Parent "parent" in "lq", and a pending Workload in "orphan-lq", whose ClusterQueue does not exist.
 func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) {
 	parentKey := workload.NewReference("ns", "parent")
+	otherParent := utiltestingapi.MakeWorkload("other-parent", "ns").
+		Label("team", "b").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true")
 	parent := utiltestingapi.MakeWorkload("parent", "ns").
 		Queue("lq").
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
@@ -942,8 +975,8 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 		update *kueue.Workload
 		// deleteParent deletes the Parent "parent" instead of an update.
 		deleteParent bool
-		// wantParents are the Parents with recorded label values at the end.
-		wantParents []workload.Reference
+		// wantParents are the LocalQueues of the Parents with recorded label values at the end.
+		wantParents map[workload.Reference][]utilqueue.LocalQueueReference
 	}{
 		"ConcurrentAdmission disabled": {
 			disableConcurrentAdmission: true,
@@ -967,7 +1000,17 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 			labelSourceKind: config.SourceKindWorkload,
 			recordedParent:  parent.Clone().Label("team", "c").Obj(),
 			update:          parent.Clone().Label("team", "c").Obj(),
-			wantParents:     []workload.Reference{parentKey},
+			wantParents:     map[workload.Reference][]utilqueue.LocalQueueReference{parentKey: {"ns/lq"}},
+		},
+		"Parent without pending Variants seen in a LocalQueue with its ClusterQueue": {
+			labelSourceKind: config.SourceKindWorkload,
+			update:          otherParent.Clone().Queue("lq").Obj(),
+			wantParents:     map[workload.Reference][]utilqueue.LocalQueueReference{workload.NewReference("ns", "other-parent"): {"ns/lq"}},
+		},
+		"Parent without pending Variants seen in a LocalQueue without its ClusterQueue": {
+			labelSourceKind: config.SourceKindWorkload,
+			update:          otherParent.Clone().Queue("orphan-lq").Obj(),
+			wantParents:     map[workload.Reference][]utilqueue.LocalQueueReference{workload.NewReference("ns", "other-parent"): {"ns/orphan-lq"}},
 		},
 		"unknown Parent deleted": {
 			labelSourceKind: config.SourceKindWorkload,
@@ -985,14 +1028,24 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 			})
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
-			cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq).
+			orphanLQ := utiltestingapi.MakeLocalQueue("orphan-lq", "ns").ClusterQueue("missing-cq").Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq, orphanLQ).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
 			m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
 			if err := m.AddClusterQueue(ctx, cq); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.AddLocalQueue(ctx, lq); err != nil {
-				t.Fatal(err)
+			for _, queue := range []*kueue.LocalQueue{lq, orphanLQ} {
+				if err := m.AddLocalQueue(ctx, queue); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("orphan", "ns").
+				Queue("orphan-lq").
+				Label("team", "a").
+				Request(corev1.ResourceCPU, "1").
+				Obj()); !errors.Is(err, ErrClusterQueueDoesNotExist) {
+				t.Fatalf("Adding a Workload to a LocalQueue without its ClusterQueue: got %v, want %v", err, ErrClusterQueueDoesNotExist)
 			}
 			if tc.recordedParent != nil {
 				m.UpdateConcurrentAdmissionParentLabels(tc.recordedParent)
@@ -1008,6 +1061,7 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 			// Clear the series, so that any report while acting shows up again.
 			metrics.PendingWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": cq.Name})
 			metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(lq.Name), Namespace: lq.Namespace})
+			metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(orphanLQ.Name), Namespace: orphanLQ.Namespace})
 
 			if tc.update != nil {
 				m.UpdateConcurrentAdmissionParentLabels(tc.update)
@@ -1019,12 +1073,15 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 			if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name})); diff != "" {
 				t.Errorf("ClusterQueue pending workloads reported (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace})); diff != "" {
+			if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"namespace": "ns"})); diff != "" {
 				t.Errorf("LocalQueue pending workloads reported (-want,+got):\n%s", diff)
 			}
-			gotParents := slices.Sorted(maps.Keys(m.parentLabels.byParent))
+			gotParents := make(map[workload.Reference][]utilqueue.LocalQueueReference)
+			for key, info := range m.parentLabels.byParent {
+				gotParents[key] = info.queues
+			}
 			if diff := cmp.Diff(tc.wantParents, gotParents, cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("Parents with recorded labels (-want,+got):\n%s", diff)
+				t.Errorf("LocalQueues of the Parents with recorded labels (-want,+got):\n%s", diff)
 			}
 		})
 	}
