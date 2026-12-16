@@ -2146,15 +2146,7 @@ func TestAddCompositePodGroup(t *testing.T) {
 	}
 	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	cpg := &schedulingv1alpha3.CompositePodGroup{
-		Name:      "cpg",
-		Namespace: "default",
-		Spec: schedulingv1alpha3.CompositePodGroupSpec{
-			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: 1},
-			},
-		},
-	}
+	cpg := utiltesting.MakeCompositePodGroup("cpg", "default").GangMinGroupCount(1).Obj()
 	if err := sim.AddCompositePodGroup(ctx, cpg); err != nil {
 		t.Fatalf("AddCompositePodGroup failed: %v", err)
 	}
@@ -2207,15 +2199,7 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	}
 	sim, _ = simulatortesting.WrapForTest(t, sim)
 
-	cpg := &schedulingv1alpha3.CompositePodGroup{
-		Name:      "cpg",
-		Namespace: "default",
-		Spec: schedulingv1alpha3.CompositePodGroupSpec{
-			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: 1},
-			},
-		},
-	}
+	cpg := utiltesting.MakeCompositePodGroup("cpg", "default").GangMinGroupCount(1).Obj()
 	if err := sim.AddCompositePodGroup(ctx, cpg); err != nil {
 		t.Fatalf("AddCompositePodGroup failed: %v", err)
 	}
@@ -2619,24 +2603,22 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 	)
 
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	makeBlockNode := func(name, block, cpu string) *corev1.Node {
-		return testingnode.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			Label(blockLabel, block).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse(cpu),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready().
-			Obj()
-	}
+	baseNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourcePods: resource.MustParse("10")}).
+		Ready()
+	blockA := baseNode.Clone().
+		Label(blockLabel, "block-a").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
+	blockB := baseNode.Clone().
+		Label(blockLabel, "block-b").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
 	// block-a only has 2 nodes with 2 CPU each (cannot fit 3 pods), while block-b has 3 nodes with 4 CPU each
 	nodes := []*corev1.Node{
-		makeBlockNode("a-0", "block-a", "2"),
-		makeBlockNode("a-1", "block-a", "2"),
-		makeBlockNode("b-0", "block-b", "4"),
-		makeBlockNode("b-1", "block-b", "4"),
-		makeBlockNode("b-2", "block-b", "4"),
+		blockA.Clone().Name("a-0").Label(corev1.LabelHostname, "a-0").Obj(),
+		blockA.Clone().Name("a-1").Label(corev1.LabelHostname, "a-1").Obj(),
+		blockB.Clone().Name("b-0").Label(corev1.LabelHostname, "b-0").Obj(),
+		blockB.Clone().Name("b-1").Label(corev1.LabelHostname, "b-1").Obj(),
+		blockB.Clone().Name("b-2").Label(corev1.LabelHostname, "b-2").Obj(),
 	}
 
 	sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, nil)
