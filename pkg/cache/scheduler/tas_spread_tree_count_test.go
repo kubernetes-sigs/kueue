@@ -22,14 +22,12 @@ import (
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -77,14 +75,6 @@ func spreadKeyForPodSetName(name kueue.PodSetReference) utiltas.PodSetGroupKey {
 
 func TestTopologySpreadCounts(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
-
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
@@ -225,14 +215,6 @@ func TestTopologySpreadCounts(t *testing.T) {
 
 func TestTopologySpreadCountsExcludesSelf(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
-
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
@@ -309,14 +291,6 @@ func TestTopologySpreadCountsExcludesSelf(t *testing.T) {
 // empty and spreading silently stops constraining anything.
 func TestTopologySpreadCountsHostnameLessTopology(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
-
 	declaredLevels := []string{treeTestBlockLabel, treeTestRackLabel}
 	log := testr.New(t)
 	tree := newTopologyTree(declaredLevels, []*corev1.Node{
@@ -401,14 +375,6 @@ func TestTopologySpreadCountsHostnameLessTopology(t *testing.T) {
 // the tree keys the domain - which is what populateSpreadCounts reads back.
 func TestTopologySpreadCountsHostnameLevelRule(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
-
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
@@ -473,13 +439,6 @@ func TestTopologySpreadCountsHostnameLevelRule(t *testing.T) {
 // is nil, or it applies but nothing an existing Workload holds can be
 // attributed to a rule's domain, and the group's counts stay empty.
 func TestTopologySpreadCountsSkipped(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	nodes := []*corev1.Node{
 		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),

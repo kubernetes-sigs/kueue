@@ -43,6 +43,14 @@ const (
 	treeTestRackLabel  = "cloud.provider.com/topology-rack"
 )
 
+var readyTreeNode = testingnode.MakeNode("").
+	StatusAllocatable(corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("4"),
+		corev1.ResourceMemory: resource.MustParse("16Gi"),
+		corev1.ResourcePods:   resource.MustParse("110"),
+	}).
+	Ready()
+
 // The virtual hostname level must identify nodes by name: hostname labels
 // are neither unique nor immutable, and two nodes sharing one label must
 // not merge into a single leaf with pooled capacity.
@@ -100,13 +108,6 @@ func treeTestBalancedRequests(name kueue.PodSetReference) FlavorTASRequests {
 }
 
 func TestNewTopologyTreeCopiesAndRightSizesNodeSlice(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	nodes := make([]*corev1.Node, 1, 100)
 	nodes[0] = readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj()
 
@@ -211,13 +212,6 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			readyTreeNode := testingnode.MakeNode("").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("4"),
-					corev1.ResourceMemory: resource.MustParse("16Gi"),
-					corev1.ResourcePods:   resource.MustParse("110"),
-				}).
-				Ready()
 			ctx, log := utiltesting.ContextWithLog(t)
 			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			for _, n := range []*corev1.Node{
@@ -269,13 +263,6 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 }
 
 func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
@@ -314,13 +301,6 @@ func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 }
 
 func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASCacheTopologyTree, false)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
@@ -349,13 +329,6 @@ func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
 }
 
 func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
@@ -391,13 +364,6 @@ func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 }
 
 func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
@@ -452,13 +418,6 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 }
 
 func TestTopologyTreeInvalidation(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	baseNode := testingnode.MakeNode("n3").
 		Label(treeTestBlockLabel, "b3").
 		Label(treeTestRackLabel, "r3").
@@ -610,13 +569,6 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 }
 
 func TestFlavorSnapshotFromOlderNodesSnapshot(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
@@ -723,13 +675,6 @@ func validateTopologyTreeStateIndexes(t *testing.T, tree *topologyTree) {
 }
 
 func TestNewTopologyTree(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	tests := map[string]struct {
 		nodeFeasibility bool
 		levels          []string
