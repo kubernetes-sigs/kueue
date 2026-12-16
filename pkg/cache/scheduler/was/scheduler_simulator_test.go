@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -52,6 +53,7 @@ import (
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
@@ -2733,4 +2735,285 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
 		}
 	}
+}
+
+func TestLoadSchedulerConfigFromConfigMap(t *testing.T) {
+	ctx := t.Context()
+
+	cases := map[string]struct {
+		cm           *corev1.ConfigMap
+		ref          *configapi.ConfigMapReference
+		wantProfiles []string
+		wantErr      bool
+	}{
+		"empty KubeSchedulerConfiguration applies upstream defaults": {
+			cm: &corev1.ConfigMap{
+				Name: "sched-cfg", Namespace: configapi.DefaultNamespace,
+				Data: map[string]string{
+					configapi.DefaultKubeSchedulerConfigMapKey: `
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+`,
+				},
+			},
+			ref:          &configapi.ConfigMapReference{Name: "sched-cfg"},
+			wantProfiles: []string{corev1.DefaultSchedulerName},
+		},
+		"multiple named profiles with custom pluginConfig in custom namespace and key": {
+			cm: &corev1.ConfigMap{
+				Name: "sched-cfg", Namespace: "kube-system",
+				Data: map[string]string{
+					"scheduler.yaml": `
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+parallelism: 8
+profiles:
+- schedulerName: default-scheduler
+- schedulerName: custom-scheduler
+  plugins:
+    multiPoint:
+      disabled:
+      - name: TaintToleration
+  pluginConfig:
+  - name: NodeResourcesFit
+    args:
+      scoringStrategy:
+        type: MostAllocated
+`,
+				},
+			},
+			ref: &configapi.ConfigMapReference{
+				Name:      "sched-cfg",
+				Namespace: "kube-system",
+				Key:       "scheduler.yaml",
+			},
+			wantProfiles: []string{corev1.DefaultSchedulerName, "custom-scheduler"},
+		},
+		"missing ConfigMap returns error": {
+			ref:     &configapi.ConfigMapReference{Name: "does-not-exist"},
+			wantErr: true,
+		},
+		"missing key in ConfigMap returns error": {
+			cm: &corev1.ConfigMap{
+				Name: "sched-cfg", Namespace: configapi.DefaultNamespace,
+				Data: map[string]string{"other.yaml": ""},
+			},
+			ref:     &configapi.ConfigMapReference{Name: "sched-cfg"},
+			wantErr: true,
+		},
+		"unknown field in pluginConfig args rejected by strict decoder": {
+			cm: &corev1.ConfigMap{
+				Name: "sched-cfg", Namespace: configapi.DefaultNamespace,
+				Data: map[string]string{
+					configapi.DefaultKubeSchedulerConfigMapKey: `
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+- pluginConfig:
+  - name: NodeResourcesFit
+    args:
+      unknownArgField: true
+`,
+				},
+			},
+			ref:     &configapi.ConfigMapReference{Name: "sched-cfg"},
+			wantErr: true,
+		},
+		"invalid percentageOfNodesToScore rejected by validation": {
+			cm: &corev1.ConfigMap{
+				Name: "sched-cfg", Namespace: configapi.DefaultNamespace,
+				Data: map[string]string{
+					configapi.DefaultKubeSchedulerConfigMapKey: `
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+percentageOfNodesToScore: 150
+`,
+				},
+			},
+			ref:     &configapi.ConfigMapReference{Name: "sched-cfg"},
+			wantErr: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var objs []runtime.Object
+			if tc.cm != nil {
+				objs = append(objs, tc.cm)
+			}
+			kubeClient := fake.NewClientset(objs...)
+			out, err := loadSchedulerConfigFromConfigMap(ctx, kubeClient, tc.ref)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadSchedulerConfigFromConfigMap() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			var gotProfiles []string
+			for _, p := range out.Profiles {
+				gotProfiles = append(gotProfiles, p.SchedulerName)
+			}
+			if diff := cmp.Diff(tc.wantProfiles, gotProfiles); diff != "" {
+				t.Errorf("profiles mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSchedulerProfilesRouting(t *testing.T) {
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+
+	cm := &corev1.ConfigMap{
+		Name:      "my-scheduler-config",
+		Namespace: "kube-system",
+		Data: map[string]string{
+			configapi.DefaultKubeSchedulerConfigMapKey: `
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+- schedulerName: default-scheduler
+  pluginConfig:
+  - name: NodeAffinity
+    args:
+      addedAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: pool
+              operator: In
+              values: ["default"]
+- schedulerName: custom-scheduler
+  pluginConfig:
+  - name: NodeAffinity
+    args:
+      addedAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: pool
+              operator: In
+              values: ["custom"]
+`,
+		},
+	}
+	cmRef := &configapi.ConfigMapReference{
+		Name:      "my-scheduler-config",
+		Namespace: "kube-system",
+	}
+	fakeClient := fake.NewClientset(cm)
+
+	makePoolNode := func(name, pool string) *corev1.Node {
+		return testingnode.MakeNode(name).
+			Label(corev1.LabelHostname, name).
+			Label("pool", pool).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("8Gi"),
+				corev1.ResourcePods:   resource.MustParse("10"),
+			}).
+			Ready().
+			Obj()
+	}
+	nodeDefault := makePoolNode("node-default", "default")
+	nodeCustom := makePoolNode("node-custom", "custom")
+	nodes := []*corev1.Node{nodeDefault, nodeCustom}
+
+	cases := map[string]struct {
+		schedulerName string
+		wantNode      string
+	}{
+		"empty schedulerName routes to default-scheduler": {
+			schedulerName: "",
+			wantNode:      "node-default",
+		},
+		"default-scheduler routes to default-scheduler": {
+			schedulerName: corev1.DefaultSchedulerName,
+			wantNode:      "node-default",
+		},
+		"custom-scheduler routes to custom-scheduler": {
+			schedulerName: "custom-scheduler",
+			wantNode:      "node-custom",
+		},
+		"unregistered schedulerName falls back to default-scheduler": {
+			schedulerName: "external-scheduler",
+			wantNode:      "node-default",
+		},
+	}
+
+	t.Run("FindFeasibleNodes", func(t *testing.T) {
+		factory, err := NewWASSimulatorFactory(ctx, nil, WithSchedulerConfigMap(cmRef), withKubeClient(fakeClient))
+		if err != nil {
+			t.Fatalf("NewWASSimulatorFactory() error = %v", err)
+		}
+		sim, err := factory.NewSimulator(ctx, nodes, &podtracker.Tracker{})
+		if err != nil {
+			t.Fatalf("NewSimulator() error = %v", err)
+		}
+		candidates := slices.Values([]simulator.Candidate{
+			&testCandidate{node: nodeDefault, id: utiltas.TopologyDomainID(nodeDefault.Name)},
+			&testCandidate{node: nodeCustom, id: utiltas.TopologyDomainID(nodeCustom.Name)},
+		})
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				pod := testingpod.MakePod("p1", "default").UID("p1-uid").Obj()
+				pod.Spec.SchedulerName = tc.schedulerName
+				got, err := sim.FindFeasibleNodes(ctx, candidates, &simulator.PodRequirements{
+					PodTemplate: &corev1.PodTemplateSpec{ObjectMeta: pod.ObjectMeta, Spec: pod.Spec},
+				}, &simulator.NodeExclusionStats{})
+				if err != nil {
+					t.Fatalf("FindFeasibleNodes() error = %v", err)
+				}
+				if len(got) != 1 || got[0].GetNode().Name != tc.wantNode {
+					t.Errorf("FindFeasibleNodes() got %v, want [%s]", got, tc.wantNode)
+				}
+			})
+		}
+	})
+
+	t.Run("ScheduleWorkload", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
+		features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+		factory, err := NewWASSimulatorFactory(ctx, nil, WithSchedulerConfigMap(cmRef), withKubeClient(fakeClient))
+		if err != nil {
+			t.Fatalf("NewWASSimulatorFactory() error = %v", err)
+		}
+		sim, err := factory.NewSimulator(ctx, nodes, &podtracker.Tracker{})
+		if err != nil {
+			t.Fatalf("NewSimulator() error = %v", err)
+		}
+		pg := &schedulingv1beta1.PodGroup{
+			Name:      "pg",
+			Namespace: "default",
+			Spec: schedulingv1beta1.PodGroupSpec{
+				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
+				},
+			},
+		}
+		if err := sim.AddPodGroup(ctx, pg); err != nil {
+			t.Fatalf("AddPodGroup() error = %v", err)
+		}
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				pod := testingpod.MakePod("p1", "default").UID("p1-uid").Obj()
+				pod.Spec.SchedulerName = tc.schedulerName
+				pod.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new("pg")}
+
+				got := sim.ScheduleWorkload(ctx, []*corev1.Pod{pod})
+				if got.Error != nil {
+					t.Fatalf("ScheduleWorkload() unexpected error: %v", got.Error)
+				}
+				want := simulator.PodPlacements{client.ObjectKeyFromObject(pod): {Node: types.NodeName(tc.wantNode)}}
+				if diff := cmp.Diff(want, got.PodPlacements); diff != "" {
+					t.Errorf("PodPlacements mismatch (-want,+got):\n%s", diff)
+				}
+				if pod.Spec.SchedulerName != tc.schedulerName {
+					t.Errorf("input pod Spec.SchedulerName mutated: got %q, want %q", pod.Spec.SchedulerName, tc.schedulerName)
+				}
+			})
+		}
+	})
 }

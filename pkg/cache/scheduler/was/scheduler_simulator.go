@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -57,6 +58,9 @@ type wasSimulator struct {
 	// lazily initialized.
 	podGroups          map[client.ObjectKey]*schedulingv1beta1.PodGroup
 	compositePodGroups map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup
+	// customProfiles lists the scheduler names loaded from a custom KubeSchedulerConfiguration.
+	// When empty, the simulator uses its built-in feasibility and placement profiles.
+	customProfiles []string
 }
 
 // lazyCluster builds its cluster on first use, so cycles that never ask do not
@@ -120,8 +124,7 @@ func (s *wasSimulator) FindFeasibleNodes(
 		ObjectMeta: requirements.PodTemplate.ObjectMeta,
 		Spec:       requirements.PodTemplate.Spec,
 	}
-	// Judge the Pod by the simulator's feasibility profile rather than by the scheduler it names.
-	dummyPod.Spec.SchedulerName = feasibilityProfileScheduler
+	dummyPod.Spec.SchedulerName = s.resolveSchedulerName(dummyPod.Spec.SchedulerName, feasibilityProfileScheduler)
 	cluster := s.wasSnapshot
 	if requirements.SimulateEmpty {
 		var err error
@@ -198,7 +201,7 @@ func (s *wasSimulator) ScheduleWorkload(ctx context.Context, workloadPods []*cor
 		return simulator.SchedulingResult{Error: err}
 	}
 
-	wasResult := cluster.ScheduleWorkload(withWASLogger(ctx), copyWithPlacementScheduler(workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
+	wasResult := cluster.ScheduleWorkload(withWASLogger(ctx), s.copyWithResolvedScheduler(placementProfileScheduler, workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
 	return toSchedulingResult(workloadPods, wasResult)
 }
 
@@ -309,12 +312,27 @@ func (s *wasSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedul
 	return nil
 }
 
-func copyWithPlacementScheduler(pods ...*corev1.Pod) []*corev1.Pod {
+func (s *wasSimulator) resolveSchedulerName(name, builtInProfile string) string {
+	if len(s.customProfiles) == 0 {
+		return builtInProfile
+	}
+	if name == "" {
+		name = corev1.DefaultSchedulerName
+	}
+	if slices.Contains(s.customProfiles, name) {
+		return name
+	}
+	if slices.Contains(s.customProfiles, corev1.DefaultSchedulerName) {
+		return corev1.DefaultSchedulerName
+	}
+	return name
+}
+
+func (s *wasSimulator) copyWithResolvedScheduler(builtInProfile string, pods ...*corev1.Pod) []*corev1.Pod {
 	copiedPods := make([]*corev1.Pod, len(pods))
 	for i, pod := range pods {
 		copiedPods[i] = pod.DeepCopy()
-		// Judge the Pod by the simulator's placement profile rather than by the scheduler it names.
-		copiedPods[i].Spec.SchedulerName = placementProfileScheduler
+		copiedPods[i].Spec.SchedulerName = s.resolveSchedulerName(copiedPods[i].Spec.SchedulerName, builtInProfile)
 	}
 	return copiedPods
 }

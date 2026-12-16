@@ -56,6 +56,7 @@ const (
 	DefaultCustomMetricLabelSourceKind                     = SourceKindClusterQueue
 	DefaultMaxTimeoutOnWorkload                            = 2 * time.Hour
 	DefaultInadmissibleWorkloadRequeuerBatchPeriod         = time.Second
+	DefaultKubeSchedulerConfigMapKey                       = "config.yaml"
 )
 
 // Must match resourcelock.LeasesResourceLock. Keep it local so API documentation
@@ -167,5 +168,10 @@ func SetDefaults_Configuration(cfg *Configuration) {
 		for idx := range cfg.Resources.Transformations {
 			cfg.Resources.Transformations[idx].Strategy = new(cmp.Or(ptr.Deref(cfg.Resources.Transformations[idx].Strategy, ""), DefaultResourceTransformationStrategy))
 		}
+	}
+
+	if cfg.KubeScheduler != nil && cfg.KubeScheduler.ConfigMap != nil {
+		cfg.KubeScheduler.ConfigMap.Namespace = cmp.Or(cfg.KubeScheduler.ConfigMap.Namespace, *cfg.Namespace)
+		cfg.KubeScheduler.ConfigMap.Key = cmp.Or(cfg.KubeScheduler.ConfigMap.Key, DefaultKubeSchedulerConfigMapKey)
 	}
 }

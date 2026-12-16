@@ -26,6 +26,12 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - configmaps
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
       - limitranges
       - namespaces
       - nodes
