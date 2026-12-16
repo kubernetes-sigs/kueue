@@ -38,7 +38,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "^5.1.1",
     "depcheck": "^1.4.7",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "globals": "^17.15.0",
     "jsdom": "^31.2.0",
     "prettier": "3.10.3",
