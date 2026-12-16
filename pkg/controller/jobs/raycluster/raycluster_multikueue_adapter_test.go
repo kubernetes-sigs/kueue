@@ -64,6 +64,8 @@ func TestMultiKueueAdapter(t *testing.T) {
 	scaleUpManager := elasticBuilder.Clone().ScaleFirstWorkerGroup(3).Obj()
 	scaleUpWorkloadName := jobframework.GenerateWorkloadNameWithExtra(
 		scaleUpManager.Name, scaleUpManager.UID, gvk, GetWorkloadNameExtraPart(scaleUpManager))
+	legacyScaleUpWorkloadName := jobframework.GenerateLegacyWorkloadNameWithExtra(
+		scaleUpManager.Name, scaleUpManager.UID, gvk, GetWorkloadNameExtraPart(scaleUpManager))
 
 	// autoscaledManager and autoscaledWorker model an autoscaling elastic RayCluster
 	// whose worker-side scale-up to 3 replicas is already reflected on the manager.
@@ -333,6 +335,33 @@ func TestMultiKueueAdapter(t *testing.T) {
 			wantWorkerRayClusters: []rayv1.RayCluster{
 				*elasticBuilder.Clone().
 					PrebuiltWorkloadLabel(scaleUpWorkloadName).
+					Label(kueue.MultiKueueOriginLabel, "origin1").
+					ScaleFirstWorkerGroup(3).
+					Obj(),
+			},
+		},
+		"elastic scale-up with the legacy 5-char slice name propagates replicas and updates the workload label": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			managersRayClusters: []rayv1.RayCluster{
+				*scaleUpManager.DeepCopy(),
+			},
+			workerRayClusters: []rayv1.RayCluster{
+				*elasticBuilder.Clone().
+					PrebuiltWorkloadLabel("wl1").
+					Label(kueue.MultiKueueOriginLabel, "origin1").
+					ScaleFirstWorkerGroup(1).
+					Obj(),
+			},
+			operation: func(ctx context.Context, adapter jobframework.MultiKueueAdapter, managerClient, workerClient client.Client) error {
+				_, err := adapter.SyncJob(ctx, managerClient, workerClient, types.NamespacedName{Name: "raycluster1", Namespace: TestNamespace}, legacyScaleUpWorkloadName, "origin1")
+				return err
+			},
+			wantManagersRayClusters: []rayv1.RayCluster{
+				*scaleUpManager.DeepCopy(),
+			},
+			wantWorkerRayClusters: []rayv1.RayCluster{
+				*elasticBuilder.Clone().
+					PrebuiltWorkloadLabel(legacyScaleUpWorkloadName).
 					Label(kueue.MultiKueueOriginLabel, "origin1").
 					ScaleFirstWorkerGroup(3).
 					Obj(),

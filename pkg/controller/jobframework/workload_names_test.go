@@ -236,6 +236,58 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 	})
 }
 
+func TestGenerateLegacyWorkloadNameWithExtra(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		ownerName    string
+		ownerUID     types.UID
+		extra        string
+		want         string
+	}{
+		"short name with extra": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: false,
+			},
+			ownerName: "name",
+			ownerUID:  "uid",
+			extra:     "1",
+			want:      "job-name-2514c",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=false)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: false,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-l-3ce7e",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=true)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: true,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-america-d-3ce7e",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			for fg, enabled := range tc.featureGates {
+				features.SetFeatureGateDuringTest(t, fg, enabled)
+			}
+			got := GenerateLegacyWorkloadNameWithExtra(tc.ownerName, tc.ownerUID, gvk, tc.extra)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected legacy workload name (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestGenerateWorkloadNameWithGeneration(t *testing.T) {
 	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
 

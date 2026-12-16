@@ -574,6 +574,37 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				Condition(runningJobCondition).
 				Obj(),
 		},
+		"ElasticJob_RemoteOutOfSync_LegacyWorkloadName": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Parallelism(22).
+					Condition(runningJobCondition).
+					Obj()).Build(),
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PrebuiltWorkloadLabel("test-workload").
+					Condition(runningJobCondition).
+					Obj()).Build(),
+				key:          client.ObjectKeyFromObject(newJob().Obj()),
+				workloadName: jobframework.GenerateLegacyWorkloadNameWithExtra("test", "", gvk, "0"),
+			},
+			want: want{
+				localJob: newJob().
+					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Parallelism(22).
+					Condition(runningJobCondition).
+					Obj(),
+				remoteJob: newJob().
+					ResourceVersion("2").
+					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PrebuiltWorkloadLabel("test-workload").
+					SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b2").
+					Parallelism(22).
+					Condition(runningJobCondition).
+					Obj(),
+			},
+		},
 		"ElasticJob_RemoteOutOfSync_PatchFailure": {
 			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
