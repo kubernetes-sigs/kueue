@@ -134,8 +134,7 @@ func determineCapacityForPodSet(
 	return aggregated, nil
 }
 
-// processCapacityCharge iterates capacity configs, matches devices, and computes
-// charges for a single device request.
+// processCapacityCharge charges a request the largest charge among the drivers its selectors reach.
 func processCapacityCharge(
 	ctx context.Context,
 	sliceCache *ResourceSliceCache,
@@ -145,45 +144,107 @@ func processCapacityCharge(
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
 ) (corev1.ResourceList, field.ErrorList) {
-	log := ctrl.LoggerFrom(ctx)
-	result := corev1.ResourceList{}
 	count := exactly.Count
+	result := corev1.ResourceList{}
+	var matched int64
 
-	for _, capCfg := range capacityConfigs {
-		matched, errs := matchDevicesForSource(ctx, sliceCache, DriverReference(capCfg.driver), capCfg.deviceSelector, classSelectors, requestSelectors, reqPath)
+	drivers, sourcesByDriver := capacitySourcesByDriver(capacityConfigs)
+	for _, driver := range drivers {
+		charge, driverMatched, errs := driverCapacityCharge(ctx, sliceCache, sourcesByDriver[driver], exactly, classSelectors, requestSelectors, reqPath)
 		if len(errs) > 0 {
 			return nil, errs
 		}
-		log.V(5).Info("Matched devices for capacity charge", "matched", len(matched), "requested", count, "resource", capCfg.quotaResource, "dimension", capCfg.resourceName)
+		matched += driverMatched
+		mergeLargestCharge(result, charge)
+	}
 
-		if int64(len(matched)) < count {
-			return nil, field.ErrorList{field.InternalError(
-				reqPath,
-				fmt.Errorf("insufficient matching devices for capacity driver: %d device(s) match but %d requested",
-					len(matched), count),
-			)}
+	if matched == 0 || matched < count {
+		return nil, field.ErrorList{field.InternalError(
+			reqPath,
+			fmt.Errorf("insufficient matching devices for capacity driver: %d device(s) match but %d requested",
+				matched, count),
+		)}
+	}
+	return result, nil
+}
+
+func capacitySourcesByDriver(capacityConfigs []deviceClassCapacityConfig) ([]string, map[string][]deviceClassCapacityConfig) {
+	var drivers []string
+	sourcesByDriver := make(map[string][]deviceClassCapacityConfig)
+	for _, capCfg := range capacityConfigs {
+		if _, ok := sourcesByDriver[capCfg.driver]; !ok {
+			drivers = append(drivers, capCfg.driver)
 		}
+		sourcesByDriver[capCfg.driver] = append(sourcesByDriver[capCfg.driver], capCfg)
+	}
+	return drivers, sourcesByDriver
+}
 
-		// Resolve the explicit capacity request from the claim, if any.
+func mergeLargestCharge(result, charge corev1.ResourceList) {
+	for name, q := range charge {
+		if existing, ok := result[name]; !ok || q.Cmp(existing) > 0 {
+			result[name] = q
+		}
+	}
+}
+
+// driverCapacityCharge returns the charge of one driver and how many of its devices serve the request.
+func driverCapacityCharge(
+	ctx context.Context,
+	sliceCache *ResourceSliceCache,
+	sources []deviceClassCapacityConfig,
+	exactly *resourcev1.ExactDeviceRequest,
+	classSelectors []dracel.CompilationResult,
+	requestSelectors []dracel.CompilationResult,
+	reqPath *field.Path,
+) (corev1.ResourceList, int64, field.ErrorList) {
+	log := ctrl.LoggerFrom(ctx)
+	matchedBySource := make([][]resourcev1.Device, len(sources))
+	var fewest, most int64
+	for i := range sources {
+		capCfg := &sources[i]
+		matched, errs := matchDevicesForSource(ctx, sliceCache, DriverReference(capCfg.driver), capCfg.deviceSelector, classSelectors, requestSelectors, reqPath)
+		if len(errs) > 0 {
+			return nil, 0, errs
+		}
+		log.V(5).Info("Matched devices for capacity charge", "driver", capCfg.driver, "matched", len(matched), "requested", exactly.Count, "resource", capCfg.quotaResource, "dimension", capCfg.resourceName)
+		matchedBySource[i] = matched
+		n := int64(len(matched))
+		if i == 0 || n < fewest {
+			fewest = n
+		}
+		most = max(most, n)
+	}
+	if most == 0 {
+		return nil, 0, nil
+	}
+	if fewest == 0 {
+		return nil, 0, field.ErrorList{field.InternalError(
+			reqPath,
+			fmt.Errorf("insufficient matching devices for capacity driver %q: a capacity source matches none of its %d device(s)", sources[0].driver, most),
+		)}
+	}
+
+	result := corev1.ResourceList{}
+	for i := range sources {
+		capCfg := &sources[i]
 		var explicitRequest *resource.Quantity
 		if exactly.Capacity != nil {
 			if reqVal, ok := exactly.Capacity.Requests[capCfg.resourceName]; ok {
 				explicitRequest = &reqVal
 			}
 		}
-
-		charges, errs := computeCapacityCharge(log, &capCfg, matched, count, explicitRequest, reqPath)
+		charge, errs := computeCapacityCharge(log, capCfg, matchedBySource[i], exactly.Count, explicitRequest, reqPath)
 		if len(errs) > 0 {
-			return nil, errs
+			return nil, 0, errs
 		}
-		if charges != nil {
+		if charge != nil {
 			existing := result[capCfg.quotaResource]
-			existing.Add(*charges)
+			existing.Add(*charge)
 			result[capCfg.quotaResource] = existing
 		}
 	}
-
-	return result, nil
+	return result, fewest, nil
 }
 
 // computeCapacityCharge computes the quota charge for a single capacity config.

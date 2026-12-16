@@ -2086,6 +2086,11 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
      request, the workload is marked inadmissible
 8. For `count > 1`, multiplies per-device charge by count using saturating
    arithmetic (capped at `MaxInt64` rather than wrapping)
+9. When the mapping has capacity sources for more than one driver, charges each driver
+   by its own sources and charges the request the largest of those charges, because
+   kube-scheduler can allocate the devices of the request from any of these drivers.
+   A driver whose sources match no device is not charged.
+   The request is inadmissible when the drivers together match fewer devices than `count`
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
