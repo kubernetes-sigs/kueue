@@ -72,13 +72,14 @@ Currently, TAS ([KEP-2724](../2724-topology-aware-scheduling/README.md)) reads a
 It uses them for the `Topology` levels, for the node labels of a `ResourceFlavor`, and for the node selector and node affinity of a PodSet.
 
 Clusters with accelerators describe each node with data that changes often, such as the partitions that the node belongs to and the health of each partition.
-A hardware controller usually keeps this data in its own custom resources.
-To use the data in TAS, the admin must copy it to Node labels, so one change of a partition updates every Node of the partition.
+In some platforms and ecosystem projects, a platform or hardware controller keeps topology or partition data in custom resources instead of Node labels.
+Examples include TPU dynamic-slicing partition data, Topograph's `nfd` engine writing NFD `NodeFeature` and `NodeFeatureGroup` objects, Volcano `HyperNode`, and Koordinator `ClusterNetworkTopology`.
+To use such data in TAS today, the platform or admin must copy it to Node labels, so one change of a partition updates every Node of the partition.
 The API server sends each full Node update to every cluster-wide Node watcher, such as `kube-scheduler`, `kube-controller-manager`, and monitoring agents.
 In a 1,024-node control-plane benchmark with 20 cluster-wide Node watchers and 64 16-node partitions, 20 partition updates per second caused 314.5 Node patches/s, 6,289 watch events/s (76.59 MiB/s), and 1.32 CPU cores above idle across `kube-apiserver`, `etcd`, `kube-controller-manager`, and `kube-scheduler`.
 Replacing those Node updates with 19.7 status patches/s across the 64 custom resources of one kind watched by 4 active watchers (3 client watchers) reduced watch traffic to 78.6 events/s (0.34 MiB/s) and net control-plane CPU to 0.09 cores (93% lower), while evaluating a 16-node partition CEL expression takes about 0.56 ms per evaluation.
 
-Kueue cannot read such custom resources directly, because each vendor defines its own schema.
+Kueue cannot read these custom resources directly, because each platform or project defines its own schema.
 
 ### Goals
 
@@ -287,13 +288,14 @@ Kueue compiles each expression at startup, limits its size, and stops an evaluat
 Kueue also limits the result of each watched object to 4096 nodes and 64 labels per node.
 These limits do not apply across all objects of a source or across the cluster.
 `kueue-controller-manager` keeps the watched objects in memory, so a kind with many large objects increases its memory use.
+Use `namespace` and `labelSelector` when only a subset of objects belongs to a source, so other objects are not cached.
 
 #### A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it
 
 Kueue removes managed keys only in its Pod mutating webhook, which handles a Pod only in a namespace that matches `managedJobsNamespaceSelector` and is not excluded by the webhook configuration itself.
 It also skips Pods excluded by `integrations.podOptions.podSelector` or `integrations.podOptions.namespaceSelector`.
 A Pod in another namespace keeps the managed keys and stays unschedulable, because no Node object has them.
-This also affects a `Job` with an explicit `kueue.x-k8s.io/queue-name` label in a namespace excluded by `managedJobsNamespaceSelector`, because Kueue still admits the `Job` with TAS while its Pod mutating webhook skips the child Pods.
+This also affects a `Job` in a managed namespace (which Kueue admits with TAS) when its namespace or child Pods are excluded by `integrations.podOptions.namespaceSelector`, `integrations.podOptions.podSelector`, or the Pod mutating webhook configuration itself, because the webhook skips the child Pods.
 The same happens when another mutating webhook adds a managed key to the Pod after Kueue's webhook.
 
 By default, both `managedJobsNamespaceSelector` and the webhook configuration exclude `kube-system` and the namespace of Kueue.
@@ -372,6 +374,14 @@ type VirtualNodeLabelSource struct {
 	// a namespaced kind.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
+
+	// LabelSelector limits the watch to objects whose labels match the selector.
+	// Kueue passes the selector to the API server on list and watch requests, so
+	// non-matching objects stay out of memory.
+	// When unset or empty, Kueue watches all objects of the kind (within Namespace,
+	// if set).
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
 
 	// Expression is a CEL expression that Kueue evaluates for each object of
 	// the kind. The variable "object" holds the object.
@@ -473,6 +483,7 @@ For each source, validation rejects:
   This excludes the core group.
 - An empty `kind`.
 - A `namespace` that is not a DNS label.
+- A `labelSelector` that is not a valid Kubernetes label selector.
 - An `expression` that is empty, is longer than 65536 bytes, or does not compile.
   An expression can use the CEL standard library and the CEL extensions for optional types, bindings, strings, lists and two-variable comprehensions.
   Validation also rejects an expression whose result type is known before evaluation and is not a map from node name to a map of label keys and values, for example `["node-1"]`.
@@ -509,6 +520,7 @@ After creation, the annotation is immutable.
 
 - `kueue-controller-manager` watches the objects of each source on every replica.
   A replica that becomes the leader already has the virtual node labels.
+  When `labelSelector` is set, Kueue passes it to the API server in the list and watch options so non-matching objects are neither delivered nor cached.
 - With `syncPolicy: Required`, Kueue admits no Workload until the source has listed its objects for the first time.
   If the kind is not served, Kueue retries with a delay that grows from 1s to 30s and keeps waiting.
   The same happens when `kueue-controller-manager` lacks the `list` or `watch` permission for the kind.
@@ -516,7 +528,7 @@ After creation, the annotation is immutable.
   If the kind is not served, Kueue retries with a delay that grows from 1s to 30s, and starts the watch when the kind appears.
 - `Required` is the default.
   Without the virtual node labels, a flavor that uses managed keys has no matching node, and Kueue can assign the next flavor of the ClusterQueue instead.
-- When an object is deleted, Kueue removes the labels that the object set.
+- When an object is deleted, or when its labels change so it no longer matches `labelSelector` (causing the API server to emit a delete watch event), Kueue removes the labels that the object set.
 - If the custom resource definition is deleted after the first listing, Kueue does not return to discovery or reset `kueue_virtual_node_labels_source_synced` to `0`.
   A restart is required to discover a recreated definition with a different resource name.
 
@@ -708,6 +720,7 @@ None.
 #### Integration tests
 
 - A source whose custom resource definition is installed before Kueue starts, and one whose definition is installed later, with both values of `syncPolicy`.
+- A source with `labelSelector` ignores non-matching objects and removes labels when an object's labels stop matching.
 - A Job and a plain Pod that use managed keys are admitted on nodes whose Node objects do not have the labels, and their Pods have no managed key.
 - A Pod group of a Pod-based integration and a plain Pod admitted to a flavor whose `spec.nodeLabels` has a managed key keep no managed key on their Pods and record the removed keys in `kueue.x-k8s.io/dropped-virtual-node-labels`.
 - A Workload that waits for a label value is admitted after an update of the watched object.
@@ -758,8 +771,12 @@ The test also checks that the metrics are exposed.
 
 ### Copy the data to Node labels
 
-This is what admins do today.
-[Motivation](#motivation) describes the cost.
+This is what admins and external controllers do today.
+For example, [Topograph](https://github.com/dsx-ai-factory/topograph) discovers cluster network and accelerator topology and writes Node labels (`fabric.topograph.run/tier-N`, `accelerator.topograph.run/domain`, and `accelerator.topograph.run/sub-domain`) in its `k8s` engine, targeting schedulers including Kueue TAS.
+Node labels work well for static physical topology that changes rarely.
+However, the watch-amplification cost in [Motivation](#motivation) applies to any writer of Node labels, not only manual copying, whenever labels change often.
+Topograph also does not publish node or partition health, so fast-changing state such as partition health is the main case that benefits from avoiding Node label updates.
+(Topograph's separate `nfd` engine writes NFD `NodeFeature` and `NodeFeatureGroup` custom resources instead of Node labels, which virtual node labels can complement rather than replace.)
 
 ### A Kueue API object that holds the labels of each node
 
