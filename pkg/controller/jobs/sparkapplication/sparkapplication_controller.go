@@ -387,10 +387,7 @@ func (j *SparkApplication) RestorePodSetsInfo(ctx context.Context, podSetsInfo [
 			return false
 		}
 
-		if !maps.Equal(sparkPodSpec.Annotations, podSetInfo.Annotations) {
-			sparkPodSpec.Annotations = maps.Clone(podSetInfo.Annotations)
-			changed = true
-		}
+		changed = podset.RestoreAnnotations(&sparkPodSpec.Annotations, podSetInfo.Annotations)
 		if !maps.Equal(sparkPodSpec.Labels, podSetInfo.Labels) {
 			sparkPodSpec.Labels = maps.Clone(podSetInfo.Labels)
 			changed = true

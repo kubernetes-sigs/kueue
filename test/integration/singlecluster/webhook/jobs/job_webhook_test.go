@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/job"
@@ -36,6 +37,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("Job Webhook With manageJobsWithoutQueueName enabled", func() {
@@ -317,6 +319,48 @@ var _ = ginkgo.Describe("Job Webhook with manageJobsWithoutQueueName disabled", 
 			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 			g.Expect(createdJob.Labels).ShouldNot(gomega.HaveKey(constants.WorkloadPriorityClassLabel))
 		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.When("ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp is enabled", func() {
+		ginkgo.BeforeEach(func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
+		})
+
+		ginkgo.It("should reject a negative partial scale-up min start count on create", func() {
+			job := testingjob.MakeJob("job", ns.Name).
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, job)).Should(integration.BeForbiddenErrorWithMessage(
+				"spec.template.metadata.annotations[" + kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation + `]: Invalid value: "-1": must be a non-negative integer`))
+		})
+
+		ginkgo.It("should reject a negative partial scale-up min start count set on update", func() {
+			job := testingjob.MakeJob("job", ns.Name).
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			createdJob := &batchv1.Job{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+			createdJob.Spec.Template.Annotations[kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation] = "-1"
+			gomega.Expect(k8sClient.Update(ctx, createdJob)).Should(integration.BeForbiddenErrorWithMessage(
+				"spec.template.metadata.annotations[" + kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation + `]: Invalid value: "-1": must be a non-negative integer`))
+		})
+
+		ginkgo.It("should allow changing the partial scale-up min start count of a suspended Job", func() {
+			job := testingjob.MakeJob("job", ns.Name).
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			createdJob := &batchv1.Job{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+			createdJob.Spec.Template.Annotations[kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation] = "2"
+			gomega.Expect(k8sClient.Update(ctx, createdJob)).Should(gomega.Succeed())
+		})
 	})
 })
 

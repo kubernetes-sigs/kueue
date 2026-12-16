@@ -158,6 +158,7 @@ func (w *JobWebhook) validateCreate(ctx context.Context, job *Job) (field.ErrorL
 	allErrs = append(allErrs, w.validatePartialAdmissionCreate(job)...)
 	allErrs = append(allErrs, validatePartialPreemptionCreate(job)...)
 	allErrs = append(allErrs, validatePartialPreemptionMinRetainedCount(job)...)
+	allErrs = append(allErrs, jobframework.ValidatePartialScaleUpMinStartCount(job.Spec.Template.Annotations, replicaMetaPath)...)
 	allErrs = append(allErrs, w.validateSyncCompletionCreate(job)...)
 	if features.Enabled(features.TopologyAwareScheduling) {
 		validationErrs, err := w.validateTopologyRequest(ctx, job)
@@ -328,6 +329,9 @@ func (w *JobWebhook) validateUpdate(ctx context.Context, oldJob, newJob *Job) (f
 		// Revalidate the scale-down floor when the annotation is created or changed, and when the
 		// Pod count drops while the Job stays suspended, so it cannot end up at or above the count.
 		allErrs = append(allErrs, validatePartialPreemptionMinRetainedCount(newJob)...)
+	}
+	if jobframework.PartialScaleUpMinStartCountChanged(oldJob.Spec.Template.Annotations, newJob.Spec.Template.Annotations) {
+		allErrs = append(allErrs, jobframework.ValidatePartialScaleUpMinStartCount(newJob.Spec.Template.Annotations, replicaMetaPath)...)
 	}
 	allErrs = append(allErrs, jobframework.ValidateJobOnUpdate(oldJob, newJob, w.queues.DefaultLocalQueueExist, w.maxTimeoutOnWorkload)...)
 	allErrs = append(allErrs, validatePartialAdmissionUpdate(oldJob, newJob)...)
