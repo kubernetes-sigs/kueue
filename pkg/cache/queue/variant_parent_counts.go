@@ -24,7 +24,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
-	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
@@ -64,14 +63,19 @@ func newVariantParentCounts(cl *metrics.CustomLabels, parents *parentLabels) *va
 // wInfo is not a ConcurrentAdmission Variant. A Variant is in the namespace of
 // its Parent.
 func variantParentKey(wInfo *workload.Info) workload.Reference {
+	return parentKeyOfVariant(wInfo.Obj)
+}
+
+// parentKeyOfVariant is variantParentKey for a Workload.
+func parentKeyOfVariant(wl *kueue.Workload) workload.Reference {
 	if !features.Enabled(features.ConcurrentAdmission) {
 		return ""
 	}
-	name := concurrentadmission.GetParentWorkloadName(wInfo.Obj)
+	name := concurrentadmission.GetParentWorkloadName(wl)
 	if name == "" {
 		return ""
 	}
-	return workload.NewReference(wInfo.Obj.Namespace, name)
+	return workload.NewReference(wl.Namespace, name)
 }
 
 func addVariant(counts map[workload.Reference]int, wInfo *workload.Info) {
@@ -233,9 +237,6 @@ func variantExcess(active, inadmissible, inflight map[workload.Reference]int) (i
 
 // subtractCounts subtracts the counts of variants from tracker.
 func subtractCounts(tracker, variants *metrics.LabelValsTracker) {
-	if variants == nil {
-		return
-	}
 	for labelVals, n := range variants.Iter() {
 		tracker.Add(labelVals, -n)
 	}
@@ -336,10 +337,10 @@ func (t *parentCounts) add(active bool, wInfo *workload.Info, delta int32) {
 }
 
 // refresh recounts the Parent key after its label values changed.
+// A Parent without pending Variants has no entry, and recount leaves it so.
 func (t *parentCounts) refresh(key workload.Reference) {
-	if entry, counted := t.parents[key]; counted {
-		t.recount(key, entry, true)
-	}
+	entry, counted := t.parents[key]
+	t.recount(key, entry, counted)
 }
 
 // recount stores entry for the Parent key, and moves the count of the Parent when its status or label values changed.
@@ -377,56 +378,38 @@ func (t *parentCounts) replaceVariants(active, inadmissible *metrics.LabelValsTr
 	inadmissible.Merge(t.inadmissibleParents)
 }
 
-// parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents that the queue manager has seen, and the LocalQueues they were seen in.
+// parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents that the queue manager has seen.
 type parentLabels struct {
 	sync.RWMutex
-	byParent map[workload.Reference]parentInfo
-}
-
-// parentInfo is what the queue manager knows about a Parent.
-// store replaces labelVals and only appends to queues, so a slice it returned earlier is never modified and needs no copy.
-type parentInfo struct {
-	// labelVals are the label values of the Parent in the order of the custom label definitions.
-	labelVals []string
-	// queues are the LocalQueues the Parent has been seen in.
-	// The Variants are created in the LocalQueue of their Parent and keep it, so they can stay in a LocalQueue the Parent has left.
-	// Variants in a LocalQueue the Parent left before Kueue saw it are not recounted here, and keep the values they counted under until they are requeued or updated.
-	queues []utilqueue.LocalQueueReference
+	// byParent holds the label values of each Parent in the order of the custom label definitions.
+	// A stored slice is replaced and never modified, so get returns it without a copy.
+	byParent map[workload.Reference][]string
 }
 
 func newParentLabels() *parentLabels {
-	return &parentLabels{byParent: make(map[workload.Reference]parentInfo)}
+	return &parentLabels{byParent: make(map[workload.Reference][]string)}
 }
 
-// store records the label values and the LocalQueue of the Parent wl.
-// It returns whether the label values changed, and the LocalQueues that can hold Variants of the Parent.
-func (p *parentLabels) store(cl *metrics.CustomLabels, wl *kueue.Workload) (bool, []utilqueue.LocalQueueReference) {
+// store records the label values of the Parent wl and returns whether they changed.
+func (p *parentLabels) store(cl *metrics.CustomLabels, wl *kueue.Workload) bool {
 	vals := cl.MakeValsSet(config.SourceKindWorkload, wl.Labels, wl.Annotations)
-	labelVals := vals.OrderedList()
+	// OrderedList points into vals, so the stored values are a copy.
+	labelVals := slices.Clone(vals.OrderedList())
 	key := workload.Key(wl)
-	lqRef := utilqueue.KeyFromWorkload(wl)
 	p.Lock()
 	defer p.Unlock()
-	info, known := p.byParent[key]
-	changed := !known || !slices.Equal(info.labelVals, labelVals)
-	if changed {
-		// OrderedList points into vals, so the stored values are a copy.
-		info.labelVals = slices.Clone(labelVals)
-	}
-	if !slices.Contains(info.queues, lqRef) {
-		info.queues = append(info.queues, lqRef)
-	}
-	p.byParent[key] = info
-	return changed, info.queues
+	old, known := p.byParent[key]
+	p.byParent[key] = labelVals
+	return !known || !slices.Equal(old, labelVals)
 }
 
-// delete forgets the Parent key, and returns the LocalQueues it was seen in and whether it was known.
-func (p *parentLabels) delete(key workload.Reference) ([]utilqueue.LocalQueueReference, bool) {
+// delete forgets the label values of the Parent key and returns whether they were known.
+func (p *parentLabels) delete(key workload.Reference) bool {
 	p.Lock()
 	defer p.Unlock()
-	info, ok := p.byParent[key]
+	_, ok := p.byParent[key]
 	delete(p.byParent, key)
-	return info.queues, ok
+	return ok
 }
 
 // get returns the label values of the Parent key and whether the Parent is known.
@@ -436,6 +419,6 @@ func (p *parentLabels) get(key workload.Reference) ([]string, bool) {
 	}
 	p.RLock()
 	defer p.RUnlock()
-	info, known := p.byParent[key]
-	return info.labelVals, known
+	vals, known := p.byParent[key]
+	return vals, known
 }
