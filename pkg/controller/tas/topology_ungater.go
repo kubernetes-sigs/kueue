@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -260,6 +261,14 @@ func (r *topologyUngater) podsToUngateForPodSet(
 		err = fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
 		return nil, utillogging.ErrorWithValues(err, "podSet", psa.Name)
 	}
+	if _, pending := workload.PendingPreemptionRetainedCount(wl, psa.Name); pending {
+		// Pods recreated above a partial-preemption target stay held by the elastic job gate.
+		// Leave them without a domain until the domains of the Pods that leave are released.
+		// A Pod that already holds a domain still counts against it.
+		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
+			return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
+		})
+	}
 	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
 	if err != nil {
 		return nil, err
@@ -359,7 +368,12 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 		if psa.TopologyAssignment == nil {
 			continue
 		}
-		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, counts[psa.Name], psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
+		count := counts[psa.Name]
+		target, partiallyPreempted := workload.PendingPreemptionRetainedCount(wl, psa.Name)
+		if partiallyPreempted {
+			count = min(count, target)
+		}
+		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, count, partiallyPreempted, psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
 		if errors.Is(err, errShrinkNodeNotFound) {
 			// A PodSet whose survivor Node is gone stays whole, and the error requests a retry.
 			nodeNotFoundErr = errors.Join(nodeNotFoundErr, err)
@@ -385,12 +399,12 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 // trimPodSetTopologyAssignment releases the topology capacity that the remaining Pods of psa no longer need.
 // It keeps psa whole while its Pods cannot be accounted to the assignment, and reports whether it trimmed psa.
 func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *kueue.Workload, psa *kueue.PodSetAssignment,
-	count int32, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (bool, error) {
+	count int32, partiallyPreempted bool, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	sliceSize := utiltas.OutermostSliceSize(psReq)
 	// A slice PodSet keeps whole slices, so it rounds the count up to the slice size.
 	// An unset slice size (0) is treated as unsliced.
-	sliced := count > 0 && sliceSize > 1
+	sliced := count > 0 && utiltas.HasMultiPodSlices(psReq)
 	keep := count
 	if sliced {
 		keep = (count + sliceSize - 1) / sliceSize * sliceSize
@@ -404,7 +418,13 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 	if err != nil {
 		return false, err
 	}
-	pods = slices.DeleteFunc(pods, utilpod.IsTerminated)
+	// Pods recreated above a partial-preemption target keep both gates and hold no domain.
+	// A Pod that holds a domain behind the elastic gate still blocks the release, so the
+	// release does not depend on when that gate is removed.
+	pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
+		return utilpod.IsTerminated(p) || partiallyPreempted &&
+			utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
+	})
 	// Include terminating Pods until they disappear or become terminal.
 	// Fewer Pods may be a transient observation before replacements arrive.
 	if len(pods) != int(count) {
@@ -430,6 +450,11 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 		psa.TopologyAssignment = nil
 	} else {
 		psa.TopologyAssignment = utiltas.V1Beta2From(assignment)
+	}
+	// Release the quota of the Pods that left with their domains, so a preemptor never
+	// finds the quota free while the domains are still held.
+	if partiallyPreempted && ptr.Deref(psa.Count, count) > count {
+		workload.ReleasePodSetQuota(psa, count)
 	}
 	return true, nil
 }

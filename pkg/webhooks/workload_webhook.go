@@ -564,16 +564,14 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
 			// Kueue owns the target and may lower it to request further scale-down.
 			op.PartialPreemption = np.PartialPreemption
 			// On release, count and resourceUsage may decrease only for a pending
-			// request, only down to the retained count, and in proportion to each
-			// other: the expected usage is the per-Pod usage times the new count, the
-			// same scaling releaseReclaimedQuota applies. An unchanged count may not
-			// rewrite resourceUsage; anything else is rejected as immutable below.
+			// request, only down to the retained count, and as ReleasePodSetQuota
+			// scales them. An unchanged count may not rewrite resourceUsage; anything
+			// else is rejected as immutable below.
 			newCount := ptr.Deref(np.Count, 0)
 			if hasPendingPartialPreemption && newCount < oldCount && newCount >= oldRetained {
-				expectedUsage := resources.NewRequestsFromResourceList(op.ResourceUsage)
-				expectedUsage.Divide(int64(oldCount))
-				expectedUsage.Mul(int64(newCount))
-				if resources.Equal(resources.NewRequestsFromResourceList(np.ResourceUsage), expectedUsage) {
+				expected := op.DeepCopy()
+				workload.ReleasePodSetQuota(expected, newCount)
+				if resources.Equal(resources.NewRequestsFromResourceList(np.ResourceUsage), resources.NewRequestsFromResourceList(expected.ResourceUsage)) {
 					op.Count = np.Count
 					op.ResourceUsage = np.ResourceUsage
 				}

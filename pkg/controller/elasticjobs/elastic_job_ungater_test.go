@@ -1839,6 +1839,8 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 	cases := map[string]struct {
 		target            int32
 		ungatedPods       int
+		topology          bool
+		elasticTAS        bool
 		wantAdmittedCount int32
 	}{
 		"live pods exceed the admitted count":          {target: 2, ungatedPods: 6, wantAdmittedCount: 5},
@@ -1846,12 +1848,24 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 		"partial drain lowers the admitted count":      {target: 2, ungatedPods: 3, wantAdmittedCount: 3},
 		"drained to target lowers count to the target": {target: 2, ungatedPods: 2, wantAdmittedCount: 2},
 		"live pods drop below the target":              {target: 2, ungatedPods: 1, wantAdmittedCount: 2},
+		// The topology ungater releases the quota together with the domains.
+		"leaves a PodSet with a topology assignment to the topology ungater": {
+			target: 2, ungatedPods: 2, topology: true, elasticTAS: true, wantAdmittedCount: 5,
+		},
+		"releases a PodSet with a topology assignment without ElasticJobsViaWorkloadSlicesWithTAS": {
+			target: 2, ungatedPods: 2, topology: true, wantAdmittedCount: 2,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			wl := makeWorkload(tc.target)
+			if tc.topology {
+				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, specCount).Obj()).Obj()
+			}
 			pods := makeUngatedPods(tc.ungatedPods)
 
 			clientBuilder := utiltesting.NewClientBuilder().
