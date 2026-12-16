@@ -22,7 +22,7 @@ tool (
 )
 
 require (
-	github.com/gohugoio/hugo v0.172.1
+	github.com/gohugoio/hugo v0.172.2
 	github.com/golangci/golangci-lint/v2 v2.16.0
 	github.com/google/go-cmp v0.7.0
 	github.com/helm-unittest/helm-unittest v1.3.0
@@ -30,7 +30,7 @@ require (
 	github.com/kubernetes-sigs/reference-docs/genref v0.28.1-0.20261206214315-748c74eb7b8f
 	github.com/mikefarah/yq/v4 v4.54.3
 	github.com/norwoodj/helm-docs v1.15.1
-	github.com/onsi/ginkgo/v2 v2.36.0
+	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	go.uber.org/mock v0.6.0
 	go.uber.org/zap v1.28.0

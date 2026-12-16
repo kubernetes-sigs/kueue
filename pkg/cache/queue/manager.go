@@ -924,6 +924,11 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
+	// and requeue serializes this with AddOrUpdateWorkload so a gate opening
+	// right after Get is still handled by PushOrUpdate.
+	// TODO(kevin85421): Share ClusterQueue.PushOrUpdate's full admissibility-change check.
+	preemptionGateOpened := workload.HasClosedPreemptionGate(info.Obj) && !workload.HasClosedPreemptionGate(&w)
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -934,8 +939,8 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if draRequestsRefreshed && reason != RequeueReasonNamespaceMismatch {
-		added = cq.requeueIfNotPresent(log, info, true, reason, quotaReservedReason)
+	if (draRequestsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch {
+		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
 	}

@@ -11,6 +11,7 @@ labels: area/release
 <!--
 Please do not remove items from the checklist
 -->
+> **Note:** To retry a command, post it again as a new comment (`Re-run all jobs` skips already-processed comments; `Re-run failed jobs` still works for failed downstream jobs).
 - [ ] **[1]** Verify that the changelog in this issue is up-to-date by running `/sync-release-notes` (or locally `GITHUB_USER=<your-user> ./hack/releasing/sync-notes.sh $VERSION`). <!-- step:sync-release-notes --> <!-- step-meta:{"kind":"prereq","description":"Sync release notes (/sync-release-notes)"} -->
 - [ ] **[2]** (Optional) For major and minor releases, run ChatOps command `/create-release-candidate` on this issue to publish a pre-release build for community testing. <!-- step:create-release-candidate --> <!-- step-meta:{"kind":"prereq","description":"Create release candidate (/create-release-candidate)","applies_to":"major_minor","optional":true} -->
 - [ ] **[3]** [OWNERS](https://github.com/kubernetes-sigs/kueue/blob/main/OWNERS) must LGTM the release proposal. <!-- step-meta:{"kind":"prereq","description":"OWNERS LGTM on the release proposal","text_hints":["OWNERS","LGTM"]} -->
