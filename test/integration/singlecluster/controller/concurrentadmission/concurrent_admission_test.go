@@ -1570,6 +1570,22 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
 	})
 
+	// expectPendingSeriesToStay checks that the ClusterQueue and LocalQueue series keep the wanted values, keyed by status and team.
+	expectPendingSeriesToStay := func(want map[[2]string]float64) {
+		ginkgo.GinkgoHelper()
+		gomega.Consistently(func(g gomega.Gomega) {
+			for key, value := range want {
+				status, team := key[0], key[1]
+				v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, status, roletracker.RoleStandalone, team))
+				g.Expect(err).ToNot(gomega.HaveOccurred())
+				g.Expect(v).To(gomega.Equal(value), "pending_workloads with status=%s team=%s", status, team)
+				v, err = testutil.GetGaugeMetricValue(kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, status, roletracker.RoleStandalone, team))
+				g.Expect(err).ToNot(gomega.HaveOccurred())
+				g.Expect(v).To(gomega.Equal(value), "local_queue_pending_workloads with status=%s team=%s", status, team)
+			}
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+	}
+
 	ginkgo.AfterEach(func() {
 		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
@@ -1626,16 +1642,7 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "a")
 			// The helpers above pass on the first matching value.
 			// Counting each Variant reads 1 for a moment before it reads 2, so check that the counts stay put.
-			gomega.Consistently(func(g gomega.Gomega) {
-				for status, want := range map[string]float64{kueuemetrics.PendingStatusActive: 0, kueuemetrics.PendingStatusInadmissible: 1} {
-					v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, status, roletracker.RoleStandalone, "a"))
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "pending_workloads with status=%s", status)
-					v, err = testutil.GetGaugeMetricValue(kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, status, roletracker.RoleStandalone, "a"))
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "local_queue_pending_workloads with status=%s", status)
-				}
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			expectPendingSeriesToStay(map[[2]string]float64{{kueuemetrics.PendingStatusActive, "a"}: 0, {kueuemetrics.PendingStatusInadmissible, "a"}: 1})
 		})
 
 		ginkgo.By("Changing the label of one variant", func() {
@@ -1660,18 +1667,8 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
 			// The variant label update was handled before the parent one, so the counts no longer change.
-			gomega.Consistently(func(g gomega.Gomega) {
-				for team, want := range map[string]float64{"a": 0, "b": 0, "c": 1} {
-					v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, team))
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "pending_workloads with team=%s", team)
-					v, err = testutil.GetGaugeMetricValue(
-						kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, team),
-					)
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "local_queue_pending_workloads with team=%s", team)
-				}
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			inadmissible := kueuemetrics.PendingStatusInadmissible
+			expectPendingSeriesToStay(map[[2]string]float64{{inadmissible, "a"}: 0, {inadmissible, "b"}: 0, {inadmissible, "c"}: 1})
 		})
 	})
 
@@ -1717,18 +1714,8 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 		ginkgo.By("Verifying the pending variant counts its parent under the new label only", func() {
 			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
-			gomega.Consistently(func(g gomega.Gomega) {
-				for team, want := range map[string]float64{"a": 0, "c": 1} {
-					v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, team))
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "pending_workloads with team=%s", team)
-					v, err = testutil.GetGaugeMetricValue(
-						kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, team),
-					)
-					g.Expect(err).ToNot(gomega.HaveOccurred())
-					g.Expect(v).To(gomega.Equal(want), "local_queue_pending_workloads with team=%s", team)
-				}
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			inadmissible := kueuemetrics.PendingStatusInadmissible
+			expectPendingSeriesToStay(map[[2]string]float64{{inadmissible, "a"}: 0, {inadmissible, "c"}: 1})
 		})
 	})
 })
