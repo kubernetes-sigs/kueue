@@ -23,7 +23,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -77,10 +76,9 @@ func (s *defaultSimulator) FindFeasibleNodes(
 		}
 		// 1. Check Tolerations against Node Taints
 		nodeTaints := nodeObj.Spec.Taints
-		taint, untolerated := corev1helpers.FindMatchingUntoleratedTaint(logger, nodeTaints, requirements.Tolerations, utiltaints.IsSchedulingTaint, true)
-		if untolerated {
+		if taint := utiltaints.FindUntoleratedSchedulingTaint(logger, nodeTaints, requirements.Tolerations, true); taint != nil {
 			logger.V(5).Info("Excluding node with untolerated taint", "domainID", domainID, "taint", taint)
-			exclusionStats.RecordExclusion(simulator.ExclusionTaints, &taint)
+			exclusionStats.RecordExclusion(simulator.ExclusionTaints, taint)
 			continue
 		}
 
