@@ -186,7 +186,7 @@ _ls_repo_files = $(1)=$$(git -c core.quotePath=false ls-files --cached --others 
 	$(1)=$$(printf '%s\n' "$$$(1)" | while IFS= read -r f; do if [ -e "$$f" ]; then printf '%s\n' "$$f"; fi; done); \
 	if [ -z "$$$(1)" ]; then echo "No files match: $(2)" >&2; exit 1; fi
 
-# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/)
+# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/) and vendored npm packages (node_modules/)
 # from the target list — golangci-lint's path/generated exclusions only filter reported
 # issues, not the analysis work, so they must be excluded before the linter runs.
 # Label module totals and command timings so parallel workers remain distinguishable.
@@ -203,7 +203,7 @@ define _ci_lint_recipe
 			exec "$(PROJECT_DIR)/hack/make-timed-shell.sh" -c "$$1" sh "$$2"' sh ' \
 		cd "$$1" || exit 1; \
 		dirs=$$($(GO_CMD) list -f "{{.Dir}}" ./... \
-			| grep -vE "/(client-go|internal/mocks)(/|$$)" \
+			| grep -vE "/(client-go|internal/mocks|node_modules)(/|$$)" \
 			| sed "s|^$$(pwd)/|./|"); \
 		[ -n "$$dirs" ] || exit 0; \
 		$(GOLANGCI_LINT) run -v $(GOLANGCI_LINT_FIX) \
