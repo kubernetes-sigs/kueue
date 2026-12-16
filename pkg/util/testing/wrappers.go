@@ -24,6 +24,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -56,6 +57,36 @@ func (p *PriorityClassWrapper) PriorityValue(v int32) *PriorityClassWrapper {
 // Obj returns the inner PriorityClass.
 func (p *PriorityClassWrapper) Obj() *schedulingv1.PriorityClass {
 	return &p.PriorityClass
+}
+
+// PodGroupWrapper wraps a PodGroup.
+type PodGroupWrapper struct {
+	schedulingv1beta1.PodGroup
+}
+
+// MakePodGroup creates a wrapper for a PodGroup.
+func MakePodGroup(name, namespace string) *PodGroupWrapper {
+	return &PodGroupWrapper{schedulingv1beta1.PodGroup{
+		Name:      name,
+		Namespace: namespace,
+	}}
+}
+
+// GangMinCount sets a gang scheduling policy with the given minimum member count.
+func (p *PodGroupWrapper) GangMinCount(count int32) *PodGroupWrapper {
+	p.Spec.SchedulingPolicy.Gang = &schedulingv1beta1.GangSchedulingPolicy{MinCount: count}
+	return p
+}
+
+// ParentCompositePodGroupName sets the parent CompositePodGroup.
+func (p *PodGroupWrapper) ParentCompositePodGroupName(name string) *PodGroupWrapper {
+	p.Spec.ParentCompositePodGroupName = &name
+	return p
+}
+
+// Obj returns the inner PodGroup.
+func (p *PodGroupWrapper) Obj() *schedulingv1beta1.PodGroup {
+	return &p.PodGroup
 }
 
 // RuntimeClassWrapper wraps a RuntimeClass.
