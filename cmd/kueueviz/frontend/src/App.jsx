@@ -15,20 +15,20 @@ limitations under the License.
 */
 
 import { Route, BrowserRouter as Router, Routes } from "react-router-dom";
-import { AuthProvider, RequireAuth } from "./AuthContext";
-import ClusterQueues from "./ClusterQueues";
-import CohortDetail from "./CohortDetail";
-import Cohorts from "./Cohorts";
-import Dashboard from "./Dashboard";
-import LocalQueueDetail from "./LocalQueueDetail";
-import LocalQueues from "./LocalQueues";
-import Login from "./Login";
-import Navbar from "./Navbar";
-import ResourceFlavorDetail from "./ResourceFlavorDetail";
-import ResourceFlavors from "./ResourceFlavors";
-import WorkloadDetail from "./WorkloadDetail";
-import Workloads from "./Workloads";
-import ClusterQueueDetail from "./ClusterQueueDetail";
+import { AuthProvider, RequireAuth } from "./context/AuthContext";
+import Navbar from "./components/Navbar";
+import ClusterQueueDetail from "./pages/ClusterQueueDetail";
+import ClusterQueues from "./pages/ClusterQueues";
+import CohortDetail from "./pages/CohortDetail";
+import Cohorts from "./pages/Cohorts";
+import Dashboard from "./pages/Dashboard";
+import LocalQueueDetail from "./pages/LocalQueueDetail";
+import LocalQueues from "./pages/LocalQueues";
+import Login from "./pages/Login";
+import ResourceFlavorDetail from "./pages/ResourceFlavorDetail";
+import ResourceFlavors from "./pages/ResourceFlavors";
+import WorkloadDetail from "./pages/WorkloadDetail";
+import Workloads from "./pages/Workloads";
 
 const App = () => {
   return (
