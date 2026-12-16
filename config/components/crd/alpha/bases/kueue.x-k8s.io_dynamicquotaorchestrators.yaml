@@ -103,6 +103,45 @@ spec:
                     maximum: 604800
                     minimum: 60
                     type: integer
+                  excludedSubtreeRootQuotaRefs:
+                    description: |-
+                      excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
+                      subtree that keep the quota from spec.resourceGroups. An entry for a
+                      Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+                      DQO does not write status.effectiveQuotas of an excluded object, and
+                      removes the status.effectiveQuotas that it wrote before. For each flavor
+                      and resource, DQO subtracts the nominal quota of the excluded objects
+                      from the effective capacity, and distributes the rest to the other
+                      objects in the subtree. The other objects get zero when the excluded
+                      quota is higher than the effective capacity.
+                      An entry that matches no ClusterQueue or Cohort in the subtree has no
+                      effect. The list must not contain subtreeRootQuotaRef.
+                    items:
+                      properties:
+                        kind:
+                          description: kind indicates the kind of the quota node,
+                            i.e. ClusterQueue or Cohort.
+                          enum:
+                          - ClusterQueue
+                          - Cohort
+                          type: string
+                        name:
+                          description: name indicates the name of the quota node,
+                            i.e. ClusterQueue or Cohort.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - kind
+                      - name
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - kind
+                    - name
+                    x-kubernetes-list-type: map
                   subtreeRootQuotaRef:
                     description: subtreeRootQuotaRef identifies the root of the quota
                       subtree.
@@ -128,6 +167,10 @@ spec:
                 required:
                 - subtreeRootQuotaRef
                 type: object
+                x-kubernetes-validations:
+                - message: excludedSubtreeRootQuotaRefs must not contain subtreeRootQuotaRef
+                  rule: '!has(self.excludedSubtreeRootQuotaRefs) || !self.excludedSubtreeRootQuotaRefs.exists(e,
+                    e.kind == self.subtreeRootQuotaRef.kind && e.name == self.subtreeRootQuotaRef.name)'
             required:
             - capacityDiscovery
             type: object

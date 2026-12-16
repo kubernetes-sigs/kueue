@@ -126,6 +126,18 @@ func (w *DynamicQuotaOrchestratorWrapper) SubtreeRoot(kind kueuealpha.SubtreeRoo
 	return w
 }
 
+// ExcludedSubtreeRoot adds a ClusterQueue or Cohort to spec.capacityDistribution.excludedSubtreeRootQuotaRefs.
+func (w *DynamicQuotaOrchestratorWrapper) ExcludedSubtreeRoot(kind kueuealpha.SubtreeRootRefKind, name string) *DynamicQuotaOrchestratorWrapper {
+	if w.Spec.CapacityDistribution == nil {
+		w.Spec.CapacityDistribution = &kueuealpha.CapacityDistribution{}
+	}
+	w.Spec.CapacityDistribution.ExcludedSubtreeRootQuotaRefs = append(w.Spec.CapacityDistribution.ExcludedSubtreeRootQuotaRefs, kueuealpha.CapacityDistributionSubtreeRootRef{
+		Kind: kind,
+		Name: name,
+	})
+	return w
+}
+
 // EffectiveQuotasTTL sets spec.capacityDistribution.effectiveQuotasTTLSeconds.
 func (w *DynamicQuotaOrchestratorWrapper) EffectiveQuotasTTL(ttl time.Duration) *DynamicQuotaOrchestratorWrapper {
 	if w.Spec.CapacityDistribution == nil {

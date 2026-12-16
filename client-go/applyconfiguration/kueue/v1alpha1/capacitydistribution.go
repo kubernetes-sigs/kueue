@@ -23,6 +23,18 @@ package v1alpha1
 type CapacityDistributionApplyConfiguration struct {
 	// subtreeRootQuotaRef identifies the root of the quota subtree.
 	SubtreeRootQuotaRef *CapacityDistributionSubtreeRootRefApplyConfiguration `json:"subtreeRootQuotaRef,omitempty"`
+	// excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
+	// subtree that keep the quota from spec.resourceGroups. An entry for a
+	// Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+	// DQO does not write status.effectiveQuotas of an excluded object, and
+	// removes the status.effectiveQuotas that it wrote before. For each flavor
+	// and resource, DQO subtracts the nominal quota of the excluded objects
+	// from the effective capacity, and distributes the rest to the other
+	// objects in the subtree. The other objects get zero when the excluded
+	// quota is higher than the effective capacity.
+	// An entry that matches no ClusterQueue or Cohort in the subtree has no
+	// effect. The list must not contain subtreeRootQuotaRef.
+	ExcludedSubtreeRootQuotaRefs []CapacityDistributionSubtreeRootRefApplyConfiguration `json:"excludedSubtreeRootQuotaRefs,omitempty"`
 	// effectiveQuotasTTLSeconds is how long, in seconds, the effective quota
 	// written by this DQO stays valid without renewal. When set, DQO sets
 	// status.effectiveQuotas.expirationTime to the time it writes the effective
@@ -46,6 +58,19 @@ func CapacityDistribution() *CapacityDistributionApplyConfiguration {
 // If called multiple times, the SubtreeRootQuotaRef field is set to the value of the last call.
 func (b *CapacityDistributionApplyConfiguration) WithSubtreeRootQuotaRef(value *CapacityDistributionSubtreeRootRefApplyConfiguration) *CapacityDistributionApplyConfiguration {
 	b.SubtreeRootQuotaRef = value
+	return b
+}
+
+// WithExcludedSubtreeRootQuotaRefs adds the given value to the ExcludedSubtreeRootQuotaRefs field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ExcludedSubtreeRootQuotaRefs field.
+func (b *CapacityDistributionApplyConfiguration) WithExcludedSubtreeRootQuotaRefs(values ...*CapacityDistributionSubtreeRootRefApplyConfiguration) *CapacityDistributionApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithExcludedSubtreeRootQuotaRefs")
+		}
+		b.ExcludedSubtreeRootQuotaRefs = append(b.ExcludedSubtreeRootQuotaRefs, *values[i])
+	}
 	return b
 }
 
