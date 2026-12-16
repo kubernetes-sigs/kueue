@@ -1521,8 +1521,9 @@ func TestGetWorkloadStatus(t *testing.T) {
 
 func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 	cases := map[string]struct {
-		pod  *corev1.Pod
-		want []string
+		featureGates map[featuregate.Feature]bool
+		pod          *corev1.Pod
+		want         []string
 	}{
 		"pending pod queues the hostname from its nodeSelector": {
 			pod: testingpod.MakePod("pending", "ns").
@@ -1563,9 +1564,27 @@ func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 				StatusPhase(corev1.PodPending).
 				Obj(),
 		},
+		"TASFailedNodeReplacement feature gate off: pending pod queues nothing": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			pod: testingpod.MakePod("pending", "ns").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				NodeSelector(corev1.LabelHostname, "x1").
+				StatusPhase(corev1.PodPending).
+				Obj(),
+		},
+		"TASFailedNodeReplacement feature gate off: terminated pod queues nothing": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			pod: testingpod.MakePod("failed", "ns").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				NodeSelector(corev1.LabelHostname, "x1").
+				NodeName("node-x1").
+				StatusPhase(corev1.PodFailed).
+				Obj(),
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			q := &recordingQueue{TypedRateLimitingInterface: workqueue.NewTypedRateLimitingQueue(
 				workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())}
