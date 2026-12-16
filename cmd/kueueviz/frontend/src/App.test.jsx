@@ -35,6 +35,12 @@ vi.mock("./ResourceFlavorDetail", () => ({
   default: () => <div>page:resource-flavor-detail</div>,
 }));
 vi.mock("./CohortDetail", () => ({ default: () => <div>page:cohort-detail</div> }));
+vi.mock("./Topologies", () => ({ default: () => <div>page:topologies</div> }));
+vi.mock("./TopologyDetail", () => ({ default: () => <div>page:topology-detail</div> }));
+vi.mock("./AdmissionChecks", () => ({ default: () => <div>page:admission-checks</div> }));
+vi.mock("./AdmissionCheckDetail", () => ({
+  default: () => <div>page:admission-check-detail</div>,
+}));
 vi.mock("./Login", () => ({ default: () => <div>page:login</div> }));
 
 vi.mock("./utils/urlHelper", () => ({ getBackendHttpUrl: () => "http://backend" }));
@@ -76,6 +82,10 @@ describe("App routes without authentication", () => {
     ["/cluster-queue/cq", "page:cluster-queue-detail"],
     ["/resource-flavor/rf", "page:resource-flavor-detail"],
     ["/cohort/co", "page:cohort-detail"],
+    ["/topologies", "page:topologies"],
+    ["/topology/topo-1", "page:topology-detail"],
+    ["/admission-checks", "page:admission-checks"],
+    ["/admission-check/ac-1", "page:admission-check-detail"],
   ])("routes %s to %s", async (path, page) => {
     renderAt(path);
 

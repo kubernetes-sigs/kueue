@@ -18,7 +18,7 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { mockWebSocket, renderAtRoute } from "./testing/helpers";
 
 vi.mock("./useWebSocket", () => ({
@@ -26,6 +26,7 @@ vi.mock("./useWebSocket", () => ({
 }));
 
 import WorkloadDetail, {
+  TOPOLOGY_PAGE_SIZE,
   compareEvents,
   formatEventTimestamp,
   getEventTimestamp,
@@ -298,5 +299,186 @@ describe("WorkloadDetail", () => {
 
     expect(screen.getByText("message kept")).toBeInTheDocument();
     expect(screen.getAllByRole("row")).toHaveLength(2);
+  });
+
+  it("renders podSetAssignments, topologyAssignment, admissionChecks, and conditions", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: {
+            conditions: [
+              {
+                type: "Admitted",
+                status: "True",
+                reason: "Admitted",
+                message: "Admitted by ClusterQueue cq-1",
+                lastTransitionTime: "2026-01-02T03:04:05Z",
+              },
+            ],
+            admissionChecks: [
+              {
+                name: "prov-check",
+                state: "Ready",
+                retryCount: 1,
+                message: "Provisioned capacity",
+                lastTransitionTime: "2026-01-02T03:04:00Z",
+              },
+            ],
+            admission: {
+              clusterQueue: "cq-1",
+              podSetAssignments: [
+                {
+                  name: "main",
+                  count: 2,
+                  flavors: { cpu: "tas-flavor" },
+                  topologyAssignment: {
+                    levels: ["cloud.com/block", "kubernetes.io/hostname"],
+                    slices: [
+                      {
+                        domainCount: 2,
+                        valuesPerLevel: [
+                          { universal: "block-1" },
+                          { individual: { prefix: "node-", roots: ["a", "b"] } },
+                        ],
+                        podCounts: { universal: 1 },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        }),
+        error: null,
+      },
+    });
+
+    expect(screen.getByRole("link", { name: "tas-flavor" })).toHaveAttribute(
+      "href",
+      "/resource-flavor/tas-flavor"
+    );
+    expect(
+      screen.getByText(/cloud\.com\/block=block-1, kubernetes\.io\/hostname=node-a \(1\)/)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/cloud\.com\/block=block-1, kubernetes\.io\/hostname=node-b \(1\)/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "prov-check" })).toHaveAttribute(
+      "href",
+      "/admission-check/prov-check"
+    );
+    expect(screen.getByText("Provisioned capacity")).toBeInTheDocument();
+    expect(screen.getByText("Admitted by ClusterQueue cq-1")).toBeInTheDocument();
+  });
+
+  it("falls back to spec.podSets count by name when assignment count is absent", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          spec: {
+            queueName: "lq-1",
+            podSets: [
+              { name: "main", count: 5 },
+              { name: "worker", count: 3 },
+            ],
+          },
+          status: {
+            admission: {
+              clusterQueue: "cq-1",
+              podSetAssignments: [
+                { name: "main", flavors: { cpu: "f1" } },
+                { name: "worker", count: 0, flavors: { cpu: "f1" } },
+                { name: "unmatched", flavors: { cpu: "f1" } },
+              ],
+            },
+          },
+        }),
+        error: null,
+      },
+    });
+
+    const rowCells = (podSetName) =>
+      within(screen.getByRole("cell", { name: podSetName }).closest("tr"))
+        .getAllByRole("cell")
+        .map((c) => c.textContent);
+
+    expect(rowCells("main").slice(0, 2)).toEqual(["main", "5"]);
+    expect(rowCells("worker").slice(0, 2)).toEqual(["worker", "0"]);
+    expect(rowCells("unmatched").slice(0, 2)).toEqual(["unmatched", "N/A"]);
+  });
+
+  it("paginates large topology assignments so only the active page is rendered", () => {
+    const total = TOPOLOGY_PAGE_SIZE * 2 + 10;
+    const roots = Array.from({ length: total }, (_, i) => String(i));
+    const wl = workload({
+      status: {
+        admission: {
+          clusterQueue: "cq-1",
+          podSetAssignments: [
+            {
+              name: "main",
+              count: total,
+              flavors: { cpu: "tas-flavor" },
+              topologyAssignment: {
+                levels: ["kubernetes.io/hostname"],
+                slices: [
+                  {
+                    domainCount: total,
+                    valuesPerLevel: [{ individual: { prefix: "node-", roots } }],
+                    podCounts: { universal: 1 },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+
+    const page = () => (
+      <MemoryRouter initialEntries={["/workload/ns-1/wl-1"]}>
+        <Routes>
+          <Route path="/workload/:namespace/:workloadName" element={<WorkloadDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    mockWebSocket({
+      [WORKLOAD_URL]: { data: wl, error: null },
+      [EVENTS_URL]: { data: [], error: null },
+    });
+    const { rerender } = render(page());
+
+    expect(screen.getByText("kubernetes.io/hostname=node-0 (1)")).toBeInTheDocument();
+    expect(
+      screen.getByText(`kubernetes.io/hostname=node-${TOPOLOGY_PAGE_SIZE - 1} (1)`)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(`kubernetes.io/hostname=node-${TOPOLOGY_PAGE_SIZE} (1)`)
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(`1–${TOPOLOGY_PAGE_SIZE} of ${total}`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Go to next page" }));
+
+    expect(screen.queryByText("kubernetes.io/hostname=node-0 (1)")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(`kubernetes.io/hostname=node-${TOPOLOGY_PAGE_SIZE} (1)`)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(`${TOPOLOGY_PAGE_SIZE + 1}–${TOPOLOGY_PAGE_SIZE * 2} of ${total}`)
+    ).toBeInTheDocument();
+
+    // Event updates keep the current topology page without re-expanding page 1.
+    mockWebSocket({
+      [WORKLOAD_URL]: { data: wl, error: null },
+      [EVENTS_URL]: { data: [event("ev-1")], error: null },
+    });
+    rerender(page());
+
+    expect(screen.getByText("message ev-1")).toBeInTheDocument();
+    expect(
+      screen.getByText(`kubernetes.io/hostname=node-${TOPOLOGY_PAGE_SIZE} (1)`)
+    ).toBeInTheDocument();
+    expect(screen.queryByText("kubernetes.io/hostname=node-0 (1)")).not.toBeInTheDocument();
   });
 });

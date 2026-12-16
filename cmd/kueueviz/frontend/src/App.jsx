@@ -16,6 +16,8 @@ limitations under the License.
 
 import { Route, BrowserRouter as Router, Routes } from "react-router-dom";
 import { AuthProvider, RequireAuth } from "./AuthContext";
+import AdmissionCheckDetail from "./AdmissionCheckDetail";
+import AdmissionChecks from "./AdmissionChecks";
 import ClusterQueues from "./ClusterQueues";
 import CohortDetail from "./CohortDetail";
 import Cohorts from "./Cohorts";
@@ -26,6 +28,8 @@ import Login from "./Login";
 import Navbar from "./Navbar";
 import ResourceFlavorDetail from "./ResourceFlavorDetail";
 import ResourceFlavors from "./ResourceFlavors";
+import Topologies from "./Topologies";
+import TopologyDetail from "./TopologyDetail";
 import WorkloadDetail from "./WorkloadDetail";
 import Workloads from "./Workloads";
 import ClusterQueueDetail from "./ClusterQueueDetail";
@@ -85,6 +89,22 @@ const App = () => {
               </RequireAuth>
             }
           />
+          <Route
+            path="/topologies"
+            element={
+              <RequireAuth>
+                <Topologies />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/admission-checks"
+            element={
+              <RequireAuth>
+                <AdmissionChecks />
+              </RequireAuth>
+            }
+          />
 
           <Route
             path="/workload/:namespace/:workloadName"
@@ -123,6 +143,22 @@ const App = () => {
             element={
               <RequireAuth>
                 <CohortDetail />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/topology/:topologyName"
+            element={
+              <RequireAuth>
+                <TopologyDetail />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/admission-check/:admissionCheckName"
+            element={
+              <RequireAuth>
+                <AdmissionCheckDetail />
               </RequireAuth>
             }
           />

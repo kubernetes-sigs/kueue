@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -149,6 +150,7 @@ func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context)
 		// Send initial data
 		if err := h.sendData(ctx, conn, dataFetcher); err != nil {
 			slog.Error("Error sending initial data", "error", err)
+			closeWebSocketIfServiceUnavailable(conn, err)
 			return
 		}
 
@@ -187,6 +189,16 @@ func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetch
 	slog.Debug("Message sent to client", "duration", time.Since(writeStart))
 
 	return nil
+}
+
+func closeWebSocketIfServiceUnavailable(conn *websocket.Conn, err error) {
+	if errors.Is(err, errAuthorizationServiceUnavailable) {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeDeadlineExtension))
+		_ = conn.WriteMessage(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(middleware.WSCloseServiceUnavailable, errAuthorizationServiceUnavailable.Error()),
+		)
+	}
 }
 
 // handleInformerUpdates uses Kubernetes informers to stream real-time changes
@@ -302,6 +314,7 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 		case <-updateChan:
 			if err := h.sendData(ctx, conn, dataFetcher); err != nil {
 				slog.Error("Error sending update", "error", err)
+				closeWebSocketIfServiceUnavailable(conn, err)
 				return
 			}
 

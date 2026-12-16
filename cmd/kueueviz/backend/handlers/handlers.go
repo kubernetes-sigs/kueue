@@ -18,12 +18,14 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"kueueviz/middleware"
 )
@@ -171,6 +173,49 @@ func (h *Handlers) InitializeWebSocketRoutes(router gin.IRoutes) {
 			middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", c.Param("flavor_name")),
 		}
 	}), h.ResourceFlavorDetailsWebSocketHandler())
+
+	// Topologies
+	router.GET("/ws/topologies", middleware.RequireAuthorization(h.authorizer, func(c *gin.Context) []authorizationv1.ResourceAttributes {
+		return []authorizationv1.ResourceAttributes{
+			middleware.ResourceAccess("list", TopologiesGVR(), "", ""),
+			middleware.ResourceAccess("watch", TopologiesGVR(), "", ""),
+		}
+	}), h.TopologiesWebSocketHandler())
+
+	router.GET("/ws/topology/:topology_name", middleware.RequireAuthorization(h.authorizer, func(c *gin.Context) []authorizationv1.ResourceAttributes {
+		return []authorizationv1.ResourceAttributes{
+			middleware.ResourceAccess("get", TopologiesGVR(), "", c.Param("topology_name")),
+			middleware.ResourceAccess("watch", TopologiesGVR(), "", c.Param("topology_name")),
+		}
+	}), h.TopologyDetailsWebSocketHandler())
+
+	// Admission Checks
+	router.GET("/ws/admission-checks", middleware.RequireAuthorization(h.authorizer, func(c *gin.Context) []authorizationv1.ResourceAttributes {
+		return []authorizationv1.ResourceAttributes{
+			middleware.ResourceAccess("list", AdmissionChecksGVR(), "", ""),
+			middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", ""),
+		}
+	}), h.AdmissionChecksWebSocketHandler())
+
+	router.GET("/ws/admission-check/:admission_check_name", middleware.RequireAuthorization(h.authorizer, func(c *gin.Context) []authorizationv1.ResourceAttributes {
+		return []authorizationv1.ResourceAttributes{
+			middleware.ResourceAccess("get", AdmissionChecksGVR(), "", c.Param("admission_check_name")),
+			middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", c.Param("admission_check_name")),
+		}
+	}), h.AdmissionCheckDetailsWebSocketHandler())
+}
+
+var errAuthorizationServiceUnavailable = errors.New("authorization service unavailable")
+
+func (h *Handlers) canListClusterResource(ctx context.Context, identity middleware.Identity, gvr schema.GroupVersionResource) (bool, error) {
+	if h.authorizer == nil {
+		return true, nil
+	}
+	allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", gvr, "", ""))
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errAuthorizationServiceUnavailable, err)
+	}
+	return allowed, nil
 }
 
 func (h *Handlers) InitializeAPIRoutes(router gin.IRoutes, dynamicClient dynamic.Interface) {
