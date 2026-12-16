@@ -162,6 +162,11 @@ webhookService:
 mutatingWebhook:
   # -- MutatingWebhookConfiguration's reinvocationPolicy
   reinvocationPolicy: Never
+integrationWebhooks:
+  # -- objectSelector for the mutating and validating webhooks of the job
+  # integrations (every webhook except those for Kueue's own API group and
+  # those for Pods). Empty means no selector.
+  objectSelector: {}
 networkPolicy:
   # -- Enable ingress NetworkPolicies for the Kueue components. Requires NetworkPolicy
   # enforcement. ControllerManager policies are skipped when controllerManager.hostNetwork

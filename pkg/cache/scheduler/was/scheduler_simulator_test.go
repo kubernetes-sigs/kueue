@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/rest"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -2511,11 +2513,22 @@ func TestWASLoggerName(t *testing.T) {
 	})
 }
 
+func TestNewWASSimulatorFactory_NilFactoryOnError(t *testing.T) {
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	factory, err := NewWASSimulatorFactory(ctx, &rest.Config{Host: "["})
+	if _, ok := errors.AsType[*url.Error](err); !ok {
+		t.Fatalf("NewWASSimulatorFactory() error = %v, want *url.Error", err)
+	}
+	if factory != nil {
+		t.Fatalf("NewWASSimulatorFactory returned a non-nil factory on error: %v", factory)
+	}
+}
+
 func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	factory, err := NewWASSimulatorFactory(ctx, nil)
+	factory, err := newWASSimulatorFactory(ctx, nil, newWASSchedulerConfig())
 	if err != nil {
-		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
 
 	podTracker := &podtracker.Tracker{}

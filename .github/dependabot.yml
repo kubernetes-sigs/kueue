@@ -82,7 +82,6 @@ updates:
       - "/cmd/experimental/kueue-priority-booster"
       - "/cmd/kueueviz/backend"
       - "/cmd/kueueviz/frontend"
-      - "/hack/debugpod"
       - "/hack/images/distroless"
       - "/hack/images/golang"
       - "/hack/releasing/krew-release-bot"
