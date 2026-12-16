@@ -6507,43 +6507,33 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 
 func TestAssignment_TotalRequestsFor(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	type fields struct {
-		PodSets              []PodSetAssignment
-		replaceWorkloadSlice *workload.Info
-	}
-	type args struct {
-		wl *workload.Info
-	}
 	tests := map[string]struct {
-		fields fields
-		args   args
-		want   resources.FlavorResourceQuantities
+		podSets              []PodSetAssignment
+		replaceWorkloadSlice *workload.Info
+		wl                   *workload.Info
+		want                 resources.FlavorResourceQuantities
 	}{
 		"RegularWorkload": {
 			// Regular workload without replacement workload-slice and with full admission (vs. partial).
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-						Count: 2, // Assigned 2 pods.
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Mi"),
+					},
+					Count: 2, // Assigned 2 pods.
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()). // Has 2 pods.
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Mi").
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()). // Has 2 pods.
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Mi").
+				Obj()),
 			want: resources.FlavorResourceQuantities{ // Want quantities for 2 pods.
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(2 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * 1048576),
@@ -6551,34 +6541,30 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 		},
 		"WorkloadWithNonAdjacentPodSetGroup": {
 			// The assignment lists grouped PodSets together, so its order differs from the Workload's.
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
-					{
-						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   3,
-					},
-					{
-						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
+			podSets: []PodSetAssignment{
+				{
+					Name:    "leader",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   1,
+				},
+				{
+					Name:    "worker",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   3,
+				},
+				{
+					Name:    "other",
+					Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
+					Count:   1,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(
-						*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-						*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceMemory, "1Mi").Obj(),
-						*utiltestingapi.MakePodSet("worker", 3).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-					).
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+					*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceMemory, "1Mi").Obj(),
+					*utiltestingapi.MakePodSet("worker", 3).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+				).
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(4 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(1048576),
@@ -6586,194 +6572,170 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 		},
 		"WorkloadWithNonAdjacentPodSetGroupAndSameResources": {
 			// Without a missing flavor to fail on, pairing by position would swap the counts of other and worker.
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
-					{
-						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   4,
-					},
-					{
-						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
+			podSets: []PodSetAssignment{
+				{
+					Name:    "leader",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   1,
+				},
+				{
+					Name:    "worker",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   4,
+				},
+				{
+					Name:    "other",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   1,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(
-						*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-						*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceCPU, "3").Obj(),
-						*utiltestingapi.MakePodSet("worker", 4).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-					).
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+					*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceCPU, "3").Obj(),
+					*utiltestingapi.MakePodSet("worker", 4).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+				).
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(8 * 1000),
 			},
 		},
 		"WorkloadWithReplacementAndNonAdjacentPodSetGroup": {
 			// The replaced slice's requests come from its admission, so they are in group order too.
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
-					{
-						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
-						Count:   5,
-					},
-					{
-						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
-						Count:   1,
-					},
+			podSets: []PodSetAssignment{
+				{
+					Name:    "leader",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   1,
 				},
-				replaceWorkloadSlice: &workload.Info{
-					TotalRequests: []workload.PodSetResources{
-						{Name: "leader", Count: 1},
-						{Name: "worker", Count: 3},
-						{Name: "other", Count: 1},
-					},
+				{
+					Name:    "worker",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   5,
+				},
+				{
+					Name:    "other",
+					Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
+					Count:   1,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(
-						*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-						*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceMemory, "1Mi").Obj(),
-						*utiltestingapi.MakePodSet("worker", 5).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
-					).
-					Obj()),
+			replaceWorkloadSlice: &workload.Info{
+				TotalRequests: []workload.PodSetResources{
+					{Name: "leader", Count: 1},
+					{Name: "worker", Count: 3},
+					{Name: "other", Count: 1},
+				},
 			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+					*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceMemory, "1Mi").Obj(),
+					*utiltestingapi.MakePodSet("worker", 5).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+				).
+				Obj()),
 			want: resources.FlavorResourceQuantities{ // Only the 2 new worker pods.
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(2 * 1000),
 			},
 		},
 		"WorkloadWithPartialAdmission": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-						Count: 1, // Assigned 1 pod (partial assignment).
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Mi"),
+					},
+					Count: 1, // Assigned 1 pod (partial assignment).
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()). // Has 2 pods.
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Mi").
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()). // Has 2 pods.
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Mi").
+				Obj()),
 			want: resources.FlavorResourceQuantities{ // Want quantity for 1 pod.
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(1048576),
 			},
 		},
 		"WorkloadWithReplacement": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-						Count: 3, // Assigned the full 3 pods.
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Mi"),
+					},
+					Count: 3, // Assigned the full 3 pods.
 				},
-				replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Mi").
-					Obj()),
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Mi").
-					Obj()),
-			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Mi").
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Mi").
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(2 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * 1048576),
 			},
 		},
 		"WorkloadWithReplacementAndPartialAdmission": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "default", Mode: Preempt},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU: resource.MustParse("6"),
-						},
-						Count: 6, // Partially assigned 6 of the 10 pods.
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "default", Mode: Preempt},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("6"),
+					},
+					Count: 6, // Partially assigned 6 of the 10 pods.
 				},
-				replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Obj()),
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Obj()),
-			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Obj()),
 			want: resources.FlavorResourceQuantities{ // Want the 4 pods added to the replaced 2.
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(4 * 1000),
 			},
 		},
 		"WorkloadWithPodsQuota": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "default", Mode: Fit},
-							corev1.ResourcePods: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:  resource.MustParse("2"),
-							corev1.ResourcePods: resource.MustParse("2"),
-						},
-						Count: 2,
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:  {Name: "default", Mode: Fit},
+						corev1.ResourcePods: {Name: "default", Mode: Fit},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("2"),
+						corev1.ResourcePods: resource.MustParse("2"),
+					},
+					Count: 2,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:  resources.NewAmount(2 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourcePods}: resources.NewAmount(2),
@@ -6782,121 +6744,109 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 		"WorkloadWithQuotaReservationAndPodsQuota": {
 			// A workload taking a second pass gets its requests from its admission,
 			// which already counts Pods.
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "default", Mode: Preempt},
-							corev1.ResourcePods: {Name: "default", Mode: Preempt},
-						},
-						Count: 3,
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:  {Name: "default", Mode: Preempt},
+						corev1.ResourcePods: {Name: "default", Mode: Preempt},
 					},
+					Count: 3,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
-						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-							Assignment(corev1.ResourceCPU, "default", "3").
-							Assignment(corev1.ResourcePods, "default", "3").
-							Count(3).
-							Obj()).
-						Obj(), time.Now()).
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "default", "3").
+						Assignment(corev1.ResourcePods, "default", "3").
+						Count(3).
+						Obj()).
+					Obj(), time.Now()).
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:  resources.NewAmount(3 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourcePods}: resources.NewAmount(3),
 			},
 		},
 		"WorkloadWithZeroQuantityResourceNotInClusterQueueSkipsResourceWithoutFlavor": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: kueue.DefaultPodSetName,
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-						Count: 2,
+			podSets: []PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
 					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Mi"),
+					},
+					Count: 2,
 				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Mi").
-					Request("example.com/gpu", "0").
-					Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+				Request(corev1.ResourceCPU, "1").
+				Request(corev1.ResourceMemory, "1Mi").
+				Request("example.com/gpu", "0").
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(2 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * 1048576),
 			},
 		},
 		"WorkloadWithMultiplePodSetsOneUnchangedReplacement": {
-			fields: fields{
-				PodSets: []PodSetAssignment{
-					{
-						Name: "worker",
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("1"),
-							corev1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-						Count: 2, // Unchanged: was 2, still 2
+			podSets: []PodSetAssignment{
+				{
+					Name: "worker",
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
 					},
-					{
-						Name: "coordinator",
-						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit},
-						},
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("2"),
-							corev1.ResourceMemory: resource.MustParse("2Mi"),
-						},
-						Count: 3, // Changed: was 1, now 3
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Mi"),
 					},
+					Count: 2, // Unchanged: was 2, still 2
 				},
-				replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(
-						*utiltestingapi.MakePodSet("worker", 2).
-							Request(corev1.ResourceCPU, "1").
-							Request(corev1.ResourceMemory, "1Mi").
-							Obj(),
-						*utiltestingapi.MakePodSet("coordinator", 1).
-							Request(corev1.ResourceCPU, "2").
-							Request(corev1.ResourceMemory, "2Mi").
-							Obj(),
-					).
-					Obj()),
+				{
+					Name: "coordinator",
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Fit},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("2"),
+						corev1.ResourceMemory: resource.MustParse("2Mi"),
+					},
+					Count: 3, // Changed: was 1, now 3
+				},
 			},
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
-					PodSets(
-						*utiltestingapi.MakePodSet("worker", 2).
-							Request(corev1.ResourceCPU, "1").
-							Request(corev1.ResourceMemory, "1Mi").
-							Obj(),
-						*utiltestingapi.MakePodSet("coordinator", 3).
-							Request(corev1.ResourceCPU, "2").
-							Request(corev1.ResourceMemory, "2Mi").
-							Obj(),
-					).
-					Obj()),
-			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("worker", 2).
+						Request(corev1.ResourceCPU, "1").
+						Request(corev1.ResourceMemory, "1Mi").
+						Obj(),
+					*utiltestingapi.MakePodSet("coordinator", 1).
+						Request(corev1.ResourceCPU, "2").
+						Request(corev1.ResourceMemory, "2Mi").
+						Obj(),
+				).
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("worker", 2).
+						Request(corev1.ResourceCPU, "1").
+						Request(corev1.ResourceMemory, "1Mi").
+						Obj(),
+					*utiltestingapi.MakePodSet("coordinator", 3).
+						Request(corev1.ResourceCPU, "2").
+						Request(corev1.ResourceMemory, "2Mi").
+						Obj(),
+				).
+				Obj()),
 			want: resources.FlavorResourceQuantities{
 				// worker: (2 - 2) * 1 CPU = 0 (no additional quota needed)
 				// coordinator: (3 - 1) * 2 CPU = 4 (need 2 more pods worth of resources)
@@ -6911,10 +6861,10 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			a := &Assignment{
-				PodSets:              tt.fields.PodSets,
-				replaceWorkloadSlice: tt.fields.replaceWorkloadSlice,
+				PodSets:              tt.podSets,
+				replaceWorkloadSlice: tt.replaceWorkloadSlice,
 			}
-			got := a.TotalRequestsFor(log, tt.args.wl)
+			got := a.TotalRequestsFor(log, tt.wl)
 			if diff := cmp.Diff(got, tt.want); diff != "" {
 				t.Errorf("TotalRequestsFor() (-want +got):\n%s", diff)
 			}
