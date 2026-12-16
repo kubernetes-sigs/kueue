@@ -97,7 +97,7 @@ jobs:
           BODY="${ERR_MSG:-❌ Automation actions validation failed: the actions folder is missing or invalid.}
 
           See the [failed workflow run](${RUN_URL}) for details."
-          gh issue comment "$ISSUE_NUMBER" --body "$BODY"
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"
 
       - name: Set up Python for release command authorization
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -198,8 +198,10 @@ jobs:
         if: ${{ failure() && steps.validate.outcome == 'success' }}
         uses: $/.github/actions/report-result
         with:
+          command: ${{ steps.parse.outputs.command }}
           alias: "Authorization"
           actor: ${{ steps.parse.outputs.actor || github.actor }}
+          result: fail
           message: ${{ steps.parse.outputs.error_message || steps.check_published.outputs.error_message || '❌ Failed to select the release command.' }}
 
       - name: Clear Authorization Log
@@ -254,6 +256,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: "✅ Release issue is ${{ needs.authorize.outputs.command == 'pin-release-issue' && 'pinned' || 'unpinned' }}."
           mark-done: ${{ needs.authorize.outputs.command == 'unpin-release-issue' }}
 
@@ -263,6 +266,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: "❌ Failed to update the release issue pin."
 
   sync-release-notes:
@@ -324,6 +328,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.sync.outputs.message || '✅ Release notes have been synced.' }}
           mark-done: true
 
@@ -333,6 +338,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.sync.outputs.message || '❌ Failed to sync release notes.' }}
 
   create-release-candidate:
@@ -410,6 +416,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
 
@@ -419,6 +426,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: >-
             ${{ (steps.publish.outcome == 'failure' && (steps.publish.outputs.message || format('❌ Failed to publish release candidate `{0}`.', steps.rc-version.outputs.version)))
             || (steps.draft.outcome == 'failure' && (steps.draft.outputs.message || format('❌ Failed to create draft release `{0}`.', steps.rc-version.outputs.version)))
@@ -496,6 +504,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.push.outputs.message }}
           mark-done: true
 
@@ -505,6 +514,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.push.outputs.message || '❌ Command failed.' }}
 
   create-devel-tag:
@@ -536,6 +546,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.devel.outputs.message }}
           mark-done: true
 
@@ -545,6 +556,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.devel.outputs.message || '❌ Failed to create devel tag.' }}
 
   wait-for-images:
@@ -627,6 +639,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.wait_images.outputs.message }}
           mark-done: true
 
@@ -636,6 +649,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.wait_images.outputs.message || '❌ Wait for images failed.' }}
 
   tag-release:
@@ -680,6 +694,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.tag.outputs.message || '✅ Release tag created.' }}
           mark-done: true
 
@@ -689,6 +704,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.tag.outputs.message || '❌ Failed to create release tag.' }}
 
   create-draft-release:
@@ -757,6 +773,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.draft.outputs.message || '✅ Draft release created.' }}
           mark-done: true
 
@@ -766,6 +783,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: >-
             ${{ (steps.sbom.outcome == 'failure' && format('❌ Failed to generate or upload SBOM for `{0}`.', needs.authorize.outputs.version))
             || (steps.openvex.outcome == 'failure' && format('❌ Failed to generate or upload OpenVEX for `{0}`.', needs.authorize.outputs.version))
@@ -805,6 +823,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.publish.outputs.message }}
           mark-done: true
 
@@ -814,6 +833,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.publish.outputs.message || '❌ Failed to publish release.' }}
 
   update-krew-index:
@@ -846,6 +866,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.krew.outputs.message }}
           mark-done: true
 
@@ -855,6 +876,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: "❌ Failed to update krew-index for version `${{ needs.authorize.outputs.version }}`."
 
   merge-main-into-website:
@@ -884,6 +906,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.merge-main-into-website.outputs.message }}
           mark-done: true
 
@@ -893,6 +916,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.merge-main-into-website.outputs.message || '❌ Failed to merge the main branch into the website branch.' }}
 
   create-milestone:
@@ -925,6 +949,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: success
           message: ${{ steps.milestone.outputs.message }}
           mark-done: true
 
@@ -934,4 +959,5 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
+          result: fail
           message: ${{ steps.milestone.outputs.message || '❌ Failed to create milestone.' }}

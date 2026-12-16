@@ -18,7 +18,9 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +29,7 @@ from unittest import mock
 import yaml
 
 import log_to_issue
+from select_release_command import COMMANDS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
@@ -60,6 +63,22 @@ def write_fake_gh_for_parse(directory: Path) -> None:
     cli.chmod(0o755)
 
 
+def write_fake_gh_for_report_result(directory: Path) -> None:
+    cli = directory / "gh"
+    cli.write_text(
+        '#!/bin/sh\n'
+        'case "$1 $2" in\n'
+        '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
+        '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
+        '  "issue comment")\n'
+        '    [ "$4" = "--repo" ] && [ "$5" = "$GITHUB_REPOSITORY" ] && [ "$6" = "--body" ] || exit 1\n'
+        '    printf "%s" "$7" > "$GH_DIR/comment.md" ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n'
+    )
+    cli.chmod(0o755)
+
+
 class WorkflowTest(unittest.TestCase):
     def test_release_pin_command_parsing(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
@@ -70,6 +89,7 @@ class WorkflowTest(unittest.TestCase):
             "/pin-release-issue\nThanks": "pin-release-issue",
             "/unpin-release-issue\r\nThanks": "unpin-release-issue",
             "/publish-release\nThanks": "publish-release",
+            "/sync-release-notes\n/tag-release": None,
             "please /pin-release-issue": None,
             "/pin-release-issue 123": None,
             "/unpin-release-issue; echo extra": None,
@@ -97,7 +117,8 @@ class WorkflowTest(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", "-e", "-c", parse["run"]],
                         cwd=REPO_ROOT,
-                        env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                        env={**os.environ,
+                             "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
                              "GH_DIR": directory, "ISSUE_NUMBER": "42",
                              "TARGET_REPO": "kubernetes-sigs/kueue",
                              "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
@@ -143,7 +164,8 @@ class WorkflowTest(unittest.TestCase):
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
                 cwd=REPO_ROOT,
-                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                env={**os.environ,
+                     "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
                      "GH_DIR": directory, "ISSUE_NUMBER": "42",
                      "TARGET_REPO": "kubernetes-sigs/kueue",
                      "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
@@ -190,7 +212,8 @@ class WorkflowTest(unittest.TestCase):
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
                 cwd=REPO_ROOT,
-                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                env={**os.environ,
+                     "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
                      "GH_DIR": directory, "GH_FAIL_EDIT": "1", "ISSUE_NUMBER": "42",
                      "TARGET_REPO": "kubernetes-sigs/kueue",
                      "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
@@ -222,27 +245,19 @@ class WorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "issue.md").write_text(issue_body)
-            cli = root / "gh"
-            cli.write_text(
-                '#!/bin/sh\n'
-                'case "$1 $2" in\n'
-                '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
-                '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
-                '  "issue comment") ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n'
-            )
-            cli.chmod(0o755)
+            write_fake_gh_for_report_result(root)
+            test_path = directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", script],
-                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                env={**os.environ, "PATH": test_path,
                      "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
                      "GH_DIR": directory, "ISSUE_NUMBER": "42",
                      "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "other-user",
                      "INPUT_ACTOR": "release-manager",
                      "GITHUB_RUN_ID": "1", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
                      "INPUT_MESSAGE": "✅ Release published.", "INPUT_CLEANUP": "false",
-                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true"},
+                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true",
+                     "INPUT_RESULT": "success"},
                 text=True, capture_output=True,
             )
             self.assertEqual(0, result.returncode, result.stderr)
@@ -251,6 +266,75 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("Command: /publish-release", updated)
             self.assertIn("Triggered by: @release-manager", updated)
             self.assertEqual(1, len(checked_lines(updated)))
+
+    def test_report_result_comment_marker(self) -> None:
+        action = yaml.safe_load(REPORT_RESULT_PATH.read_text())
+        script = action["runs"]["steps"][0]["run"].replace("${{ github.workspace }}", str(REPO_ROOT))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "issue.md").write_text(TEMPLATE_PATH.read_text())
+            write_fake_gh_for_report_result(root)
+            base_env = {
+                **os.environ,
+                "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
+                "GH_DIR": directory,
+                "ISSUE_NUMBER": "42",
+                "GITHUB_REPOSITORY": "kubernetes-sigs/kueue",
+                "GITHUB_ACTOR": "release-manager",
+                "GITHUB_RUN_ID": "1",
+                "INPUT_COMMAND": "publish-release",
+                "INPUT_ALIAS": "",
+                "INPUT_MESSAGE": "msg",
+                "INPUT_CLEANUP": "false",
+                "INPUT_KEEP_HISTORY": "true",
+                "INPUT_MARK_DONE": "false",
+                "INPUT_RESULT": "",
+            }
+            cases = [
+                (
+                    "success",
+                    {"INPUT_MESSAGE": "✅ Release published.", "INPUT_RESULT": "success"},
+                    0,
+                    '✅ Release published.\n\n<!-- release-result command="publish-release" result="success" -->',
+                ),
+                (
+                    "fail",
+                    {"INPUT_COMMAND": "tag-release", "INPUT_MESSAGE": "❌ Failed.", "INPUT_RESULT": "fail"},
+                    0,
+                    '❌ Failed.\n\n<!-- release-result command="tag-release" result="fail" -->',
+                ),
+                (
+                    "empty result omits marker",
+                    {"INPUT_MESSAGE": "Plain status update.", "INPUT_RESULT": ""},
+                    0,
+                    "Plain status update.",
+                ),
+                (
+                    "empty command omits marker",
+                    {"INPUT_COMMAND": "", "INPUT_ALIAS": "Authorization",
+                     "INPUT_MESSAGE": "❌ Invalid command.", "INPUT_RESULT": "fail"},
+                    0,
+                    "❌ Invalid command.",
+                ),
+                ("bogus result rejected", {"INPUT_RESULT": "bogus"}, 1, None),
+                ("unauthorized result rejected", {"INPUT_RESULT": "unauthorized"}, 1, None),
+            ]
+            for label, overrides, want_rc, want_comment in cases:
+                with self.subTest(case=label):
+                    comment_path = root / "comment.md"
+                    comment_path.unlink(missing_ok=True)
+                    res = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", script],
+                        env={**base_env, **overrides},
+                        text=True, capture_output=True,
+                    )
+                    self.assertEqual(want_rc, res.returncode, res.stderr)
+                    if want_comment is None:
+                        self.assertIn("result parameter must be one of", res.stderr)
+                        self.assertFalse(comment_path.exists())
+                    else:
+                        self.assertEqual(want_comment, comment_path.read_text())
 
     def test_release_pin_cli_arguments_and_failures(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
@@ -278,6 +362,14 @@ class WorkflowTest(unittest.TestCase):
                             output.read_text().splitlines(),
                         )
 
+    def test_workflow_if_matches_allowed_commands(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        if_expr = workflow["jobs"]["authorize"]["if"]
+        workflow_commands = tuple(
+            re.findall(r"contains\(github\.event\.comment\.body,\s*'/([a-z-]+)'\)", if_expr)
+        )
+        self.assertEqual(workflow_commands, COMMANDS)
+
     def test_only_success_reports_mark_done(self) -> None:
         jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
         for job_name, job in jobs.items():
@@ -293,6 +385,33 @@ class WorkflowTest(unittest.TestCase):
         job = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"][job_name]
         return {step["name"]: step for step in job["steps"]}
 
+    def test_report_parse_failure_passes_command(self) -> None:
+        steps = self.job_steps("authorize")
+        self.assertEqual(
+            steps["Report Parse Failure"]["with"].get("command"),
+            "${{ steps.parse.outputs.command }}",
+        )
+        self.assertEqual(
+            steps["Report Parse Failure"]["with"].get("result"),
+            "fail",
+        )
+
+    def test_report_result_steps_define_result_outcome(self) -> None:
+        jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                if not str(step.get("uses", "")).endswith("report-result"):
+                    continue
+                step_with = step.get("with", {})
+                if step_with.get("cleanup") is True or step_with.get("keep-history") is False:
+                    continue
+                with self.subTest(job=job_name, step=step["name"]):
+                    result = str(step_with.get("result", ""))
+                    if step["name"] == "Report Success":
+                        self.assertEqual(result, "success")
+                    else:
+                        self.assertEqual(result, "fail")
+
     def test_create_draft_release_step_ids(self) -> None:
         steps = self.job_steps("create-draft-release")
         self.assertEqual(steps["Generate OpenVEX"].get("id"), "openvex")
@@ -305,6 +424,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(steps["Create Draft Release"].get("id"), "draft")
         self.assertEqual(steps["Publish Release"].get("id"), "publish")
         self.assertEqual(steps["Report Success"].get("id"), "report-success")
+
+    def test_report_validation_failure_uses_explicit_repo_and_is_untagged(self) -> None:
+        step = self.job_steps("authorize")["Report Validation Failure"]
+        run_script = str(step.get("run", ""))
+        self.assertIn('gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY"', run_script)
+        self.assertNotIn("release-result", run_script)
 
 
 class MainTest(unittest.TestCase):
