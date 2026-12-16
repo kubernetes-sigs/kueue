@@ -2092,7 +2092,7 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
    kube-scheduler can allocate the devices of the request from any of these drivers.
    A driver whose sources match no device, or whose devices' `RequestPolicy` refuses the request,
    is not charged.
-   The Workload is not admitted when the remaining drivers together match fewer devices than `count`
+   The Workload is not admitted when fewer than `count` matched devices accept the request
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
@@ -2175,9 +2175,8 @@ inadmissible workload requeuing. No new controller logic is needed.
 - At runtime: no cross-validation between `name` and actual ResourceSlice capacity keys.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
-- At runtime: the drivers that can serve the request must together match at least the
-  requested count of devices in the ResourceSlices. Otherwise the Workload is not admitted,
-  and Kueue retries it with backoff.
+- At runtime: at least the requested count of matched devices in the ResourceSlices must
+  accept the request. Otherwise the Workload is not admitted, and Kueue retries it with backoff.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 

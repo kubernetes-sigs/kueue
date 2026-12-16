@@ -293,7 +293,7 @@ func TestComputeCapacityCharge(t *testing.T) {
 				driver:       "gpu.example.com",
 				resourceName: "memory",
 			}
-			result, errs := computeCapacityCharge(log, cfg, tc.matched, tc.count, tc.explicitRequest, reqPath)
+			result, _, errs := computeCapacityCharge(log, cfg, tc.matched, tc.count, tc.explicitRequest, reqPath)
 			if tc.wantErrType != "" {
 				if len(errs) == 0 {
 					t.Fatalf("expected error type %s, got no error (result=%v)", tc.wantErrType, result)
@@ -363,6 +363,17 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		AllowMultipleAllocations(true).
 		Obj()
 
+	mixedSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").
+		DeviceCapacity(pixel, "100", &resourcev1.CapacityRequestPolicy{
+			Default:     new(resource.MustParse("20")),
+			ValidValues: []resource.Quantity{resource.MustParse("20")},
+		}).
+		AllowMultipleAllocations(true).
+		Device("a-1").DeviceCapacity(pixel, "100", nil).AllowMultipleAllocations(true).
+		Obj()
+
 	cases := map[string]struct {
 		slices  []client.Object
 		request resourcev1.DeviceRequest
@@ -413,6 +424,18 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 			slices:  []client.Object{validValuesSliceA, sliceB},
 			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
 			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"only devices whose RequestPolicy accepts the request serve the count": {
+			slices:  []client.Object{mixedSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"accepting devices of two drivers together serve the count": {
+			slices:  []client.Object{mixedSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("100")},
+			},
 		},
 		"a request that every driver's RequestPolicy refuses is invalid": {
 			slices:  []client.Object{validValuesSliceA},

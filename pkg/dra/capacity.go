@@ -175,14 +175,14 @@ func processCapacityCharge(
 	var usable int64
 	var firstErrs field.ErrorList
 	for _, m := range matches {
-		charge, errs := driverCapacityCharge(log, m, exactly, reqPath)
+		charge, accepted, errs := driverCapacityCharge(log, m, exactly, reqPath)
 		if len(errs) > 0 {
 			if firstErrs == nil {
 				firstErrs = errs
 			}
 			continue
 		}
-		usable += m.devices
+		usable += accepted
 		mergeLargestCharge(result, charge)
 	}
 	if usable == 0 {
@@ -260,8 +260,9 @@ func matchDriverDevices(
 	return m, nil
 }
 
-func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.ExactDeviceRequest, reqPath *field.Path) (corev1.ResourceList, field.ErrorList) {
+func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.ExactDeviceRequest, reqPath *field.Path) (corev1.ResourceList, int64, field.ErrorList) {
 	result := corev1.ResourceList{}
+	accepted := m.devices
 	for i := range m.sources {
 		capCfg := &m.sources[i]
 		var explicitRequest *resource.Quantity
@@ -270,17 +271,18 @@ func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.Ex
 				explicitRequest = &reqVal
 			}
 		}
-		charge, errs := computeCapacityCharge(log, capCfg, m.matchedBySource[i], exactly.Count, explicitRequest, reqPath)
+		charge, sourceAccepted, errs := computeCapacityCharge(log, capCfg, m.matchedBySource[i], exactly.Count, explicitRequest, reqPath)
 		if len(errs) > 0 {
-			return nil, errs
+			return nil, 0, errs
 		}
+		accepted = min(accepted, sourceAccepted)
 		if charge != nil {
 			existing := result[capCfg.quotaResource]
 			existing.Add(*charge)
 			result[capCfg.quotaResource] = existing
 		}
 	}
-	return result, nil
+	return result, accepted, nil
 }
 
 // computeCapacityCharge computes the quota charge for a single capacity config.
@@ -294,10 +296,10 @@ func computeCapacityCharge(
 	count int64,
 	explicitRequest *resource.Quantity,
 	reqPath *field.Path,
-) (*resource.Quantity, field.ErrorList) {
+) (*resource.Quantity, int64, field.ErrorList) {
 	var maxRounded resource.Quantity
+	var accepted int64
 	hasDimension := false
-	hasValidCharge := false
 
 	for i := range matched {
 		dev := &matched[i]
@@ -316,20 +318,20 @@ func computeCapacityCharge(
 			continue
 		}
 
-		if !hasValidCharge || rounded.Cmp(maxRounded) > 0 {
+		if accepted == 0 || rounded.Cmp(maxRounded) > 0 {
 			maxRounded = rounded
 		}
-		hasValidCharge = true
+		accepted++
 	}
 
 	if !hasDimension {
-		return nil, field.ErrorList{field.InternalError(
+		return nil, 0, field.ErrorList{field.InternalError(
 			reqPath,
 			fmt.Errorf("matched devices have no capacity dimension %q", capCfg.resourceName),
 		)}
 	}
-	if !hasValidCharge {
-		return nil, field.ErrorList{field.Invalid(
+	if accepted == 0 {
+		return nil, 0, field.ErrorList{field.Invalid(
 			reqPath, nil,
 			fmt.Sprintf("capacity request cannot be satisfied by any matched device's RequestPolicy for dimension %q", capCfg.resourceName),
 		)}
@@ -344,7 +346,7 @@ func computeCapacityCharge(
 				"requested", explicitRequest.String(), "chargedPerDevice", maxRounded.String())
 		}
 	}
-	return result, nil
+	return result, accepted, nil
 }
 
 // chargeForDevice determines the base charge for a single device and rounds
