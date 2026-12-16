@@ -36,17 +36,34 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
-// The create events seen on startup count a ConcurrentAdmission Parent under the label values of the Parent Workload, which differ from those of its Variants.
-// No later update of the Parent follows, so only the create events record its label values.
-func TestWorkloadCreateCountsConcurrentAdmissionParentUnderItsLabels(t *testing.T) {
-	cases := map[string]struct {
-		parentFinished bool
-	}{
-		"pending Parent": {},
-		// The Parent finished, while the status update of a Variant is still missing.
-		"finished Parent": {parentFinished: true},
+// The create and update events count a ConcurrentAdmission Parent under the label values of the Parent Workload, which differ from those of its Variants.
+// On startup no later update of the Parent follows its create event, so the create event alone must record its label values, also for a finished Parent whose Variant status update is still missing.
+// An update that turns a queued Workload into a Parent in another LocalQueue must keep them too.
+func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T) {
+	variant := func(name, team string) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(name, "ns").
+			Queue("lq").
+			Label("team", team).
+			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
 	}
-	for name, tc := range cases {
+	parent := utiltestingapi.MakeWorkload("parent", "ns").
+		Queue("lq").
+		Label("team", "c").
+		Label(controllerconstants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1")
+	queued := utiltestingapi.MakeWorkload("parent", "ns").Queue("other-lq").Label("team", "c").Request(corev1.ResourceCPU, "1").Obj()
+	// wlEvent is a create event of wl, or an update event from old to wl when old is set.
+	type wlEvent struct{ old, wl *kueue.Workload }
+	cases := map[string][]wlEvent{
+		"pending Parent created after its Variants":  {{wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")}, {wl: parent.Clone().Obj()}},
+		"finished Parent created after its Variants": {{wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")}, {wl: parent.Clone().Finished().Obj()}},
+		"queued Workload updated into a Parent in another LocalQueue": {
+			{wl: queued}, {old: queued, wl: parent.Clone().Obj()}, {wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")},
+		},
+	}
+	for name, events := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
@@ -61,114 +78,35 @@ func TestWorkloadCreateCountsConcurrentAdmissionParentUnderItsLabels(t *testing.
 			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{})
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			setupClusterQueue(ctx, t, cl, queues, cache, cq, false)
-			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
-			setupLocalQueue(ctx, t, cl, queues, lq, false)
-
-			for name, team := range map[string]string{"parent-0": "a", "parent-1": "b"} {
-				variant := utiltestingapi.MakeWorkload(name, "ns").
-					Queue("lq").
-					Label("team", team).
-					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
-					Request(corev1.ResourceCPU, "1").
-					Obj()
-				r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: variant})
+			for _, lqName := range []string{"lq", "other-lq"} {
+				setupLocalQueue(ctx, t, cl, queues, utiltestingapi.MakeLocalQueue(lqName, "ns").ClusterQueue(cq.Name).Obj(), false)
 			}
-			parent := utiltestingapi.MakeWorkload("parent", "ns").
-				Queue("lq").
-				Label("team", "c").
-				Label(controllerconstants.ConcurrentAdmissionParentLabelKey, "true").
-				Request(corev1.ResourceCPU, "1")
-			if tc.parentFinished {
-				parent.Finished()
+			for _, e := range events {
+				if e.old == nil {
+					r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: e.wl})
+				} else {
+					r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: e.old, ObjectNew: e.wl})
+				}
 			}
-			r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: parent.Obj()})
 
 			// The ClusterQueue is not active in the scheduler cache, so its pending workloads count as inadmissible.
-			want := map[string]float64{metrics.PendingStatusInadmissible + "/c": 1}
-			for gaugeName, points := range map[string][]testingmetrics.MetricDataPoint{
-				"ClusterQueue": testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
-				"LocalQueue":   testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+			counted := map[string]float64{metrics.PendingStatusInadmissible + "/c": 1}
+			for gaugeName, tc := range map[string]struct {
+				points []testingmetrics.MetricDataPoint
+				want   map[string]float64
+			}{
+				"ClusterQueue":     {testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}), counted},
+				"LocalQueue":       {testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "lq"}), counted},
+				"other LocalQueue": {testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "other-lq"}), map[string]float64{}},
 			} {
 				got := make(map[string]float64)
-				for _, point := range points {
+				for _, point := range tc.points {
 					got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
 				}
-				if diff := cmp.Diff(want, got); diff != "" {
+				if diff := cmp.Diff(tc.want, got); diff != "" {
 					t.Errorf("%s pending workload series (-want,+got):\n%s", gaugeName, diff)
 				}
 			}
 		})
-	}
-}
-
-// An update that turns a queued Workload into a ConcurrentAdmission Parent in another LocalQueue keeps its label values.
-// Its Variants, created afterwards with other label values, count under the label values of the Parent.
-func TestWorkloadUpdateIntoConcurrentAdmissionParentKeepsItsLabels(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-	customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
-	})
-	ctx, _ := utiltesting.ContextWithLog(t)
-	cl := utiltesting.NewClientBuilder().Build()
-	cache := schdcache.New(cl)
-	queues := qcache.NewManagerForUnitTests(cl, cache,
-		qcache.WithCustomLabels(customLabels), qcache.WithPreemptionExpectations(preemptexpectations.New()))
-	r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{})
-	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
-	setupClusterQueue(ctx, t, cl, queues, cache, cq, false)
-	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
-	setupLocalQueue(ctx, t, cl, queues, lq, false)
-	otherLQ := utiltestingapi.MakeLocalQueue("other-lq", "ns").ClusterQueue(cq.Name).Obj()
-	setupLocalQueue(ctx, t, cl, queues, otherLQ, false)
-
-	queued := utiltestingapi.MakeWorkload("parent", "ns").
-		Queue("other-lq").
-		Label("team", "c").
-		Request(corev1.ResourceCPU, "1").
-		Obj()
-	r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: queued})
-	parent := utiltestingapi.MakeWorkload("parent", "ns").
-		Queue("lq").
-		Label("team", "c").
-		Label(controllerconstants.ConcurrentAdmissionParentLabelKey, "true").
-		Request(corev1.ResourceCPU, "1").
-		Obj()
-	r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: queued, ObjectNew: parent})
-	for name, team := range map[string]string{"parent-0": "a", "parent-1": "b"} {
-		variant := utiltestingapi.MakeWorkload(name, "ns").
-			Queue("lq").
-			Label("team", team).
-			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
-			Request(corev1.ResourceCPU, "1").
-			Obj()
-		r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: variant})
-	}
-
-	// The ClusterQueue is not active in the scheduler cache, so its pending workloads count as inadmissible.
-	for gaugeName, tc := range map[string]struct {
-		points []testingmetrics.MetricDataPoint
-		want   map[string]float64
-	}{
-		"ClusterQueue": {
-			points: testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
-			want:   map[string]float64{metrics.PendingStatusInadmissible + "/c": 1},
-		},
-		"LocalQueue": {
-			points: testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
-			want:   map[string]float64{metrics.PendingStatusInadmissible + "/c": 1},
-		},
-		"other LocalQueue": {
-			points: testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": otherLQ.Name, "namespace": otherLQ.Namespace}),
-			want:   map[string]float64{},
-		},
-	} {
-		got := make(map[string]float64)
-		for _, point := range tc.points {
-			got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
-		}
-		if diff := cmp.Diff(tc.want, got); diff != "" {
-			t.Errorf("%s pending workload series (-want,+got):\n%s", gaugeName, diff)
-		}
 	}
 }
