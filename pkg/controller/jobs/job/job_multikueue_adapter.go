@@ -317,10 +317,7 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	}
 	oldParallelism := ptr.Deref(remoteJob.Spec.Parallelism, 0)
 	newParallelism := ptr.Deref(localJob.Spec.Parallelism, 0)
-	newWorkloadName := jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(localJob.GetName(), localJob.GetUID(), gvk, localJob.GetGeneration())
-	// TODO(#21171): remove once v0.19 and v0.20 are out of support.
-	legacyWorkloadName := jobframework.GenerateLegacyWorkloadNameWithExtra(
-		localJob.GetName(), localJob.GetUID(), gvk, strconv.FormatInt(localJob.GetGeneration(), 10))
+	extra := strconv.FormatInt(localJob.GetGeneration(), 10)
 
 	// Detect and skip stale local Workload updates caused by a Job scale-up event.
 	//
@@ -332,7 +329,8 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	// If the current reconciliation observes the old Workload slice while the Job’s
 	// parallelism has already increased, the slice is considered stale. In this case,
 	// we return as if the sync is not needed to avoid propagating outdated state to the remote clusters.
-	if oldParallelism < newParallelism && workloadName != newWorkloadName && workloadName != legacyWorkloadName {
+	if oldParallelism < newParallelism && !jobframework.MatchesWorkloadSliceName(workloadName, localJob, gvk, extra) {
+		newWorkloadName := jobframework.GenerateWorkloadNameWithExtra(localJob.GetName(), localJob.GetUID(), gvk, extra)
 		log.V(3).Info("Skipping stale ElasticWorkload sync",
 			"previousParallelism", oldParallelism,
 			"parallelism", newParallelism,
