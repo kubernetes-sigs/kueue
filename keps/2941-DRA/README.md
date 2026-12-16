@@ -906,7 +906,7 @@ data:
 This validation approach eliminates ambiguity at configuration time rather than requiring
 complex runtime resolution logic, ensuring predictable and efficient workload admission.
 
-**Note**: A single mapping can have multiple capacity sources that sum into one quota
+**Note**: A single mapping can have multiple capacity sources that charge one quota
 resource, which does not violate this constraint. Tracking independent capacity
 dimensions as separate quota resources (same DeviceClass, different resource names)
 works when the capacity names differ, as it does for counter-based mappings with
@@ -1873,8 +1873,8 @@ borrowing only operates within the same resource.
 
 - At config load time: each counter source requires the `KueueDRAIntegrationPartitionableDevices`
   feature gate; each capacity source requires `KueueDRAIntegrationConsumableCapacity`.
-  A mapping can have several counter sources or several capacity sources, and their charges
-  sum into one quota resource (see [Consumable Capacity Validation](#validation-1)).
+  A mapping can have several counter sources or several capacity sources, and they charge
+  one quota resource (see [Consumable Capacity Validation](#validation-1)).
   Counter and capacity sources must not be mixed within the same mapping. Each source is validated for
   required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
   is compiled at config load time using the upstream `dracel` compiler to catch syntax
@@ -2090,8 +2090,9 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
 9. When the mapping has capacity sources for more than one driver, charges each driver
    by its own sources and charges the request the largest of those charges, because
    kube-scheduler can allocate the devices of the request from any of these drivers.
-   A driver whose sources match no device is not charged.
-   The request is inadmissible when the drivers together match fewer devices than `count`
+   A driver whose sources match no device, or whose devices' `RequestPolicy` refuses the request,
+   is not charged.
+   The Workload is not admitted when the remaining drivers together match fewer devices than `count`
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
@@ -2174,9 +2175,9 @@ inadmissible workload requeuing. No new controller logic is needed.
 - At runtime: no cross-validation between `name` and actual ResourceSlice capacity keys.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
-- At runtime: each capacity source must match at least the requested count of devices in the
-  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted, and Kueue
-  retries it with backoff.
+- At runtime: the drivers that can serve the request must together match at least the
+  requested count of devices in the ResourceSlices. Otherwise the Workload is not admitted,
+  and Kueue retries it with backoff.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 

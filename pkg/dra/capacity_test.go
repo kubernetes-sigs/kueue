@@ -402,6 +402,23 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
 			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
 		},
+		"a driver whose RequestPolicy refuses the request is skipped": {
+			slices:  []client.Object{validValuesSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("50")},
+			},
+		},
+		"a skipped driver leaves a device shortage": {
+			slices:  []client.Object{validValuesSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"a request that every driver's RequestPolicy refuses is invalid": {
+			slices:  []client.Object{validValuesSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.Invalid(reqPath, nil, "")},
+		},
 		"a request that no device of any driver serves is refused": {
 			slices:  []client.Object{sliceA},
 			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),

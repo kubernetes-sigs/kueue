@@ -170,13 +170,30 @@ func processCapacityCharge(
 		)}
 	}
 
+	// A driver whose devices refuse the request is skipped, as the allocator places it elsewhere.
 	result := corev1.ResourceList{}
+	var usable int64
+	var firstErrs field.ErrorList
 	for _, m := range matches {
 		charge, errs := driverCapacityCharge(log, m, exactly, reqPath)
 		if len(errs) > 0 {
-			return nil, errs
+			if firstErrs == nil {
+				firstErrs = errs
+			}
+			continue
 		}
+		usable += m.devices
 		mergeLargestCharge(result, charge)
+	}
+	if usable == 0 {
+		return nil, firstErrs
+	}
+	if usable < count {
+		return nil, field.ErrorList{field.InternalError(
+			reqPath,
+			fmt.Errorf("insufficient matching devices for capacity driver: %d device(s) accept the request but %d requested",
+				usable, count),
+		)}
 	}
 	return result, nil
 }
