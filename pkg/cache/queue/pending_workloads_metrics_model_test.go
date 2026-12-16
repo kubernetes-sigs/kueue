@@ -641,13 +641,22 @@ func apiWorkloads(ctx context.Context, t *testing.T, cl client.Client) map[strin
 // waitForStoredLabels returns once m holds team as the label value of the Parent p0, which a Parent label change stores before it takes the manager lock.
 func waitForStoredLabels(t *testing.T, m *Manager, team string) {
 	t.Helper()
-	deadline := time.Now().Add(wait.ForeverTestTimeout)
+	start := time.Now()
+	deadline := start.Add(wait.ForeverTestTimeout)
+	nextLog := start
 	for {
-		if vals, _ := m.parentLabels.get(workload.NewReference("ns", "p0")); slices.Equal(vals, []string{team}) {
+		vals, _ := m.parentLabels.get(workload.NewReference("ns", "p0"))
+		if slices.Equal(vals, []string{team}) {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the label value %q of the Parent was not stored", team)
+		now := time.Now()
+		if now.After(deadline) {
+			t.Fatalf("the label value %q of the Parent was not stored after %v, it holds %q", team, now.Sub(start), vals)
+		}
+		// A wait that hangs reports what it is waiting for, so a timeout in CI can be told apart from a slow runner.
+		if !now.Before(nextLog) {
+			t.Logf("waiting %v for the label value %q of the Parent, it holds %q", now.Sub(start).Round(time.Millisecond), team, vals)
+			nextLog = now.Add(time.Second)
 		}
 		runtime.Gosched()
 	}
