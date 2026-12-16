@@ -23,6 +23,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -476,5 +477,124 @@ func TestPendingWorkloadsMetricsMatchWalkAfterRandomOperations(t *testing.T) {
 			}
 			t.Fatalf("seed %d: %v\nminimal replay (%d operations):\n%s\nwhich fails with: %v", seed, err, len(minimal), strings.Join(replay, "\n"), runModelOps(minimal))
 		}
+	}
+}
+
+// Parent label changes and deletions that race with Variant changes, scheduler checkouts and a LocalQueue deleted and added again leave the series equal to a walk once they stop.
+// A Parent label change stores the values before it takes the manager lock, so a recount in between may publish the old values, and the recount under the lock that follows replaces them.
+func TestPendingWorkloadsMetricsAfterParentChangesRaceWithQueueOperations(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
+	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
+	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+	// The scheduler log lines of thousands of checkouts would bury a failure.
+	ctx, log := t.Context(), logr.Discard()
+	doneCtx, cancelDone := context.WithCancel(ctx)
+	cancelDone()
+	customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues(modelTeams...).Obj(),
+	})
+	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns")).
+		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
+	m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+	for _, name := range modelClusterQueues {
+		if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(name).Obj()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	localQueues := make(map[string]*kueue.LocalQueue)
+	for _, name := range modelLocalQueues {
+		localQueues[name] = utiltestingapi.MakeLocalQueue(name, "ns").ClusterQueue(modelInitialQueueCQ[name]).Obj()
+		if err := m.AddLocalQueue(ctx, localQueues[name]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent := utiltestingapi.MakeWorkload("p0", "ns").
+		Queue("lq0").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 300 {
+			if i%7 == 6 {
+				m.DeleteAndForgetWorkload(log, workload.NewReference("ns", "p0"))
+				continue
+			}
+			m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", modelTeams[i%len(modelTeams)]).Obj())
+		}
+	})
+	wg.Go(func() {
+		rng := rand.New(rand.NewPCG(1, 0))
+		for i := range 300 {
+			name := modelWorkloads[rng.IntN(len(modelWorkloads))]
+			key := workload.NewReference("ns", name)
+			if i%5 == 4 {
+				wl := utiltestingapi.MakeWorkload(name, "ns").Obj()
+				if err := cl.Delete(ctx, wl); err != nil && !apierrors.IsNotFound(err) {
+					t.Error(err)
+				}
+				m.DeleteAndForgetWorkload(log, key)
+				continue
+			}
+			wl := utiltestingapi.MakeWorkload(name, "ns").
+				Queue(kueue.LocalQueueName(modelLocalQueues[rng.IntN(2)])).
+				Label("team", modelTeams[rng.IntN(len(modelTeams))]).
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), modelParents[rng.IntN(len(modelParents))], "uid").
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			var stored kueue.Workload
+			switch err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &stored); {
+			case apierrors.IsNotFound(err):
+				err = cl.Create(ctx, wl)
+				if err != nil {
+					t.Error(err)
+				}
+			case err != nil:
+				t.Error(err)
+			default:
+				wl.ResourceVersion = stored.ResourceVersion
+				if err := cl.Update(ctx, wl); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := m.AddOrUpdateWorkload(ctx, log, wl.DeepCopy()); err != nil && !errors.Is(err, ErrLocalQueueDoesNotExistOrInactive) {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			m.DeleteLocalQueue(log, localQueues["lq1"])
+			if err := m.AddLocalQueue(ctx, localQueues["lq1"]); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 300 {
+			for _, head := range m.Heads(doneCtx) {
+				m.RequeueWorkload(ctx, &head.Info, RequeueReasonGeneric, "")
+			}
+		}
+	})
+	wg.Wait()
+
+	// The last change of the Parent runs alone, and the walk takes the same label values.
+	final := parent.Clone().Label("team", "c").Obj()
+	parents := newParentLabels()
+	parents.store(customLabels, final)
+	m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj())
+	m.UpdateConcurrentAdmissionParentLabels(final)
+	var list kueue.WorkloadList
+	if err := cl.List(ctx, &list); err != nil {
+		t.Fatal(err)
+	}
+	workloads := make(map[string]*kueue.Workload)
+	for i := range list.Items {
+		workloads[list.Items[i].Name] = &list.Items[i]
+	}
+	all := map[string]bool{"cq0": true, "cq1": true, "lq0": true, "lq1": true, "lq2": true}
+	if err := checkModel(m, customLabels, parents, workloads, all, all); err != nil {
+		t.Error(err)
 	}
 }
