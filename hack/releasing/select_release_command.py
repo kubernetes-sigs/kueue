@@ -28,14 +28,41 @@ from typing import Any
 import yaml
 
 from authorize_release_actor import get_authorized_actors
-from chatops_commands import COMMAND_LINE_RE, COMMANDS, parse_commands
 
+COMMANDS = (
+    "sync-release-notes",
+    "create-release-candidate",
+    "create-release-branch",
+    "create-devel-tag",
+    "tag-release",
+    "create-draft-release",
+    "wait-for-images",
+    "wait-for-prod-images",
+    "publish-release",
+    "update-krew-index",
+    "merge-main-into-website",
+    "create-milestone",
+    "pin-release-issue",
+    "unpin-release-issue",
+)
+
+COMMAND_LINE_RE = re.compile(rf"^/({'|'.join(COMMANDS)})[ \t]*$")
 TITLE_RE = re.compile(r"^(?:📦 )?Release (v([0-9]+)\.([0-9]+)\.[0-9]+)$")
 PROCESSED_MARKER_RE = re.compile(r"<!--\s*processed:(\d+)\s*-->")
 PROCESSED_SECTION_START = "<!-- processed-commands-start -->"
 PROCESSED_SECTION_END = "<!-- processed-commands-end -->"
 CHANGELOG_START = "<!-- release-changelog-start -->"
 CHANGELOG_END = "<!-- release-changelog-end -->"
+
+
+def parse_commands(comment_body: str) -> list[str]:
+    """Return all standalone release commands in comment_body in order."""
+    commands: list[str] = []
+    for line in comment_body.replace("\r", "").splitlines():
+        match = COMMAND_LINE_RE.match(line)
+        if match:
+            commands.append(match.group(1))
+    return commands
 
 
 def parse_release_version(title: str) -> tuple[str, str]:

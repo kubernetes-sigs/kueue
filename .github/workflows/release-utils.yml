@@ -69,7 +69,6 @@ jobs:
             ".github/actions/report-result/action.yml"
             "hack/releasing/authorize_release_actor.py"
             "hack/releasing/authorize_release_actor_test.py"
-            "hack/releasing/chatops_commands.py"
             "hack/releasing/log_to_issue.py"
             "hack/releasing/mark_step_done.py"
             "hack/releasing/requirements.txt"

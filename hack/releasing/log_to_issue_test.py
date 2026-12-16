@@ -28,8 +28,8 @@ from unittest import mock
 
 import yaml
 
-from chatops_commands import COMMANDS
 import log_to_issue
+from select_release_command import COMMANDS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
