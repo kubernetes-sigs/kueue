@@ -141,9 +141,9 @@ const WorkloadDetail = () => {
       new Map(
         (workload?.spec?.podSets || [])
           .filter((ps) => ps?.name != null)
-          .map((ps) => [ps.name, ps.count]),
+          .map((ps) => [ps.name, ps.count])
       ),
-    [workload],
+    [workload]
   );
 
   if (workloadError) return <ErrorMessage error={workloadError} />;
@@ -224,7 +224,7 @@ const WorkloadDetail = () => {
                 const assignmentCount =
                   assignment.count ??
                   (assignment.name != null ? podSetCounts.get(assignment.name) : undefined) ??
-                  'N/A';
+                  "N/A";
                 return (
                   <TableRow key={assignment.name}>
                     <TableCell>{assignment.name}</TableCell>
@@ -234,7 +234,8 @@ const WorkloadDetail = () => {
                         <Box display="flex" flexDirection="column" gap={0.5}>
                           {flavorEntries.map(([resName, flavorName]) => (
                             <span key={resName}>
-                              {resName}: <Link to={`/resource-flavor/${flavorName}`}>{flavorName}</Link>
+                              {resName}:{" "}
+                              <Link to={`/resource-flavor/${flavorName}`}>{flavorName}</Link>
                             </span>
                           ))}
                         </Box>

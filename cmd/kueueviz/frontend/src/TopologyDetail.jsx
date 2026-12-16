@@ -14,12 +14,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useParams, Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box, Chip } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
+import { useParams, Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+  Chip,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
 
 const TopologyDetail = () => {
   const { topologyName } = useParams();
@@ -37,8 +49,10 @@ const TopologyDetail = () => {
   }
 
   const levels = topology.spec?.levels || [];
-  const flavors = [...(topology.flavors || [])].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  const flavorsOmitted = (topology.omittedPanels || []).includes('flavors');
+  const flavors = [...(topology.flavors || [])].sort((a, b) =>
+    (a.name || "").localeCompare(b.name || "")
+  );
+  const flavorsOmitted = (topology.omittedPanels || []).includes("flavors");
 
   return (
     <Paper className="parentContainer">
@@ -48,7 +62,9 @@ const TopologyDetail = () => {
       </Box>
 
       <Box mt={3} width="100%">
-        <Typography variant="h5" gutterBottom>Topology Levels</Typography>
+        <Typography variant="h5" gutterBottom>
+          Topology Levels
+        </Typography>
         {levels.length === 0 ? (
           <Typography>No levels configured.</Typography>
         ) : (
@@ -75,10 +91,13 @@ const TopologyDetail = () => {
 
       <Box mt={5} width="100%">
         <Typography variant="h5" gutterBottom>
-          Resource Flavors Using This Topology {flavors.length > 0 && <Chip label={flavors.length} size="small" sx={{ ml: 1 }} />}
+          Resource Flavors Using This Topology{" "}
+          {flavors.length > 0 && <Chip label={flavors.length} size="small" sx={{ ml: 1 }} />}
         </Typography>
         {flavorsOmitted ? (
-          <Typography color="text.secondary">Resource flavors list unavailable due to permissions.</Typography>
+          <Typography color="text.secondary">
+            Resource flavors list unavailable due to permissions.
+          </Typography>
         ) : flavors.length === 0 ? (
           <Typography>No resource flavors are using this topology.</Typography>
         ) : (
@@ -100,11 +119,18 @@ const TopologyDetail = () => {
                       {flavor.nodeLabels && Object.keys(flavor.nodeLabels).length > 0 ? (
                         <Box display="flex" flexWrap="wrap" gap={0.5}>
                           {Object.entries(flavor.nodeLabels).map(([key, value]) => (
-                            <Chip key={key} label={`${key}: ${value}`} size="small" variant="outlined" />
+                            <Chip
+                              key={key}
+                              label={`${key}: ${value}`}
+                              size="small"
+                              variant="outlined"
+                            />
                           ))}
                         </Box>
                       ) : (
-                        <Typography variant="body2" color="text.secondary">None</Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          None
+                        </Typography>
                       )}
                     </TableCell>
                   </TableRow>

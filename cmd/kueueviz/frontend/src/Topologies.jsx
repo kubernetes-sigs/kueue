@@ -14,26 +14,39 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from 'react';
-import { Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
+import React from "react";
+import { Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
 
 const Topologies = () => {
-  const { data: topologiesData, error } = useWebSocket('/ws/topologies');
+  const { data: topologiesData, error } = useWebSocket("/ws/topologies");
   const topologies = React.useMemo(() => {
     if (!topologiesData || !Array.isArray(topologiesData)) return [];
-    return [...topologiesData].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return [...topologiesData].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [topologiesData]);
 
   if (error) return <ErrorMessage error={error} />;
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Topologies</Typography>
+      <Typography variant="h4" gutterBottom>
+        Topologies
+      </Typography>
       {topologiesData === null ? (
         <Box display="flex" justifyContent="center" my={4}>
           <CircularProgress />
@@ -58,15 +71,12 @@ const Topologies = () => {
                   </TableCell>
                   <TableCell>
                     {topology.spec?.levels?.length
-                      ? topology.spec.levels.map((level) => level.nodeLabel).join(' → ')
-                      : 'None'}
+                      ? topology.spec.levels.map((level) => level.nodeLabel).join(" → ")
+                      : "None"}
                   </TableCell>
                   <TableCell align="right">
                     <Box display="flex" justifyContent="flex-end">
-                      <ViewYamlButton
-                        resourceType="topology"
-                        resourceName={topology.name}
-                      />
+                      <ViewYamlButton resourceType="topology" resourceName={topology.name} />
                     </Box>
                   </TableCell>
                 </TableRow>

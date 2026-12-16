@@ -14,31 +14,45 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from 'react';
-import { Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box, Chip } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
+import React from "react";
+import { Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+  Chip,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
 
 const activeConditionStatus = (check) => {
-  const cond = (check.status?.conditions || []).find((c) => c.type === 'Active');
-  return cond ? cond.status : 'Unknown';
+  const cond = (check.status?.conditions || []).find((c) => c.type === "Active");
+  return cond ? cond.status : "Unknown";
 };
 
 const AdmissionChecks = () => {
-  const { data: checksData, error } = useWebSocket('/ws/admission-checks');
+  const { data: checksData, error } = useWebSocket("/ws/admission-checks");
   const checks = React.useMemo(() => {
     if (!checksData || !Array.isArray(checksData)) return [];
-    return [...checksData].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return [...checksData].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [checksData]);
 
   if (error) return <ErrorMessage error={error} />;
 
   return (
     <Paper className="parentContainer">
-      <Typography variant="h4" gutterBottom>Admission Checks</Typography>
+      <Typography variant="h4" gutterBottom>
+        Admission Checks
+      </Typography>
       {checksData === null ? (
         <Box display="flex" justifyContent="center" my={4}>
           <CircularProgress />
@@ -66,24 +80,27 @@ const AdmissionChecks = () => {
                     <TableCell>
                       <Link to={`/admission-check/${check.name}`}>{check.name}</Link>
                     </TableCell>
-                    <TableCell>{check.spec?.controllerName || '-'}</TableCell>
+                    <TableCell>{check.spec?.controllerName || "-"}</TableCell>
                     <TableCell>
-                      {params ? `${params.kind} (${params.apiGroup}): ${params.name}` : '-'}
+                      {params ? `${params.kind} (${params.apiGroup}): ${params.name}` : "-"}
                     </TableCell>
                     <TableCell>
                       <Chip
                         label={activeStatus}
                         size="small"
-                        color={activeStatus === 'True' ? 'success' : activeStatus === 'False' ? 'error' : 'default'}
+                        color={
+                          activeStatus === "True"
+                            ? "success"
+                            : activeStatus === "False"
+                              ? "error"
+                              : "default"
+                        }
                         variant="outlined"
                       />
                     </TableCell>
                     <TableCell align="right">
                       <Box display="flex" justifyContent="flex-end">
-                        <ViewYamlButton
-                          resourceType="admissioncheck"
-                          resourceName={check.name}
-                        />
+                        <ViewYamlButton resourceType="admissioncheck" resourceName={check.name} />
                       </Box>
                     </TableCell>
                   </TableRow>

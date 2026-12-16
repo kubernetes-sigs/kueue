@@ -328,18 +328,18 @@ describe("ClusterQueueDetail", () => {
     );
   });
 
-  it('renders stopPolicy, queueingStrategy, fairSharing, and admissionChecksStrategy links', () => {
+  it("renders stopPolicy, queueingStrategy, fairSharing, and admissionChecksStrategy links", () => {
     render({
       data: clusterQueue({
         spec: {
           ...clusterQueue().spec,
-          queueingStrategy: 'StrictFIFO',
-          stopPolicy: 'Hold',
-          fairSharing: { weight: '2' },
+          queueingStrategy: "StrictFIFO",
+          stopPolicy: "Hold",
+          fairSharing: { weight: "2" },
           admissionChecksStrategy: {
             admissionChecks: [
-              { name: 'prov-check', onFlavors: ['on-demand'] },
-              { name: 'global-check' },
+              { name: "prov-check", onFlavors: ["on-demand"] },
+              { name: "global-check" },
             ],
           },
         },
@@ -351,26 +351,40 @@ describe("ClusterQueueDetail", () => {
       error: null,
     });
 
-    expect(screen.getByText(/Queueing Strategy:/).parentElement).toHaveTextContent('Queueing Strategy: StrictFIFO');
-    expect(screen.getByText(/Stop Policy:/).parentElement).toHaveTextContent('Stop Policy: Hold');
-    expect(screen.getByText(/Fair Sharing Weight:/).parentElement).toHaveTextContent('Fair Sharing Weight: 2');
-    expect(screen.getByText(/Weighted Share:/).parentElement).toHaveTextContent('Weighted Share: 42');
-    expect(screen.getByRole('link', { name: 'prov-check' })).toHaveAttribute('href', '/admission-check/prov-check');
-    expect(screen.getByRole('link', { name: 'global-check' })).toHaveAttribute('href', '/admission-check/global-check');
-    expect(screen.getByText('All flavors')).toBeInTheDocument();
+    expect(screen.getByText(/Queueing Strategy:/).parentElement).toHaveTextContent(
+      "Queueing Strategy: StrictFIFO"
+    );
+    expect(screen.getByText(/Stop Policy:/).parentElement).toHaveTextContent("Stop Policy: Hold");
+    expect(screen.getByText(/Fair Sharing Weight:/).parentElement).toHaveTextContent(
+      "Fair Sharing Weight: 2"
+    );
+    expect(screen.getByText(/Weighted Share:/).parentElement).toHaveTextContent(
+      "Weighted Share: 42"
+    );
+    expect(screen.getByRole("link", { name: "prov-check" })).toHaveAttribute(
+      "href",
+      "/admission-check/prov-check"
+    );
+    expect(screen.getByRole("link", { name: "global-check" })).toHaveAttribute(
+      "href",
+      "/admission-check/global-check"
+    );
+    expect(screen.getByText("All flavors")).toBeInTheDocument();
   });
 
-  it('preserves large string weightedShare values without losing digits', () => {
+  it("preserves large string weightedShare values without losing digits", () => {
     render({
       data: clusterQueue({
         status: {
           ...clusterQueue().status,
-          fairSharing: { weightedShare: '9223372036854775807' },
+          fairSharing: { weightedShare: "9223372036854775807" },
         },
       }),
       error: null,
     });
 
-    expect(screen.getByText(/Weighted Share:/).parentElement).toHaveTextContent('Weighted Share: 9223372036854775807');
+    expect(screen.getByText(/Weighted Share:/).parentElement).toHaveTextContent(
+      "Weighted Share: 9223372036854775807"
+    );
   });
 });

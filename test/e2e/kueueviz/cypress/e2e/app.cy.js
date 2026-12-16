@@ -349,23 +349,31 @@ describe("Kueue Dashboard", () => {
     }
   );
 
-  it('should navigate to topologies and render content or empty message without error', { defaultCommandTimeout: 15000 }, () => {
-    cy.visit('/topologies')
+  it(
+    "should navigate to topologies and render content or empty message without error",
+    { defaultCommandTimeout: 15000 },
+    () => {
+      cy.visit("/topologies");
 
-    cy.contains('h4', 'Topologies').should('exist')
-    cy.contains(/^(No Topologies found\.|Levels)$/).should('exist')
-    cy.get('[role="progressbar"]').should('not.exist')
-    cy.get('.error-message').should('not.exist')
-  })
+      cy.contains("h4", "Topologies").should("exist");
+      cy.contains(/^(No Topologies found\.|Levels)$/).should("exist");
+      cy.get('[role="progressbar"]').should("not.exist");
+      cy.get(".error-message").should("not.exist");
+    }
+  );
 
-  it('should navigate to admission-checks and render content or empty message without error', { defaultCommandTimeout: 15000 }, () => {
-    cy.visit('/admission-checks')
+  it(
+    "should navigate to admission-checks and render content or empty message without error",
+    { defaultCommandTimeout: 15000 },
+    () => {
+      cy.visit("/admission-checks");
 
-    cy.contains('h4', 'Admission Checks').should('exist')
-    cy.contains(/^(No Admission Checks found\.|Controller Name)$/).should('exist')
-    cy.get('[role="progressbar"]').should('not.exist')
-    cy.get('.error-message').should('not.exist')
-  })
+      cy.contains("h4", "Admission Checks").should("exist");
+      cy.contains(/^(No Admission Checks found\.|Controller Name)$/).should("exist");
+      cy.get('[role="progressbar"]').should("not.exist");
+      cy.get(".error-message").should("not.exist");
+    }
+  );
 
   // Add more test cases here as needed
 });

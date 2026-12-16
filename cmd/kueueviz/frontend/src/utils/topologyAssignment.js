@@ -22,7 +22,7 @@ const sliceDomainCount = (slice) =>
 // slices without allocating rows for them.
 export const expandTopologyAssignmentWindow = (
   topologyAssignment,
-  { offset = 0, limit = Infinity } = {},
+  { offset = 0, limit = Infinity } = {}
 ) => {
   const levels = topologyAssignment?.levels || [];
   const slices = topologyAssignment?.slices || [];
@@ -56,9 +56,9 @@ export const expandTopologyAssignmentWindow = (
         }
         const individual = levelVal?.individual;
         if (!individual) {
-          return '';
+          return "";
         }
-        return `${individual.prefix ?? ''}${individual.roots?.[domainIdx] ?? ''}${individual.suffix ?? ''}`;
+        return `${individual.prefix ?? ""}${individual.roots?.[domainIdx] ?? ""}${individual.suffix ?? ""}`;
       });
       const count = slice?.podCounts?.universal ?? slice?.podCounts?.individual?.[domainIdx] ?? 0;
       rows.push({ values, count });
