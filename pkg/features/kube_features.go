@@ -583,17 +583,6 @@ const (
 	UnadmittedWorkloadsExplicitStatus featuregate.Feature = "UnadmittedWorkloadsExplicitStatus"
 
 	// owner: @kevin85421
-	//
-	// issue: https://github.com/kubernetes-sigs/kueue/issues/12820
-	// Defers finalizing a deleting GCS fault-tolerant RayService's Workload until
-	// KubeRay's Redis cleanup Job completes, so the cleanup Job is not gated forever
-	// and can purge the RayCluster's Redis metadata namespace.
-	//
-	// TODO(#12820): temporary workaround in the RayService integration. Remove once
-	// the generic FinishOrphanedWorkloads owner-deletion check lands.
-	DeferRayServiceFinalizationForRedisCleanup featuregate.Feature = "DeferRayServiceFinalizationForRedisCleanup"
-
-	// owner: @kevin85421
 	// pr: https://github.com/kubernetes-sigs/kueue/pull/17591
 	//
 	// Uses the HeadPodReady condition to determine RayCluster readiness instead of
@@ -1471,11 +1460,6 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	UnadmittedWorkloadsExplicitStatus: {
 		{Version: version.MustParse("0.19"), Default: false, PreRelease: featuregate.Alpha},
-	},
-
-	DeferRayServiceFinalizationForRedisCleanup: {
-		{Version: version.MustParse("0.19"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Deprecated}, // remove in 0.22
 	},
 
 	RayClusterHeadPodReady: {

@@ -35,7 +35,7 @@ type PreemptionConfigPreemptionCandidateSelectorApplyConfiguration struct {
 	// Defaults to an empty selector, which accepts all ClusterQueues.
 	ClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"clusterQueueSelector,omitempty"`
 	// labelSelector defines label selector constraints on candidate Workloads.
-	// Accepts all if not set.
+	// Defaults to an empty selector, which accepts all Workloads.
 	LabelSelector *v1.LabelSelectorApplyConfiguration `json:"labelSelector,omitempty"`
 	// numericLabels defines rules for filtering candidates using custom numeric labels on the Workload resource.
 	// Multiple numeric labels are joined using AND-rule (all have to be satisfied).

@@ -17,9 +17,6 @@ outputs:
   error_message:
     description: User-facing authorization or configuration error.
     value: ${{ steps.verify.outputs.error_message }}
-  result:
-    description: "Authorization outcome: 'success', 'unauthorized', or 'fail'."
-    value: ${{ steps.verify.outputs.result }}
 
 runs:
   using: composite
@@ -62,18 +59,14 @@ runs:
         set -e
 
         if [ "$authorization_status" -eq 0 ]; then
-          echo "result=success" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        if [ "$authorization_status" -eq 1 ] && [ -z "$authorization_error" ]; then
+        if [ "$authorization_status" -eq 1 ]; then
           error_message="❌ Actor $ACTOR is not authorized."
-          echo "result=unauthorized" >> "$GITHUB_OUTPUT"
-          echo "error_message=$error_message" >> "$GITHUB_OUTPUT"
-          exit 1
+        else
+          authorization_error=${authorization_error//$'\n'/ }
+          authorization_error=${authorization_error//$'\r'/ }
+          error_message="❌ Failed to validate $OWNERS_FILE: $authorization_error"
         fi
-        authorization_error=${authorization_error//$'\n'/ }
-        authorization_error=${authorization_error//$'\r'/ }
-        error_message="❌ Failed to validate $OWNERS_FILE: $authorization_error"
-        echo "result=fail" >> "$GITHUB_OUTPUT"
         echo "error_message=$error_message" >> "$GITHUB_OUTPUT"
-        exit 2
+        exit "$authorization_status"
