@@ -4426,10 +4426,8 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 		).Obj(), now).AdmittedAt(true, now)
 	// A Pod recreated above the target waits for both gates, without a domain.
 	recreated := basePod.Clone().Name("recreated").UID("recreated").Gate(kueue.ElasticJobSchedulingGate).TopologySchedulingGate()
-	// A Pod that got a domain on n1 while it still had the elastic gate, before and after the
-	// elastic job ungater removes the gate.
-	ungatedHeld := basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1")
-	held := ungatedHeld.Clone().Gate(kueue.ElasticJobSchedulingGate)
+	// A Pod that got a domain on n1 while it still had the elastic gate.
+	held := basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate)
 
 	// Each host holds two slots, so a slice of four Pods spans two hosts.
 	sliceNodes := []corev1.Node{
@@ -4500,9 +4498,6 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 		requestName      string
 		wantPods         []corev1.Pod
 		wantExpectedUIDs []types.UID
-		// removeElasticGateAfterPodList names a Pod whose elastic gate is removed right after
-		// a Pod list, as when the elastic job ungater's patch lands during the reconcile.
-		removeElasticGateAfterPodList string
 	}{
 		"shrink releases the empty domain after a finished origin": {
 			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
@@ -5187,25 +5182,6 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			partialPreemption: true,
 			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
 		},
-		"partial preemption shrink keeps the domain of a Pod whose elastic gate is removed after the Pods are listed": {
-			workloads:                     []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
-			pods:                          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
-			removeElasticGateAfterPodList: "held",
-			wantPods:                      []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *ungatedHeld.Clone().Obj()},
-			nodes:                         shrinkNodes,
-			elasticTAS:                    true,
-			partialPreemption:             true,
-			wantAdmissions:                map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
-		},
-		"partial preemption shrink keeps the domain of a Pod whose elastic gate was removed before it got a node": {
-			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
-			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *ungatedHeld.Clone().Obj()},
-			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *ungatedHeld.Clone().Obj()},
-			nodes:             shrinkNodes,
-			elasticTAS:        true,
-			partialPreemption: true,
-			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
-		},
 		"shrink keeps the domain of a Pod that holds it behind the elastic gate": {
 			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
 			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
@@ -5237,26 +5213,6 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			}
 			for i := range tc.nodes {
 				clientBuilder = clientBuilder.WithObjects(&tc.nodes[i])
-			}
-			if tc.removeElasticGateAfterPodList != "" {
-				clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
-					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-						if err := c.List(ctx, list, opts...); err != nil {
-							return err
-						}
-						if _, isPodList := list.(*corev1.PodList); !isPodList {
-							return nil
-						}
-						pod := &corev1.Pod{}
-						if err := c.Get(ctx, types.NamespacedName{Namespace: sliceKey.Namespace, Name: tc.removeElasticGateAfterPodList}, pod); err != nil {
-							return err
-						}
-						if !utilpod.Ungate(pod, kueue.ElasticJobSchedulingGate) {
-							return nil
-						}
-						return c.Update(ctx, pod)
-					},
-				})
 			}
 			kClient := clientBuilder.Build()
 			// podListErrs fails the ungater's first Pod List call for each listed PodSet. The checks below

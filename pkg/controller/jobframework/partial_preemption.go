@@ -188,24 +188,14 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 }
 
 // SortOutsideKeptDomainsFirst moves to the front of pods, which lists Pods in eviction order, the
-// Pods outside the topology domains that the shrink of their PodSet keeps. It keeps the order of
-// pods otherwise.
+// Pods outside the topology domains that the shrink of their PodSet keeps: the domains of the first
+// target Pods of the assignment (see TruncateAssignment), which the scheduler simulated. The last
+// Pods take the kept slots first. It keeps the order of pods otherwise.
 func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) {
-	outside := podsOutsideKeptDomains(wl, pods, targets)
-	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
-		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
-	})
-}
-
-// podsOutsideKeptDomains returns the Pods of the PodSets with a topology assignment that their
-// shrink cannot keep. The scheduler simulated a shrink that keeps the domains of the first target
-// Pods of the assignment (see TruncateAssignment), and may have placed the preemptor on the
-// others. sorted lists the Pods in eviction order, so the last ones are kept first.
-func podsOutsideKeptDomains(wl *kueue.Workload, sorted []*corev1.Pod, targets map[kueue.PodSetReference]int32) sets.Set[*corev1.Pod] {
-	outside := sets.New[*corev1.Pod]()
 	if wl.Status.Admission == nil {
-		return outside
+		return
 	}
+	outside := sets.New[*corev1.Pod]()
 	for _, psa := range wl.Status.Admission.PodSetAssignments {
 		target, ok := targets[psa.Name]
 		if !ok || psa.TopologyAssignment == nil {
@@ -215,7 +205,7 @@ func podsOutsideKeptDomains(wl *kueue.Workload, sorted []*corev1.Pod, targets ma
 		for _, domain := range utiltas.TruncateAssignment(utiltas.InternalFrom(psa.TopologyAssignment), target).Domains {
 			kept[utiltas.DomainID(domain.Values)] = domain.Count
 		}
-		for _, p := range slices.Backward(sorted) {
+		for _, p := range slices.Backward(pods) {
 			if kueue.PodSetReference(p.Labels[constants.PodSetLabel]) != psa.Name {
 				continue
 			}
@@ -227,7 +217,9 @@ func podsOutsideKeptDomains(wl *kueue.Workload, sorted []*corev1.Pod, targets ma
 			}
 		}
 	}
-	return outside
+	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
+		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
+	})
 }
 
 // compareForEviction orders Pods so that the ones to evict first come first.

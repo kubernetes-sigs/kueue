@@ -270,10 +270,8 @@ KubeRay deletes the Ray cluster, and when the RayJob is admitted again, the clus
   this interaction; Beta will define priority-aware coordination between preemption and regrowth.
 - **Freed quota is not a freed node.** Without TAS, Kueue picks the Pods to evict without looking at
   nodes, so it can free a little on several nodes. Quota then fits the preemptor, but kube-scheduler
-  may not be able to place it. Node-aware Pod selection is future work. With TAS, Kueue picks the
-  nodes the victim gives up, places the preemptor on them, and evicts the victim's Pods on those
-  nodes first, so the freed capacity is where the preemptor runs (see [Topology-Aware
-  Scheduling](#topology-aware-scheduling)).
+  may not be able to place it. Node-aware Pod selection is future work. With TAS, the preemptor runs
+  on the nodes that the shrink frees (see [Topology-Aware Scheduling](#topology-aware-scheduling)).
 - **Downgrade.** Older versions ignore `partialPreemption` and ungate up to the admitted count,
    which is the count quota is charged at, so they don't over-use quota. An in-flight shrink stops:
    the victim's replacement Pods are ungated back up to its admitted count.
@@ -591,10 +589,6 @@ While a PodSet has a target and Pods above it, kueue-controller-manager's job re
    admitted count (`count` and `resourceUsage`) to the target, and sets `PartiallyPreempted` to
    `False` with reason `QuotaReleased`. The `retainedCount` field stays in place and has no further
    effect once `count` equals it. The preemptor can now use the quota.
-
-For a PodSet with a topology assignment, the release also frees the domains of the removed Pods, and
-every integration evicts first the Pods outside the domains that the shrink keeps (see
-[Topology-Aware Scheduling](#topology-aware-scheduling)).
 
 Because the release lowers the admitted count rather than reporting reclaimable Pods relative to the
 spec count, a later independent spec-count change cannot double-count against the reclaim and
