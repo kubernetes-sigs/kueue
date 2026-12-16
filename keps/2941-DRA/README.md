@@ -1894,7 +1894,8 @@ borrowing only operates within the same resource.
   existence at config load time.
 - At runtime: for each source, at least the requested count of devices in the ResourceSlices
   must match its driver and selector together with the DeviceClass and request selectors.
-  Otherwise the Workload is not admitted, and Kueue retries it with backoff.
+  Otherwise the Workload is not admitted; Kueue retries it with backoff, and processes it
+  again when a ResourceSlice is created or its spec changes.
 - `KueueDRAIntegrationPartitionableDevices` requires `KueueDRAIntegration` to be enabled. Validated
   at startup in `pkg/config/validation.go`.
 - Tightened driver name max length from 253 to 63 to match resourcev1.DriverNameMaxLength since Kueue v0.19.0
@@ -2175,8 +2176,9 @@ that DRA holds back again when a ResourceSlice is created or its spec changes.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
 - At runtime: each capacity source must match at least the requested count of devices in the
-  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted, and Kueue
-  retries it with backoff.
+  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted; Kueue
+  retries it with backoff, and processes it again when a ResourceSlice is created or its spec
+  changes.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 
