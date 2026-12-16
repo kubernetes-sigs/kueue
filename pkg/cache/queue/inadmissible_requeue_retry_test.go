@@ -306,13 +306,9 @@ func TestInadmissibleRequeueSharedNamespace(t *testing.T) {
 		utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").Obj(),
 		utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq-a").Obj())
 	addInadmissibleTestQueue(ctx, t, m,
-		utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").Obj(),
+		utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").
+			NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "blue"}}).Obj(),
 		utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq-b").Obj())
-	cqB := utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").
-		NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "blue"}}).Obj()
-	if err := m.UpdateClusterQueue(cqB, false); err != nil {
-		t.Fatal(err)
-	}
 	a := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", utiltestingapi.MakeWorkload("a", "ns").Queue("lq-a").Obj())
 	b := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", utiltestingapi.MakeWorkload("b", "ns").Queue("lq-b").Obj())
 
