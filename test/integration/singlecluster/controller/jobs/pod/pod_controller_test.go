@@ -161,6 +161,8 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					StopPolicy(kueue.Hold).
 					Obj()
 				ginkgo.By("creating the held default LocalQueue", func() {
+					// The cache skips a LocalQueue whose ClusterQueue it has not seen yet.
+					behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
 					behavioral.MustCreate(ctx, k8sClient, defaultLq)
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(defaultLq), defaultLq)).Should(gomega.Succeed())
