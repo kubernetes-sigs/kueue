@@ -63,7 +63,9 @@ func TestInadmissibleRequeueWorkerRetry(t *testing.T) {
 		r := NewRequeuer()
 		defer r.queue.ShutDown()
 		m := NewManager(cl, nil, r)
-		addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
+		addInadmissibleTestQueue(ctx, t, m,
+			utiltestingapi.MakeClusterQueue("cq").Obj(),
+			utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj())
 		first := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("first", "ns").Queue("lq").Obj())
 		done := make(chan error, 1)
 		go func() { done <- r.Start(ctx) }()
@@ -135,16 +137,12 @@ func addInadmissibleTestWorkload(ctx context.Context, t *testing.T, m *Manager, 
 	return wl
 }
 
-func addInadmissibleTestQueue(ctx context.Context, t *testing.T, m *Manager, cqName, lqName, namespace, cohortName string) {
+func addInadmissibleTestQueue(ctx context.Context, t *testing.T, m *Manager, cq *kueue.ClusterQueue, lq *kueue.LocalQueue) {
 	t.Helper()
-	cqBuilder := utiltestingapi.MakeClusterQueue(cqName)
-	if cohortName != "" {
-		cqBuilder = cqBuilder.Cohort(kueue.CohortReference(cohortName))
-	}
-	if err := m.AddClusterQueue(ctx, cqBuilder.Obj()); err != nil {
+	if err := m.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("add ClusterQueue: %v", err)
 	}
-	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue(lqName, namespace).ClusterQueue(cqName).Obj()); err != nil {
+	if err := m.AddLocalQueue(ctx, lq); err != nil {
 		t.Fatalf("add LocalQueue: %v", err)
 	}
 }
@@ -168,8 +166,12 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	r := NewRequeuer()
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
-	addInadmissibleTestQueue(ctx, t, m, "cq-a", "lq-a", "ns-a", "shared")
-	addInadmissibleTestQueue(ctx, t, m, "cq-b", "lq-b", "ns-b", "shared")
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq-a").Cohort("shared").Obj(),
+		utiltestingapi.MakeLocalQueue("lq-a", "ns-a").ClusterQueue("cq-a").Obj())
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq-b").Cohort("shared").Obj(),
+		utiltestingapi.MakeLocalQueue("lq-b", "ns-b").ClusterQueue("cq-b").Obj())
 	addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", utiltestingapi.MakeWorkload("wl-a", "ns-a").Queue("lq-a").Obj())
 	addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", utiltestingapi.MakeWorkload("wl-a2", "ns-a").Queue("lq-a").Obj())
 	wlB := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", utiltestingapi.MakeWorkload("wl-b", "ns-b").Queue("lq-b").Obj())
@@ -225,7 +227,9 @@ func TestInadmissibleRequeueBackoffDoesNotRetry(t *testing.T) {
 	r := NewRequeuer()
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
-	addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq").Obj(),
+		utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj())
 	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("in-backoff", "ns").Queue("lq").Obj())
 	cq := m.getClusterQueue("cq")
 	cq.rwm.Lock()
@@ -254,7 +258,9 @@ func TestInadmissibleRequeueMissingNamespaceRetries(t *testing.T) {
 	r := NewRequeuer()
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
-	addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq").Obj(),
+		utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj())
 	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj())
 	req := requeueRequest{ClusterQueue: "cq"}
 
@@ -296,8 +302,12 @@ func TestInadmissibleRequeueSharedNamespace(t *testing.T) {
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
 	m.AddOrUpdateCohort(ctx, utiltestingapi.MakeCohort("child").Parent("root").Obj())
-	addInadmissibleTestQueue(ctx, t, m, "cq-a", "lq-a", "ns", "root")
-	addInadmissibleTestQueue(ctx, t, m, "cq-b", "lq-b", "ns", "child")
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").Obj(),
+		utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq-a").Obj())
+	addInadmissibleTestQueue(ctx, t, m,
+		utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").Obj(),
+		utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq-b").Obj())
 	cqB := utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").
 		NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "blue"}}).Obj()
 	if err := m.UpdateClusterQueue(cqB, false); err != nil {
