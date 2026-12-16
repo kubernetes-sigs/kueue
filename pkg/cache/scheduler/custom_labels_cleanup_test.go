@@ -35,6 +35,15 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+func admittedWorkload(name, kindLabel string, cqName kueue.ClusterQueueReference, now time.Time) *utiltestingapi.WorkloadWrapper {
+	return utiltestingapi.MakeWorkload(name, "ns").
+		Label("kind", kindLabel).
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota(cqName, "default", now).
+		AdmittedAt(true, now).
+		PodsReadyAt(true, now)
+}
+
 // customLabelsCleanupCache builds a cache configured with one ClusterQueue label
 // and one Workload label, mirroring the shape of a real configuration. The
 // Workload entry is the one at risk of accumulating values, since every workload
@@ -52,6 +61,13 @@ func customLabelsCleanupCache(t *testing.T) (*Cache, *metrics.CustomLabels) {
 	return New(utiltesting.NewFakeClient(), WithCustomLabels(customLabels)), customLabels
 }
 
+func makeCleanupClusterQueue(name string) *kueue.ClusterQueue {
+	return utiltestingapi.MakeClusterQueue(name).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Label("team", "platform").
+		Obj()
+}
+
 // TestWorkloadCustomLabelsCleanup verifies that the cached custom label values of
 // a Workload are dropped from the store whenever the cache stops tracking that
 // Workload. The store is keyed by workload and shared by all ClusterQueues, so a
@@ -59,25 +75,7 @@ func customLabelsCleanupCache(t *testing.T) (*Cache, *metrics.CustomLabels) {
 // process.
 func TestWorkloadCustomLabelsCleanup(t *testing.T) {
 	now := time.Now()
-	wl1 := utiltestingapi.MakeWorkload("wl1", "ns").
-		Label("kind", "training").
-		Request(corev1.ResourceCPU, "1").
-		SimpleReserveQuota("cq", "default", now).
-		AdmittedAt(true, now).
-		PodsReadyAt(true, now)
-	wl2 := utiltestingapi.MakeWorkload("wl2", "ns").
-		Label("kind", "inference").
-		Request(corev1.ResourceCPU, "1").
-		SimpleReserveQuota("cq", "default", now).
-		AdmittedAt(true, now).
-		PodsReadyAt(true, now)
-	wl1OtherCQ := utiltestingapi.MakeWorkload("wl1", "ns").
-		Label("kind", "training").
-		Request(corev1.ResourceCPU, "1").
-		SimpleReserveQuota("other-cq", "default", now).
-		AdmittedAt(true, now).
-		PodsReadyAt(true, now)
-	wl1Key := workload.Key(wl1.Obj())
+	wl1Key := workload.Key(admittedWorkload("wl1", "training", "cq", now).Obj())
 
 	cases := map[string]struct {
 		operation func(log logr.Logger, cache *Cache, cq *kueue.ClusterQueue) error
@@ -91,14 +89,14 @@ func TestWorkloadCustomLabelsCleanup(t *testing.T) {
 		},
 		"workload finished": {
 			operation: func(log logr.Logger, cache *Cache, _ *kueue.ClusterQueue) error {
-				cache.AddOrUpdateWorkload(t.Context(), log, wl1.Clone().Finished().Obj())
+				cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl1", "training", "cq", now).Finished().Obj())
 				return nil
 			},
 			wantRefs: []string{"ns/wl2"},
 		},
 		"workload deactivated": {
 			operation: func(log logr.Logger, cache *Cache, _ *kueue.ClusterQueue) error {
-				cache.AddOrUpdateWorkload(t.Context(), log, wl1.Clone().Active(false).Obj())
+				cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl1", "training", "cq", now).Active(false).Obj())
 				return nil
 			},
 			wantRefs: []string{"ns/wl2"},
@@ -107,7 +105,7 @@ func TestWorkloadCustomLabelsCleanup(t *testing.T) {
 		// must be re-stored rather than dropped when it moves.
 		"workload moved to another ClusterQueue": {
 			operation: func(log logr.Logger, cache *Cache, _ *kueue.ClusterQueue) error {
-				cache.AddOrUpdateWorkload(t.Context(), log, wl1OtherCQ.Clone().Obj())
+				cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl1", "training", "other-cq", now).Obj())
 				return nil
 			},
 			wantRefs: []string{"ns/wl1", "ns/wl2"},
@@ -126,21 +124,14 @@ func TestWorkloadCustomLabelsCleanup(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache, customLabels := customLabelsCleanupCache(t)
 
-			cq := utiltestingapi.MakeClusterQueue("cq").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
-				Label("team", "platform").
-				Obj()
-			otherCQ := utiltestingapi.MakeClusterQueue("other-cq").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
-				Label("team", "platform").
-				Obj()
-			for _, q := range []*kueue.ClusterQueue{cq, otherCQ} {
+			cq := makeCleanupClusterQueue("cq")
+			for _, q := range []*kueue.ClusterQueue{cq, makeCleanupClusterQueue("other-cq")} {
 				if err := cache.AddClusterQueue(ctx, q); err != nil {
 					t.Fatalf("Failed to add ClusterQueue %s: %v", q.Name, err)
 				}
 			}
-			cache.AddOrUpdateWorkload(t.Context(), log, wl1.Clone().Obj())
-			cache.AddOrUpdateWorkload(t.Context(), log, wl2.Clone().Obj())
+			cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl1", "training", "cq", now).Obj())
+			cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl2", "inference", "cq", now).Obj())
 			if diff := cmp.Diff([]string{"ns/wl1", "ns/wl2"}, storedWorkloadRefs(customLabels)); diff != "" {
 				t.Fatalf("Unexpected stored workload references before the operation (-want +got):\n%s", diff)
 			}
@@ -161,31 +152,16 @@ func TestWorkloadCustomLabelsCleanup(t *testing.T) {
 // carry, so that no queue or workload metadata is left exposed at /metrics.
 func TestDeleteClusterQueueClearsCustomLabelledSeries(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
 
 	cache, customLabels := customLabelsCleanupCache(t)
-	now := time.Now()
-	wl1 := utiltestingapi.MakeWorkload("wl1", "ns").
-		Label("kind", "training").
-		Request(corev1.ResourceCPU, "1").
-		SimpleReserveQuota("cq", "default", now).
-		AdmittedAt(true, now).
-		PodsReadyAt(true, now)
-	wl2 := utiltestingapi.MakeWorkload("wl2", "ns").
-		Label("kind", "inference").
-		Request(corev1.ResourceCPU, "1").
-		SimpleReserveQuota("cq", "default", now).
-		AdmittedAt(true, now).
-		PodsReadyAt(true, now)
-	cq := utiltestingapi.MakeClusterQueue("cq").
-		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
-		Label("team", "platform").
-		Obj()
+	cq := makeCleanupClusterQueue("cq")
 	customLabels.CQStore(kueue.ClusterQueueReference(cq.Name), cq.Labels, cq.Annotations)
 	if err := cache.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("Failed to add ClusterQueue: %v", err)
 	}
-	cache.AddOrUpdateWorkload(t.Context(), log, wl1.Clone().Obj())
-	cache.AddOrUpdateWorkload(t.Context(), log, wl2.Clone().Obj())
+	cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl1", "training", "cq", now).Obj())
+	cache.AddOrUpdateWorkload(t.Context(), log, admittedWorkload("wl2", "inference", "cq", now).Obj())
 
 	cqSeries := map[string]string{"cluster_queue": cq.Name}
 	cqScopedMetrics := map[string]*prometheus.GaugeVec{

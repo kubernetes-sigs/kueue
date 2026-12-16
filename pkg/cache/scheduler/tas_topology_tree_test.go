@@ -86,6 +86,20 @@ func TestTreeVirtualLevelKeyedByNodeName(t *testing.T) {
 	}
 }
 
+func makeTreeTestNode(name, block, rack string) *corev1.Node {
+	return testingnode.MakeNode(name).
+		Label(treeTestBlockLabel, block).
+		Label(treeTestRackLabel, rack).
+		Label(corev1.LabelHostname, name).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("16Gi"),
+			corev1.ResourcePods:   resource.MustParse("110"),
+		}).
+		Ready().
+		Obj()
+}
+
 func treeTestBalancedRequests(name kueue.PodSetReference) FlavorTASRequests {
 	return FlavorTASRequests{{
 		PodSet: &kueue.PodSet{
@@ -100,15 +114,8 @@ func treeTestBalancedRequests(name kueue.PodSetReference) FlavorTASRequests {
 }
 
 func TestNewTopologyTreeCopiesAndRightSizesNodeSlice(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	nodes := make([]*corev1.Node, 1, 100)
-	nodes[0] = readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj()
+	nodes[0] = makeTreeTestNode("n1", "b1", "r1")
 
 	tree := newTopologyTree([]string{corev1.LabelHostname}, nodes, 0)
 	if got, want := cap(tree.nodes), len(tree.nodes); got != want {
@@ -211,20 +218,13 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			readyTreeNode := testingnode.MakeNode("").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("4"),
-					corev1.ResourceMemory: resource.MustParse("16Gi"),
-					corev1.ResourcePods:   resource.MustParse("110"),
-				}).
-				Ready()
 			ctx, log := utiltesting.ContextWithLog(t)
 			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			for _, n := range []*corev1.Node{
-				readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
-				readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
-				readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
-				readyTreeNode.Clone().Name("n4").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r3").Label(corev1.LabelHostname, "n4").Obj(),
+				makeTreeTestNode("n1", "b1", "r1"),
+				makeTreeTestNode("n2", "b1", "r1"),
+				makeTreeTestNode("n3", "b1", "r2"),
+				makeTreeTestNode("n4", "b2", "r3"),
 			} {
 				tasCache.SyncNode(n)
 			}
@@ -269,17 +269,10 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 }
 
 func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
+	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
 		topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
 		flavorInformation{TopologyName: "default"},
@@ -314,18 +307,11 @@ func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 }
 
 func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASCacheTopologyTree, false)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
+	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
 		topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
 		flavorInformation{TopologyName: "default"},
@@ -349,18 +335,11 @@ func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
 }
 
 func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
+	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
 		topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
 		flavorInformation{TopologyName: "default"},
@@ -391,18 +370,11 @@ func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 }
 
 func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
+	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
 		topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
 		flavorInformation{TopologyName: "default"},
@@ -452,13 +424,6 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 }
 
 func TestTopologyTreeInvalidation(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	baseNode := testingnode.MakeNode("n3").
 		Label(treeTestBlockLabel, "b3").
 		Label(treeTestRackLabel, "r3").
@@ -476,27 +441,19 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 		"heartbeat-only update": {
 			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
-				tasCache.SyncNode(readyTreeNode.Clone().
-					Name("n1").
-					Label(treeTestBlockLabel, "b1").
-					Label(treeTestRackLabel, "r1").
-					Label(corev1.LabelHostname, "n1").
-					ResourceVersion("2").
-					ConditionHeartbeat(corev1.NodeReady, metav1.Now()).
-					Obj())
+				node := makeTreeTestNode("n1", "b1", "r1")
+				node.ResourceVersion = "2"
+				node.Status.Conditions[0].LastHeartbeatTime = metav1.Now()
+				tasCache.SyncNode(node)
 			},
 			wantTreeReused: true,
 		},
 		"allocatable change": {
 			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
-				tasCache.SyncNode(readyTreeNode.Clone().
-					Name("n1").
-					Label(treeTestBlockLabel, "b1").
-					Label(treeTestRackLabel, "r1").
-					Label(corev1.LabelHostname, "n1").
-					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}).
-					Obj())
+				node := makeTreeTestNode("n1", "b1", "r1")
+				node.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("8")
+				tasCache.SyncNode(node)
 			},
 			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
 				n1Capacity := snapshot.leafCapacityOf(snapshot.leaves[utiltas.TopologyDomainID("n1")])
@@ -508,7 +465,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 		"node added": {
 			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
-				tasCache.SyncNode(readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b3").Label(treeTestRackLabel, "r3").Label(corev1.LabelHostname, "n3").Obj())
+				tasCache.SyncNode(makeTreeTestNode("n3", "b3", "r3"))
 			},
 			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
 				if _, found := snapshot.domainsPerLevel[0][utiltas.DomainID([]string{"b3"})]; !found {
@@ -576,8 +533,8 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-			tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
-			tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+			tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
+			tasCache.SyncNode(makeTreeTestNode("n2", "b2", "r2"))
 			for _, node := range tc.extraNodes {
 				tasCache.SyncNode(node)
 			}
@@ -610,19 +567,12 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 }
 
 func TestFlavorSnapshotFromOlderNodesSnapshot(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	ctx, log := utiltesting.ContextWithLog(t)
 	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 	olderNodesSnapshot := tasCache.nodesCache.snapshot()
 
-	tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+	tasCache.SyncNode(makeTreeTestNode("n2", "b2", "r2"))
 	newerNodesSnapshot := tasCache.nodesCache.snapshot()
 
 	fc := tasCache.NewTASFlavorCache(
@@ -723,13 +673,6 @@ func validateTopologyTreeStateIndexes(t *testing.T, tree *topologyTree) {
 }
 
 func TestNewTopologyTree(t *testing.T) {
-	readyTreeNode := testingnode.MakeNode("").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("4"),
-			corev1.ResourceMemory: resource.MustParse("16Gi"),
-			corev1.ResourcePods:   resource.MustParse("110"),
-		}).
-		Ready()
 	tests := map[string]struct {
 		nodeFeasibility bool
 		levels          []string
@@ -739,9 +682,9 @@ func TestNewTopologyTree(t *testing.T) {
 		"lowest level is hostname": {
 			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			nodes: []*corev1.Node{
-				readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
-				readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
-				readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
+				makeTreeTestNode("n1", "b1", "r1"),
+				makeTreeTestNode("n2", "b1", "r1"),
+				makeTreeTestNode("n3", "b1", "r2"),
 			},
 			want: map[domainKey]topologyTreeDomainDump{
 				{Level: 0, ID: "b1"}: {
@@ -787,9 +730,9 @@ func TestNewTopologyTree(t *testing.T) {
 			// rack aggregates its nodes' capacity and carries no node of its own.
 			levels: []string{treeTestBlockLabel, treeTestRackLabel},
 			nodes: []*corev1.Node{
-				readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
-				readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
-				readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
+				makeTreeTestNode("n1", "b1", "r1"),
+				makeTreeTestNode("n2", "b1", "r1"),
+				makeTreeTestNode("n3", "b1", "r2"),
 			},
 			want: map[domainKey]topologyTreeDomainDump{
 				{Level: 0, ID: "b1"}: {
@@ -815,9 +758,9 @@ func TestNewTopologyTree(t *testing.T) {
 			nodeFeasibility: true,
 			levels:          []string{treeTestBlockLabel, treeTestRackLabel},
 			nodes: []*corev1.Node{
-				readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
-				readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
-				readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
+				makeTreeTestNode("n1", "b1", "r1"),
+				makeTreeTestNode("n2", "b1", "r1"),
+				makeTreeTestNode("n3", "b1", "r2"),
 			},
 			want: map[domainKey]topologyTreeDomainDump{
 				{Level: 0, ID: "b1"}: {
@@ -894,7 +837,7 @@ func TestNewTopologyTree(t *testing.T) {
 		"leaf and root IDs collide": {
 			levels: []string{treeTestBlockLabel, corev1.LabelHostname},
 			nodes: []*corev1.Node{
-				readyTreeNode.Clone().Name("b1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "b1").Obj(),
+				makeTreeTestNode("b1", "b1", "r1"),
 			},
 			want: map[domainKey]topologyTreeDomainDump{
 				{Level: 0, ID: "b1"}: {
