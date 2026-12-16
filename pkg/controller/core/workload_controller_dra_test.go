@@ -2513,7 +2513,7 @@ func TestResourceSliceHandler_Update(t *testing.T) {
 	}{
 		"update that keeps the generation is ignored": {
 			oldSlice: testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Device("gpu-0").Obj(),
-			newSlice: testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Device("gpu-0").Obj(),
+			newSlice: testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Device("gpu-0").Label("example.com/updated", "true").Obj(),
 		},
 		"update that changes the generation requeues workloads held back by DRA": {
 			oldSlice:     testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Obj(),
