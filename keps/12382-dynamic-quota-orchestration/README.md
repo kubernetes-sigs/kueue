@@ -34,6 +34,7 @@
   - [Source of Truth for Quotas](#source-of-truth-for-quotas)
   - [Proportional distribution and rounding](#proportional-distribution-and-rounding)
   - [Effective quota construction](#effective-quota-construction)
+  - [Order of effective quota updates](#order-of-effective-quota-updates)
   - [Resource transformations and DRA resource mappings](#resource-transformations-and-dra-resource-mappings)
   - [Stale Effective Quota](#stale-effective-quota)
     - [Expiration with <code>expirationTime</code> (since v0.21)](#expiration-with-expirationtime-since-v021)
@@ -680,7 +681,8 @@ stateDiagram-v2
 Kueue continues using any persisted `status.effectiveQuotas` values, which may
 represent different allocation versions until a retry succeeds. In particular,
 this status change alone does not prevent transient overcommit during
-redistribution.
+redistribution. See [Order of effective quota updates](#order-of-effective-quota-updates)
+for the values that Kueue can use in the meantime.
 
 This set of condition types and reasons is provisional for Alpha and will be re-evaluated in Beta based on user and operational feedback.
 
@@ -921,6 +923,44 @@ More precisely, borrowingLimit is copied unchanged. A non-null lendingLimit is c
 for Cohorts, but capped at the effective nominalQuota for ClusterQueues.
 
 This behavior is subject to be re-evaluated in the later releases.
+
+### Order of effective quota updates
+
+DQO updates `status.effectiveQuotas` of one ClusterQueue or Cohort at a time,
+and the scheduler can run between two updates. If DQO decreases a quota before
+it increases the quota that compensates for it, the sum of the quotas can be
+lower than the usage for a short time. The scheduler then preempts more
+workloads than necessary.
+
+To prevent this, DQO updates the subtree in two passes:
+1. DQO writes the increases of nominalQuota. An object can also have a decrease
+   of a `(ResourceFlavor, resource)` pair that another object increases. Such an
+   object keeps its current quota for that pair in this pass.
+2. DQO writes the decreases of nominalQuota.
+
+As a result, for each `(ResourceFlavor, resource)` pair, the sum of the
+effective quotas is not lower than the lower of its values before and after the
+redistribution. Between the two passes, the sum can be higher than the
+aggregated capacity. During that time, Kueue can admit workloads above the
+capacity.
+
+If the update of an increase fails, DQO does not write the decreases of the same
+`(ResourceFlavor, resource)` pair in that reconciliation, while still writing
+other decreases and `expirationTime` renewals on the same object. If the failed
+pair was removed from `spec.resourceGroups` and the object had no increase in
+the first pass, DQO skips updating that object in that reconciliation instead. The sum of the effective quotas can then stay above
+the aggregated capacity until a retry succeeds.
+
+The order does not protect these cases:
+- An object no longer lists a flavor or a resource in `spec.resourceGroups`, and
+  it gets an increase for another pair. The object loses the removed quota in
+  the first pass.
+- The effective quota of an object is expired. Kueue uses the new effective
+  quota only after the ClusterQueue or Cohort controller sets the
+  `EffectiveQuotaActive` condition to `True`.
+- Quota moves between a ClusterQueue and a Cohort. Kueue watches ClusterQueues
+  and Cohorts separately, so the scheduler can observe the decrease before the
+  increase for a short time.
 
 ### Resource transformations and DRA resource mappings
 
@@ -1196,6 +1236,9 @@ Unit tests will cover:
   and the requeue for `expirationTime` (with a fake clock)
 - the source of truth helpers ignoring `status.effectiveQuotas` with
   `EffectiveQuotaActive=False`, and never expiring it without `expirationTime`
+- the order of `status.effectiveQuotas` updates in a redistribution: increases
+  before decreases, a current quota kept until the second pass, and no decrease
+  of a `(ResourceFlavor, resource)` pair after a failed increase of that pair
 
 #### Integration Tests
 
@@ -1266,6 +1309,7 @@ Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 - 2026 Nov 05: Make expiration opt-in for Alpha with no default `effectiveQuotaTTLSeconds`, and raise its maximum to 7 days.
 - 2026 Nov 06: Rename the condition to `EffectiveQuotaActive`, with reasons `Ready` and `Expired`, and set it to `True` also when `validUntil` is not set.
 - 2026 Nov 19: Rename `validUntil` to `expirationTime` and `effectiveQuotaTTLSeconds` to `effectiveQuotasTTLSeconds`, and replace the reason `Ready` with `Issued` and `Renewed`.
+- 2026 Dec 16: Describe the order of effective quota updates: increases before decreases.
 
 ## Drawbacks
 
