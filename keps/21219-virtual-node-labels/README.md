@@ -439,7 +439,7 @@ Kueue sets two annotations on the Pods from which it removes managed keys.
   It is only for users and admins who inspect the Pod.
 - `kueue.x-k8s.io/virtual-node-label-constraints` is set only on Pods of the Pod-based integrations.
   Its value is a JSON object with two optional fields: `nodeSelector` holds the removed node selector entries, and `nodeAffinity` holds the node affinity that the Pod had before the removal.
-  Kueue reads it when it builds the Workload from the Pod.
+  Kueue reads it when it builds the Workload from the Pod, and copies it to the Pod template of the PodSet when it records a removed node selector entry or a changed required node affinity.
 
 #### Feature gate
 
@@ -497,7 +497,7 @@ It rejects the Pod when the value:
 - is not a JSON object of the form in [Pod annotations](#pod-annotations),
 - has a node selector key that is not a managed key,
 - has a node selector entry that is not a valid label key and value, or
-- has a `nodeAffinity` (including an omitted one) that differs from the node affinity of the Pod after the [removal of managed keys](#removal-of-managed-keys-from-pods).
+- has a recorded `nodeAffinity` (treating an omitted one as empty) that, after applying the [removal of managed keys](#removal-of-managed-keys-from-pods) to its required and preferred terms, differs from the node affinity of the Pod.
 
 A value that passes has the same effect as the same constraints in the Pod spec, so a user gains nothing by setting the annotation.
 The last check also rejects a Pod whose node affinity another mutating webhook changed after Kueue's webhook.
@@ -563,8 +563,11 @@ Any other flavor leaves the choice of the node to `kube-scheduler`, which does n
 When Kueue assigns flavors to a PodSet, a flavor that is not eligible does not fit if one of these is true:
 
 - The PodSet uses a managed key.
+- The Pod template of the PodSet carries the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
 - `spec.nodeLabels` of the flavor has a managed key.
 - A level of the `Topology` of the flavor is a managed key.
+
+Kueue checks the second condition whenever `TASVirtualNodeLabels` is enabled, even when the replica has no matching source configured or `virtualNodeLabels.sources` is empty.
 
 The `QuotaReserved` condition of the Workload then has the message `Flavor "<name>" does not support virtual node labels`, next to the other reasons why flavors do not fit.
 If the flavor is a TAS flavor whose topology information is not yet in the TAS cache, the message is instead `Flavor "<name>" information missing in TAS cache`.
@@ -575,8 +578,8 @@ There, a PodSet that uses a managed key needs such an annotation, for example `k
 A managed key in a preferred node affinity term does not make a flavor unfit, because a preference does not need to be enforced.
 
 A flavor without TAS can give only quota for a resource that the Pods do not request, such as the output of a resource transformation.
-Such a flavor does not choose nodes, so the first condition does not apply to it when the PodSet has a TAS annotation.
-The second condition still applies to it.
+Such a flavor does not choose nodes, so the first two conditions do not apply to it when the PodSet has a TAS annotation.
+The `spec.nodeLabels` condition still applies to it.
 
 Ungating does not change.
 The `TopologyAssignment` of an eligible flavor has only the `kubernetes.io/hostname` level, so Kueue adds only that node selector to the Pod.
@@ -605,8 +608,10 @@ For a Pod of a Pod-based integration, the webhook also:
   Pods that differ only in managed keys then stay in different PodSets.
 - Records what it removed in `kueue.x-k8s.io/virtual-node-label-constraints`.
 
-When Kueue builds the Workload from such a Pod, it adds the recorded node selector entries to the node selector of the Pod, and it uses the recorded node affinity in place of the node affinity of the Pod.
+When Kueue builds the Workload from such a Pod, it adds the recorded node selector entries to the node selector of the Pod, and it uses the recorded original node affinity in place of the node affinity of the Pod.
 A recorded entry does not replace an entry of the Pod with the same key.
+If any Pod of a PodSet carries `kueue.x-k8s.io/virtual-node-label-constraints` with a non-empty `nodeSelector` or with a required node affinity that differs from the Pod spec, Kueue also copies that annotation to the Pod template of the PodSet in the Workload.
+When only preferred node affinity terms changed (or the annotation is empty), Kueue does not copy it, so a flavor without TAS remains eligible.
 When Kueue starts such a Pod, it does not copy managed keys from `spec.nodeLabels` of the flavor to the Pod, and it adds these keys to `kueue.x-k8s.io/dropped-virtual-node-labels`.
 For a job object, Kueue copies them to the Pod template as today, and the webhook removes them from the Pods.
 
@@ -621,7 +626,11 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
 
 - With more than one replica of `kueue-controller-manager`, enable `TASVirtualNodeLabels` with empty `virtualNodeLabels.sources` first, wait for all replicas to restart, and add `sources` in a second rollout.
   Without the two steps, a new replica can remove managed keys from a Pod of a Pod-based integration before an old leader can read `kueue.x-k8s.io/virtual-node-label-constraints`.
-  While replicas have different `sources` during a rollout, creation of a Pod with managed keys can fail when the mutating and validating webhooks hit different replicas, and the caller must retry.
+  During the second rollout (or any later rollout that adds, changes, or removes `sources`), a leader without a source can see a Pod that another replica already stripped.
+  Because Kueue copies `kueue.x-k8s.io/virtual-node-label-constraints` to the Pod template of the PodSet when required constraints were removed, that leader rejects ineligible flavors (such as flavors without TAS or TAS flavors without a hostname level) instead of admitting the Pod without its constraint.
+  On an eligible TAS flavor, the leader checks the restored constraints and keeps the Workload pending when no node matches until a replica with the source becomes the leader.
+  For integrations whose Workload is not built from the Pods (such as `disaggregatedset.x-k8s.io/disaggregatedset` or a `Job` using a TAS flavor without a hostname level), or for `NotIn` and `DoesNotExist` node affinity on keys absent from Node objects, pause admission on affected ClusterQueues (for example with `stopPolicy: Hold`) while changing `sources`.
+  While replicas have different `sources` during a rollout, creation of a Pod with managed keys can also fail when the mutating and validating webhooks hit different replicas, and the caller must retry.
   On rollback, remove `virtualNodeLabels.sources` in one rollout and disable the feature gate in the next.
 - Kueue removes a managed key from Pods whether or not Node objects still have a label with that key.
   An admin can therefore enable a source while the Node labels are still present, compare the placement, and remove the Node labels later.
@@ -654,7 +663,8 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
 - **`TASNodeFeasibilityForAllLevels`**: with this feature gate TAS checks each node also when the `Topology` has no hostname level.
   The `TopologyAssignment` still names domains with several nodes, so such a flavor is not eligible.
 - **`SchedulerLibraryIntegration` and `SchedulerLibraryDeepIntegration`**: `SchedulerLibraryIntegration` works because the scheduler library runs in-process inside Kueue against effective node labels, and Kueue still pins Pods to `kubernetes.io/hostname` before `kube-scheduler` runs.
-  `SchedulerLibraryDeepIntegration` uses the same in-process effective node labels, but combining it with this feature depends on separate work to restrict simulated Pods to the nodes of the flavor's topology snapshot so a node missing a virtual topology level cannot be selected.
+  `SchedulerLibraryDeepIntegration` uses the same in-process effective node labels, but combining it with this feature requires restricting simulated Pods to the nodes of the flavor's topology snapshot so a node missing a virtual topology level cannot be selected.
+  That work is tracked in [#20265](https://github.com/kubernetes-sigs/kueue/issues/20265) (fix in [#20798](https://github.com/kubernetes-sigs/kueue/pull/20798)) and is an Alpha prerequisite (see [Alpha](#alpha)).
   Out-of-process delegation to `kube-scheduler` (for example via native Kubernetes `PodGroup` objects without hostname pinning) is not supported, because `kube-scheduler` reads only `Node` objects.
   If the simulator profiles later enable `InterPodAffinity` or `PodTopologySpread`, simulation can accept a managed key as a `topologyKey` while `kube-scheduler` still evaluates it against the bare `Node` objects.
 - **Inadmissible workload requeue** ([KEP-16450](../16450-configurable-inadmissible-workload-requeuer/README.md)): a change of the effective node labels is a requeue trigger.
@@ -689,10 +699,10 @@ None.
 - Configuration validation: one case for each row of the table and for each rejected value in [Configuration validation](#configuration-validation).
 - Evaluation: the accepted form and each rejected form of the result, label keys that match `managedKeys` and `managedKeyPrefixes`, and an evaluation that exceeds `costLimit`.
 - Effective node labels: both orders of arrival, the order of sources and of objects, a deleted object, and a failed evaluation after a successful one.
-- Flavor eligibility: each of the three conditions with an eligible flavor, a TAS flavor without a hostname level, a flavor without TAS, and a flavor without TAS that gives only quota.
+- Flavor eligibility: each of the four conditions with an eligible flavor, a TAS flavor without a hostname level, a flavor without TAS, and a flavor without TAS that gives only quota, including a PodSet carrying `kueue.x-k8s.io/virtual-node-label-constraints` when `virtualNodeLabels.sources` is empty or lacks the matching source.
 - Removal of managed keys: the node selector, the required and the preferred node affinity, a term with no expression left, a second call of the webhook, an annotation that exists before the call, and the role hash of Pods that differ only in managed keys.
 - Pod validation: each rejected value of the annotation, and a change of the annotation after creation.
-- A Workload built from a Pod with recorded constraints.
+- A Workload built from a Pod (and a mixed Pod group) with recorded constraints, verifying the annotation is copied to the PodSet template only when a node selector entry or required node affinity was removed.
 - Scheduler library integration (`SchedulerLibraryIntegration` and `SchedulerLibraryDeepIntegration`): placement and preemption using virtual node labels in `Topology` levels, `ResourceFlavor.spec.nodeLabels`, `nodeSelector` and `nodeAffinity`, rejection of flavors without a hostname level, and admission after a virtual node label update.
 
 #### Integration tests
@@ -715,6 +725,7 @@ The test also checks that the metrics are exposed.
 
 - The feature is behind the `TASVirtualNodeLabels` feature gate, which is disabled by default.
 - The documentation describes virtual node labels and has an example of a source.
+- [#20265](https://github.com/kubernetes-sigs/kueue/issues/20265) is resolved before shipping `TASVirtualNodeLabels` in Alpha so `SchedulerLibraryDeepIntegration` restricts simulated Pods to the nodes of the flavor's topology snapshot (fix in [#20798](https://github.com/kubernetes-sigs/kueue/pull/20798)).
 
 #### Beta
 
