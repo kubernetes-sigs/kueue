@@ -441,6 +441,15 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
+		"Node Deleted, pending pod ungated onto it -> marked as unavailable, pod patched": {
+			initObjs: []client.Object{
+				baseWorkload.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantPatchedPods:    []string{"pending-pod-selector"},
+		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
 				workloadReassigned,
@@ -454,6 +463,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:    []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes:   nil,
 			ignoreUnhealthyNodes: false,
+			wantPatchedPods:      []string{"late-pod"},
 		},
 		"NodeReady missing, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
@@ -469,6 +479,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:    []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes:   nil,
 			ignoreUnhealthyNodes: false,
+			wantPatchedPods:      []string{"late-pod"},
 		},
 		"Node NotReady, patch fails during removal -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{

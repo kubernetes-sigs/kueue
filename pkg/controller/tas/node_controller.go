@@ -180,21 +180,35 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, err
 	}
 
-	if !nodeExists {
-		log.V(3).Info("Node not found. Marking as failed immediately")
-		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		return ctrl.Result{}, err
-	}
-
-	if readyCondition == nil {
-		log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
-		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		return ctrl.Result{}, err
-	}
-
 	nodeSelectorPodsByWorkload, err := r.listPodsAssignedByNodeSelector(ctx, req.Name)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	if !nodeExists || readyCondition == nil {
+		if !nodeExists {
+			log.V(3).Info("Node not found. Marking as failed immediately")
+		} else {
+			log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
+		}
+		evictedWorkloads, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		// The pending pods pinned to the node can never be scheduled there.
+		latePodWorkloads, err := r.getWorkloadsFromPodsOnNode(ctx, req.Name, affectedWorkloads, nodeSelectorPodsByWorkload)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		for wlKey := range affectedWorkloads.Union(latePodWorkloads) {
+			if evictedWorkloads.Has(wlKey) {
+				continue
+			}
+			if err := r.markPodsFailed(ctx, getPodsToTerminate(nodeSelectorPodsByWorkload[wlKey])); err != nil {
+				return ctrl.Result{}, fmt.Errorf("marking pods as failed: %w", err)
+			}
+		}
+		return ctrl.Result{}, nil
 	}
 
 	latePodWorkloads, err := r.getWorkloadsFromPodsOnNode(ctx, req.Name, affectedWorkloads, nodeSelectorPodsByWorkload)
