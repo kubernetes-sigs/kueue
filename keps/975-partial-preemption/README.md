@@ -789,8 +789,8 @@ make this code solid enough prior to committing the changes necessary to impleme
 - The ungater cap at the target, and the release condition.
 - Webhook validation of the new fields and annotations, with the gate on and off.
 - With TAS: eligibility with `ElasticJobsViaWorkloadSlicesWithTAS` on and off and with topology
-  slices; the reduced placement; the preemptor placed next to a shrunk victim; which Ray Pods are
-  evicted; the quota and the domains released in one update; and no domain given to a replacement
+  slices; the reduced placement; the preemptor placed next to a shrunk victim; which Pods each
+  integration evicts; the quota and the domains released in one update; and no domain given to a replacement
   while the shrink is in progress.
 
 #### Integration tests

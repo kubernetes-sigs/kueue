@@ -582,7 +582,8 @@ func (j *Job) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Work
 	return running[:int32(len(running))-target], nil
 }
 
-// jobCompletionIndex reads the completion-index annotation; an unparseable index sorts last.
+// jobCompletionIndex reads the completion-index annotation; an unparseable index counts as the
+// highest, so PodsToReclaim evicts it first.
 func jobCompletionIndex(p *corev1.Pod) int {
 	if v, ok := p.Annotations[batchv1.JobCompletionIndexAnnotation]; ok {
 		if idx, err := strconv.Atoi(v); err == nil {

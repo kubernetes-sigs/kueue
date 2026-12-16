@@ -67,7 +67,7 @@ func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (ku
 			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount {
 				continue
 			}
-			if psr.TopologyRequest != nil && !canShrinkTopology(ps) || shrinkablePodSet != "" {
+			if (psr.TopologyRequest != nil && !canShrinkTopology(ps)) || shrinkablePodSet != "" {
 				return "", false
 			}
 			shrinkablePodSet = ps.Name
@@ -109,11 +109,12 @@ func ReleasePodSetQuota(psa *kueue.PodSetAssignment, count int32) {
 // HasPendingPreemptionRetainedCount reports whether any admitted PodSet still has an in-flight
 // partial-preemption request above its current effective count.
 func HasPendingPreemptionRetainedCount(wl *kueue.Workload) bool {
-	if wl.Status.Admission == nil {
+	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
 		return false
 	}
+	counts := PodSetsCountsAfterReclaim(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
-		if _, pending := PendingPreemptionRetainedCount(wl, wl.Status.Admission.PodSetAssignments[i].Name); pending {
+		if _, pending := pendingRetainedCount(&wl.Status.Admission.PodSetAssignments[i], counts); pending {
 			return true
 		}
 	}
@@ -127,15 +128,22 @@ func PendingPreemptionRetainedCount(wl *kueue.Workload, podSetName kueue.PodSetR
 		return 0, false
 	}
 	for i := range wl.Status.Admission.PodSetAssignments {
-		psa := &wl.Status.Admission.PodSetAssignments[i]
-		if psa.Name != podSetName || psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
-			continue
+		if psa := &wl.Status.Admission.PodSetAssignments[i]; psa.Name == podSetName {
+			return pendingRetainedCount(psa, PodSetsCountsAfterReclaim(wl))
 		}
-		count := PodSetsCountsAfterReclaim(wl)[psa.Name]
-		target := *psa.PartialPreemption.RetainedCount
-		return target, min(count, ptr.Deref(psa.Count, count)) > target
 	}
 	return 0, false
+}
+
+// pendingRetainedCount returns the partial-preemption target of psa, and whether psa still has
+// an in-flight request above its effective count, given the counts after reclaim.
+func pendingRetainedCount(psa *kueue.PodSetAssignment, counts PodSetsCounts) (int32, bool) {
+	if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
+		return 0, false
+	}
+	count := counts[psa.Name]
+	target := *psa.PartialPreemption.RetainedCount
+	return target, min(count, ptr.Deref(psa.Count, count)) > target
 }
 
 // PreemptionRetainedCount returns the requested partial-preemption target count for the named PodSet.

@@ -265,9 +265,7 @@ func (r *topologyUngater) podsToUngateForPodSet(
 		// Pods recreated above a partial-preemption target stay held by the elastic job gate.
 		// Leave them without a domain until the domains of the Pods that leave are released.
 		// A Pod that already holds a domain still counts against it.
-		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
-			return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
-		})
+		pods = slices.DeleteFunc(pods, isHeldReplacement)
 	}
 	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
 	if err != nil {
@@ -396,6 +394,13 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 	return err == nil, cmp.Or(err, nodeNotFoundErr)
 }
 
+// isHeldReplacement reports whether p still has both the elastic job and the topology
+// scheduling gates, as a Pod recreated above a partial-preemption target does. Such a Pod
+// holds no domain.
+func isHeldReplacement(p *corev1.Pod) bool {
+	return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
+}
+
 // trimPodSetTopologyAssignment releases the topology capacity that the remaining Pods of psa no longer need.
 // It keeps psa whole while its Pods cannot be accounted to the assignment, and reports whether it trimmed psa.
 func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *kueue.Workload, psa *kueue.PodSetAssignment,
@@ -422,8 +427,7 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 	// A Pod that holds a domain behind the elastic gate still blocks the release, so the
 	// release does not depend on when that gate is removed.
 	pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
-		return utilpod.IsTerminated(p) || partiallyPreempted &&
-			utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
+		return utilpod.IsTerminated(p) || (partiallyPreempted && isHeldReplacement(p))
 	})
 	// Include terminating Pods until they disappear or become terminal.
 	// Fewer Pods may be a transient observation before replacements arrive.

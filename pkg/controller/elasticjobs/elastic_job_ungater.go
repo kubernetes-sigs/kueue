@@ -364,7 +364,7 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
 			// The topology ungater releases a PodSet with a topology assignment together with
 			// the domains of the Pods that left.
 			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil ||
-				psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
+				(psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)) {
 				continue
 			}
 			target := *psa.PartialPreemption.RetainedCount
