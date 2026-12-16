@@ -46,10 +46,10 @@ type updatePlan struct {
 // withKeptDecreases returns a copy of p.final in which every flavor and resource
 // pair in keys whose nominalQuota is lower than in p.current keeps its current
 // quota, including its borrowingLimit and lendingLimit. It returns p.final
-// unchanged and false when no pair in p.decreased is in keys.
-func (p *updatePlan) withKeptDecreases(keys sets.Set[quotaKey]) (*kueue.EffectiveQuotaStatus, bool) {
-	if !slices.ContainsFunc(p.decreased, keys.Has) {
-		return p.final, false
+// unchanged when no pair in p.decreased is in keys.
+func (p *updatePlan) withKeptDecreases(keys sets.Set[quotaKey]) *kueue.EffectiveQuotaStatus {
+	if len(keys) == 0 || !slices.ContainsFunc(p.decreased, keys.Has) {
+		return p.final
 	}
 	kept := p.final.DeepCopy()
 	for _, rg := range kept.ResourceGroups {
@@ -65,7 +65,7 @@ func (p *updatePlan) withKeptDecreases(keys sets.Set[quotaKey]) (*kueue.Effectiv
 			}
 		}
 	}
-	return kept, true
+	return kept
 }
 
 func (p *updatePlan) effectiveQuotas() *kueue.EffectiveQuotaStatus {
@@ -89,16 +89,14 @@ func (p *updatePlan) setEffectiveQuotas(quotas *kueue.EffectiveQuotaStatus) {
 }
 
 // planEffectiveQuotasUpdates builds the planned status updates for all target
-// ClusterQueues and Cohorts, and returns the flavor and resource pairs whose
-// nominal quota at least one target increases.
+// ClusterQueues and Cohorts.
 func planEffectiveQuotasUpdates(
 	orchestratorName string,
 	targetClusterQueues []kueue.ClusterQueue,
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
-) ([]updatePlan, sets.Set[quotaKey]) {
+) []updatePlan {
 	updates := make([]updatePlan, 0, len(targetClusterQueues)+len(targetCohorts))
-	increasedKeys := sets.New[quotaKey]()
 	add := func(
 		obj client.Object,
 		kind kueuealpha.SubtreeRootRefKind,
@@ -112,9 +110,7 @@ func planEffectiveQuotasUpdates(
 			allocatedQuantities,
 			getParticipantID(kind, obj.GetName()),
 		)
-		update := planEffectiveQuotasUpdate(obj, kind, currentResourceGroups, final)
-		increasedKeys.Insert(update.increased...)
-		updates = append(updates, update)
+		updates = append(updates, planEffectiveQuotasUpdate(obj, kind, currentResourceGroups, final))
 	}
 	for i := range targetClusterQueues {
 		clusterQueue := &targetClusterQueues[i]
@@ -124,7 +120,7 @@ func planEffectiveQuotasUpdates(
 		cohort := &targetCohorts[i]
 		add(cohort, kueuealpha.CohortSubtreeRootRefKind, cohort.Spec.ResourceGroups, resourcegroups.EffectiveCohortResourceGroups(cohort))
 	}
-	return updates, increasedKeys
+	return updates
 }
 
 // planEffectiveQuotasUpdate compares final with the quotas that the scheduler uses
