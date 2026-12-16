@@ -148,7 +148,43 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu25.Clone().Obj()},
 			},
 		},
-		"a ClusterQueue that exchanges quotas keeps the current quota and lendingLimit until the second pass": {
+		"increases-only runs before mixed, which runs before decreases-only": {
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "1").Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "75").Obj())).Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "1").
+						Resource("example.com/gpu", "3").
+						Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75").
+						Resource("example.com/gpu", "25").Obj())).Obj()).
+					Obj(),
+				threeShares.Clone().Name("cq-c").EffectiveQuotaStatus(cpu25.Clone().Obj()).Obj(),
+			},
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-c", EffectiveQuotas: cpu75.Clone().Obj()},
+				{
+					Kind: "ClusterQueue",
+					Name: "cq-b",
+					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "25").
+						Resource("example.com/gpu", "75").Obj())).Obj(),
+				},
+				{
+					Kind: "ClusterQueue",
+					Name: "cq-a",
+					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().
+						ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "25").Obj())).
+						Obj(),
+				},
+			},
+		},
+		"a cyclic exchange updates each mixed ClusterQueue once to its final quota": {
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -163,14 +199,6 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				memoryHeavy.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).Obj(),
 			},
 			wantStatusUpdates: []statusUpdate{
-				{
-					Kind: "ClusterQueue",
-					Name: "cq-a",
-					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
-						Resource(corev1.ResourceCPU, "75").
-						Resource(corev1.ResourceMemory, "75", "", "50").Obj())).Obj(),
-				},
-				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
 				{
 					Kind: "ClusterQueue",
 					Name: "cq-a",
@@ -265,50 +293,78 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu100.Clone().Obj()},
 			},
 		},
-		"a ClusterQueue that removes a resource while gaining another drops the removed resource in the first pass": {
+		"a ClusterQueue that removes a resource while gaining another runs after pure increases": {
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				oneShare.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).Obj(),
 				utiltestingapi.MakeClusterQueue("cq-b").Cohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "1").Obj()).
-					EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "25").Obj())).Obj()).
 					Obj(),
 			},
 			wantStatusUpdates: []statusUpdate{
-				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu100.Clone().Obj()},
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: memory100.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu100.Clone().Obj()},
 			},
 		},
-		"a two-pass ClusterQueue that already dropped a removed resource still applies other decreases": {
+		"a failed increase keeps only the failed quota and lendingLimit on a mixed ClusterQueue": {
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
-				cpuHeavy.Clone().Name("cq-a").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
-					Resource(corev1.ResourceCPU, "25").
-					Resource(corev1.ResourceMemory, "75").
-					Resource("example.com/gpu", "75").Obj())).Obj()).Obj(),
-				memoryHeavy.Clone().Name("cq-b").EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "1", "", "50").
+						Resource(corev1.ResourceMemory, "3").
+						Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75", "", "50").
+						Resource(corev1.ResourceMemory, "25").Obj())).Obj()).
+					Obj(),
+				threeShares.Clone().Name("cq-b").EffectiveQuotaStatus(cpu25.Clone().Obj()).Obj(),
 				utiltestingapi.MakeClusterQueue("cq-c").Cohort("root").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "1").Obj()).
-					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "25").Obj())).Obj()).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "1").Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "75").Obj())).Obj()).
 					Obj(),
 			},
-			statusUpdateErrs: map[string]error{"cq-c": errInjectedStatusUpdate},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
 			wantErr:          errInjectedStatusUpdate,
 			wantStatusUpdates: []statusUpdate{
-				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
-				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75.Clone().Obj()},
+				{
+					Kind: "ClusterQueue",
+					Name: "cq-a",
+					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "75", "", "50").
+						Resource(corev1.ResourceMemory, "75").Obj())).Obj(),
+				},
 				{
 					Kind: "ClusterQueue",
 					Name: "cq-c",
 					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().
-						ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "100").Obj())).
+						ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "25").Obj())).
 						Obj(),
 				},
-				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu75Memory25.Clone().Obj()},
-				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu25Memory75.Clone().Obj()},
 			},
 		},
-		"a ClusterQueue whose first update fails is not updated again": {
+		"a failed increase skips a mixed ClusterQueue that removed the failed resource and propagates its increases": {
+			cohorts: []*kueue.Cohort{root.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "3").Obj()).
+					EffectiveQuotaStatus(cpu75Memory25.Clone().Obj()).
+					Obj(),
+				oneShare.Clone().Name("cq-b").EffectiveQuotaStatus(cpu25.Clone().Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("cq-c").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "1").Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "75").Obj())).Obj()).
+					Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantStatusUpdates: []statusUpdate{
+				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu100.Clone().Obj()},
+			},
+		},
+		"a failed mixed ClusterQueue keeps its failed increase on a later mixed ClusterQueue": {
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				cpuHeavy.Clone().Name("cq-a").EffectiveQuotaStatus(cpu25Memory75.Clone().Obj()).Obj(),
@@ -317,7 +373,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			statusUpdateErrs: map[string]error{"cq-a": errInjectedStatusUpdate},
 			wantErr:          errInjectedStatusUpdate,
 			wantStatusUpdates: []statusUpdate{
-				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
+				{Kind: "ClusterQueue", Name: "cq-a", EffectiveQuotas: cpu75Memory25.Clone().Obj()},
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75Memory75.Clone().Obj()},
 			},
 		},

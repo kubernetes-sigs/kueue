@@ -219,7 +219,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaExpiration(t *testing.T) {
 			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{"cq": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj()},
 			wantCohorts:       map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(10*time.Second + ttl)).Obj()},
 		},
-		"a ClusterQueue that is updated in both passes gets expirationTime from its second update": {
+		"mixed ClusterQueues are updated once and requeue follows the earliest expirationTime": {
 			clock:    now,
 			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
 			provider: cpuMemoryProvider.DeepCopy(),
@@ -256,70 +256,21 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaExpiration(t *testing.T) {
 					Obj(),
 			},
 			statusUpdateDuration: 10 * time.Second,
-			// Both ClusterQueues are written to gain quota, then again to give up
-			// quota, then the Cohort and the DQO are written.
+			// Each ClusterQueue is written once, then the Cohort and the DQO are written.
 			wantRequeueAfter: ttl/2 - 40*time.Second,
 			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
 				"cq-a": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
 					Resource(corev1.ResourceCPU, "3").
 					Resource(corev1.ResourceMemory, "1").Obj())).
-					ExpirationTime(now.Add(20*time.Second + ttl)).
+					ExpirationTime(now.Add(ttl)).
 					Obj(),
 				"cq-b": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
 					Resource(corev1.ResourceCPU, "1").
 					Resource(corev1.ResourceMemory, "3").Obj())).
-					ExpirationTime(now.Add(30*time.Second + ttl)).
+					ExpirationTime(now.Add(10*time.Second + ttl)).
 					Obj(),
 			},
-			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(40*time.Second + ttl)).Obj()},
-		},
-		"a ClusterQueue that removes a resource while gaining another is not renewed again in the second pass": {
-			clock:    now,
-			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
-			provider: cpuMemoryProvider.DeepCopy(),
-			cohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("root").
-					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(time.Minute)).Obj()).
-					Obj(),
-			},
-			clusterQueues: []*kueue.ClusterQueue{
-				utiltestingapi.MakeClusterQueue("cq-a").
-					Cohort("root").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-						Resource(corev1.ResourceCPU, "4").
-						Obj()).
-					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-						Resource(corev1.ResourceCPU, "1").
-						Resource(corev1.ResourceMemory, "3").Obj())).
-						ExpirationTime(now.Add(ttl)).
-						Obj()).
-					Obj(),
-				utiltestingapi.MakeClusterQueue("cq-b").
-					Cohort("root").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-						Resource(corev1.ResourceMemory, "4").
-						Obj()).
-					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-						Resource(corev1.ResourceCPU, "3").
-						Resource(corev1.ResourceMemory, "1").Obj())).
-						ExpirationTime(now.Add(ttl)).
-						Obj()).
-					Obj(),
-			},
-			// Pass 1 takes 6m (> ttl/2), so a redundant second-pass visit would renew cq-a and cq-b.
-			statusUpdateDuration: 3 * time.Minute,
-			wantRequeueAfter:     time.Nanosecond,
-			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
-				"cq-a": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-					Resource(corev1.ResourceCPU, "4").Obj())).
-					ExpirationTime(now.Add(ttl)).
-					Obj(),
-				"cq-b": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
-					Resource(corev1.ResourceMemory, "4").Obj())).
-					ExpirationTime(now.Add(3*time.Minute + ttl)).
-					Obj(),
-			},
-			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(6*time.Minute + ttl)).Obj()},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(20*time.Second + ttl)).Obj()},
 		},
 		"a failed increase still renews a donor while keeping the failed flavor and resource": {
 			clock:    now,
