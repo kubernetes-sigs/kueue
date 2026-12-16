@@ -407,7 +407,7 @@ class WorkflowTest(unittest.TestCase):
                     if step["name"] == "Report Success":
                         self.assertEqual(result, "success")
                     else:
-                        self.assertIn("fail", result)
+                        self.assertEqual(result, "fail")
 
     def test_create_draft_release_step_ids(self) -> None:
         steps = self.job_steps("create-draft-release")
