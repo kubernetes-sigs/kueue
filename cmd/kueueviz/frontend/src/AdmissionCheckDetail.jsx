@@ -14,12 +14,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useParams, Link } from 'react-router-dom';
-import { Typography, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, CircularProgress, Box, Chip } from '@mui/material';
-import useWebSocket from './useWebSocket';
-import './App.css';
-import ErrorMessage from './ErrorMessage';
-import ViewYamlButton from './ViewYamlButton';
+import { useParams, Link } from "react-router-dom";
+import {
+  Typography,
+  Paper,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
+  Box,
+  Chip,
+} from "@mui/material";
+import useWebSocket from "./useWebSocket";
+import "./App.css";
+import ErrorMessage from "./ErrorMessage";
+import ViewYamlButton from "./ViewYamlButton";
 
 const AdmissionCheckDetail = () => {
   const { admissionCheckName } = useParams();
@@ -38,8 +50,10 @@ const AdmissionCheckDetail = () => {
 
   const params = check.spec?.parameters;
   const conditions = check.status?.conditions || [];
-  const clusterQueues = [...(check.clusterQueues || [])].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  const clusterQueuesOmitted = (check.omittedPanels || []).includes('clusterQueues');
+  const clusterQueues = [...(check.clusterQueues || [])].sort((a, b) =>
+    (a.name || "").localeCompare(b.name || "")
+  );
+  const clusterQueuesOmitted = (check.omittedPanels || []).includes("clusterQueues");
 
   return (
     <Paper className="parentContainer">
@@ -50,16 +64,18 @@ const AdmissionCheckDetail = () => {
 
       <Box mt={2} display="flex" flexDirection="column" gap={1}>
         <Typography variant="body1">
-          <strong>Controller Name:</strong> {check.spec?.controllerName || '-'}
+          <strong>Controller Name:</strong> {check.spec?.controllerName || "-"}
         </Typography>
         <Typography variant="body1">
-          <strong>Parameters:</strong>{' '}
-          {params ? `${params.kind} (${params.apiGroup}): ${params.name}` : 'None'}
+          <strong>Parameters:</strong>{" "}
+          {params ? `${params.kind} (${params.apiGroup}): ${params.name}` : "None"}
         </Typography>
       </Box>
 
       <Box mt={4} width="100%">
-        <Typography variant="h5" gutterBottom>Conditions</Typography>
+        <Typography variant="h5" gutterBottom>
+          Conditions
+        </Typography>
         {conditions.length === 0 ? (
           <Typography>No conditions reported.</Typography>
         ) : (
@@ -78,8 +94,8 @@ const AdmissionCheckDetail = () => {
                   <TableRow key={cond.type}>
                     <TableCell>{cond.type}</TableCell>
                     <TableCell>{cond.status}</TableCell>
-                    <TableCell>{cond.reason || '-'}</TableCell>
-                    <TableCell>{cond.message || '-'}</TableCell>
+                    <TableCell>{cond.reason || "-"}</TableCell>
+                    <TableCell>{cond.message || "-"}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -90,10 +106,15 @@ const AdmissionCheckDetail = () => {
 
       <Box mt={4} width="100%">
         <Typography variant="h5" gutterBottom>
-          Cluster Queues Using This Admission Check {clusterQueues.length > 0 && <Chip label={clusterQueues.length} size="small" sx={{ ml: 1 }} />}
+          Cluster Queues Using This Admission Check{" "}
+          {clusterQueues.length > 0 && (
+            <Chip label={clusterQueues.length} size="small" sx={{ ml: 1 }} />
+          )}
         </Typography>
         {clusterQueuesOmitted ? (
-          <Typography color="text.secondary">Cluster queues list unavailable due to permissions.</Typography>
+          <Typography color="text.secondary">
+            Cluster queues list unavailable due to permissions.
+          </Typography>
         ) : clusterQueues.length === 0 ? (
           <Typography>No cluster queues are using this admission check.</Typography>
         ) : (
@@ -127,7 +148,7 @@ const AdmissionCheckDetail = () => {
                           ))}
                         </Box>
                       ) : (
-                        'All flavors'
+                        "All flavors"
                       )}
                     </TableCell>
                   </TableRow>

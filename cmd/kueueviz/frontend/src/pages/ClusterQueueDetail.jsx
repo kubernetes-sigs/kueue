@@ -403,7 +403,7 @@ const ClusterQueueDetail = () => {
         </Table>
       </TableContainer>
 
-      <Typography variant="h5" gutterBottom style={{ marginTop: '20px' }}>
+      <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Admission Checks Strategy
       </Typography>
       {clusterQueue.spec?.admissionChecksStrategy?.admissionChecks?.length > 0 ? (
@@ -437,7 +437,7 @@ const ClusterQueueDetail = () => {
                         ))}
                       </Box>
                     ) : (
-                      'All flavors'
+                      "All flavors"
                     )}
                   </TableCell>
                 </TableRow>

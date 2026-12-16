@@ -15,53 +15,61 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { afterEach, describe, it, expect, vi } from 'vitest';
-import '@testing-library/jest-dom/vitest';
-import { cleanup, screen, within } from '@testing-library/react';
-import AdmissionChecks from './AdmissionChecks';
-import { mockWebSocket, renderWithRouter } from './testing/helpers';
+import { afterEach, describe, it, expect, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import { cleanup, screen, within } from "@testing-library/react";
+import AdmissionChecks from "./AdmissionChecks";
+import { mockWebSocket, renderWithRouter } from "./testing/helpers";
 
-vi.mock('./useWebSocket', () => ({ default: vi.fn() }));
-vi.mock('./ViewYamlButton', () => ({
-  default: ({ resourceType, resourceName }) => <span>{`yaml:${resourceType}/${resourceName}`}</span>,
+vi.mock("./useWebSocket", () => ({ default: vi.fn() }));
+vi.mock("./ViewYamlButton", () => ({
+  default: ({ resourceType, resourceName }) => (
+    <span>{`yaml:${resourceType}/${resourceName}`}</span>
+  ),
 }));
 
 afterEach(cleanup);
 
 const render = (response) => {
-  mockWebSocket({ '/ws/admission-checks': response });
+  mockWebSocket({ "/ws/admission-checks": response });
   return renderWithRouter(<AdmissionChecks />);
 };
 
-describe('AdmissionChecks', () => {
-  it('lists admission checks sorted by name with controller, parameters, and status', () => {
+describe("AdmissionChecks", () => {
+  it("lists admission checks sorted by name with controller, parameters, and status", () => {
     render({
       data: [
         {
-          name: 'z-check',
-          spec: { controllerName: 'kueue.x-k8s.io/multikueue' },
-          status: { conditions: [{ type: 'Active', status: 'False' }] },
+          name: "z-check",
+          spec: { controllerName: "kueue.x-k8s.io/multikueue" },
+          status: { conditions: [{ type: "Active", status: "False" }] },
         },
         {
-          name: 'a-check',
+          name: "a-check",
           spec: {
-            controllerName: 'kueue.x-k8s.io/provisioning-request',
-            parameters: { apiGroup: 'kueue.x-k8s.io', kind: 'ProvisioningRequestConfig', name: 'prc-1' },
+            controllerName: "kueue.x-k8s.io/provisioning-request",
+            parameters: {
+              apiGroup: "kueue.x-k8s.io",
+              kind: "ProvisioningRequestConfig",
+              name: "prc-1",
+            },
           },
-          status: { conditions: [{ type: 'Active', status: 'True' }] },
+          status: { conditions: [{ type: "Active", status: "True" }] },
         },
       ],
       error: null,
     });
 
-    const links = screen.getAllByRole('link');
-    expect(links.map((link) => link.textContent)).toEqual(['a-check', 'z-check']);
-    expect(links[0]).toHaveAttribute('href', '/admission-check/a-check');
+    const links = screen.getAllByRole("link");
+    expect(links.map((link) => link.textContent)).toEqual(["a-check", "z-check"]);
+    expect(links[0]).toHaveAttribute("href", "/admission-check/a-check");
 
-    const row = links[0].closest('tr');
-    expect(within(row).getByText('kueue.x-k8s.io/provisioning-request')).toBeInTheDocument();
-    expect(within(row).getByText('ProvisioningRequestConfig (kueue.x-k8s.io): prc-1')).toBeInTheDocument();
-    expect(within(row).getByText('True')).toBeInTheDocument();
-    expect(within(row).getByText('yaml:admissioncheck/a-check')).toBeInTheDocument();
+    const row = links[0].closest("tr");
+    expect(within(row).getByText("kueue.x-k8s.io/provisioning-request")).toBeInTheDocument();
+    expect(
+      within(row).getByText("ProvisioningRequestConfig (kueue.x-k8s.io): prc-1")
+    ).toBeInTheDocument();
+    expect(within(row).getByText("True")).toBeInTheDocument();
+    expect(within(row).getByText("yaml:admissioncheck/a-check")).toBeInTheDocument();
   });
 });
