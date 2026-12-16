@@ -77,6 +77,11 @@ A `DynamicQuotaOrchestrator` is a cluster-scoped object (short name `dqo`).
   is not set by default, and then effective quotas do not expire. When set, it
   must be between 60 (1 minute) and 604800 (7 days). It is available since
   Kueue v0.21.
+- `spec.capacityDistribution.excludedSubtreeRootQuotaRefs` lists up to 64
+  ClusterQueues and Cohorts in the subtree that keep the quotas from
+  `spec.resourceGroups`. See
+  [Exclude ClusterQueues and Cohorts](#exclude-clusterqueues-and-cohorts). It
+  is available since Kueue v0.22.
 
 ### Effective quotas
 
@@ -168,6 +173,52 @@ wins. If both were created at the same time, the smaller UID wins. The winner
 keeps precedence even when it is not distributing, for example because its
 discovery fails. Then no orchestrator updates the subtree.
 
+### Exclude ClusterQueues and Cohorts
+
+Use `spec.capacityDistribution.excludedSubtreeRootQuotaRefs` to keep the quotas
+from `spec.resourceGroups` for some ClusterQueues or Cohorts in the subtree. For
+example, a ClusterQueue for critical workloads can keep its quota when the
+capacity goes down. An entry for a Cohort also excludes all ClusterQueues and
+Cohorts below it. The excluded objects stay in the Cohort tree, so they borrow
+and lend as before.
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: DynamicQuotaOrchestrator
+metadata:
+  name: org-dqo
+spec:
+  capacityDiscovery:
+    providers:
+    - name: demo-provider
+  capacityDistribution:
+    subtreeRootQuotaRef:
+      kind: Cohort
+      name: org
+    excludedSubtreeRootQuotaRefs:
+    - kind: ClusterQueue
+      name: critical
+```
+
+For an excluded ClusterQueue or Cohort:
+
+- Kueue does not write `status.effectiveQuotas`. It removes the effective quotas
+  that this orchestrator wrote before.
+- Kueue leaves the effective quotas that another controller wrote. They do not
+  cause `EffectiveQuotasConflict`.
+- For each pair of flavor and resource, Kueue subtracts the nominal quota of the
+  excluded objects from the effective capacity. Then it splits the rest across
+  the other ClusterQueues and Cohorts in the subtree.
+
+For example, the effective capacity is 15 GPUs. `critical` has a nominal quota
+of 10 GPUs and is excluded. `team-a` has 6 and `team-b` has 4. Then `critical`
+keeps 10 GPUs, `team-a` gets 3 and `team-b` gets 2.
+
+If the nominal quotas of the excluded objects are more than the effective
+capacity, the other ClusterQueues and Cohorts get 0. An entry that matches no
+ClusterQueue or Cohort in the subtree has no effect. The list cannot contain the
+object that `subtreeRootQuotaRef` names.
+
 ## Which quota Kueue uses
 
 When the `DynamicQuotaOrchestration` feature gate is enabled and
@@ -208,6 +259,7 @@ For the other quota fields:
 | Resources per flavor | 64 |
 | Flavors in `effectiveCapacity` | 128 |
 | Resource groups in `effectiveQuotas` | 16 |
+| Entries in `excludedSubtreeRootQuotaRefs` | 64 |
 
 ## Caveats
 
@@ -215,6 +267,10 @@ DQO is alpha. Keep these points in mind:
 
 - When capacity goes down, Kueue does not evict workloads that are already
   admitted. Usage can be above the new quota for a while.
+- An excluded ClusterQueue or Cohort keeps its quotas from
+  `spec.resourceGroups` when the capacity goes down. If the capacity is less
+  than these quotas, the sum of the quotas in the subtree is above the
+  capacity.
 - Effective quotas stay on every object that the orchestrator no longer
   writes. This happens when you delete the DynamicQuotaOrchestrator, remove
   `capacityDistribution`, change `subtreeRootQuotaRef`, or move a ClusterQueue
