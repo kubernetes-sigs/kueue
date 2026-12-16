@@ -9527,6 +9527,8 @@ spec:
                   rule: '!has(oldSelf.clusterName) || !has(self.clusterName) || oldSelf.clusterName == self.clusterName'
                 - message: clusterName and nominatedClusterNames are mutually exclusive
                   rule: '!has(self.clusterName) || (!has(self.nominatedClusterNames) || (has(self.nominatedClusterNames) && size(self.nominatedClusterNames) == 0))'
+                - message: quotaReleaseCount cannot decrease or be cleared once set
+                  rule: '!has(oldSelf.schedulingStats) || !has(oldSelf.schedulingStats.quotaReleaseCount) || (has(self.schedulingStats) && has(self.schedulingStats.quotaReleaseCount) && self.schedulingStats.quotaReleaseCount >= oldSelf.schedulingStats.quotaReleaseCount)'
           type: object
           x-kubernetes-validations:
             - message: podSetAssignments must have the same number of podSets as the spec

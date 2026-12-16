@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +39,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -70,6 +72,8 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 		worker2Rf            *kueue.ResourceFlavor
 		worker2Cq            *kueue.ClusterQueue
 		worker2Lq            *kueue.LocalQueue
+
+		workerRetryLimit *int32
 	)
 
 	ginkgo.BeforeAll(func() {
@@ -78,7 +82,7 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 		})
 	})
 
-	ginkgo.BeforeEach(func() {
+	ginkgo.JustBeforeEach(func() {
 		managerNs = behavioral.CreateNamespaceFromPrefixWithLog(managerTestCluster.ctx, managerTestCluster.client, "mk-prov-")
 		worker1Ns = behavioral.CreateNamespaceWithLog(worker1TestCluster.ctx, worker1TestCluster.client, managerNs.Name)
 		worker2Ns = behavioral.CreateNamespaceWithLog(worker2TestCluster.ctx, worker2TestCluster.client, managerNs.Name)
@@ -123,10 +127,13 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 		behavioral.CreateLocalQueuesAndWaitForActive(managerTestCluster.ctx, managerTestCluster.client, managerLq)
 
 		// Worker 1 setup
-		worker1ProvReqConfig = utiltestingapi.MakeProvisioningRequestConfig("prov-config").
+		worker1ProvReqConfigBuilder := utiltestingapi.MakeProvisioningRequestConfig("prov-config").
 			ProvisioningClass("test-provisioning-class").
-			BaseBackoff(1).
-			Obj()
+			BaseBackoff(1)
+		if workerRetryLimit != nil {
+			worker1ProvReqConfigBuilder.RetryLimit(*workerRetryLimit)
+		}
+		worker1ProvReqConfig = worker1ProvReqConfigBuilder.Obj()
 		gomega.Expect(worker1TestCluster.client.Create(worker1TestCluster.ctx, worker1ProvReqConfig)).Should(gomega.Succeed())
 
 		worker1ProvReqAC = utiltestingapi.MakeAdmissionCheck("prov-ac").
@@ -150,9 +157,12 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 		behavioral.CreateLocalQueuesAndWaitForActive(worker1TestCluster.ctx, worker1TestCluster.client, worker1Lq)
 
 		// Worker 2 setup
-		worker2ProvReqConfig = utiltestingapi.MakeProvisioningRequestConfig("prov-config").
-			ProvisioningClass("test-provisioning-class").
-			Obj()
+		worker2ProvReqConfigBuilder := utiltestingapi.MakeProvisioningRequestConfig("prov-config").
+			ProvisioningClass("test-provisioning-class")
+		if workerRetryLimit != nil {
+			worker2ProvReqConfigBuilder.RetryLimit(*workerRetryLimit)
+		}
+		worker2ProvReqConfig = worker2ProvReqConfigBuilder.Obj()
 		gomega.Expect(worker2TestCluster.client.Create(worker2TestCluster.ctx, worker2ProvReqConfig)).Should(gomega.Succeed())
 
 		worker2ProvReqAC = utiltestingapi.MakeAdmissionCheck("prov-ac").
@@ -495,133 +505,131 @@ var _ = ginkgo.Describe("MultiKueue with ProvisioningRequest", ginkgo.Label("are
 		})
 	})
 
-	ginkgo.It("Should keep the worker workloads deactivated by a rejected ProvisioningRequest and reject the manager workload", func() {
-		ginkgo.By("disabling the retries of the ProvisioningRequests on both workers", func() {
-			for _, worker := range []struct {
-				testCluster cluster
-				prcName     string
-			}{
-				{testCluster: worker1TestCluster, prcName: worker1ProvReqConfig.Name},
-				{testCluster: worker2TestCluster, prcName: worker2ProvReqConfig.Name},
-			} {
+	ginkgo.When("ProvisioningRequest retries are disabled", func() {
+		ginkgo.BeforeEach(func() {
+			workerRetryLimit = new(int32(0))
+		})
+
+		ginkgo.AfterEach(func() {
+			workerRetryLimit = nil
+		})
+
+		ginkgo.It("Should keep the worker workloads deactivated by a rejected ProvisioningRequest and reject the manager workload", func() {
+			job := testingjob.MakeJob("test-job-rejected", managerNs.Name).
+				Queue(kueue.LocalQueueName(managerLq.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			gomega.Expect(managerTestCluster.client.Create(managerTestCluster.ctx, job)).Should(gomega.Succeed())
+
+			wlName := workloadjob.GetWorkloadNameForJob(job.Name, job.UID)
+			managerWlKey := types.NamespacedName{Name: wlName, Namespace: managerNs.Name}
+			worker1WlKey := types.NamespacedName{Name: wlName, Namespace: worker1Ns.Name}
+			worker2WlKey := types.NamespacedName{Name: wlName, Namespace: worker2Ns.Name}
+
+			ginkgo.By("setting quota reservation on manager cluster", func() {
+				admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(managerCq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(managerRf.Name), "2").
+							Obj(),
+					).
+					Obj()
+				integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, managerWlKey, admission)
+			})
+
+			// rejectOnWorker fails the ProvisioningRequest of the worker workload. It does not
+			// wait for the worker to deactivate the workload: once the last worker does, the
+			// manager can delete the worker workloads before a poll observes them.
+			rejectOnWorker := func(testCluster cluster, wlKey types.NamespacedName, cq *kueue.ClusterQueue, rf *kueue.ResourceFlavor, ac *kueue.AdmissionCheck) {
+				ginkgo.GinkgoHelper()
 				gomega.Eventually(func(g gomega.Gomega) {
-					prc := &kueue.ProvisioningRequestConfig{}
-					g.Expect(worker.testCluster.client.Get(worker.testCluster.ctx, types.NamespacedName{Name: worker.prcName}, prc)).To(gomega.Succeed())
-					prc.Spec.RetryStrategy.BackoffLimitCount = new(int32(0))
-					g.Expect(worker.testCluster.client.Update(worker.testCluster.ctx, prc)).To(gomega.Succeed())
+					g.Expect(testCluster.client.Get(testCluster.ctx, wlKey, &kueue.Workload{})).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "2").
+							Obj(),
+					).
+					Obj()
+				integration.SetQuotaReservation(testCluster.ctx, testCluster.client, wlKey, admission)
+
+				provReqKey := types.NamespacedName{
+					Namespace: wlKey.Namespace,
+					Name:      provisioning.ProvisioningRequestName(wlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					provReq := &autoscaling.ProvisioningRequest{}
+					g.Expect(testCluster.client.Get(testCluster.ctx, provReqKey, provReq)).To(gomega.Succeed())
+					apimeta.SetStatusCondition(&provReq.Status.Conditions, metav1.Condition{
+						Type:    autoscaling.Failed,
+						Status:  metav1.ConditionTrue,
+						Reason:  autoscaling.Failed,
+						Message: "insufficient capacity",
+					})
+					g.Expect(testCluster.client.Status().Update(testCluster.ctx, provReq)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			}
-		})
 
-		job := testingjob.MakeJob("test-job-rejected", managerNs.Name).
-			Queue(kueue.LocalQueueName(managerLq.Name)).
-			Request(corev1.ResourceCPU, "2").
-			Obj()
-		gomega.Expect(managerTestCluster.client.Create(managerTestCluster.ctx, job)).Should(gomega.Succeed())
+			var worker1WlUID types.UID
+			ginkgo.By("rejecting the ProvisioningRequest on worker1", func() {
+				rejectOnWorker(worker1TestCluster, worker1WlKey, worker1Cq, worker1Rf, worker1ProvReqAC)
+				gomega.Eventually(func(g gomega.Gomega) {
+					workerWl := &kueue.Workload{}
+					g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, workerWl)).To(gomega.Succeed())
+					g.Expect(workload.IsActive(workerWl)).To(gomega.BeFalse())
+					g.Expect(workload.HasQuotaReservation(workerWl)).To(gomega.BeFalse())
+					worker1WlUID = workerWl.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 
-		wlName := workloadjob.GetWorkloadNameForJob(job.Name, job.UID)
-		managerWlKey := types.NamespacedName{Name: wlName, Namespace: managerNs.Name}
-		worker1WlKey := types.NamespacedName{Name: wlName, Namespace: worker1Ns.Name}
-		worker2WlKey := types.NamespacedName{Name: wlName, Namespace: worker2Ns.Name}
+			ginkgo.By("checking that the manager keeps the deactivated workload on worker1 and waits for worker2", func() {
+				gomega.Consistently(func(g gomega.Gomega) {
+					workerWl := &kueue.Workload{}
+					g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, workerWl)).To(gomega.Succeed())
+					g.Expect(workerWl.UID).To(gomega.Equal(worker1WlUID))
+					g.Expect(workload.IsActive(workerWl)).To(gomega.BeFalse())
+				}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, managerWlKey, multiKueueAC.Name, kueue.CheckStatePending)
+			})
 
-		ginkgo.By("setting quota reservation on manager cluster", func() {
-			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(managerCq.Name)).
-				PodSets(
-					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-						Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(managerRf.Name), "2").
-						Obj(),
-				).
-				Obj()
-			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, managerWlKey, admission)
-		})
+			ginkgo.By("rejecting the ProvisioningRequest on worker2", func() {
+				rejectOnWorker(worker2TestCluster, worker2WlKey, worker2Cq, worker2Rf, worker2ProvReqAC)
+			})
 
-		// rejectOnWorker fails the ProvisioningRequest of the worker workload. It does not
-		// wait for the worker to deactivate the workload: once the last worker does, the
-		// manager can delete the worker workloads before a poll observes them.
-		rejectOnWorker := func(testCluster cluster, wlKey types.NamespacedName, cq *kueue.ClusterQueue, rf *kueue.ResourceFlavor, ac *kueue.AdmissionCheck) {
-			ginkgo.GinkgoHelper()
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(testCluster.client.Get(testCluster.ctx, wlKey, &kueue.Workload{})).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			ginkgo.By("checking that the manager workload is rejected and deactivated", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					managerWl := &kueue.Workload{}
+					g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, managerWlKey, managerWl)).To(gomega.Succeed())
+					g.Expect(workload.IsActive(managerWl)).To(gomega.BeFalse())
+					g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+					g.Expect(managerWl.Status.Conditions).To(gomega.ContainElement(gomega.BeComparableTo(metav1.Condition{
+						Type:   kueue.WorkloadEvicted,
+						Status: metav1.ConditionTrue,
+						Reason: workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadEvictedByAdmissionCheck),
+					}, behavioral.IgnoreConditionTimestampsAndObservedGeneration, cmpopts.IgnoreFields(metav1.Condition{}, "Message"))))
+					g.Expect(managerWl.Status.SchedulingStats).NotTo(gomega.BeNil())
+					g.Expect(managerWl.Status.SchedulingStats.QuotaReleaseCount).To(gomega.HaveValue(gomega.Equal(int64(1))))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 
-			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
-				PodSets(
-					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-						Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "2").
-						Obj(),
-				).
-				Obj()
-			integration.SetQuotaReservation(testCluster.ctx, testCluster.client, wlKey, admission)
-
-			provReqKey := types.NamespacedName{
-				Namespace: wlKey.Namespace,
-				Name:      provisioning.ProvisioningRequestName(wlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
-			}
-			gomega.Eventually(func(g gomega.Gomega) {
-				provReq := &autoscaling.ProvisioningRequest{}
-				g.Expect(testCluster.client.Get(testCluster.ctx, provReqKey, provReq)).To(gomega.Succeed())
-				apimeta.SetStatusCondition(&provReq.Status.Conditions, metav1.Condition{
-					Type:    autoscaling.Failed,
-					Status:  metav1.ConditionTrue,
-					Reason:  autoscaling.Failed,
-					Message: "insufficient capacity",
-				})
-				g.Expect(testCluster.client.Status().Update(testCluster.ctx, provReq)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		}
-
-		var worker1WlUID types.UID
-		ginkgo.By("rejecting the ProvisioningRequest on worker1", func() {
-			rejectOnWorker(worker1TestCluster, worker1WlKey, worker1Cq, worker1Rf, worker1ProvReqAC)
-			gomega.Eventually(func(g gomega.Gomega) {
-				workerWl := &kueue.Workload{}
-				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, workerWl)).To(gomega.Succeed())
-				g.Expect(workload.IsActive(workerWl)).To(gomega.BeFalse())
-				g.Expect(workload.HasQuotaReservation(workerWl)).To(gomega.BeFalse())
-				worker1WlUID = workerWl.UID
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		})
-
-		ginkgo.By("checking that the manager keeps the deactivated workload on worker1 and waits for worker2", func() {
-			gomega.Consistently(func(g gomega.Gomega) {
-				workerWl := &kueue.Workload{}
-				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, workerWl)).To(gomega.Succeed())
-				g.Expect(workerWl.UID).To(gomega.Equal(worker1WlUID))
-				g.Expect(workload.IsActive(workerWl)).To(gomega.BeFalse())
-			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
-			behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, managerWlKey, multiKueueAC.Name, kueue.CheckStatePending)
-		})
-
-		ginkgo.By("rejecting the ProvisioningRequest on worker2", func() {
-			rejectOnWorker(worker2TestCluster, worker2WlKey, worker2Cq, worker2Rf, worker2ProvReqAC)
-		})
-
-		ginkgo.By("checking that the manager workload is rejected and deactivated", func() {
-			gomega.Eventually(func(g gomega.Gomega) {
-				managerWl := &kueue.Workload{}
-				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, managerWlKey, managerWl)).To(gomega.Succeed())
-				g.Expect(workload.IsActive(managerWl)).To(gomega.BeFalse())
-				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
-				g.Expect(managerWl.Status.SchedulingStats).NotTo(gomega.BeNil())
-				g.Expect(managerWl.Status.SchedulingStats.QuotaReleaseCount).To(gomega.HaveValue(gomega.Equal(int64(1))))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		})
-
-		ginkgo.By("checking that the workloads on the workers are deleted and not recreated", func() {
-			for _, worker := range []struct {
-				testCluster cluster
-				wlKey       types.NamespacedName
-			}{
-				{testCluster: worker1TestCluster, wlKey: worker1WlKey},
-				{testCluster: worker2TestCluster, wlKey: worker2WlKey},
-			} {
-				workerWl := utiltestingapi.MakeWorkload(worker.wlKey.Name, worker.wlKey.Namespace).Obj()
-				behavioral.ExpectObjectToBeDeleted(worker.testCluster.ctx, worker.testCluster.client, workerWl, false)
-			}
-			gomega.Consistently(func(g gomega.Gomega) {
-				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
-				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, worker2WlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
-			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			ginkgo.By("checking that the workloads on the workers are deleted and not recreated", func() {
+				for _, worker := range []struct {
+					testCluster cluster
+					wlKey       types.NamespacedName
+				}{
+					{testCluster: worker1TestCluster, wlKey: worker1WlKey},
+					{testCluster: worker2TestCluster, wlKey: worker2WlKey},
+				} {
+					workerWl := utiltestingapi.MakeWorkload(worker.wlKey.Name, worker.wlKey.Namespace).Obj()
+					behavioral.ExpectObjectToBeDeleted(worker.testCluster.ctx, worker.testCluster.client, workerWl, false)
+				}
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, worker1WlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+					g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, worker2WlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+				}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			})
 		})
 	})
 })

@@ -728,3 +728,42 @@ func TestPatchAdmissionStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestPatchAdmissionStatusQuotaReleaseCountStrictApply(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, false)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
+
+	stale := utiltestingapi.MakeWorkload("wl", "ns").
+		ResourceVersion("1").
+		QuotaReleaseCount(0).
+		Obj()
+	latest := stale.DeepCopy()
+	latest.ResourceVersion = "2"
+	latest.Status.SchedulingStats = &kueue.SchedulingStats{QuotaReleaseCount: new(int64(2))}
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(latest).
+		WithStatusSubresource(&kueue.Workload{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+		}).
+		Build()
+
+	err := PatchAdmissionStatus(ctx, cl, stale, fakeClock, func(wl *kueue.Workload) (bool, error) {
+		wl.Status.SchedulingStats = &kueue.SchedulingStats{QuotaReleaseCount: new(int64(1))}
+		return true, nil
+	}, WithLooseOnApply())
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict error when stale loose apply changes quotaReleaseCount, got %v", err)
+	}
+
+	got := &kueue.Workload{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(latest), got); err != nil {
+		t.Fatalf("getting workload: %v", err)
+	}
+	if diff := cmp.Diff(&kueue.SchedulingStats{QuotaReleaseCount: new(int64(2))}, got.Status.SchedulingStats); diff != "" {
+		t.Errorf("unexpected scheduling stats (-want,+got):\n%s", diff)
+	}
+}

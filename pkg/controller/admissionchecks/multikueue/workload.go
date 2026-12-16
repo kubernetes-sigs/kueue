@@ -1006,8 +1006,15 @@ func (w *wlReconciler) reconcileRemoteEviction(
 
 	// workload evicted on manager cluster
 	if workload.IsEvicted(group.local) {
-		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
+		if group.jobAdapter == nil {
+			return true, reconcile.Result{}, nil
+		}
+		exists, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin)
+		if err != nil {
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
+		}
+		if !exists {
+			return true, reconcile.Result{}, nil
 		}
 
 		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)

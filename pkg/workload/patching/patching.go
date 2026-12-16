@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -312,14 +313,23 @@ func PatchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner
 	}, opts)
 }
 
+func quotaReleaseCount(wl *kueue.Workload) int64 {
+	if wl.Status.SchedulingStats == nil {
+		return 0
+	}
+	return ptr.Deref(wl.Status.SchedulingStats.QuotaReleaseCount, 0)
+}
+
 func PatchAdmissionStatus(ctx context.Context, c client.Client, wl *kueue.Workload, clk clock.Clock, update UpdateFunc, options ...PatchStatusOption) error {
 	opts := convertPatchStatusOptions(options)
 	return patchStatus(ctx, c, wl, constants.AdmissionName, func(wl *kueue.Workload) (bool, error) {
+		prevReleaseCount := quotaReleaseCount(wl)
 		if updated, err := update(wl); err != nil || !updated {
 			return updated, err
 		}
 		if opts.ForceApply || !features.Enabled(features.WorkloadRequestUseMergePatch) {
-			wlPatch := prepareWorkloadPatch(wl, opts.StrictApply, clk)
+			strictApply := opts.StrictApply || quotaReleaseCount(wl) != prevReleaseCount
+			wlPatch := prepareWorkloadPatch(wl, strictApply, clk)
 			wlPatch.DeepCopyInto(wl)
 		}
 		return true, nil
