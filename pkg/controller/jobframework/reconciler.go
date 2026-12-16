@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	arrayslices "slices"
 	"strconv"
 	"strings"
 	"time"
@@ -412,7 +411,15 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	log := ctrl.LoggerFrom(ctx).WithValues("job", req.String(), "gvk", job.GVK())
 	ctx = ctrl.LoggerInto(ctx, log)
 
+	// A priority class that is not found yet does not stop the reconcile. The
+	// matched workload is still finished, evicted or stopped below, and the error
+	// is returned at the end, so the job retries with backoff and picks up the
+	// class once it is created.
+	var missingPriorityClassErr error
 	defer func() {
+		if err == nil {
+			err = missingPriorityClassErr
+		}
 		err = r.ignoreUnretryableError(log, err)
 		// controller-runtime logs the returned error without the gvk of log.
 		err = utillogging.ErrorWithValues(err, "gvk", job.GVK())
@@ -459,7 +466,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	// Attempt to retrieve an existing workload (if any) for this job.
 	wl, err := r.ensureOneWorkload(ctx, job)
-	if err != nil {
+	if isMissingPriorityClass(err) {
+		missingPriorityClassErr = err
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1269,10 +1278,53 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
 	// The quota-reserved/no-priorityClassRef legality check lives in
 	// UpdateWorkloadPriority so the ordinary Job and LeaderWorkerSet paths, which
 	// reach the shared helper without this caller's filtering, get the same guard.
-	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
+	priorityErr := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, live...), live...)
+	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
+		return priorityErr
+	}
+	if err := UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...); err != nil {
 		return err
 	}
-	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
+	return priorityErr
+}
+
+// missingPriorityClassError marks a priority class that does not exist yet,
+// found while syncing a workload that reserved quota. The job of such a
+// workload may be running or done, so the callers finish syncing the workload
+// and ReconcileGenericJob handles its finish or eviction before it returns
+// the error.
+type missingPriorityClassError struct {
+	err error
+}
+
+func (e *missingPriorityClassError) Error() string { return e.err.Error() }
+
+func (e *missingPriorityClassError) Unwrap() error { return e.err }
+
+func (e *missingPriorityClassError) Is(target error) bool {
+	_, ok := target.(*missingPriorityClassError)
+	return ok
+}
+
+// deferMissingPriorityClass wraps a not found error from syncing the priority
+// as a missingPriorityClassError when one of wls reserved quota, and returns
+// any other error unchanged. A pending workload still stops the reconcile, so
+// that its queue name and priority keep changing together.
+func deferMissingPriorityClass(err error, wls ...*kueue.Workload) error {
+	if err == nil || !apierrors.IsNotFound(err) {
+		return err
+	}
+	for _, wl := range wls {
+		if wl != nil && workload.HasQuotaReservation(wl) {
+			return &missingPriorityClassError{err: err}
+		}
+	}
+	return err
+}
+
+func isMissingPriorityClass(err error) bool {
+	var missing *missingPriorityClassError
+	return errors.As(err, &missing)
 }
 
 // workloadOwnedBy reports whether the workload is already associated with the
@@ -1450,8 +1502,9 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		return nil, false, nil
 	}
 
-	if err := r.syncWorkloadSliceState(ctx, job, jobObj, wl); err != nil {
-		return nil, true, err
+	priorityErr := r.syncWorkloadSliceState(ctx, job, jobObj, wl)
+	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
+		return nil, true, priorityErr
 	}
 	if wl != nil {
 		if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, wl); err != nil {
@@ -1459,7 +1512,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		}
 	}
 
-	return wl, true, nil
+	return wl, true, priorityErr
 }
 
 // syncCustomAnnotations merges the custom annotations of job into its annotations and patches job if they changed.
@@ -1519,13 +1572,15 @@ func (r *JobReconciler) ensureMatchingWorkload(ctx context.Context, job GenericJ
 		return r.updateWorkloadToMatchJob(ctx, job, job.Object(), toUpdate)
 	}
 
+	var priorityErr error
 	if match != nil {
-		if err := r.syncMatchingWorkload(ctx, job, match); err != nil {
-			return nil, err
+		priorityErr = r.syncMatchingWorkload(ctx, job, match)
+		if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
+			return nil, priorityErr
 		}
 	}
 
-	return match, nil
+	return match, priorityErr
 }
 
 // findMatchingWorkloads returns the Workload that matches job and the Workloads to delete.
@@ -1621,7 +1676,7 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
 		return err
 	}
 
-	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, match); err != nil {
+	if err := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, match), match); err != nil {
 		return err
 	}
 
@@ -1825,21 +1880,8 @@ func updateWorkloadPriority(
 		return nil
 	}
 
-	log := ctrl.LoggerFrom(ctx)
 	priorityClassRef, priority, err := ExtractPriority(ctx, c, r, obj, needsClassChange[0].Spec.PodSets, customPriorityClassFunc)
 	if err != nil {
-		// ExtractPriority has already reported a class that does not exist. The
-		// error keeps a pending workload retrying until the class is created, but
-		// a workload that reserved quota belongs to a job that may be running or
-		// done, and failing here would stop the reconcile before its finish or
-		// eviction is handled. Its priority is left as it is until a later
-		// reconcile finds the class. A reserved workload that already names the
-		// class counts too, since an earlier partial write can leave it there.
-		if apierrors.IsNotFound(err) && (arrayslices.ContainsFunc(needsClassChange, workload.HasQuotaReservation) ||
-			arrayslices.ContainsFunc(sameClassName, workload.HasQuotaReservation)) {
-			log.V(4).Info("Leaving the priority of workloads that reserved quota unchanged, since the class the object asks for is not found")
-			return nil
-		}
 		return fmt.Errorf("prepare workload priority: %w", err)
 	}
 
@@ -1850,6 +1892,7 @@ func updateWorkloadPriority(
 	targets := make([]*kueue.Workload, 0, len(sameClassName)+len(needsClassChange))
 	targets = append(targets, sameClassName...)
 	targets = append(targets, needsClassChange...)
+	log := ctrl.LoggerFrom(ctx)
 	for _, wl := range targets {
 		if priorityStateEqual(wl, priorityClassRef, priority) {
 			continue
@@ -1884,7 +1927,9 @@ func updateWorkloadPriority(
 // reserved quota without a priorityClassRef can no longer be given one.
 func classifyWorkloadsForPriorityUpdate(log logr.Logger, jobPriorityClassName string, wls []*kueue.Workload) (sameClassName, needsClassChange []*kueue.Workload) {
 	for _, wl := range wls {
-		if wl == nil {
+		// A finished workload is no longer scheduled, so its priority does not
+		// matter, and a missing class must not keep a completed job retrying.
+		if wl == nil || workload.IsFinished(wl) {
 			continue
 		}
 		// The API server refuses to add a priorityClassRef once quota is reserved
