@@ -200,11 +200,11 @@ type Manager struct {
 
 	// parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents, for the pending metrics.
 	parentLabels *parentLabels
-	// variantsOfParent and parentOfVariant index the ConcurrentAdmission Variants under their Parent while they have a LocalQueue in workloadAssignedQueues.
+	// variantsOfParent and parentsOfVariant index the ConcurrentAdmission Variants under their Parents while they have a LocalQueue in workloadAssignedQueues.
 	// A Parent label change recounts the LocalQueues of its Variants, which can differ from the LocalQueue of the Parent, for example after the Parent moved while Kueue was not running.
 	// They are kept only with Workload custom labels, because only the pending breakdown needs them.
 	variantsOfParent map[workload.Reference]sets.Set[workload.Reference]
-	parentOfVariant  map[workload.Reference]workload.Reference
+	parentsOfVariant map[workload.Reference][]workload.Reference
 }
 
 // NewManager is a factory for cache.queue.Manager. For tests,
@@ -231,7 +231,7 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		resourceFormatter:      resources.NewResourceFormatter(),
 		parentLabels:           newParentLabels(),
 		variantsOfParent:       make(map[workload.Reference]sets.Set[workload.Reference]),
-		parentOfVariant:        make(map[workload.Reference]workload.Reference),
+		parentsOfVariant:       make(map[workload.Reference][]workload.Reference),
 	}
 	for _, option := range options {
 		option(m)
@@ -1069,31 +1069,34 @@ func (m *Manager) assignWorkload(wl *kueue.Workload, qKey queue.LocalQueueRefere
 }
 
 // indexVariant indexes wl under its Parent when wl is a ConcurrentAdmission Variant.
+// A Variant stays indexed under the Parents it had before, until it is forgotten.
+// Its ClusterQueue keeps a checked out copy as it was popped, so it can still count the Variant under an earlier Parent after its owner reference changed.
 // Must be called with the lock held.
 func (m *Manager) indexVariant(wlKey workload.Reference, wl *kueue.Workload) {
 	if !m.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
 	parent := parentKeyOfVariant(wl)
-	if parent == "" {
+	if parent == "" || slices.Contains(m.parentsOfVariant[wlKey], parent) {
 		return
 	}
-	m.parentOfVariant[wlKey] = parent
+	m.parentsOfVariant[wlKey] = append(m.parentsOfVariant[wlKey], parent)
 	if m.variantsOfParent[parent] == nil {
 		m.variantsOfParent[parent] = sets.New[workload.Reference]()
 	}
 	m.variantsOfParent[parent].Insert(wlKey)
 }
 
-// unindexVariant reverts indexVariant, and does nothing when wlKey is not indexed.
+// unindexVariant removes wlKey from the index, and does nothing when wlKey is not indexed.
 // Must be called with the lock held.
 func (m *Manager) unindexVariant(wlKey workload.Reference) {
-	parent := m.parentOfVariant[wlKey]
-	delete(m.parentOfVariant, wlKey)
-	m.variantsOfParent[parent].Delete(wlKey)
-	if m.variantsOfParent[parent].Len() == 0 {
-		delete(m.variantsOfParent, parent)
+	for _, parent := range m.parentsOfVariant[wlKey] {
+		m.variantsOfParent[parent].Delete(wlKey)
+		if m.variantsOfParent[parent].Len() == 0 {
+			delete(m.variantsOfParent, parent)
+		}
 	}
+	delete(m.parentsOfVariant, wlKey)
 }
 
 func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Reference) {

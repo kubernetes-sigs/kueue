@@ -665,6 +665,44 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 				wantLQ: map[string]float64{"active/b": 1},
 			},
 		},
+		"Variant moved to another Parent while checked out": {
+			{
+				name: "Variant pending",
+				apply: []*kueue.Workload{
+					parent.Clone().Label("team", "c").Obj(),
+					variant.Clone().Name("parent-0").Label("team", "a").Creation(now).Obj(),
+				},
+				wantCQ: map[string]float64{"active/c": 1},
+				wantLQ: map[string]float64{"active/c": 1},
+			},
+			{
+				name:    "Variant checked out",
+				popHead: "parent-0",
+				wantCQ:  map[string]float64{"active/c": 1},
+				wantLQ:  map[string]float64{"active/c": 1},
+			},
+			{
+				// The ClusterQueue keeps the checked out copy, which still has the Parent "parent".
+				name: "owner of the Variant changed",
+				apply: []*kueue.Workload{
+					utiltestingapi.MakeWorkload("parent-0", "ns").
+						Queue("lq").
+						Label("team", "a").
+						ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "other-parent", "other-parent-uid").
+						Request(corev1.ResourceCPU, "1").
+						Creation(now).
+						Obj(),
+				},
+				wantCQ: map[string]float64{"active/c": 1},
+				wantLQ: map[string]float64{"active/c": 1},
+			},
+			{
+				name:         "Parent deleted",
+				deleteParent: true,
+				wantCQ:       map[string]float64{"active/" + untracked: 1},
+				wantLQ:       map[string]float64{"active/" + untracked: 1},
+			},
+		},
 		"LocalQueue of the Variants deleted": {
 			{
 				name: "Variants pending",
@@ -1350,16 +1388,62 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 // Each case starts with the Variant "parent-0" in "lq", the Variant "parent-1" in "lq-b" and a regular Workload in "lq".
 func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 	parentKey := workload.NewReference("ns", "parent")
-	variant := utiltestingapi.MakeWorkload("", "ns").
-		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
+	otherParentKey := workload.NewReference("ns", "other-parent")
+	regular := utiltestingapi.MakeWorkload("", "ns").
 		Label("team", "a").
 		Request(corev1.ResourceCPU, "1")
+	variant := regular.Clone().
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid")
 	cases := map[string]struct {
 		labelSourceKind config.SourceKind
-		// forget are the Workloads deleted and forgotten, as after their deletion.
+		// update are the Workloads updated after the start.
+		update []*kueue.Workload
+		// forget are the Workloads deleted and forgotten after the updates, as after their deletion.
 		forget []string
 		want   map[workload.Reference][]workload.Reference
 	}{
+		"Variant moved to another Parent": {
+			labelSourceKind: config.SourceKindWorkload,
+			update: []*kueue.Workload{
+				regular.Clone().Name("parent-0").Queue("lq").
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "other-parent", "other-parent-uid").
+					Obj(),
+			},
+			// The Variant stays under its earlier Parent until it is forgotten.
+			want: map[workload.Reference][]workload.Reference{
+				parentKey:      {"ns/parent-0", "ns/parent-1"},
+				otherParentKey: {"ns/parent-0"},
+			},
+		},
+		"Variant moved to another Parent and forgotten": {
+			labelSourceKind: config.SourceKindWorkload,
+			update: []*kueue.Workload{
+				regular.Clone().Name("parent-0").Queue("lq").
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "other-parent", "other-parent-uid").
+					Obj(),
+			},
+			forget: []string{"parent-0"},
+			want:   map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-1"}},
+		},
+		"owner reference of a Variant removed": {
+			labelSourceKind: config.SourceKindWorkload,
+			update:          []*kueue.Workload{regular.Clone().Name("parent-0").Queue("lq").Obj()},
+			want:            map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-0", "ns/parent-1"}},
+		},
+		"owner reference of a Variant removed and the Workload forgotten": {
+			labelSourceKind: config.SourceKindWorkload,
+			update:          []*kueue.Workload{regular.Clone().Name("parent-0").Queue("lq").Obj()},
+			forget:          []string{"parent-0"},
+			want:            map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-1"}},
+		},
+		"owner references of all Variants removed": {
+			labelSourceKind: config.SourceKindWorkload,
+			update: []*kueue.Workload{
+				regular.Clone().Name("parent-0").Queue("lq").Obj(),
+				regular.Clone().Name("parent-1").Queue("lq-b").Obj(),
+			},
+			want: map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-0", "ns/parent-1"}},
+		},
 		"Variants and a regular Workload": {
 			labelSourceKind: config.SourceKindWorkload,
 			want:            map[workload.Reference][]workload.Reference{parentKey: {"ns/parent-0", "ns/parent-1"}},
@@ -1402,8 +1486,13 @@ func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 			for _, wl := range []*kueue.Workload{
 				variant.Clone().Name("parent-0").Queue("lq").Obj(),
 				variant.Clone().Name("parent-1").Queue("lq-b").Obj(),
-				utiltestingapi.MakeWorkload("regular", "ns").Queue("lq").Label("team", "a").Request(corev1.ResourceCPU, "1").Obj(),
+				regular.Clone().Name("regular").Queue("lq").Obj(),
 			} {
+				if err := m.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, wl := range tc.update {
 				if err := m.AddOrUpdateWorkload(ctx, log, wl); err != nil {
 					t.Fatal(err)
 				}
@@ -1420,8 +1509,10 @@ func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 			}
 			// Both maps index the same Variants.
 			gotParents := make(map[workload.Reference][]workload.Reference)
-			for variant, parent := range m.parentOfVariant {
-				gotParents[parent] = append(gotParents[parent], variant)
+			for variant, parents := range m.parentsOfVariant {
+				for _, parent := range parents {
+					gotParents[parent] = append(gotParents[parent], variant)
+				}
 			}
 			for _, variants := range gotParents {
 				slices.Sort(variants)
