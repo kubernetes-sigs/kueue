@@ -2495,6 +2495,11 @@ func TestResourceSliceHandler_Update(t *testing.T) {
 	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
 		Queue("lq").
 		Condition(metav1.Condition{
+			Type:   kueue.WorkloadQuotaReserved,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
+		}).
+		Condition(metav1.Condition{
 			Type:   kueue.WorkloadRequeued,
 			Status: metav1.ConditionFalse,
 			Reason: kueue.WorkloadDRAResourcesUnresolved,
@@ -2541,6 +2546,11 @@ func TestResourceSliceHandler_Update(t *testing.T) {
 func TestResourceSliceHandler_DeleteAndGeneric(t *testing.T) {
 	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
 		Queue("lq").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadQuotaReserved,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
+		}).
 		Condition(metav1.Condition{
 			Type:   kueue.WorkloadRequeued,
 			Status: metav1.ConditionFalse,
