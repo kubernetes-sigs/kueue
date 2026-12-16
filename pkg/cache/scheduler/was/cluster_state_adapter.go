@@ -29,22 +29,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/features"
 	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 	schedlibstate "sigs.k8s.io/scheduler-library/pkg/state"
 )
 
 var _ simulator.ClusterState = (*clusterStateAdapter)(nil)
 
-// clusterStateAdapter manages three instances of the scheduler-library cluster state:
-// - main, providing a faithful representation of the cluster,
-// - shallow, matching main, meant to provide a separate Snapshot to be used in shallow integration,
+// clusterStateAdapter manages up to three instances of the scheduler-library cluster state:
+// - deep (created only when SchedulerLibraryDeepIntegration is enabled), providing a faithful representation of the cluster for deep integration,
+// - shallow, matching deep, meant to provide a separate Snapshot to be used in shallow integration,
 // - empty, representing the baseline state of the cluster without any Kueue-managed Pods present.
 // Because the state objects can be accessed only by clusterStateAdapter and under a mutex lock,
 // the states should never become out-of-sync with respect to the Nodes and Pods shared between them.
 type clusterStateAdapter struct {
 	mx sync.Mutex
 
-	mainState    *managedState
+	deepState    *managedState
 	shallowState *managedState
 	emptyState   *managedState
 
@@ -59,13 +60,13 @@ type managedState struct {
 
 // NewWASClusterStateAdapter returns a simulator.ClusterState serving
 // as an adapter for scheduler-library's state.ClusterState.
-// The adapter holds three instances of state.ClusterState:
-//   - two to approximate the cluster, and
-//   - one to simulate the state of the cluster without any Kueue-managed workloads.
+// The adapter holds up to three instances of state.ClusterState:
+//   - shallow, approximating the cluster for shallow integration,
+//   - deep (created only when SchedulerLibraryDeepIntegration is enabled), approximating the cluster for deep integration, and
+//   - empty, simulating the state of the cluster without any Kueue-managed workloads, shared by both.
 //
 // Each is used to maintain a persistent snapshot of the state of the cluster,
-// synced on demand: two to be used by deep and shallow integration,
-// and one representing an empty cluster, to be used by both.
+// synced on demand when NewSimulators is called.
 //
 // The adapter considers Pods as managed by Kueue only if they hold a non-empty
 // reference to their owner Workload via the kueue.WorkloadAnnotation.
@@ -89,8 +90,10 @@ func newWASClusterStateAdapter(
 		nodes: make(map[string]*v1.Node),
 		pods:  make(map[client.ObjectKey]*v1.Pod),
 	}
-	if newAdapter.mainState, err = newManagedState(ctx, schedSim); err != nil {
-		return nil, err
+	if features.Enabled(features.SchedulerLibraryDeepIntegration) {
+		if newAdapter.deepState, err = newManagedState(ctx, schedSim); err != nil {
+			return nil, err
+		}
 	}
 	if newAdapter.shallowState, err = newManagedState(ctx, schedSim); err != nil {
 		return nil, err
@@ -112,7 +115,7 @@ func newManagedState(ctx context.Context, sim *schedLibSimulator.SchedulingSimul
 	}, nil
 }
 
-func (cs *clusterStateAdapter) NewSimulator(ctx context.Context, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
+func (cs *clusterStateAdapter) NewSimulators(ctx context.Context, options ...simulator.Option) (simulator.Simulators, error) {
 	cs.mx.Lock()
 	defer cs.mx.Unlock()
 
@@ -156,7 +159,7 @@ func (cs *clusterStateAdapter) DeleteNodes(ctx context.Context, nodes ...string)
 
 func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *v1.Node, newNode *v1.Node) error {
 	return errors.Join(
-		cs.mainState.syncNode(ctx, oldNode, newNode),
+		cs.deepState.syncNode(ctx, oldNode, newNode),
 		cs.shallowState.syncNode(ctx, oldNode, newNode),
 		cs.emptyState.syncNode(ctx, oldNode, newNode),
 	)
@@ -202,13 +205,16 @@ func (cs *clusterStateAdapter) DeletePods(ctx context.Context, pods ...client.Ob
 
 func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod *v1.Pod, newPod *v1.Pod) error {
 	return errors.Join(
-		cs.mainState.syncPod(ctx, oldPod, newPod),
+		cs.deepState.syncPod(ctx, oldPod, newPod),
 		cs.shallowState.syncPod(ctx, oldPod, newPod),
 		cs.emptyState.syncPod(ctx, oldPod, newPod),
 	)
 }
 
 func (ms *managedState) syncNode(ctx context.Context, old, new *v1.Node) (err error) {
+	if ms == nil {
+		return nil
+	}
 	log := ctrl.LoggerFrom(ctx)
 	switch {
 	case old != nil && new != nil:
@@ -222,6 +228,9 @@ func (ms *managedState) syncNode(ctx context.Context, old, new *v1.Node) (err er
 }
 
 func (ms *managedState) syncPod(ctx context.Context, old, new *v1.Pod) error {
+	if ms == nil {
+		return nil
+	}
 	log := ctrl.LoggerFrom(ctx)
 	// When simulateEmpty, the manager does not track Pods managed by Kueue.
 	if ms.simulateEmpty && old != nil && managedByKueue(old) {

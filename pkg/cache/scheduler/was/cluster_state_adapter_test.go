@@ -30,12 +30,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
 func newTestClusterStateAdapter(t *testing.T) *clusterStateAdapter {
 	t.Helper()
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
 	cs, err := NewWASClusterStateAdapter(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("NewWASClusterStateAdapter() unexpected error: %v", err)
@@ -102,7 +105,7 @@ func assertAdapterState(t *testing.T, cs *clusterStateAdapter, wantNodes []*core
 		t.Errorf("cs.pods len = %d, want %d", len(cs.pods), len(wantAllPods))
 	}
 
-	assertStateContents(t, "mainState", cs.mainState, wantNodes, wantAllPods)
+	assertStateContents(t, "deepState", cs.deepState, wantNodes, wantAllPods)
 	assertStateContents(t, "shallowState", cs.shallowState, wantNodes, wantAllPods)
 	assertStateContents(t, "emptyState", cs.emptyState, wantNodes, wantExternalPods)
 }
@@ -352,13 +355,13 @@ func TestClusterStateAdapter_SyncPods(t *testing.T) {
 			}
 
 			assertAdapterState(t, cs, nodes, tc.wantExternalPods, tc.wantManagedPods)
-			assertNodeRequestedCPU(t, "mainState", cs.mainState, tc.wantMainNodeCPU)
+			assertNodeRequestedCPU(t, "deepState", cs.deepState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "shallowState", cs.shallowState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "emptyState", cs.emptyState, tc.wantEmptyNodeCPU)
 
 			for _, removed := range tc.wantRemovedPods {
-				if _, err := cs.mainState.Cache.GetPod(removed); err == nil {
-					t.Errorf("mainState: old UID %q should have been removed", removed.UID)
+				if _, err := cs.deepState.Cache.GetPod(removed); err == nil {
+					t.Errorf("deepState: old UID %q should have been removed", removed.UID)
 				}
 				if _, err := cs.emptyState.Cache.GetPod(removed); err == nil {
 					t.Errorf("emptyState: old UID %q should have been removed", removed.UID)
@@ -469,7 +472,7 @@ func TestClusterStateAdapter_DeletePods(t *testing.T) {
 			}
 
 			assertAdapterState(t, cs, nodes, tc.wantExternalPods, tc.wantManagedPods)
-			assertNodeRequestedCPU(t, "mainState", cs.mainState, tc.wantMainNodeCPU)
+			assertNodeRequestedCPU(t, "deepState", cs.deepState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "shallowState", cs.shallowState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "emptyState", cs.emptyState, tc.wantEmptyNodeCPU)
 		})
@@ -554,7 +557,7 @@ func TestClusterStateAdapter_KueueOwnershipFlip(t *testing.T) {
 			}
 
 			assertAdapterState(t, cs, nodes, tc.wantExternalPods, tc.wantManagedPods)
-			assertNodeRequestedCPU(t, "mainState", cs.mainState, tc.wantMainNodeCPU)
+			assertNodeRequestedCPU(t, "deepState", cs.deepState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "shallowState", cs.shallowState, tc.wantMainNodeCPU)
 			assertNodeRequestedCPU(t, "emptyState", cs.emptyState, tc.wantEmptyNodeCPU)
 		})
@@ -591,7 +594,7 @@ func TestClusterStateAdapter_SyncPodsRollbackOnFailedReplacement(t *testing.T) {
 
 	// origPod must be restored across all three states and remain tracked in cs.pods.
 	assertAdapterState(t, cs, nodes, []*corev1.Pod{origPod}, nil)
-	assertNodeRequestedCPU(t, "mainState", cs.mainState, map[string]int64{"node-1": 2000})
+	assertNodeRequestedCPU(t, "deepState", cs.deepState, map[string]int64{"node-1": 2000})
 	assertNodeRequestedCPU(t, "shallowState", cs.shallowState, map[string]int64{"node-1": 2000})
 	assertNodeRequestedCPU(t, "emptyState", cs.emptyState, map[string]int64{"node-1": 2000})
 
@@ -674,4 +677,54 @@ func TestManagedByKueue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClusterStateAdapter_DeepIntegrationDisabled(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, false)
+
+	cs, err := NewWASClusterStateAdapter(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("NewWASClusterStateAdapter() unexpected error: %v", err)
+	}
+	if cs.deepState != nil {
+		t.Fatalf("deepState = %v, want nil when SchedulerLibraryDeepIntegration is disabled", cs.deepState)
+	}
+	if cs.shallowState == nil || cs.emptyState == nil {
+		t.Fatalf("shallowState and emptyState must be non-nil (shallowState=%v, emptyState=%v)", cs.shallowState, cs.emptyState)
+	}
+
+	ctx := t.Context()
+	node1 := makeTestNode("node-1", "zone-a", "4", "10")
+	managedPod := testingpod.MakePod("managed-1", "default").
+		UID("uid-managed-1").
+		NodeName("node-1").
+		Annotation(kueue.WorkloadAnnotation, "wl-1").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+	unmanagedPod := testingpod.MakePod("unmanaged-1", "default").
+		UID("uid-unmanaged-1").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "2").
+		Obj()
+
+	if err := cs.SyncNodes(ctx, node1); err != nil {
+		t.Fatalf("SyncNodes() unexpected error: %v", err)
+	}
+	if err := cs.SyncPods(ctx, managedPod, unmanagedPod); err != nil {
+		t.Fatalf("SyncPods() unexpected error: %v", err)
+	}
+
+	assertStateContents(t, "shallowState", cs.shallowState, []*corev1.Node{node1}, []*corev1.Pod{managedPod, unmanagedPod})
+	assertStateContents(t, "emptyState", cs.emptyState, []*corev1.Node{node1}, []*corev1.Pod{unmanagedPod})
+
+	if err := cs.DeletePods(ctx, client.ObjectKeyFromObject(managedPod), client.ObjectKeyFromObject(unmanagedPod)); err != nil {
+		t.Fatalf("DeletePods() unexpected error: %v", err)
+	}
+	if err := cs.DeleteNodes(ctx, node1.Name); err != nil {
+		t.Fatalf("DeleteNodes() unexpected error: %v", err)
+	}
+
+	assertStateContents(t, "shallowState", cs.shallowState, nil, nil)
+	assertStateContents(t, "emptyState", cs.emptyState, nil, nil)
 }

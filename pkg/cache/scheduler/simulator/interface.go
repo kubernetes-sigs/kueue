@@ -33,7 +33,8 @@ import (
 
 type simulatorOptions struct {
 	assumedWorkloads []*kueue.Workload
-	UseShallow       bool
+	ConfigureShallow bool
+	ConfigureDeep    bool
 }
 
 type Option func(*simulatorOptions)
@@ -45,9 +46,17 @@ func WithAssumedWorkloads(wls []*kueue.Workload) Option {
 	}
 }
 
-func UseShallowSnapshot() Option {
+// WithShallow requests a shallow-integration SchedulerSimulator from ClusterState.NewSimulators.
+func WithShallow() Option {
 	return func(o *simulatorOptions) {
-		o.UseShallow = true
+		o.ConfigureShallow = true
+	}
+}
+
+// WithDeep requests a deep-integration SchedulerSimulator from ClusterState.NewSimulators.
+func WithDeep() Option {
+	return func(o *simulatorOptions) {
+		o.ConfigureDeep = true
 	}
 }
 
@@ -73,19 +82,27 @@ type Factory interface {
 	NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...Option) (SchedulerSimulator, error)
 }
 
+// Simulators holds the per-cycle SchedulerSimulator instances built from a
+// single consistent snapshot of ClusterState. Either field is nil if that
+// integration mode was not requested or is disabled.
+type Simulators struct {
+	Shallow SchedulerSimulator
+	Deep    SchedulerSimulator
+}
+
 // ClusterState allows tracking the state of the cluster and
-// creating a SchedulerSimulator based on said state,
-// snapshotted at the time of calling NewSimulator.
+// creating SchedulerSimulator instances based on said state,
+// snapshotted at the time of calling NewSimulators.
 type ClusterState interface {
-	// NewSimulator builds a new SchedulerSimulator
-	// using the snapshot of the currently recorded state of the cluster.
-	NewSimulator(ctx context.Context, options ...Option) (SchedulerSimulator, error)
+	// NewSimulators builds Shallow and/or Deep SchedulerSimulator instances
+	// from a single consistent snapshot of the currently recorded cluster state.
+	NewSimulators(ctx context.Context, options ...Option) (Simulators, error)
 
 	// SyncPods updates the state of the provided Pods.
 	// New Pods are added to the state cache,
 	// while Pods that match an existing Pod reference are updated.
 	SyncPods(ctx context.Context, pods ...*corev1.Pod) error
-	// DeletePods removes all matching Nodes from the state cache.
+	// DeletePods removes all matching Pods from the state cache.
 	DeletePods(ctx context.Context, pods ...client.ObjectKey) error
 
 	// SyncNodes updates the state of the provided Nodes.
