@@ -2113,6 +2113,11 @@ func (r *WorkloadReconciler) reportFinishedWorkload(log logr.Logger, wl *kueue.W
 	if workloadslicing.IsReplaced(wl.Status) {
 		// The replacement carries this time and reports it when it finishes.
 		totalExecutionTime = nil
+	} else if totalExecutionTime == nil && ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0) > 0 {
+		// A replacement can finish before admission; its predecessor's admitted
+		// time is still the execution time to report.
+		pastExecutionTime := time.Duration(*wl.Status.AccumulatedPastExecutionTimeSeconds) * time.Second
+		totalExecutionTime = &pastExecutionTime
 	}
 	if totalExecutionTime != nil {
 		metrics.ReportExecutionTime(cqName, priorityClassName, *totalExecutionTime, cqCustomLabels, r.roleTracker)

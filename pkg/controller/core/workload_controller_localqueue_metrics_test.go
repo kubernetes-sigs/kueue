@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,9 +41,6 @@ import (
 
 func TestReplacedSliceExecutionTimeMetric(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	metrics.ClearClusterQueueMetrics("cq")
-	t.Cleanup(func() { metrics.ClearClusterQueueMetrics("cq") })
-
 	admission := utiltestingapi.MakeAdmission("cq").Obj()
 	replaced := utiltestingapi.MakeWorkload("old", "ns").
 		ReserveQuotaAt(admission, now.Add(-50*time.Second)).
@@ -53,29 +51,52 @@ func TestReplacedSliceExecutionTimeMetric(t *testing.T) {
 			Reason:             kueue.WorkloadSliceReplaced,
 			LastTransitionTime: metav1.NewTime(now),
 		}).Obj()
-	final := utiltestingapi.MakeWorkload("new", "ns").
-		ReserveQuotaAt(admission, now).
-		PastAdmittedTime(50).
-		AdmittedAt(true, now).
-		FinishedAt(now.Add(30 * time.Second)).Obj()
+	type histogramResult struct {
+		Count uint64
+		Sum   float64
+	}
+	cases := map[string]struct {
+		final *kueue.Workload
+		want  histogramResult
+	}{
+		"admitted replacement": {
+			final: utiltestingapi.MakeWorkload("new", "ns").
+				ReserveQuotaAt(admission, now).
+				PastAdmittedTime(50).
+				AdmittedAt(true, now).
+				FinishedAt(now.Add(30 * time.Second)).Obj(),
+			want: histogramResult{Count: 1, Sum: 80},
+		},
+		"replacement finished before admission": {
+			final: utiltestingapi.MakeWorkload("new", "ns").
+				ReserveQuotaAt(admission, now).
+				PastAdmittedTime(50).
+				FinishedAt(now.Add(30 * time.Second)).Obj(),
+			want: histogramResult{Count: 1, Sum: 50},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			metrics.ClearClusterQueueMetrics("cq")
+			t.Cleanup(func() { metrics.ClearClusterQueueMetrics("cq") })
 
-	reconciler := &WorkloadReconciler{cache: schdcache.New(nil)}
-	reconciler.reportFinishedWorkload(logr.Discard(), replaced)
-	reconciler.reportFinishedWorkload(logr.Discard(), final)
+			reconciler := &WorkloadReconciler{cache: schdcache.New(nil)}
+			reconciler.reportFinishedWorkload(logr.Discard(), replaced)
+			reconciler.reportFinishedWorkload(logr.Discard(), tc.final)
 
-	observer, err := metrics.ExecutionTimeSeconds.GetMetricWithLabelValues("cq", "", "standalone")
-	if err != nil {
-		t.Fatalf("Get execution time metric: %v", err)
-	}
-	var metric dto.Metric
-	if err := observer.(prometheus.Metric).Write(&metric); err != nil {
-		t.Fatalf("Read execution time metric: %v", err)
-	}
-	if got := metric.GetHistogram().GetSampleCount(); got != 1 {
-		t.Errorf("Execution time sample count = %d, want 1", got)
-	}
-	if got := metric.GetHistogram().GetSampleSum(); got != 80 {
-		t.Errorf("Execution time sample sum = %v, want 80", got)
+			observer, err := metrics.ExecutionTimeSeconds.GetMetricWithLabelValues("cq", "", "standalone")
+			if err != nil {
+				t.Fatalf("Get execution time metric: %v", err)
+			}
+			var metric dto.Metric
+			if err := observer.(prometheus.Metric).Write(&metric); err != nil {
+				t.Fatalf("Read execution time metric: %v", err)
+			}
+			got := histogramResult{Count: metric.GetHistogram().GetSampleCount(), Sum: metric.GetHistogram().GetSampleSum()}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Execution time metric (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
