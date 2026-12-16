@@ -426,7 +426,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
-          result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
+          result: fail
           message: >-
             ${{ (steps.publish.outcome == 'failure' && (steps.publish.outputs.message || format('❌ Failed to publish release candidate `{0}`.', steps.rc-version.outputs.version)))
             || (steps.draft.outcome == 'failure' && (steps.draft.outputs.message || format('❌ Failed to create draft release `{0}`.', steps.rc-version.outputs.version)))
@@ -783,7 +783,7 @@ jobs:
         with:
           command: ${{ needs.authorize.outputs.command }}
           actor: ${{ needs.authorize.outputs.actor }}
-          result: ${{ steps.report-success.outcome == 'failure' && 'success' || 'fail' }}
+          result: fail
           message: >-
             ${{ (steps.sbom.outcome == 'failure' && format('❌ Failed to generate or upload SBOM for `{0}`.', needs.authorize.outputs.version))
             || (steps.openvex.outcome == 'failure' && format('❌ Failed to generate or upload OpenVEX for `{0}`.', needs.authorize.outputs.version))
