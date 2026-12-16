@@ -196,6 +196,8 @@ func TestNodeFailureReconciler(t *testing.T) {
 	// label, which can differ from the Node name.
 	nodeObjectName := "node-object-name"
 	nodeWithDifferentName := testingnode.MakeNode(nodeObjectName).Label(corev1.LabelHostname, nodeName)
+	workloadWithTwoNodesAndUnhealthyNode := workloadWithTwoNodes.DeepCopy()
+	workloadWithTwoNodesAndUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName2}}
 	workloadWithTwoNodesAndQueue := workloadWithTwoNodes.DeepCopy()
 	workloadWithTwoNodesAndQueue.Spec.QueueName = "lq"
 	cqKind := configapi.SourceKindClusterQueue
@@ -449,6 +451,15 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
+		},
+		"Node Deleted, another node already unhealthy, TASFailedNodeReplacement feature gate off - not evicted": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			initObjs: []client.Object{
+				workloadWithTwoNodesAndUnhealthyNode.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName2}},
 		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
