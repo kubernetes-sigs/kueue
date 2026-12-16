@@ -540,6 +540,14 @@ func (p *PodSetWrapper) PodSetGroup(name string) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) GroupRequiredTopologyRequest(level string) *PodSetWrapper {
+	if p.TopologyRequest == nil {
+		p.TopologyRequest = &kueue.PodSetTopologyRequest{}
+	}
+	p.TopologyRequest.PodSetGroupRequiredTopology = &level
+	return p
+}
+
 func (p *PodSetWrapper) SliceRequiredTopologyRequest(level string) *PodSetWrapper {
 	if p.TopologyRequest == nil {
 		p.TopologyRequest = &kueue.PodSetTopologyRequest{}
@@ -610,6 +618,11 @@ func (p *PodSetWrapper) Obj() *kueue.PodSet {
 
 func (p *PodSetWrapper) Clone() *PodSetWrapper {
 	return &PodSetWrapper{PodSet: *p.DeepCopy()}
+}
+
+func (p *PodSetWrapper) Name(name string) *PodSetWrapper {
+	p.PodSet.Name = kueue.PodSetReference(name)
+	return p
 }
 
 func (p *PodSetWrapper) Request(r corev1.ResourceName, q string) *PodSetWrapper {
