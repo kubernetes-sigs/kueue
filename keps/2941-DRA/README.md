@@ -1866,9 +1866,11 @@ borrowing only operates within the same resource.
    the workload finishes.
 
 4. **Driver restart**: ResourceSlices may temporarily disappear. Workloads submitted during
-   this window are marked inadmissible with the `DRAResourcesUnresolved` reason.
+   this window are marked inadmissible with the `DRAResourcesUnresolved` reason, or
+   `Inadmissible` when `UnadmittedWorkloadsObservability` is disabled.
    When a ResourceSlice is created or its spec changes, kueue-controller-manager
-   processes those Workloads again, so they are admitted once the devices are published.
+   processes those Workloads again, so they can be scheduled once the devices are published.
+   Admission still depends on the other checks, such as quota and an active ClusterQueue.
    The ResourceSlice controller also requeues inadmissible workloads in the ClusterQueues
    when ResourceSlices of configured drivers change.
 
