@@ -124,7 +124,7 @@ This KEP amends KEP-2724, which assumes that every node label is on the Node obj
 - **source**: One entry of `virtualNodeLabels.sources`.
 - **managed key**: A label key that is an entry of `managedKeys` of a source, or that starts with an entry of its `managedKeyPrefixes`.
   A source can set only its managed keys, and Kueue removes managed keys from Pods.
-- **effective node labels**: The labels of the Node object combined with the virtual node labels of the node.
+- **effective node labels**: The labels of the Node object whose key is not a managed key, combined with the virtual node labels of the node.
 - **uses a managed key**: A PodSet uses a managed key when the key is in its node selector or in an expression of its required node affinity.
 - **eligible flavor**: A `ResourceFlavor` with TAS whose `Topology` declares `kubernetes.io/hostname` as its lowest level.
 - **Pod-based integrations**: The integrations whose Pods Kueue gates and strips in its Pod mutating webhook before admission: `pod`, `deployment`, `statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, and `disaggregatedset.x-k8s.io/disaggregatedset`.
@@ -317,7 +317,7 @@ These limits do not apply across all objects of a source or across the cluster.
 `kueue-controller-manager` keeps the watched objects in memory, so a kind with many large objects increases its memory use.
 Use `namespace` and `labelSelector` when only a subset of objects belongs to a source, so other objects are not cached.
 When an evaluation fails or exceeds `costLimit`, Kueue removes the virtual labels that the object previously set, as for a deleted object (see [Evaluation of the expression](#evaluation-of-the-expression)).
-That avoids stale labels (such as `Healthy`) and keeps all replicas consistent regardless of restart timing, though a failing evaluation removes the object's topology levels, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors; monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
+That avoids stale labels (such as `Healthy`) and keeps all replicas consistent regardless of restart timing, though a failing evaluation removes the object's topology levels and still admits `NotIn` or `DoesNotExist` selectors; monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
 
 #### A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it
 
@@ -591,12 +591,12 @@ A cluster with more than 4096 nodes works when each watched object covers at mos
 When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue removes the virtual labels that the object previously set, as for a deleted object, until a later evaluation succeeds.
 Kueue logs the error with the name of the object and counts it in `kueue_virtual_node_labels_evaluations_total` with `result="error"`.
 Clearing instead of retaining avoids admitting workloads on stale labels (such as `Healthy`) and ensures every replica derives the same effective node labels from current cluster state regardless of restart timing.
-Because clearing drops topology levels on transient errors, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors, a configurable failure policy (and a gauge for objects currently failing evaluation) is reviewed for Beta.
+Because clearing drops topology levels on transient errors and still admits `NotIn` or `DoesNotExist` selectors, a configurable failure policy (and a gauge for objects currently failing evaluation) is reviewed for Beta.
 
 #### Effective node labels
 
-- The effective node labels of a node are the labels of the Node object, followed by the virtual node labels from the configured `sources`.
-  A virtual node label replaces a label of the Node object with the same key.
+- The effective node labels of a node are the labels of the Node object whose key is not a managed key, together with the virtual node labels from the configured `sources`.
+  Kueue ignores any label of the Node object whose key is a managed key, so a node never falls back to a stale Node label when an object is deleted, a node is removed from an object, or an evaluation fails.
   Because configuration validation forbids overlapping `managedKeys` and `managedKeyPrefixes` across sources, two sources cannot set the same key.
 - When several objects of one source set the same key on a node, the object that is last in the order of namespace and name wins.
 - The result is the same whether Kueue sees the Node object or the watched object first.
@@ -675,18 +675,19 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
 
 #### Rollout and rollback
 
-- With more than one replica of `kueue-controller-manager`, enable `TASVirtualNodeLabels` with empty `virtualNodeLabels.sources` first, wait for all replicas to restart, and add `sources` in a second rollout.
-  Without the two steps, a new replica can remove managed keys from a `pod` or `deployment` Pod before an old leader can read `kueue.x-k8s.io/virtual-node-label-constraints`.
-  During the second rollout (or any later rollout that adds, changes, or removes `sources`), a leader without a source can see a Pod that another replica already stripped.
-  Because Kueue copies `kueue.x-k8s.io/virtual-node-label-constraints` to the Pod template of the PodSet when required constraints were removed, that leader rejects ineligible flavors (such as flavors without TAS or TAS flavors without a hostname level) instead of admitting the Pod without its constraint.
-  On an eligible TAS flavor, the leader checks the restored constraints and keeps the Workload pending when no node matches until a replica with the source becomes the leader.
-  For integrations whose Workload is prebuilt from the parent object rather than built from the Pods (`statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, and `disaggregatedset.x-k8s.io/disaggregatedset`), for a `Job` (or other job integration) using a TAS flavor without a hostname level, or for `NotIn` and `DoesNotExist` node affinity on keys absent from Node objects, pause admission on affected ClusterQueues (for example with `stopPolicy: Hold`) while changing `sources`.
-  While replicas have different `sources` during a rollout, creation of a Pod with managed keys can also fail when the mutating and validating webhooks hit different replicas, and the caller must retry.
-- Kueue removes a managed key from Pods whether or not Node objects still have a label with that key.
+- To add or change `sources` safely (especially with more than one replica of `kueue-controller-manager`):
+  1. When first enabling the feature, enable `TASVirtualNodeLabels` with empty `virtualNodeLabels.sources` and wait for all replicas to restart.
+     Without this step, a new replica can remove managed keys from a `pod` or `deployment` Pod before an old leader can read `kueue.x-k8s.io/virtual-node-label-constraints`.
+  2. Hold admission (for example with `stopPolicy: Hold`) on ClusterQueues whose Workloads use the managed keys when any of the following applies: the ClusterQueue has an ineligible flavor, uses prebuilt-Workload Pod-based integrations (`statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, `disaggregatedset.x-k8s.io/disaggregatedset`), uses a `Job` (or other job integration) on a TAS flavor without a hostname level, or uses `NotIn` or `DoesNotExist` node affinity on keys absent from Node objects.
+     Because Kueue checks flavor eligibility only when it assigns flavors, wait for or evict (for example with `stopPolicy: HoldAndDrain`) already-admitted Workloads that use the new managed keys on an ineligible flavor before continuing; otherwise Kueue removes the managed keys from their newly created gated Pods without enforcing them.
+  3. Roll out the updated `sources` and wait for all replicas to restart.
+     During a rollout where replicas have different `sources`, a leader without a source still rejects ineligible flavors for a stripped `pod` or `deployment` Pod because Kueue copies `kueue.x-k8s.io/virtual-node-label-constraints` to the Pod template of the PodSet when required constraints were removed; on an eligible TAS flavor, the leader checks the restored constraints and keeps the Workload pending if no node matches until a replica with the source becomes the leader.
+     Creation of a Pod with managed keys can also fail if the mutating and validating webhooks hit different replicas, and the caller must retry.
+  4. Resume admission if paused in step 2.
+- Kueue removes a managed key from Pods and ignores it on Node objects whether or not Node objects still carry a label with that key.
   An admin can therefore enable a source while the Node labels are still present, compare the placement, and remove the Node labels later.
-- Kueue checks flavor eligibility only when it assigns flavors.
-  Before adding a source, wait for or evict (for example with `stopPolicy: HoldAndDrain`) already-admitted Workloads that use its managed keys on a flavor that is not eligible (such as a `StatefulSet`, `LeaderWorkerSet`, or `DisaggregatedSet` admitted to a flavor without TAS, or a `Job` admitted to a TAS flavor without a hostname level), because Kueue removes the managed keys from any newly created gated Pods of those Workloads without enforcing them.
-- A Pod without the `kueue.x-k8s.io/topology` scheduling gate keeps the managed keys in its spec: a Pod created before the source was enabled, or a new Pod of a job admitted earlier to a flavor without TAS.
+- A Pod created before the source was enabled keeps the managed keys in its spec (even if it already carries `kueue.x-k8s.io/topology`, because the webhook modifies a Pod only at creation).
+  A new Pod without `kueue.x-k8s.io/topology`, such as a Pod of a job admitted earlier to a flavor without TAS, also keeps the managed keys in its spec.
   The admin must keep the Node labels until these Workloads finish.
 - To roll back safely:
   1. Restore continuous syncing of the source data to Node labels, wait until all Node objects are current, and keep that syncing active during and after the rollback.
@@ -756,7 +757,7 @@ None.
 - Configuration validation: one case for each row of the table and for each rejected value in [Configuration validation](#configuration-validation), including overlapping `managedKeys` and `managedKeyPrefixes` across sources.
 - Discovery scope check: a source with `namespace` set for a cluster-scoped kind logs an error, starts no watch, and leaves `kueue_virtual_node_labels_source_synced` at `0`.
 - Evaluation: the accepted form and each rejected form of the result, label keys that match `managedKeys` and `managedKeyPrefixes`, and an evaluation that exceeds `costLimit`.
-- Effective node labels: both orders of arrival, a virtual node label replacing a Node label, the order of objects within a source, a deleted object, and a failed evaluation after a successful one (verifying the object's virtual labels are removed).
+- Effective node labels: both orders of arrival, ignoring a Node-object label whose key is a managed key (both when a virtual label is present and when none is set), the order of objects within a source, a deleted object, and a failed evaluation after a successful one (verifying the object's virtual labels are removed).
 - Requeue paths: matching nodes with effective node labels on virtual-label updates, bare Node updates (such as readiness, taints, or allocatable changes), and freed non-TAS or residual TAS Pod capacity.
 - Flavor eligibility: each of the four conditions with an eligible flavor, a TAS flavor without a hostname level, a flavor without TAS, and a flavor without TAS that gives only quota, including a PodSet carrying `kueue.x-k8s.io/virtual-node-label-constraints` when `virtualNodeLabels.sources` is empty or lacks the matching source.
 - Removal of managed keys: the node selector, the required and the preferred node affinity, a term with no expression left, a second call of the webhook, an annotation that exists before the call, and the role hash of Pods that differ only in managed keys.
