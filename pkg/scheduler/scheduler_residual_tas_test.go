@@ -142,8 +142,8 @@ func TestDeferredFitFlavorScanWithResidualTASPods(t *testing.T) {
 			if got := e.FlavorScanState != nil; got != tc.wantScan {
 				t.Errorf("retained scan state=%t, want %t", got, tc.wantScan)
 			}
-			if e.requeueReason != tc.wantRequeue {
-				t.Errorf("requeue reason=%q, want %q", e.requeueReason, tc.wantRequeue)
+			if diff := cmp.Diff(tc.wantRequeue, e.requeueReason); diff != "" {
+				t.Errorf("Unexpected requeue reason (-want,+got):\n%s", diff)
 			}
 			var wantRetryAt *time.Time
 			if tc.wantRetry {

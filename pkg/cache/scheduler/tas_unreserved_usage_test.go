@@ -806,15 +806,15 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 	}
 	deadline := metav1.NewTime(time.Now().Add(15 * time.Minute))
 	pod.DeletionTimestamp = &deadline
-	if got := cache.updateTAS(pod, log); got != "node-b" {
-		t.Fatalf("deletion freed node %q, want node-b", got)
+	if diff := cmp.Diff("node-b", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by the deletion (-want,+got):\n%s", diff)
 	}
-	if got := cache.updateTAS(pod, log); got != "" {
-		t.Fatalf("unchanged deletion deadline freed node %q", got)
+	if diff := cmp.Diff("", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by an unchanged deletion deadline (-want,+got):\n%s", diff)
 	}
 	pod.DeletionTimestamp = new(metav1.NewTime(deadline.Add(-10 * time.Minute)))
-	if got := cache.updateTAS(pod, log); got != "node-b" {
-		t.Fatalf("earlier deletion deadline freed node %q, want node-b", got)
+	if diff := cmp.Diff("node-b", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by an earlier deletion deadline (-want,+got):\n%s", diff)
 	}
 }
 
