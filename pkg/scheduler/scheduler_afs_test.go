@@ -1056,7 +1056,7 @@ func TestScheduleForAFS(t *testing.T) {
 		},
 		// lq-a starts below lq-b (0 < 100Mi) and wl-a2 is older than wl-b1, so a
 		// regression that skips rebuilding the active heap before a mid-cycle pop
-		// would admit wl-a2 instead of wl-b1 after wl-a1's ~268Mi entry penalty.
+		// would admit wl-a2 instead of wl-b1 after wl-a1's ~274Mi memory (plus ~267m CPU) entry penalty.
 		"mid-cycle refill sees entry penalty from earlier admission": {
 			featureGates: map[featuregate.Feature]bool{features.FairSharingRefill: true},
 			singleCycle:  true,
