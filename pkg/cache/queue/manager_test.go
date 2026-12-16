@@ -4801,16 +4801,28 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 	})
 
 	preemptionGateCases := map[string]struct {
-		openGate   bool
-		wantActive bool
+		openGate            bool
+		requeueReason       RequeueReason
+		quotaReservedReason QuotaReservedReason
+		wantActive          bool
 	}{
 		"preemption gate opened while inflight": {
-			openGate:   true,
-			wantActive: true,
+			openGate:            true,
+			requeueReason:       RequeueReasonPreemptionGated,
+			quotaReservedReason: QuotaReservedReason(kueue.PreemptionGated),
+			wantActive:          true,
 		},
 		"unchanged gated workload stays inadmissible": {
-			openGate:   false,
-			wantActive: false,
+			openGate:            false,
+			requeueReason:       RequeueReasonPreemptionGated,
+			quotaReservedReason: QuotaReservedReason(kueue.PreemptionGated),
+			wantActive:          false,
+		},
+		"namespace mismatch stays inadmissible after preemption gate opens while inflight": {
+			openGate:            true,
+			requeueReason:       RequeueReasonNamespaceMismatch,
+			quotaReservedReason: "",
+			wantActive:          false,
 		},
 	}
 	for name, tc := range preemptionGateCases {
@@ -4857,7 +4869,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 				wantWl = &w
 			}
 
-			if !manager.RequeueWorkload(ctx, &popped.Info, RequeueReasonPreemptionGated, QuotaReservedReason(kueue.PreemptionGated)) {
+			if !manager.RequeueWorkload(ctx, &popped.Info, tc.requeueReason, tc.quotaReservedReason) {
 				t.Fatal("RequeueWorkload did not requeue the workload")
 			}
 			if tc.wantActive {
