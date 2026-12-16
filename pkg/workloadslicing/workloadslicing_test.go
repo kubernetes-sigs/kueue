@@ -2381,41 +2381,51 @@ func TestFinishReplacedSliceStopsWhenTheDeactivationFails(t *testing.T) {
 	}
 }
 
-// TestNormalizeActiveSlicesDeactivatesAnEvictedFork lists an evicted slice beside the admitted one that both replace a deactivated slice.
-// normalizeActiveSlices finishes the evicted fork after the deactivated slice, and that finish can fail.
-// The evicted fork is requeued while active, so it must take the deactivation before the slice it replaces is finished.
-func TestNormalizeActiveSlicesDeactivatesAnEvictedFork(t *testing.T) {
+// TestNormalizeActiveSlicesDeactivatesAForkWhoseFinishFails lists a fork beside the admitted slice that both replace a deactivated slice.
+// normalizeActiveSlices finishes the fork after the deactivated slice, and that finish can fail.
+// The scheduler can then still admit a pending fork or requeue an evicted one, so the fork must take the deactivation before the slice it replaces is finished.
+func TestNormalizeActiveSlicesDeactivatesAForkWhoseFinishFails(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	admission := utiltestingapi.MakeAdmission("cq").Obj()
 	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-2*time.Minute)).Active(false).
 		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
-	evicted := utiltestingapi.MakeWorkload("evicted", "ns").Creation(now.Add(-time.Minute)).
-		Annotation(WorkloadSliceReplacementFor, "ns/old").
-		ReserveQuotaAt(admission, now).AdmittedAt(true, now).EvictedAt(now)
+	fork := utiltestingapi.MakeWorkload("fork", "ns").Creation(now.Add(-time.Minute)).
+		Annotation(WorkloadSliceReplacementFor, "ns/old")
 	admitted := utiltestingapi.MakeWorkload("admitted", "ns").Creation(now).
 		Annotation(WorkloadSliceReplacementFor, "ns/old").
 		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
 
-	ctx, _ := utiltesting.ContextWithLog(t)
-	var writes []string
-	failWrite := "finish evicted"
-	cl := newSliceWritesClient(&writes, &failWrite, old.Obj().DeepCopy(), evicted.Obj().DeepCopy(), admitted.Obj().DeepCopy())
+	tests := map[string]*utiltestingapi.WorkloadWrapper{
+		"a pending fork":  fork.Clone(),
+		"an evicted fork": fork.Clone().ReserveQuotaAt(admission, now).AdmittedAt(true, now).EvictedAt(now),
+	}
+	for name, fork := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var writes []string
+			failWrite := "finish fork"
+			cl := newSliceWritesClient(&writes, &failWrite, old.Obj().DeepCopy(), fork.Obj().DeepCopy(), admitted.Obj().DeepCopy())
 
-	if _, err := normalizeActiveSlices(ctx, cl, testingclock.NewFakeClock(now), listSortedSlices(ctx, t, cl)); !errors.Is(err, errInjectedWrite) {
-		t.Fatalf("Unexpected error: %v, want %v", err, errInjectedWrite)
-	}
-	stored := &kueue.Workload{}
-	if err := cl.Get(ctx, client.ObjectKeyFromObject(old.Obj()), stored); err != nil {
-		t.Fatal(err)
-	}
-	if !IsReplaced(stored.Status) {
-		t.Fatalf("The deactivated slice is not finished as replaced, writes: %v", writes)
-	}
-	if err := cl.Get(ctx, client.ObjectKeyFromObject(evicted.Obj()), stored); err != nil {
-		t.Fatal(err)
-	}
-	if !workload.IsFinished(stored) && workload.IsActive(stored) {
-		t.Errorf("The evicted fork is active and not finished after the slice it replaces was finished, writes: %v", writes)
+			if _, err := normalizeActiveSlices(ctx, cl, testingclock.NewFakeClock(now), listSortedSlices(ctx, t, cl)); !errors.Is(err, errInjectedWrite) {
+				t.Fatalf("Unexpected error: %v, want %v", err, errInjectedWrite)
+			}
+			stored := &kueue.Workload{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(old.Obj()), stored); err != nil {
+				t.Fatal(err)
+			}
+			if !IsReplaced(stored.Status) {
+				t.Fatalf("The deactivated slice is not finished as replaced, writes: %v", writes)
+			}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(fork.Obj()), stored); err != nil {
+				t.Fatal(err)
+			}
+			if workload.IsFinished(stored) {
+				t.Fatalf("The fork was finished although its finish failed, writes: %v", writes)
+			}
+			if workload.IsActive(stored) {
+				t.Errorf("The fork is active and not finished after the slice it replaces was finished, writes: %v", writes)
+			}
+		})
 	}
 }
 
