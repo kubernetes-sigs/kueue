@@ -637,7 +637,8 @@ This story is for `KueueDRADeviceFeasibility`.
   `WaitForPodsReady` serves as the safety net for cases where the validation state
   diverges from actual device availability at scheduling time.
   When a request falls short, the check tries other device choices for the claim. Kueue
-  retries a Workload that still falls short with backoff. If the search reaches its limit,
+  retries a Workload that still falls short with backoff, and processes it again when a
+  ResourceSlice is created or its spec changes. If the search reaches its limit,
   Kueue lets the claim through, because kube-scheduler still decides per node.
   For MultiKueue manager behavior, see [MultiKueue Integration](#multikueue-integration).
 
@@ -2154,7 +2155,8 @@ Scenarios for ResourceSlice changes after admission and driver restart are the s
 [Counter Lifecycle Scenarios](#counter-lifecycle-scenarios) 3-4. The existing ResourceSlice
 controller is reused: capacity source drivers are added to the watched driver set at
 startup, so create/update/delete events on those ResourceSlices trigger the same
-inadmissible workload requeuing. No new controller logic is needed.
+inadmissible workload requeuing. The workload controller also processes pending Workloads
+that DRA holds back again when a ResourceSlice is created or its spec changes.
 
 #### Validation
 
@@ -2536,7 +2538,8 @@ rejected field. A direct ResourceClaim reference gets `QuotaReserved` reason `Mi
 `Requeued` reason `Inadmissible` instead. With `UnadmittedWorkloadsObservability` disabled, every
 reason is `Inadmissible`.
 The Workload is pushed into neither the active nor the inadmissible queue.
-Kueue retries a Workload that the CEL device check rejects with backoff. It does not retry the
+Kueue retries a Workload that the CEL device check rejects with backoff, and processes it again
+when a ResourceSlice is created or its spec changes. It does not retry the
 rejections in the table above on a timer.
 Once the cause is resolved, the Workload gets
 `{type: "Requeued", status: "True", reason: "DRAResourcesResolved"}` and moves to the scheduling
@@ -3091,8 +3094,6 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - re-evaluate support for AllocationMode All
 - re-evaluate closing the admission-scheduling timing gap via scheduler-library
   integration
-- re-evaluate requeueing a Workload that the CEL device check rejected when a matching
-  ResourceSlice appears, instead of waiting for the error backoff
 
 ##### KueueDRAIntegrationExtendedResource
 
