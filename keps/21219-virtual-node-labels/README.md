@@ -316,6 +316,8 @@ Kueue also limits the result of each watched object to 4096 nodes and 64 labels 
 These limits do not apply across all objects of a source or across the cluster.
 `kueue-controller-manager` keeps the watched objects in memory, so a kind with many large objects increases its memory use.
 Use `namespace` and `labelSelector` when only a subset of objects belongs to a source, so other objects are not cached.
+When an evaluation fails or exceeds `costLimit`, Kueue retains the last successful labels for that object until a later evaluation succeeds or the object is deleted (see [Evaluation of the expression](#evaluation-of-the-expression)).
+If a partition becomes unhealthy while evaluations fail, stale labels (such as `Healthy`) can still be used for admission; monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
 
 #### A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it
 
@@ -586,8 +588,10 @@ They bound the memory and work of one evaluation alongside `costLimit`.
 Kueue enforces no global limit on the total number of nodes or virtual labels.
 A cluster with more than 4096 nodes works when each watched object covers at most 4096 nodes, such as one object per rack or partition.
 
-When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue keeps the labels from the last successful evaluation of the object.
+When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue keeps the labels from the last successful evaluation of the object until a later evaluation succeeds or the object is deleted.
 Kueue logs the error with the name of the object and counts it in `kueue_virtual_node_labels_evaluations_total` with `result="error"`.
+Alpha retains rather than clears those labels because clearing removes topology levels on transient errors, falls back to any label still on the Node object, and still admits `NotIn` or `DoesNotExist` selectors.
+Consequently, a sustained evaluation failure can leave stale labels (such as a `Healthy` state) in memory for new admissions; a configurable failure policy (for example, retain versus clear) is reviewed for Beta.
 
 #### Effective node labels
 
@@ -683,11 +687,12 @@ If the annotation has a node affinity and Kueue's Pod mutating webhook removes a
 - A Pod that was created before the source was enabled keeps the managed keys in its spec.
   The admin must keep the Node labels until these Pods are scheduled.
 - To roll back safely:
-  1. Restore the Node labels on the Node objects.
+  1. Restore continuous syncing of the source data to Node labels, wait until all Node objects are current, and keep that syncing active during and after the rollback.
      If affected ClusterQueues run Pod-based integrations whose Workload is prebuilt (`statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, `disaggregatedset.x-k8s.io/disaggregatedset`), pause admission on those ClusterQueues (for example with `stopPolicy: Hold`) until after step 3, because their prebuilt Workloads do not carry `kueue.x-k8s.io/virtual-node-label-constraints` once `sources` is removed.
   2. Remove `virtualNodeLabels.sources` and roll out `kueue-controller-manager`, waiting for all replicas to restart so no replica strips new Pods.
      Disabling `TASVirtualNodeLabels` while `sources` is still non-empty prevents startup (see [Configuration validation](#configuration-validation)).
   3. Delete any pending Pods of Pod-based integrations that still carry `kueue.x-k8s.io/virtual-node-label-constraints` so their controllers or users can recreate them with intact specs, then resume admission if paused in step 1.
+     For standalone plain Pods without a controller, save the original manifest (or record the Pod spec together with `kueue.x-k8s.io/virtual-node-label-constraints`) before deleting, because deletion removes the recorded annotation.
      If you disable the feature gate first, Kueue ignores the annotation and skips flavor eligibility, so a pending stripped Pod can be admitted without its removed constraints (including to a flavor without TAS or onto a node whose restored Node label does not match).
   4. Disable `TASVirtualNodeLabels` in a second rollout.
   Other Pods are not affected: a Pod that TAS already pinned stays on its node, and a new Pod of a job gets the constraints of the Pod template.
@@ -793,6 +798,7 @@ The test also checks that the metrics are exposed.
   - A required source that blocks only the flavors that use its managed keys.
   - A rejection, at admission, of a Workload whose Pods Kueue's Pod mutating webhook does not handle.
   - Allowing multiple sources to manage overlapping keys with a precedence rule (see [Alternatives](#alternatives)).
+  - A configurable evaluation-failure policy (for example, retaining versus clearing an object's virtual labels on error).
 
 #### Stable
 
