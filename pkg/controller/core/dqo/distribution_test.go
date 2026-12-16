@@ -2502,7 +2502,11 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 		"exclusion: DQO removes its effective quotas from excluded ClusterQueues and Cohorts, and keeps the ones of another controller": {
 			dqo: exclusionDQO.Clone().
 				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "previously-managed").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "previously-managed-empty-group").
 				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "external").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "other-dqo").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "foreign-group-same-name").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "foreign-kind-same-name").
 				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "previously-managed-cohort").
 				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "external-cohort").
 				Obj(),
@@ -2539,6 +2543,16 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 						).Obj(),
 					).
 					Obj(),
+				utiltestingapi.MakeClusterQueue("previously-managed-empty-group").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "5").Obj()).
+					EffectiveQuotaStatus(
+						utiltestingapi.MakeEffectiveQuotaStatus().
+							APIGroup("").
+							ResourceGroups(
+								utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "8").Obj()),
+							).Obj(),
+					).
+					Obj(),
 				utiltestingapi.MakeClusterQueue("external").Cohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "10").Obj()).
 					EffectiveQuotaStatus(
@@ -2551,13 +2565,47 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 							).Obj(),
 					).
 					Obj(),
+				utiltestingapi.MakeClusterQueue("other-dqo").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "5").Obj()).
+					EffectiveQuotaStatus(
+						utiltestingapi.MakeEffectiveQuotaStatus().
+							Name("other-dqo").
+							ResourceGroups(
+								utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "3").Obj()),
+							).Obj(),
+					).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("foreign-group-same-name").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "5").Obj()).
+					EffectiveQuotaStatus(
+						utiltestingapi.MakeEffectiveQuotaStatus().
+							APIGroup("example.com").
+							ResourceGroups(
+								utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "2").Obj()),
+							).Obj(),
+					).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("foreign-kind-same-name").Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "5").Obj()).
+					EffectiveQuotaStatus(
+						utiltestingapi.MakeEffectiveQuotaStatus().
+							Kind("ExternalController").
+							ResourceGroups(
+								utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "6").Obj()),
+							).Obj(),
+					).
+					Obj(),
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "6").Obj()).
 					Obj(),
 			},
 			wantDQO: distributedExclusionDQO.Clone().
 				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "previously-managed").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "previously-managed-empty-group").
 				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "external").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "other-dqo").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "foreign-group-same-name").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "foreign-kind-same-name").
 				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "previously-managed-cohort").
 				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "external-cohort").
 				Obj(),
@@ -2581,6 +2629,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 			},
 			wantClusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("previously-managed").Obj(),
+				utiltestingapi.MakeClusterQueue("previously-managed-empty-group").Obj(),
 				utiltestingapi.MakeClusterQueue("external").EffectiveQuotaStatus(
 					utiltestingapi.MakeEffectiveQuotaStatus().
 						APIGroup("example.com").
@@ -2590,9 +2639,30 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 							utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "7").Obj()),
 						).Obj(),
 				).Obj(),
+				utiltestingapi.MakeClusterQueue("other-dqo").EffectiveQuotaStatus(
+					utiltestingapi.MakeEffectiveQuotaStatus().
+						Name("other-dqo").
+						ResourceGroups(
+							utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "3").Obj()),
+						).Obj(),
+				).Obj(),
+				utiltestingapi.MakeClusterQueue("foreign-group-same-name").EffectiveQuotaStatus(
+					utiltestingapi.MakeEffectiveQuotaStatus().
+						APIGroup("example.com").
+						ResourceGroups(
+							utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "2").Obj()),
+						).Obj(),
+				).Obj(),
+				utiltestingapi.MakeClusterQueue("foreign-kind-same-name").EffectiveQuotaStatus(
+					utiltestingapi.MakeEffectiveQuotaStatus().
+						Kind("ExternalController").
+						ResourceGroups(
+							utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "6").Obj()),
+						).Obj(),
+				).Obj(),
 				utiltestingapi.MakeClusterQueue("cq-a").EffectiveQuotaStatus(
 					utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(
-						utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "70").Obj()),
+						utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "50").Obj()),
 					).Obj(),
 				).Obj(),
 			},
