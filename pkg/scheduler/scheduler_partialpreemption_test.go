@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -63,6 +64,50 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 		WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
 		ReclaimWithinCohort: kueue.PreemptionPolicyAny,
 	}
+
+	// The TAS case runs on two racks, r1 and r2, of one node each, x1 and x2, with
+	// two CPUs per node.
+	rackTopology := *utiltestingapi.MakeTopology("rack").Levels("rack", corev1.LabelHostname).Obj()
+	tasFlavor := *utiltestingapi.MakeResourceFlavor("tas").NodeLabel("tas-node", "true").TopologyName("rack").Obj()
+	baseNode := testingnode.MakeNode("").
+		Label("tas-node", "true").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
+	rackNodes := []corev1.Node{
+		*baseNode.Clone().Name("x1").Label("rack", "r1").Label(corev1.LabelHostname, "x1").Obj(),
+		*baseNode.Clone().Name("x2").Label("rack", "r2").Label(corev1.LabelHostname, "x2").Obj(),
+	}
+	tasVictimTopologyAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
+		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 2).Obj()).
+		Obj()
+	tasVictimAdmission := utiltestingapi.MakeAdmission("a").
+		PodSets(utiltestingapi.MakePodSetAssignment("main").
+			Assignment(corev1.ResourceCPU, "tas", "4").
+			Count(4).
+			TopologyAssignment(tasVictimTopologyAssignment).
+			Obj()).
+		Obj()
+	tasVictim := utiltestingapi.MakeWorkload("v", "default").
+		Queue("a").
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		Priority(0).
+		PodSets(*utiltestingapi.MakePodSet("main", 4).
+			Request(corev1.ResourceCPU, "1").
+			PartialPreemptionMinRetainedCount(2).
+			PreferredTopologyRequest("rack").
+			Obj())
+	tasIncoming := utiltestingapi.MakeWorkload("in", "default").
+		UID("wl-in").
+		Queue("a").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).
+			Request(corev1.ResourceCPU, "1").
+			RequiredTopologyRequest("rack").
+			Obj())
 
 	cases := map[string]scheduleTestCase{
 		"a victim shrinks only as far as the workload needs": {
@@ -764,6 +809,79 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						Count(3).
 						Obj()).
 					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"a": {"default/in"},
+			},
+		},
+		// a [4]  VVvv          <- in: 2 Pods in one rack
+		//
+		// x1 (r1)  VV   the Pods that v keeps
+		// x2 (r2)  vv   the Pods that v releases
+		//
+		// "in" is placed on r2, the rack that the shrink frees. Placed as if v were
+		// evicted whole, it would take r1, which v keeps, and not fit.
+		"TAS: the workload is placed on the rack that the shrink of the victim frees": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:                   true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+			additionalResourceFlavors: []kueue.ResourceFlavor{tasFlavor},
+			topologies:                []kueue.Topology{rackTopology},
+			nodes:                     rackNodes,
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("a").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*tasVictim.Clone().ReserveQuotaAt(tasVictimAdmission.DeepCopy(), now).Obj(),
+				*tasIncoming.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*tasIncoming.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas, 2 more needed. Pending the preemption of 1 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name: "main",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("2"),
+						},
+					}).
+					Obj(),
+				*tasVictim.Clone().
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "tas", "4").
+							Count(4).
+							PartialPreemptionRetainedCount(2).
+							TopologyAssignment(tasVictimTopologyAssignment).
+							Obj()).
+						Obj(), now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPartiallyPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InClusterQueueReason,
+						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v": *tasVictimAdmission.DeepCopy(),
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"a": {"default/in"},
