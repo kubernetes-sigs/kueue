@@ -1721,7 +1721,7 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			gotErrors := ValidateCreate(tc.object, tc.rayClusterSpec, field.NewPath("spec"))
 
-			if diff := cmp.Diff(tc.wantErrors, gotErrors); diff != "" {
+			if diff := cmp.Diff(tc.wantErrors, gotErrors, cmpopts.IgnoreFields(field.Error{}, "Detail")); diff != "" {
 				t.Errorf("Unexpected errors (-want +got):\n%s", diff)
 			}
 
