@@ -33,7 +33,7 @@ point to the pages and skills that already cover them.
    git diff <base> -- '*_test.go' |
      grep -nE -e '^\+.*= func\(' -e '^\+.*[[:alnum:]_]: +func\(' \
        -e '^\+func (\([^)]*\) )?[A-Za-z]' |
-     grep -vE ':\+func (\([^)]*\) )?(Test|Benchmark|Example|Fuzz)'
+     grep -vE ':\+func (Test|Benchmark|Example|Fuzz)'
    ```
 
    Replace each one that builds a test object with wrapper calls, as the
