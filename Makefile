@@ -66,7 +66,10 @@ TESTING_DIR := $(HACK_DIR)/testing
 MOCKS_DIR := internal/mocks
 
 RAY_VERSION := $(shell grep '^FROM' "${TESTING_DIR}/ray/Dockerfile" | cut -d: -f2 | cut -d@ -f1)
-RAYMINI_VERSION ?= 0.0.5
+# The periodic image push rebuilds ray-project-mini from main. Include the Ray
+# version in the tag so a Ray bump on main does not change the image used by
+# release branches, and a Ray bump PR builds and tests the new Ray locally.
+RAYMINI_VERSION ?= 0.0.5-ray$(RAY_VERSION)
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
@@ -196,7 +199,7 @@ generate-mocks: mockgen ## Generate mockgen mocks
 		-destination=$(MOCKS_DIR)/controller/jobframework/interface.go \
 		-copyright_file hack/boilerplate.txt \
 		-package mocks \
-		sigs.k8s.io/kueue/pkg/controller/jobframework GenericJob,JobWithCustomValidation,JobWithManagedBy,JobWithCustomWorkloadActivation,JobWithCustomAnnotations,MultiKueueAdapter,ElasticWorkloadNameProvider
+		sigs.k8s.io/kueue/pkg/controller/jobframework GenericJob,ComposableJob,JobWithCustomValidation,JobWithManagedBy,JobWithCustomWorkloadActivation,JobWithCustomAnnotations,MultiKueueAdapter,ElasticWorkloadNameProvider
 	$(MOCKGEN) \
 		-destination=$(MOCKS_DIR)/controller/core/resourceflavor_controller.go \
 		-copyright_file hack/boilerplate.txt \
@@ -290,7 +293,7 @@ image-build:
 
 .PHONY: image-pushing-periodic
 image-pushing-periodic:
-	$(MAKE) -j3 debug-image-push importer-image-push ray-project-mini-image-build-push
+	$(MAKE) -j2 importer-image-push ray-project-mini-image-build-push
 
 .PHONY: image-pushing-postsubmit
 image-pushing-postsubmit:
@@ -480,19 +483,6 @@ update-security-insights: yq
 	$(YQ) e '.header.project-release = "$(shell echo "$(GIT_TAG)" | $(SED) 's/v//g')"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.distribution-points[0] = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/manifests.yaml"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.dependencies.sbom[0].sbom-file = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/kueue-$(GIT_TAG).spdx.json"' -i SECURITY-INSIGHTS.yaml
-
-
-##@ Debug
-
-# Build an image that can be used with kubectl debug
-# Developers don't need to build this image, as it will be available as us-central1-docker.pkg.dev/k8s-staging-images/kueue/debug
-.PHONY: debug-image-push
-debug-image-push: ## Build and push the debug image to the registry
-	$(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/debug:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/debug:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--push ./hack/debugpod
 
 # Build the importer binary
 .PHONY: importer-build

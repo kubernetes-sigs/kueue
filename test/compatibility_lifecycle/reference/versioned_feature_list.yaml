@@ -113,16 +113,6 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.21"
-- name: DeferRayServiceFinalizationForRedisCleanup
-  versionedSpecs:
-  - default: true
-    lockToDefault: false
-    preRelease: Beta
-    version: "0.19"
-  - default: false
-    lockToDefault: false
-    preRelease: Deprecated
-    version: "0.20"
 - name: DeploymentJobUIDLabel
   versionedSpecs:
   - default: true

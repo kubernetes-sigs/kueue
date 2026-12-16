@@ -25,6 +25,8 @@ aliases:
   multikueue-approvers:
     - mbobrovskyi
     - olekzabl
+  multikueue-reviewers:
+    - kevin85421
   concurrent-admission-reviewers:
     - ivnovakov
   configurable-preemptions-reviewers:
@@ -59,6 +61,8 @@ aliases:
     - vladikkuzn
   ray-integration-approvers:
     - mbobrovskyi
+  ray-integration-reviewers:
+    - kevin85421
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
@@ -68,6 +72,8 @@ aliases:
     - mbobrovskyi
   jobframework-implementation-approvers:
     - mbobrovskyi
+  jobframework-implementation-reviewers:
+    - vladikkuzn
   webhooks-approvers:
     - mbobrovskyi
   kueue-priority-booster-reviewers:

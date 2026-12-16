@@ -32,3 +32,21 @@ filters:
   "^content/en/docs/(concepts|tasks)/.*topology[^/]*\\.md$":
     reviewers:
       - tas-reviewers
+
+  "^content/en/docs/tasks/run/(ray(jobs|clusters|services)\\.md|multikueue/kuberay\\.md)$":
+    approvers:
+      - ray-integration-approvers
+    reviewers:
+      - ray-integration-reviewers
+
+  "^static/examples/jobs/ray-[^/]*\\.yaml$":
+    approvers:
+      - ray-integration-approvers
+    reviewers:
+      - ray-integration-reviewers
+
+  "^content/en/docs/(concepts/(admission_check/)?multikueue\\.md|tasks/(dev/setup_multikueue_development_environment\\.md|manage/setup_multikueue\\.md|run/multikueue/.*\\.md))$":
+    approvers:
+      - multikueue-approvers
+    reviewers:
+      - multikueue-reviewers

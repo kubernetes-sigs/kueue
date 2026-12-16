@@ -11,7 +11,7 @@ REACT_APP_WEBSOCKET_URL=wss://localhost:8080
 
 Download dependencies and build the frontend:
 ```
-make build
+make install build
 ```
 
 Start npm in dev mode:
@@ -42,6 +42,16 @@ make lint
 Fix the findings ESLint can fix automatically:
 ```
 npm run lint:fix
+```
+
+Check the Prettier formatting (as in CI):
+```
+make format-check
+```
+
+Format the sources with Prettier:
+```
+make format
 ```
 
 ### Writing tests

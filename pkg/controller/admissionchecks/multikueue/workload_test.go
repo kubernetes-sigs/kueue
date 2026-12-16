@@ -939,7 +939,6 @@ func TestWlReconcile(t *testing.T) {
 			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout, Priority: new(handler.LowPriority)},
 		},
 		"tolerations added to the local workload are copied to the admitted remote workload": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -1012,7 +1011,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"remote workload is kept and the job is synced when the worker rejects the added tolerations": {
-			featureGates:         map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: apierrors.NewForbidden(kueue.Resource("workloads"), "wl1", errors.New("podSets are immutable")),
 			managersWorkloads: []kueue.Workload{
@@ -1583,9 +1581,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority boost change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.PriorityBoost:                     true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.PriorityBoost:                 true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1966,8 +1963,7 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -2110,9 +2106,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"non-Forbidden update error on added tolerations is returned": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: errFake,
 			managersWorkloads: []kueue.Workload{
@@ -5545,8 +5538,7 @@ func TestFinishLeaderWorkerSetGroupWhenWorkerFailsToAddTolerations(t *testing.T)
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.WorkloadIdentifierAnnotations:     false,
-				features.AllowAddingPodTemplateTolerations: true,
+				features.WorkloadIdentifierAnnotations: false,
 			})
 			ctx, _ := utiltesting.ContextWithLog(t)
 
@@ -6489,6 +6481,109 @@ func TestConfigHandlerDelete(t *testing.T) {
 	}
 	if mockQ.Items[0].Name != "wl1" {
 		t.Errorf("expected workload wl1 to be queued, got %s", mockQ.Items[0].Name)
+	}
+}
+
+func TestLocalJobHandlerUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
+	baseWl := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		OwnerReference(lwsGVK, "lws1", "lws1-uid")
+
+	cases := map[string]struct {
+		workloads         []kueue.Workload
+		oldGeneration     int64
+		expectedQueuedWLs []string
+	}{
+		"spec unchanged - no workloads queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Obj(),
+			},
+			oldGeneration: 2,
+		},
+		"spec changed - one workload queued per worker": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+				*baseWl.Clone().Name("wl3").ClusterName("worker2").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl1", "wl3"},
+		},
+		"spec changed - workloads not on a worker are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").Obj(),
+			},
+			oldGeneration: 1,
+		},
+		"spec changed - finished workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Finished().Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - evicted workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").EvictedAt(now).Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - deleted workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					DeletionTimestamp(now).
+					Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - workloads of other jobs are not queued": {
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl1", TestNamespace).
+					OwnerReference(lwsGVK, "lws2", "lws2-uid").
+					ClusterName("worker1").
+					Obj(),
+			},
+			oldGeneration: 1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			clientBuilder := getClientBuilder(ctx)
+			if err := jobframework.SetupWorkloadOwnerIndex(ctx, utiltesting.AsIndexer(clientBuilder), lwsGVK); err != nil {
+				t.Fatalf("Setting up the workload owner index: %v", err)
+			}
+			for i := range tc.workloads {
+				clientBuilder = clientBuilder.WithObjects(&tc.workloads[i])
+			}
+
+			handler := &localJobHandler{client: clientBuilder.Build(), gvk: lwsGVK, eventsBatchPeriod: time.Second}
+			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
+
+			oldLWS := testingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).Obj()
+			oldLWS.Generation = tc.oldGeneration
+			newLWS := oldLWS.DeepCopy()
+			newLWS.Generation = 2
+
+			handler.Update(ctx, event.UpdateEvent{ObjectOld: oldLWS, ObjectNew: newLWS}, mockQ)
+
+			var actualQueuedWLs []string
+			for _, req := range mockQ.Items {
+				actualQueuedWLs = append(actualQueuedWLs, req.Name)
+			}
+
+			if diff := cmp.Diff(tc.expectedQueuedWLs, actualQueuedWLs, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("unexpected queued workloads (-want/+got):\n%s", diff)
+			}
+		})
 	}
 }
 

@@ -1396,7 +1396,7 @@ func TestScheduleForAFS(t *testing.T) {
 						cycles = 1
 					}
 					for range cycles {
-						scheduler.schedule(ctx)
+						scheduler.scheduleIfReady(ctx)
 						wg.Wait()
 					}
 
