@@ -1277,6 +1277,46 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
+		"should warn about an invalid WaitForPodsReadyAnnotation when nothing else changes on an existing workload": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			stsKey:       client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				Obj(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(GetWorkloadName("sts-uid", "sts"), "ns").
+					PodSets(*indexedSinglePodSet.Obj()).
+					Queue("lq").
+					OwnerReference(gvk, "sts", "sts-uid").
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(controllerconstants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(controllerconstants.JobOwnerNameAnnotation, "sts").
+					Obj(),
+			},
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				DeepCopy(),
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(GetWorkloadName("sts-uid", "sts"), "ns").
+					PodSets(*indexedSinglePodSet.Obj()).
+					Queue("lq").
+					OwnerReference(gvk, "sts", "sts-uid").
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(controllerconstants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(controllerconstants.JobOwnerNameAnnotation, "sts").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       types.NamespacedName{Name: "sts", Namespace: "ns"},
+				EventType: corev1.EventTypeWarning,
+				Reason:    jobframework.ReasonInvalidWaitForPodsReady,
+				Message:   "Ignored invalid WaitForPodsReady annotation: timeoutSeconds must be greater than 0",
+			}},
+		},
 		"statefulset with WaitForPodsReadyAnnotation annotation but feature gate disabled should not propagate annotation": {
 			wantEvents:   createdWorkloadEvents,
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: false},
