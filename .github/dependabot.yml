@@ -77,7 +77,6 @@ updates:
   - package-ecosystem: "docker"
     directories:
       - "/"
-      - "/cmd/importer"
       - "/cmd/experimental/kueue-populator"
       - "/cmd/experimental/kueue-priority-booster"
       - "/cmd/kueueviz/backend"
