@@ -1069,6 +1069,194 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 		})
 	})
 
+	ginkgo.It("Should keep the spec quotas of an excluded ClusterQueue and distribute the rest of the capacity", func() {
+		cp := utiltestingalpha.MakeCapacityProvider("excluded-cp").
+			ControllerName("example.com/test-provider").
+			OrchestratedFlavors("f1").
+			Capacity(
+				utiltestingalpha.MakeNormalizedCapacity().
+					Flavors(
+						utiltestingalpha.MakeNormalizedCapacityFlavor("f1").
+							Resource(corev1.ResourceCPU, "300").
+							Obj(),
+					).
+					Obj(),
+			).
+			Condition(metav1.Condition{
+				Type:               kueuealpha.CapacityProviderCapacitySynchronized,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueuealpha.CapacityProviderReasonSynchronized,
+				Message:            "Capacity synchronized successfully",
+				LastTransitionTime: metav1.Now(),
+			}).
+			Obj()
+		cps = append(cps, cp)
+		createCapacityProvider(ctx, k8sClient, cp)
+
+		rootCohort = utiltestingapi.MakeCohort("excluded-cohort").Obj()
+		behavioral.MustCreate(ctx, k8sClient, rootCohort)
+
+		cq1 = utiltestingapi.MakeClusterQueue("excluded-critical").
+			Cohort("excluded-cohort").
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("f1").
+					Resource(corev1.ResourceCPU, "100").
+					Obj(),
+			).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq1)
+
+		cq2 = utiltestingapi.MakeClusterQueue("excluded-team-a").
+			Cohort("excluded-cohort").
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("f1").
+					Resource(corev1.ResourceCPU, "60").
+					Obj(),
+			).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq2)
+
+		cq3 = utiltestingapi.MakeClusterQueue("excluded-team-b").
+			Cohort("excluded-cohort").
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("f1").
+					Resource(corev1.ResourceCPU, "40").
+					Obj(),
+			).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq3)
+
+		dqo = utiltestingalpha.MakeDynamicQuotaOrchestrator("excluded-dqo").
+			DiscoveryProvider("excluded-cp", nil).
+			SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "excluded-cohort").
+			ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "excluded-critical").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, dqo)
+
+		dqoKey := client.ObjectKeyFromObject(dqo)
+		cq1Key := types.NamespacedName{Name: cq1.Name}
+		cq2Key := types.NamespacedName{Name: cq2.Name}
+		cq3Key := types.NamespacedName{Name: cq3.Name}
+
+		ginkgo.By("Verifying that the other ClusterQueues share the capacity without the excluded quota", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				// 300 CPUs - 100 CPUs of the excluded ClusterQueue = 200 CPUs, split 60 : 40.
+				expectClusterQueueEffectiveResourceGroups(g, cq2Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "120").
+							Obj(),
+					),
+				)
+				expectClusterQueueEffectiveResourceGroups(g, cq3Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "80").
+							Obj(),
+					),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectDynamicQuotaOrchestratorDistributed(ctx, k8sClient, dqoKey)
+			behavioral.ConsistentlyClusterQueueEffectiveQuotas(ctx, k8sClient, cq1, nil, behavioral.ConsistentDuration)
+		})
+
+		ginkgo.By("Reducing the capacity and verifying that only the other ClusterQueues give up quota", func() {
+			setCapacityProviderCapacity(
+				ctx,
+				k8sClient,
+				cp,
+				utiltestingalpha.MakeNormalizedCapacity().
+					Flavors(
+						utiltestingalpha.MakeNormalizedCapacityFlavor("f1").
+							Resource(corev1.ResourceCPU, "150").
+							Obj(),
+					).
+					Obj(),
+			)
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				expectClusterQueueEffectiveResourceGroups(g, cq2Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "30").
+							Obj(),
+					),
+				)
+				expectClusterQueueEffectiveResourceGroups(g, cq3Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "20").
+							Obj(),
+					),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ConsistentlyClusterQueueEffectiveQuotas(ctx, k8sClient, cq1, nil, behavioral.ConsistentDuration)
+		})
+
+		ginkgo.By("Removing the entry and verifying that the ClusterQueue gets effective quotas", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueuealpha.DynamicQuotaOrchestrator
+				g.Expect(k8sClient.Get(ctx, dqoKey, &latest)).Should(gomega.Succeed())
+				latest.Spec.CapacityDistribution.ExcludedSubtreeRootQuotaRefs = nil
+				g.Expect(k8sClient.Update(ctx, &latest)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				// 150 CPUs split 100 : 60 : 40.
+				expectClusterQueueEffectiveResourceGroups(g, cq1Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "75").
+							Obj(),
+					),
+				)
+				expectClusterQueueEffectiveResourceGroups(g, cq2Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "45").
+							Obj(),
+					),
+				)
+				expectClusterQueueEffectiveResourceGroups(g, cq3Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "30").
+							Obj(),
+					),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Adding the entry again and verifying that DQO removes the effective quotas", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueuealpha.DynamicQuotaOrchestrator
+				g.Expect(k8sClient.Get(ctx, dqoKey, &latest)).Should(gomega.Succeed())
+				latest.Spec.CapacityDistribution.ExcludedSubtreeRootQuotaRefs = []kueuealpha.CapacityDistributionSubtreeRootRef{
+					*utiltestingalpha.MakeSubtreeRootRef(kueuealpha.ClusterQueueSubtreeRootRefKind, cq1.Name).Obj(),
+				}
+				g.Expect(k8sClient.Update(ctx, &latest)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			behavioral.ExpectClusterQueueEffectiveQuotas(ctx, k8sClient, cq1, nil)
+			gomega.Eventually(func(g gomega.Gomega) {
+				expectClusterQueueEffectiveResourceGroups(g, cq2Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "30").
+							Obj(),
+					),
+				)
+				expectClusterQueueEffectiveResourceGroups(g, cq3Key,
+					utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").
+							Resource(corev1.ResourceCPU, "20").
+							Obj(),
+					),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
 	// Cohort tree hierarchy (3 levels):
 	//
 	//              root-cohort (Level 1)
