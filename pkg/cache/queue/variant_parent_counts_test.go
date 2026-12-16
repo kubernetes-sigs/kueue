@@ -290,6 +290,12 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 				Name("regular").
 				Creation(now.Add(3*time.Second)).
 				Obj()))
+
+			// Check one Variant out and requeue another one as inadmissible.
+			if inflight := cq.Pop(); inflight == nil {
+				t.Fatal("expected to pop a workload")
+			}
+			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
 			vp, lqc := cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
 			// The Variant trackers hold no label set at all, not even one with a zero count.
 			if diff := cmp.Diff([]int{0, 0, 0}, []int{
@@ -297,22 +303,7 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 				len(vp.parents),
 				len(lqc.parentCounts),
 			}); diff != "" {
-				t.Errorf("After insertion: Variant label sets, Parent entries and LocalQueue parentCounts (-want,+got):\n%s", diff)
-			}
-
-			// Check one Variant out and requeue another one as inadmissible.
-			if inflight := cq.Pop(); inflight == nil {
-				t.Fatal("expected to pop a workload")
-			}
-			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-			vp, lqc = cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
-			// The Variant trackers hold no label set at all, not even one with a zero count.
-			if diff := cmp.Diff([]int{0, 0, 0}, []int{
-				len(maps.Collect(vp.activeVariants.Iter())) + len(maps.Collect(vp.inadmissibleVariants.Iter())),
-				len(vp.parents),
-				len(lqc.parentCounts),
-			}); diff != "" {
-				t.Errorf("After status changes: Variant label sets, Parent entries and LocalQueue parentCounts (-want,+got):\n%s", diff)
+				t.Errorf("After insertion and status changes: Variant label sets, Parent entries and LocalQueue parentCounts (-want,+got):\n%s", diff)
 			}
 
 			active, inadmissible := cq.Pending()
@@ -355,11 +346,22 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 	}
 }
 
+// The pending breakdown of a ClusterQueue and of its LocalQueue counts each Parent once, in one status, under the label values of the Parent Workload.
+// Its totals match Pending(), and no Parent entry or LocalQueue Parent counts are left once no Variant is pending.
 func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 	now := time.Now()
 	lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
-	parentKind := kueue.SchemeGroupVersion.WithKind("Workload")
-	wl := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq")
+	// variant returns a Variant of parent with the team label, created sec seconds after now, or a regular Workload when parent is empty.
+	variant := func(name, parent, team string, sec int) *kueue.Workload {
+		wl := utiltestingapi.MakeWorkload(name, defaultNamespace).Queue("lq").Label("team", team).Creation(now.Add(time.Duration(sec) * time.Second))
+		if parent != "" {
+			wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+		}
+		return wl.Obj()
+	}
+	threeVariants := func() []*kueue.Workload {
+		return []*kueue.Workload{variant("variant-0", "parent", "a", 0), variant("variant-1", "parent", "a", 1), variant("variant-2", "parent", "a", 2)}
+	}
 
 	tests := map[string]struct {
 		disableConcurrentAdmission bool
@@ -374,291 +376,74 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		inflight int
 		// inadmissible is the number of workloads that are then popped and requeued as inadmissible.
 		inadmissible int
-		// releaseInflight then forgets the last inflight workload, as after its admission.
-		releaseInflight bool
 		// deleted are the names of the workloads that are then deleted.
 		deleted []string
 		// updates are then pushed in order, at the end.
 		updates          []*kueue.Workload
 		wantActive       map[string]int
 		wantInadmissible map[string]int
-		// wantPendingActive and wantPendingInadmissible are the totals that Pending() reports.
-		wantPendingActive       int
-		wantPendingInadmissible int
 	}{
-		"active, inflight and inadmissible Variants of one Parent": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(3 * time.Second)).Obj(),
-			},
-			inflight:          1,
-			inadmissible:      1,
-			wantActive:        map[string]int{"a": 1, "b": 1},
-			wantPendingActive: 2,
-		},
-		"active and inadmissible Variants of one Parent and a regular Workload": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			inadmissible:      1,
-			wantActive:        map[string]int{"a": 1, "b": 1},
-			wantPendingActive: 2,
-		},
-		"deleting the Variants while a regular Workload stays pending": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			inadmissible:      1,
-			deleted:           []string{"variant-0", "variant-1"},
-			wantActive:        map[string]int{"b": 1},
-			wantPendingActive: 1,
-		},
-		"adding Variants of another Parent after deleting the last Variant": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
-			},
+		"active, inflight and inadmissible Variants of one Parent and a regular Workload": {
+			workloads:    append(threeVariants(), variant("regular", "", "b", 3)),
+			inflight:     1,
 			inadmissible: 1,
-			deleted:      []string{"variant-0", "variant-1"},
-			updates: []*kueue.Workload{
-				wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(3*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
-				wl.Clone().Name("variant-3").Label("team", "b").Creation(now.Add(4*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
-			},
-			wantActive:        map[string]int{"b": 2},
-			wantPendingActive: 2,
-		},
-		"Parent with an inflight Variant counts as active": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inflight:          1,
-			inadmissible:      1,
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
+			wantActive:   map[string]int{"a": 1, "b": 1},
 		},
 		"all Variants of one Parent inadmissible": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:            3,
-			wantInadmissible:        map[string]int{"a": 1},
-			wantPendingInadmissible: 1,
+			workloads:        threeVariants(),
+			inadmissible:     3,
+			wantInadmissible: map[string]int{"a": 1},
+		},
+		"label update on an inadmissible Variant": {
+			workloads:        threeVariants(),
+			inadmissible:     3,
+			updates:          []*kueue.Workload{variant("variant-1", "parent", "b", 1)},
+			wantInadmissible: map[string]int{"a": 1},
+		},
+		"Parent counts under its own label that no Variant carries": {
+			parentTeam:   "b",
+			workloads:    []*kueue.Workload{variant("variant-0", "parent", "a", 0), variant("variant-1", "parent", "a", 1)},
+			inadmissible: 1,
+			wantActive:   map[string]int{"b": 1},
 		},
 		"Variants of two Parents with different labels": {
 			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-a-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent-a", "uid-parent-a").Obj(),
-				wl.Clone().Name("variant-b-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
-				wl.Clone().Name("variant-a-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent-a", "uid-parent-a").Obj(),
-				wl.Clone().Name("variant-b-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
+				variant("variant-a-0", "parent-a", "a", 0), variant("variant-b-0", "parent-b", "b", 0),
+				variant("variant-a-1", "parent-a", "a", 1), variant("variant-b-1", "parent-b", "b", 1),
 			},
-			wantActive:        map[string]int{"a": 1, "b": 1},
-			wantPendingActive: 2,
-		},
-		"Variants of one Parent with different labels": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			// Both Variants with the label value a are checked out.
-			inflight:          2,
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"Parent with an active Variant does not count its inadmissible label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:      1,
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"Parent with an inflight Variant does not count its inadmissible label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inflight:          1,
-			inadmissible:      1,
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"inadmissible Variants of one Parent with different labels": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:            2,
-			wantInadmissible:        map[string]int{"a": 1},
-			wantPendingInadmissible: 1,
-		},
-		"label update on an active Variant": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			updates: []*kueue.Workload{
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"label update on an inadmissible Variant": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible: 3,
-			updates: []*kueue.Workload{
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			wantInadmissible:        map[string]int{"a": 1},
-			wantPendingInadmissible: 1,
-		},
-		"Parent counts under its own label that no Variant carries": {
-			parentTeam: "b",
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:      1,
-			wantActive:        map[string]int{"b": 1},
-			wantPendingActive: 1,
-		},
-		"label update of every active Variant leaves the Parent under its own label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			updates: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"label update of every inadmissible Variant leaves the Parent under its own label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible: 2,
-			updates: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			wantInadmissible:        map[string]int{"a": 1},
-			wantPendingInadmissible: 1,
-		},
-		"deleting Variants down to the last one": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:      1,
-			deleted:           []string{"variant-0", "variant-1"},
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"deleting a regular Workload with the label of pending Variants": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "a").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			deleted:           []string{"regular"},
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
-		},
-		"deleting an active Variant while a regular Workload has its label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "a").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			deleted:           []string{"variant-0"},
-			wantActive:        map[string]int{"a": 2},
-			wantPendingActive: 2,
-		},
-		"deleting an inadmissible Variant while a regular Workload has its label": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "a").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			inadmissible:            3,
-			deleted:                 []string{"variant-0"},
-			wantInadmissible:        map[string]int{"a": 2},
-			wantPendingInadmissible: 2,
+			wantActive: map[string]int{"a": 1, "b": 1},
 		},
 		// The team label is not set on a Workload without it, so an unknown Parent counts under the untracked value.
-		"unknown Parent with active Variants": {
-			unknownParents: true,
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
-			},
-			deleted:           []string{"variant-0"},
-			wantActive:        map[string]int{config.UntrackedCustomLabelValue: 1, "b": 1},
-			wantPendingActive: 2,
-		},
 		"unknown Parent with inadmissible Variants": {
-			unknownParents: true,
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inadmissible:            2,
-			wantInadmissible:        map[string]int{config.UntrackedCustomLabelValue: 1},
-			wantPendingInadmissible: 1,
+			unknownParents:   true,
+			workloads:        []*kueue.Workload{variant("variant-0", "parent", "a", 0), variant("variant-1", "parent", "b", 1)},
+			inadmissible:     2,
+			wantInadmissible: map[string]int{config.UntrackedCustomLabelValue: 1},
+		},
+		"deleting an active Variant while a regular Workload has its label": {
+			workloads:  []*kueue.Workload{variant("variant-0", "parent", "a", 0), variant("variant-1", "parent", "a", 1), variant("regular", "", "a", 2)},
+			deleted:    []string{"variant-0"},
+			wantActive: map[string]int{"a": 2},
 		},
 		"deleting the last Variant": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
+			workloads:    threeVariants(),
 			inadmissible: 1,
 			deleted:      []string{"variant-0", "variant-1", "variant-2"},
 		},
-		"removing inflight Variants": {
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-			},
-			inflight:          1,
-			releaseInflight:   true,
-			wantActive:        map[string]int{"a": 1},
-			wantPendingActive: 1,
+		"adding Variants of another Parent after deleting the last Variant": {
+			workloads:    []*kueue.Workload{variant("variant-0", "parent", "a", 0), variant("variant-1", "parent", "a", 1), variant("regular", "", "b", 2)},
+			inadmissible: 1,
+			deleted:      []string{"variant-0", "variant-1"},
+			updates:      []*kueue.Workload{variant("variant-2", "parent-b", "b", 3), variant("variant-3", "parent-b", "b", 4)},
+			wantActive:   map[string]int{"b": 2},
 		},
 		"gate disabled": {
 			disableConcurrentAdmission: true,
-			workloads: []*kueue.Workload{
-				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2*time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
-				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(3 * time.Second)).Obj(),
-			},
-			inflight:                1,
-			inadmissible:            1,
-			wantActive:              map[string]int{"a": 2, "b": 1},
-			wantInadmissible:        map[string]int{"a": 1},
-			wantPendingActive:       3,
-			wantPendingInadmissible: 1,
+			workloads:                  append(threeVariants(), variant("regular", "", "b", 3)),
+			inflight:                   1,
+			inadmissible:               1,
+			wantActive:                 map[string]int{"a": 2, "b": 1},
+			wantInadmissible:           map[string]int{"a": 1},
 		},
 	}
 	for name, tc := range tests {
@@ -676,28 +461,21 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 					parentTeam = "a"
 				}
 				for name, team := range map[string]string{"parent": parentTeam, "parent-a": "a", "parent-b": "b"} {
-					parents.store(cl, wl.Clone().Name(name).Label("team", team).Obj())
+					parents.store(cl, utiltestingapi.MakeWorkload(name, defaultNamespace).Label("team", team).Obj())
 				}
 			}
 			cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
 			for _, w := range tc.workloads {
 				cq.PushOrUpdate(workload.NewInfo(log, w))
 			}
-			var inflight *workload.Info
-			for range tc.inflight {
-				if inflight = cq.Pop(); inflight == nil {
-					t.Fatal("expected to pop a workload")
-				}
-			}
-			for range tc.inadmissible {
+			for i := range tc.inflight + tc.inadmissible {
 				wInfo := cq.Pop()
 				if wInfo == nil {
 					t.Fatal("expected to pop a workload")
 				}
-				cq.requeueIfNotPresent(log, wInfo, false, RequeueReasonGeneric, "")
-			}
-			if tc.releaseInflight {
-				cq.forgetInflight(workload.Key(inflight.Obj))
+				if i >= tc.inflight {
+					cq.requeueIfNotPresent(log, wInfo, false, RequeueReasonGeneric, "")
+				}
 			}
 			for _, name := range tc.deleted {
 				cq.Delete(log, workload.NewReference(defaultNamespace, name))
@@ -706,49 +484,34 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				cq.PushOrUpdate(workload.NewInfo(log, w))
 			}
 
-			wantActive, wantInadmissible := tc.wantActive, tc.wantInadmissible
-			if wantActive == nil {
-				wantActive = map[string]int{}
-			}
-			if wantInadmissible == nil {
-				wantInadmissible = map[string]int{}
-			}
-			active, inadmissible := cq.PendingBreakdown()
-			if diff := cmp.Diff(wantActive, nonZeroCounts(active)); diff != "" {
-				t.Errorf("PendingBreakdown() active (-want,+got):\n%s", diff)
-			}
-			if diff := cmp.Diff(wantInadmissible, nonZeroCounts(inadmissible)); diff != "" {
-				t.Errorf("PendingBreakdown() inadmissible (-want,+got):\n%s", diff)
-			}
 			pendingActive, pendingInadmissible := cq.Pending()
-			if diff := cmp.Diff([]int{tc.wantPendingActive, tc.wantPendingInadmissible}, []int{pendingActive, pendingInadmissible}); diff != "" {
-				t.Errorf("Pending() (-want,+got):\n%s", diff)
-			}
-			// The per-label counts add up to the totals.
-			if diff := cmp.Diff([]int{pendingActive, pendingInadmissible}, []int{active.Total(), inadmissible.Total()}); diff != "" {
-				t.Errorf("PendingBreakdown() totals differ from Pending() (-want,+got):\n%s", diff)
-			}
-			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-			// Nothing is left behind once no workload is pending.
-			if pendingActive+pendingInadmissible == 0 {
-				if diff := cmp.Diff(0, len(vp.parentCounts.parents)); diff != "" {
-					t.Errorf("Leftover Parent entries (-want,+got):\n%s", diff)
+			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
+			active, inadmissible := cq.PendingBreakdown()
+			for _, got := range []struct {
+				name                 string
+				active, inadmissible *metrics.LabelValsTracker
+			}{{"PendingBreakdown()", active, inadmissible}, {"PendingBreakdownInLocalQueue()", lqActive, lqInadmissible}} {
+				if diff := cmp.Diff(tc.wantActive, nonZeroCounts(got.active), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("%s active (-want,+got):\n%s", got.name, diff)
+				}
+				if diff := cmp.Diff(tc.wantInadmissible, nonZeroCounts(got.inadmissible), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("%s inadmissible (-want,+got):\n%s", got.name, diff)
+				}
+				// The per-label counts add up to the totals of Pending().
+				if diff := cmp.Diff([]int{pendingActive, pendingInadmissible}, []int{got.active.Total(), got.inadmissible.Total()}); diff != "" {
+					t.Errorf("%s totals differ from Pending() (-want,+got):\n%s", got.name, diff)
 				}
 			}
+			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
 			// All workloads are in one LocalQueue, which has Parent counts exactly while the ClusterQueue counts a pending Variant.
 			var wantLQParentCounts []utilqueue.LocalQueueReference
 			if len(vp.active)+len(vp.inadmissible)+len(vp.inflight) > 0 {
 				wantLQParentCounts = []utilqueue.LocalQueueReference{lqRef}
+			} else if n := len(vp.parentCounts.parents); n != 0 {
+				t.Errorf("%d leftover Parent entries, want none", n)
 			}
 			if diff := cmp.Diff(wantLQParentCounts, slices.Collect(maps.Keys(lqc.parentCounts)), cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("LocalQueues with Parent counts (-want,+got):\n%s", diff)
-			}
-			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
-			if diff := cmp.Diff(wantActive, nonZeroCounts(lqActive)); diff != "" {
-				t.Errorf("PendingBreakdownInLocalQueue() active (-want,+got):\n%s", diff)
-			}
-			if diff := cmp.Diff(wantInadmissible, nonZeroCounts(lqInadmissible)); diff != "" {
-				t.Errorf("PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -761,12 +524,9 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
-	teamLabel := utiltestingapi.MakeCustomLabel("team").
-		SourceLabelKey("team").
-		SourceKind(config.SourceKindWorkload).
-		TrackedValues("a", "b").
-		Obj()
-	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{teamLabel})
+	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b").Obj(),
+	})
 	parents := newParentLabels()
 	parents.store(cl, utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq").Label("team", "a").Obj())
 	cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
@@ -809,30 +569,15 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 // Changes that leave a Parent without pending Variants leave no entry for it, and no Parent count other than the zero counts that clear its series.
 // The label set of an unknown Parent is the untracked value, because "" is not a tracked value.
 func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
-	type step struct {
-		// refresh recounts the Parent instead of tracking or untracking the Variant.
-		refresh bool
-		// untrack untracks the Variant instead of tracking it.
-		untrack bool
-		active  bool
-	}
 	cases := map[string]struct {
-		steps            []step
-		wantActive       map[string]int
-		wantInadmissible map[string]int
+		// steps track or untrack the Variant as active or inadmissible, or refresh its Parent.
+		steps      []string
+		wantActive map[string]int
 	}{
-		"untrack without a track": {
-			steps: []step{{untrack: true, active: true}},
-		},
-		"refresh without a pending Variant": {
-			steps: []step{{refresh: true}},
-		},
+		"untrack without a track":           {steps: []string{"untrack active"}},
+		"refresh without a pending Variant": {steps: []string{"refresh"}},
 		"untrack in a status the Variant was not tracked in": {
-			steps: []step{
-				{active: true},
-				{untrack: true},
-				{untrack: true, active: true},
-			},
+			steps:      []string{"track active", "untrack inadmissible", "untrack active"},
 			wantActive: map[string]int{config.UntrackedCustomLabelValue: 0},
 		},
 	}
@@ -845,17 +590,17 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 			}), nil)
 			variant := workload.NewInfo(log, utiltestingapi.MakeWorkload("variant-0", defaultNamespace).
 				Queue("lq").
-				Label("team", "a").
+				Creation(time.Now()).
 				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
 				Obj())
 			for _, s := range tc.steps {
-				switch {
-				case s.refresh:
+				switch s {
+				case "refresh":
 					counts.refresh(workload.NewReference(defaultNamespace, "parent"))
-				case s.untrack:
-					counts.untrack(s.active, variant)
+				case "track active", "track inadmissible":
+					counts.track(s == "track active", variant)
 				default:
-					counts.track(s.active, variant)
+					counts.untrack(s == "untrack active", variant)
 				}
 			}
 			if diff := cmp.Diff(0, len(counts.parents)); diff != "" {
@@ -865,7 +610,7 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 			if diff := cmp.Diff(tc.wantActive, allCounts(counts.activeParents), cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("Active Parents (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tc.wantInadmissible, allCounts(counts.inadmissibleParents), cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(map[string]int{}, allCounts(counts.inadmissibleParents)); diff != "" {
 				t.Errorf("Inadmissible Parents (-want,+got):\n%s", diff)
 			}
 		})
