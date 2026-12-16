@@ -91,6 +91,15 @@ func GenerateWorkloadNameWithExtra(ownerName string, ownerUID types.UID, ownerGV
 	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra, hashLengthForExtra(extra))
 }
 
+// GenerateLegacyWorkloadNameWithExtra generates a workload name using the legacy
+// 5-character hash suffix for compatibility with workload slices created before
+// the 10-character slice hash change.
+// TODO(#21171): remove once v0.19 and v0.20 are out of support.
+func GenerateLegacyWorkloadNameWithExtra(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string) string {
+	prefixedName := GenerateWorkloadNamePrefix(ownerName, ownerUID, ownerGVK)
+	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra, hashLength)
+}
+
 func generateWorkloadNameWithHash(prefix string, ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string, hashLen int) string {
 	return fmt.Sprintf(
 		"%s-%s",
