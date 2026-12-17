@@ -52,7 +52,7 @@ echo "========================================"
 
 # Create Kind clusters
 echo "[1/5] Creating Kind clusters..."
-if kind get clusters 2>/dev/null | grep -q "^manager$"; then
+if grep -q "^manager$" < <(kind get clusters 2>/dev/null); then
     echo "Cluster manager already exists, skipping..."
 else
     echo "Creating cluster: manager"
@@ -60,7 +60,7 @@ else
 fi
 
 for cluster in ${WORKER_CLUSTERS}; do
-    if kind get clusters 2>/dev/null | grep -q "^${cluster}$"; then
+    if grep -q "^${cluster}$" < <(kind get clusters 2>/dev/null); then
         echo "Cluster ${cluster} already exists, skipping..."
     else
         echo "Creating cluster: ${cluster}"
