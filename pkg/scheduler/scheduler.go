@@ -521,7 +521,7 @@ func (s *Scheduler) retryPlacementRejectedFlavors(
 		}
 		// PodSetIndex is the position in the assignment, which follows admission order;
 		// the flavor scan state is keyed by spec order, so look the PodSet up in the spec.
-		psIdx := slices.IndexFunc(e.Info.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
+		psIdx := slices.IndexFunc(e.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
 			return ps.Name == failure.PodSet
 		})
 		if psIdx < 0 {
@@ -546,7 +546,7 @@ func (s *Scheduler) retryPlacementRejectedFlavors(
 		}
 	}
 	if e.assignment.PlacementFailure != nil {
-		psIdx := slices.IndexFunc(e.Info.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
+		psIdx := slices.IndexFunc(e.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
 			return ps.Name == e.assignment.PlacementFailure.PodSet
 		})
 		if psIdx >= 0 {
