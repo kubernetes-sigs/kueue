@@ -988,96 +988,100 @@ func TestReconcileWithTwoChecks(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ctx, _ := utiltesting.ContextWithLog(t)
-			checks := []kueue.AdmissionCheckState{
-				{Name: "expired", State: kueue.CheckStatePending},
-				{Name: "failing", State: kueue.CheckStatePending},
-			}
-			if tc.failingFirst {
-				checks[0], checks[1] = checks[1], checks[0]
-			}
-			wl := reservedAt(utiltestingapi.MakeWorkload("wl", testNamespace).
-				PodSets(*utiltestingapi.MakePodSet("trainer", 1).Request(gpuResource, "1").Obj()).
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{
-					Name:    "trainer",
-					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{gpuResource: "gpu-flavor"},
-					Count:   new(int32(1)),
-				}).Obj(), now).
-				AdmissionChecks(checks...).
-				Obj(), now.Add(-time.Minute))
-			objs := []client.Object{
-				wl,
-				utiltestingapi.MakeAdmissionCheck("expired").
-					ControllerName(kueuealpha.CapacityBufferControllerName).
-					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "expired-config").
-					Obj(),
-				utiltestingapi.MakeAdmissionCheck("failing").
-					ControllerName(kueuealpha.CapacityBufferControllerName).
-					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "failing-config").
-					Obj(),
-				&kueuealpha.CapacityBufferConfig{
-					Name: "expired-config",
-					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}, TimeoutSeconds: new(int32(60))},
-				},
-				&kueuealpha.CapacityBufferConfig{
-					Name: "failing-config",
-					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}},
-				},
-				utiltestingapi.MakeResourceFlavor("gpu-flavor").Obj(),
-			}
-			for _, cb := range tc.foreignBuffers {
-				cb.OwnerReferences[0].Name = "other"
-				cb.OwnerReferences[0].UID = "other-uid"
-				objs = append(objs, cb)
-			}
-			funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
-			if tc.createErr != nil {
-				funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, isPodTemplate := obj.(*corev1.PodTemplate); isPodTemplate && obj.GetName() == failingBufferName {
-						return tc.createErr
+		for _, useMergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s WorkloadRequestUseMergePatch enabled: %t", name, useMergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+				ctx, _ := utiltesting.ContextWithLog(t)
+				checks := []kueue.AdmissionCheckState{
+					{Name: "expired", State: kueue.CheckStatePending},
+					{Name: "failing", State: kueue.CheckStatePending},
+				}
+				if tc.failingFirst {
+					checks[0], checks[1] = checks[1], checks[0]
+				}
+				wl := reservedAt(utiltestingapi.MakeWorkload("wl", testNamespace).
+					PodSets(*utiltestingapi.MakePodSet("trainer", 1).Request(gpuResource, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{
+						Name:    "trainer",
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{gpuResource: "gpu-flavor"},
+						Count:   new(int32(1)),
+					}).Obj(), now).
+					AdmissionChecks(checks...).
+					Obj(), now.Add(-time.Minute))
+				objs := []client.Object{
+					wl,
+					utiltestingapi.MakeAdmissionCheck("expired").
+						ControllerName(kueuealpha.CapacityBufferControllerName).
+						Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "expired-config").
+						Obj(),
+					utiltestingapi.MakeAdmissionCheck("failing").
+						ControllerName(kueuealpha.CapacityBufferControllerName).
+						Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "failing-config").
+						Obj(),
+					&kueuealpha.CapacityBufferConfig{
+						Name: "expired-config",
+						Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}, TimeoutSeconds: new(int32(60))},
+					},
+					&kueuealpha.CapacityBufferConfig{
+						Name: "failing-config",
+						Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}},
+					},
+					utiltestingapi.MakeResourceFlavor("gpu-flavor").Obj(),
+				}
+				for _, cb := range tc.foreignBuffers {
+					cb := cb.DeepCopy()
+					cb.OwnerReferences[0].Name = "other"
+					cb.OwnerReferences[0].UID = "other-uid"
+					objs = append(objs, cb)
+				}
+				funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
+				if tc.createErr != nil {
+					funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, isPodTemplate := obj.(*corev1.PodTemplate); isPodTemplate && obj.GetName() == failingBufferName {
+							return tc.createErr
+						}
+						return c.Create(ctx, obj, opts...)
 					}
-					return c.Create(ctx, obj, opts...)
 				}
-			}
-			k8sClient := fake.NewClientBuilder().
-				WithScheme(newScheme()).
-				WithObjects(objs...).
-				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
-				WithStatusSubresource(wl).
-				WithInterceptorFuncs(funcs).
-				Build()
-			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
-			if err != nil {
-				t.Fatalf("Setting up the capacity buffer controller: %v", err)
-			}
-			controller.clock = testingclock.NewFakeClock(now)
+				k8sClient := fake.NewClientBuilder().
+					WithScheme(newScheme()).
+					WithObjects(objs...).
+					WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+					WithStatusSubresource(wl).
+					WithInterceptorFuncs(funcs).
+					Build()
+				controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
+				if err != nil {
+					t.Fatalf("Setting up the capacity buffer controller: %v", err)
+				}
+				controller.clock = testingclock.NewFakeClock(now)
 
-			// The failure of one check must not hide the timeout of the other.
-			_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)})
-			if tc.createErr != nil && !errors.Is(err, tc.createErr) {
-				t.Errorf("Expected the injected create error, got: %v", err)
-			}
-			if tc.wantForeignErr != nil {
-				if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
-					t.Errorf("Expected %v, got: %v", tc.wantForeignErr, err)
+				// The failure of one check must not hide the timeout of the other.
+				_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)})
+				if tc.createErr != nil && !errors.Is(err, tc.createErr) {
+					t.Errorf("Expected the injected create error, got: %v", err)
 				}
-			}
+				if tc.wantForeignErr != nil {
+					if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
+						t.Errorf("Expected %v, got: %v", tc.wantForeignErr, err)
+					}
+				}
 
-			got := &kueue.Workload{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
-				t.Fatalf("Getting the workload: %v", err)
-			}
-			wantStates := map[kueue.AdmissionCheckReference]kueue.CheckState{
-				"expired": kueue.CheckStateRetry,
-				"failing": kueue.CheckStatePending,
-			}
-			for name, want := range wantStates {
-				if state := admissioncheck.FindAdmissionCheck(got.Status.AdmissionChecks, name); state == nil || state.State != want {
-					t.Errorf("Unexpected state of check %q, want %s, got %+v", name, want, state)
+				got := &kueue.Workload{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
+					t.Fatalf("Getting the workload: %v", err)
 				}
-			}
-		})
+				wantStates := map[kueue.AdmissionCheckReference]kueue.CheckState{
+					"expired": kueue.CheckStateRetry,
+					"failing": kueue.CheckStatePending,
+				}
+				for name, want := range wantStates {
+					if state := admissioncheck.FindAdmissionCheck(got.Status.AdmissionChecks, name); state == nil || state.State != want {
+						t.Errorf("Unexpected state of check %q, want %s, got %+v", name, want, state)
+					}
+				}
+			})
+		}
 	}
 }
 
