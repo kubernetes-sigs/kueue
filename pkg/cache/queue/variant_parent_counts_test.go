@@ -30,6 +30,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -376,6 +377,11 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		inflight int
 		// inadmissible is the number of workloads that are then popped and requeued as inadmissible.
 		inadmissible int
+		// noFit requeues them as not fitting, with one scheduling hash on every workload.
+		// A BestEffortFIFO ClusterQueue then bulk-moves their active equivalents to inadmissible, which is the other way a Variant leaves the heap.
+		noFit bool
+		// requeueInadmissible then moves the inadmissible workloads back to active, as the inadmissible workload requeuer does.
+		requeueInadmissible bool
 		// deleted are the names of the workloads that are then deleted.
 		deleted []string
 		// updates are then pushed in order, at the end.
@@ -393,6 +399,21 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			workloads:        threeVariants(),
 			inadmissible:     3,
 			wantInadmissible: map[string]int{"a": 1},
+		},
+		// The Variants carry another label than their Parent, so a Variant moved without its Parent would show up under its own label.
+		"inadmissible Variants requeued to active": {
+			parentTeam:          "b",
+			workloads:           threeVariants(),
+			inadmissible:        3,
+			requeueInadmissible: true,
+			wantActive:          map[string]int{"b": 1},
+		},
+		"active Variants bulk-moved to inadmissible with an equivalent one that does not fit": {
+			parentTeam:       "b",
+			workloads:        threeVariants(),
+			inadmissible:     1,
+			noFit:            true,
+			wantInadmissible: map[string]int{"b": 1},
 		},
 		"label update on an inadmissible Variant": {
 			workloads:        threeVariants(),
@@ -465,8 +486,18 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				}
 			}
 			cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
+			requeueReason := RequeueReasonGeneric
+			if tc.noFit {
+				features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
+				cq.queueingStrategy = kueue.BestEffortFIFO
+				requeueReason = RequeueReasonNoFit
+			}
 			for _, w := range tc.workloads {
-				cq.PushOrUpdate(workload.NewInfo(log, w))
+				wInfo := workload.NewInfo(log, w)
+				if tc.noFit {
+					wInfo.SchedulingHash = "equivalent"
+				}
+				cq.PushOrUpdate(wInfo)
 			}
 			for i := range tc.inflight + tc.inadmissible {
 				wInfo := cq.Pop()
@@ -474,7 +505,13 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 					t.Fatal("expected to pop a workload")
 				}
 				if i >= tc.inflight {
-					cq.requeueIfNotPresent(log, wInfo, false, RequeueReasonGeneric, "")
+					cq.requeueIfNotPresent(log, wInfo, false, requeueReason, "")
+				}
+			}
+			if tc.requeueInadmissible {
+				cq.namespaceSelector = labels.Everything()
+				if moved := queueInadmissibleWorkloads(ctx, cq, utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace))); moved != tc.inadmissible {
+					t.Fatalf("queueInadmissibleWorkloads() moved %d workloads, want %d", moved, tc.inadmissible)
 				}
 			}
 			for _, name := range tc.deleted {
