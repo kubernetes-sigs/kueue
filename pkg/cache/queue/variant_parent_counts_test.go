@@ -584,6 +584,7 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			_, log := utiltesting.ContextWithLog(t)
 			counts := newParentCounts(metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a").Obj(),
