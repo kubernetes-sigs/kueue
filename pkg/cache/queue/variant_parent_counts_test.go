@@ -648,7 +648,7 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	// relabeled signals each finished relabel, so the queue operations can wait for relabels between two of them.
 	relabeled := make(chan struct{}, 1)
 	opsDone := make(chan struct{})
-	// The counters report progress when the bounded wait below times out.
+	// The counters report progress while the test waits for the goroutines below.
 	var relabels, ops atomic.Int64
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -683,7 +683,7 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 				case <-relabeled:
 				default:
 				}
-				// The bounded wait below reports a relabel that never comes.
+				// The wait for the goroutines below reports a relabel that never comes.
 				<-relabeled
 				<-relabeled
 			}
@@ -704,10 +704,20 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 		wg.Wait()
 		close(allDone)
 	}()
-	select {
-	case <-allDone:
-	case <-time.After(wait.ForeverTestTimeout):
-		t.Fatalf("Goroutines still running after %v, with %d of %d queue operations and %d relabels done", wait.ForeverTestTimeout, ops.Load(), iterations, relabels.Load())
+	// The ticker logs progress while the goroutines run longer than usual, so a stall shows where before the timeout.
+	progress := time.NewTicker(5 * time.Second)
+	defer progress.Stop()
+	timeout := time.After(wait.ForeverTestTimeout)
+waitLoop:
+	for {
+		select {
+		case <-allDone:
+			break waitLoop
+		case <-progress.C:
+			t.Logf("Waiting for the goroutines, with %d of %d queue operations and %d relabels done", ops.Load(), iterations, relabels.Load())
+		case <-timeout:
+			t.Fatalf("Goroutines still running after %v, with %d of %d queue operations and %d relabels done", wait.ForeverTestTimeout, ops.Load(), iterations, relabels.Load())
+		}
 	}
 
 	cqActive, cqInadmissible := cq.PendingBreakdown()
