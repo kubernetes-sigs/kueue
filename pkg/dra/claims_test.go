@@ -2054,11 +2054,10 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		"AdminAccess request with AllocationMode All leaves a conflict with an earlier request to kube-scheduler": {
+		"AdminAccess request with AllocationMode All keeps the shortage when it matches a device that an earlier request needs": {
 			extraObjects: []runtime.Object{
-				// Kueue checks the devices of all nodes together, so it does not reject the
-				// claim when admin-all matches dev-b that a-or-b holds. kube-scheduler
-				// checks the devices of one node.
+				// only-a leaves dev-b to a-or-b, and admin-all would hold dev-b on every
+				// node that has it.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
 					DeviceRequest("a-or-b", "test-deviceclass-1", 1).
 					WithCELSelectors(`device.attributes["test-driver"].id in ["a", "b"]`).
@@ -2085,8 +2084,148 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
 					Obj()).
 				Obj(),
-			want: map[kueue.PodSetReference]corev1.ResourceList{
-				"main": {"res-1": resource.MustParse("2")},
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"AdminAccess request with AllocationMode All holds the exclusive devices next to a shared device it matches": {
+			extraObjects: []runtime.Object{
+				// admin-all holds dev-a and dev-b, so only-a cannot take dev-a even though
+				// only-b can share dev-b.
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
+					DeviceRequest("admin-all", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`true`).
+					DeviceRequest("only-b", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "b"`).
+					DeviceRequest("only-a", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "a"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-admin-all", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-b").
+					Attribute("test-driver/id", "b").
+					AllowMultipleAllocations(true).
+					Device("dev-a").
+					Attribute("test-driver/id", "a").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"AdminAccess request with AllocationMode All keeps the shortage when it matches an exclusive device that an earlier request holds next to a free one": {
+			extraObjects: []runtime.Object{
+				// only-a holds dev-a, and admin-all would hold dev-a and dev-b on the node that has both.
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
+					DeviceRequest("only-a", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "a"`).
+					DeviceRequest("admin-all", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`true`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-admin-all", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-a").
+					Attribute("test-driver/id", "a").
+					Device("dev-b").
+					Attribute("test-driver/id", "b").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
+		"AdminAccess requests with AllocationMode All may match the same device": {
+			extraObjects: []runtime.Object{
+				// The devices may be on different nodes, and kube-scheduler can fit both
+				// requests on the node that has dev-a and dev-c.
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
+					DeviceRequest("all-a-c", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`device.attributes["test-driver"].id in ["a", "c"]`).
+					DeviceRequest("all-b-c", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`device.attributes["test-driver"].id in ["b", "c"]`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-admin-all", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-a").
+					Attribute("test-driver/id", "a").
+					Device("dev-b").
+					Attribute("test-driver/id", "b").
+					Device("dev-c").
+					Attribute("test-driver/id", "c").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
+					Obj()).
+				Obj(),
+		},
+		"AdminAccess request with AllocationMode All does not free a device that an earlier request holds": {
+			extraObjects: []runtime.Object{
+				// only-x, x-or-y and only-y need three distinct devices, but only dev-x and
+				// dev-y exist. When the search backtracks, admin-all must leave dev-x held
+				// by only-x, so that x-or-y cannot move to it.
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
+					DeviceRequest("only-x", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "x"`).
+					DeviceRequest("x-or-y", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id in ["x", "y"]`).
+					DeviceRequest("admin-all", "test-deviceclass-1", 0).
+					AllocationModeAll().
+					WithAdminAccess(true).
+					WithCELSelectors(`device.attributes["test-driver"].id == "x"`).
+					DeviceRequest("only-y", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].id == "y"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-admin-all", "test-driver").
+					Pool("pool-1", 1, 1).
+					Device("dev-y").
+					Attribute("test-driver/id", "y").
+					Device("dev-x").
+					Attribute("test-driver/id", "x").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
+					errors.New(""),
+				),
 			},
 		},
 		"AdminAccess request with AllocationMode All keeps the shortage when it matches no device": {
