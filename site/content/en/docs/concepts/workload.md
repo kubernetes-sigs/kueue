@@ -246,7 +246,7 @@ The object that Kueue reads the annotations from depends on the integration:
 - Plain Pod: the metadata of the Pod.
 - Pod group: the metadata of the Pods in the group.
 - Deployment: the Pod template (`spec.template.metadata.annotations`). Kueue creates one Workload per Pod of the Deployment, so an annotation on the Deployment's own metadata is not copied.
-- StatefulSet and LeaderWorkerSet: the metadata of the StatefulSet or LeaderWorkerSet object. Annotations in the Pod template are not copied.
+- StatefulSet, LeaderWorkerSet and DisaggregatedSet: the metadata of the StatefulSet, LeaderWorkerSet or DisaggregatedSet object. Annotations in the Pod template are not copied.
 
 {{% alert title="Note" color="primary" %}}
 Annotation values can be much larger than label values. A copied value is stored on the Workload, held in Kueue's cache and replicated to worker clusters by MultiKueue. Avoid listing bulky annotations such as `kubectl.kubernetes.io/last-applied-configuration`.
