@@ -58,12 +58,14 @@ func GetWorkloadNameForOwnerWithGVK(ownerName string, ownerUID types.UID, ownerG
 	return GenerateWorkloadNameWithExtra(ownerName, ownerUID, ownerGVK, "")
 }
 
-func GetWorkloadNameForVariant(parentName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, flavor string) string {
+// GetWorkloadNameForVariant returns the name of a Variant Workload. variantName is the
+// name of the Variant, which is the flavor name when explicitVariants is not set.
+func GetWorkloadNameForVariant(parentName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, variantName string) string {
 	// delete the existing hash from parentName
 	prefix := getWorkloadBaseName(parentName)
-	prefixWithFlavor := fmt.Sprintf("%s-variant-%s", prefix, flavor)
+	prefixWithVariant := fmt.Sprintf("%s-variant-%s", prefix, variantName)
 	// get unique hash - parentName has already hash that includes Job's GVK so it won't colide in case different kinds of Job have the same name
-	return generateWorkloadNameWithHash(prefixWithFlavor, parentName, ownerUID, ownerGVK, flavor)
+	return generateWorkloadNameWithHash(prefixWithVariant, parentName, ownerUID, ownerGVK, variantName)
 }
 
 func GenerateWorkloadNamePrefix(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {

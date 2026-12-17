@@ -99,8 +99,9 @@ type ClusterQueueSpecApplyConfiguration struct {
 	//
 	// When set, resourceGroups must contain exactly one group with at most
 	// 32 flavors, and queueingStrategy must be BestEffortFIFO. Kueue creates
-	// a Variant Workload for each flavor, even if unsuitable, multiplying the
-	// number of Workloads that the scheduler and controllers process.
+	// a Variant Workload for each flavor (or for each entry of
+	// explicitVariants), even if unsuitable, multiplying the number of
+	// Workloads that the scheduler and controllers process.
 	// This field is immutable.
 	ConcurrentAdmissionPolicy *ConcurrentAdmissionPolicyApplyConfiguration `json:"concurrentAdmissionPolicy,omitempty"`
 }

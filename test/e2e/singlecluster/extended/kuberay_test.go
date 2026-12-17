@@ -1255,3 +1255,105 @@ app = HelloWorld.bind()`,
 		})
 	})
 })
+
+var _ = ginkgo.Describe("Kuberay with Concurrent Admission", ginkgo.Label("area:singlecluster", "feature:kuberay", "feature:concurrent-admission"), func() {
+	const gpu corev1.ResourceName = "example.com/gpu"
+	var (
+		ns                    *corev1.Namespace
+		cpuRF, gpuARF, gpuBRF *kueue.ResourceFlavor
+		cq                    *kueue.ClusterQueue
+		lq                    *kueue.LocalQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "kuberay-ca-e2e-")
+
+		// The kind nodes have no GPUs. The GPU flavors select the spot node and have
+		// a taint that only the workers tolerate. Only Kueue uses this taint. The nodes do not have it.
+		gpuTaint := corev1.Taint{Key: string(gpu), Value: "true", Effect: corev1.TaintEffectNoSchedule}
+		cpuRF = utiltestingapi.MakeResourceFlavor("cpu-"+ns.Name).NodeLabel("instance-type", "on-demand").Obj()
+		gpuARF = utiltestingapi.MakeResourceFlavor("gpu-a-"+ns.Name).NodeLabel("instance-type", "spot").Taint(gpuTaint).Obj()
+		gpuBRF = utiltestingapi.MakeResourceFlavor("gpu-b-"+ns.Name).NodeLabel("instance-type", "spot").Taint(gpuTaint).Obj()
+		behavioral.MustCreate(ctx, k8sClient, cpuRF)
+		behavioral.MustCreate(ctx, k8sClient, gpuARF)
+		behavioral.MustCreate(ctx, k8sClient, gpuBRF)
+
+		// gpu-b has no GPU quota, so Kueue admits the gpu-a Variant without a migration.
+		cq = utiltestingapi.MakeClusterQueue("kuberay-ca-cq-"+ns.Name).
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas(cpuRF.Name).Resource(corev1.ResourceCPU, "2").Resource(corev1.ResourceMemory, "2Gi").Resource(gpu, "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas(gpuARF.Name).Resource(corev1.ResourceCPU, "1").Resource(corev1.ResourceMemory, "1Gi").Resource(gpu, "1").Obj(),
+				*utiltestingapi.MakeFlavorQuotas(gpuBRF.Name).Resource(corev1.ResourceCPU, "1").Resource(corev1.ResourceMemory, "1Gi").Resource(gpu, "0").Obj(),
+			).
+			ExplicitVariant("gpu-b", kueue.ResourceFlavorReference(gpuBRF.Name), kueue.ResourceFlavorReference(cpuRF.Name)).
+			ExplicitVariant("gpu-a", kueue.ResourceFlavorReference(gpuARF.Name), kueue.ResourceFlavorReference(cpuRF.Name)).
+			Obj()
+		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+		lq = utiltestingapi.MakeLocalQueue("kuberay-ca-lq", ns.Name).ClusterQueue(cq.Name).Obj()
+		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+	})
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, gpuBRF, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, gpuARF, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cpuRF, true)
+		behavioral.ExpectAllPodsInNamespaceDeleted(ctx, k8sClient, ns)
+	})
+
+	ginkgo.It("Should admit a RayJob with the head on the CPU flavor and the GPU workers on a GPU flavor", ginkgo.Label("shard:kuberay-b"), func() {
+		kuberayTestImage := e2e.GetKuberayTestImage()
+		rayJob := testingrayjob.MakeJob("rayjob-ca", ns.Name).
+			Queue(lq.Name).
+			WithSubmissionMode(rayv1.K8sJobMode).
+			Entrypoint(`python -c "import ray; ray.init(); print(ray.cluster_resources())"`).
+			RequestAndLimit(rayv1.HeadNode, corev1.ResourceCPU, "1").
+			RayStartParam(rayv1.HeadNode, "object-store-memory", objectStoreMemory).
+			RequestAndLimit(rayv1.WorkerNode, corev1.ResourceCPU, "400m").
+			RequestAndLimit(rayv1.WorkerNode, gpu, "1").
+			RayStartParam(rayv1.WorkerNode, "object-store-memory", objectStoreMemory).
+			TerminationGracePeriod(1).
+			Image(rayv1.HeadNode, kuberayTestImage).
+			Image(rayv1.WorkerNode, kuberayTestImage).
+			Obj()
+		rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Spec.Tolerations = []corev1.Toleration{{
+			Key: string(gpu), Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule,
+		}}
+
+		ginkgo.By("Creating the RayJob", func() {
+			gomega.Expect(k8sClient.Create(ctx, rayJob)).Should(gomega.Succeed())
+		})
+
+		// The workers request a GPU, so their Pods cannot run on kind. The test checks
+		// only the admission by Kueue.
+		ginkgo.By("Checking the flavor of each PodSet in the admission of the Parent Workload", func() {
+			parentKey := types.NamespacedName{Name: workloadrayjob.GetWorkloadNameForRayJob(rayJob.Name, rayJob.UID), Namespace: ns.Name}
+			gomega.Eventually(func(g gomega.Gomega) {
+				parent := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, parentKey, parent)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
+				gotFlavors := make(map[kueue.PodSetReference]kueue.ResourceFlavorReference)
+				for _, psa := range parent.Status.Admission.PodSetAssignments {
+					gotFlavors[psa.Name] = psa.Flavors[corev1.ResourceCPU]
+				}
+				g.Expect(gotFlavors).To(gomega.Equal(map[kueue.PodSetReference]kueue.ResourceFlavorReference{
+					"head":            kueue.ResourceFlavorReference(cpuRF.Name),
+					"submitter":       kueue.ResourceFlavorReference(cpuRF.Name),
+					"workers-group-0": kueue.ResourceFlavorReference(gpuARF.Name),
+				}))
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Checking that the RayJob starts with the node selectors of the flavors", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdRayJob := &rayv1.RayJob{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayJob), createdRayJob)).To(gomega.Succeed())
+				g.Expect(createdRayJob.Spec.Suspend).To(gomega.BeFalse())
+				g.Expect(createdRayJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue("instance-type", "on-demand"))
+				g.Expect(createdRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue("instance-type", "spot"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+})
