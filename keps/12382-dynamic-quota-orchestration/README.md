@@ -935,45 +935,24 @@ workloads than necessary.
 For Alpha, DQO compares the quotas of an object as a whole, not for each
 `(ResourceFlavor, resource)` pair. DQO updates each object at most once in a
 reconciliation, in this order:
-1. Objects that only increase `nominalQuota`.
-2. Objects with mixed changes: at least one increase and at least one decrease.
-3. Objects that only decrease `nominalQuota`, and unchanged objects, which only
-   renew `expirationTime`.
+DQO updates `status.effectiveQuotas` one ClusterQueue or Cohort at a time.
+If the scheduler sees a decrease before the corresponding increase, total
+quota can fall below usage and trigger unnecessary preemptions.
 
-A `(ResourceFlavor, resource)` pair that `spec.resourceGroups` no longer lists
-counts as a decrease.
+For Alpha, DQO writes each object's quotas together at most once per
+reconciliation. Changes to `nominalQuota` determine the write order.
+Removing a positive quota counts as a decrease.
 
-If at most one object has mixed changes, the sum of the effective quotas for
-each `(ResourceFlavor, resource)` pair is not lower than the lower of its values
-before and after the redistribution. This covers the main use case, in which
-capacity moves between objects: some objects decrease on all pairs and other
-objects increase on all pairs. Between the updates, the sum can be higher than
-the aggregated capacity. During that time, Kueue can admit workloads above the
-capacity.
+1. Increases only.
+2. Mixed changes (both increases and decreases).
+3. Decreases only or unchanged quotas, including expirationTime renewals.
 
-If an update with an increase fails, DQO writes no further decreases in that
-reconciliation, also for other `(ResourceFlavor, resource)` pairs. For the
-objects with a decrease, DQO only renews `expirationTime` of the current
-effective quota, so that the quota does not expire before a retry succeeds. DQO
-does not renew an effective quota that is expired, that another orchestrator
-wrote, or that holds a pair that `spec.resourceGroups` no longer lists. DQO
-still updates the objects without a decrease. The sum of the effective quotas
-can then stay above the aggregated capacity until a retry succeeds.
+If an increase-only or mixed update fails, DQO stops applying quota changes
+for the remainder of the reconciliation. If a decrease-only update fails, DQO
+continues with the remaining updates.
 
-This order is intentionally coarse for Alpha. A finer order for each
-`(ResourceFlavor, resource)` pair, or an atomic distribution, needs a separate
-design.
-
-The order does not protect these cases:
-- Two or more objects have mixed changes. DQO updates each of them once, in
-  list order, so the sum of the effective quotas can drop for a short time
-  between their updates.
-- The effective quota of an object is expired. Kueue uses the new effective
-  quota only after the ClusterQueue or Cohort controller sets the
-  `EffectiveQuotaActive` condition to `True`.
-- Quota moves between a ClusterQueue and a Cohort. Kueue watches ClusterQueues
-  and Cohorts separately, so the scheduler can observe the decrease before the
-  increase for a short time.
+DQO retries failed reconciliations by recomputing the distribution from the
+current state. Successful updates remain in effect.
 
 ### Resource transformations and DRA resource mappings
 
