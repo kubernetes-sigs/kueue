@@ -233,11 +233,6 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 		Name:        "trainer",
 		Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
 	}}
-	// The fake SSA interceptor uses strategic merge and retains omitted updates.
-	var retainedPodSetUpdates []kueue.PodSetUpdate
-	if !useMergePatch {
-		retainedPodSetUpdates = gatedTrainer
-	}
 	readyCheck := kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, LastTransitionTime: earlier, PodSetUpdates: gatedTrainer}
 	// readySince returns readyCheck with the check Ready for the given duration.
 	readySince := func(d time.Duration) kueue.AdmissionCheckState {
@@ -254,6 +249,10 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 		return wl
 	}
 
+	// The fake SSA interceptor uses strategic merge and retains omitted updates.
+	type patchModePodSetUpdates struct {
+		ssa, mergePatch []kueue.PodSetUpdate
+	}
 	cases := map[string]struct {
 		workload *kueue.Workload
 		config   *kueuealpha.CapacityBufferConfig
@@ -273,8 +272,9 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 		// wantReplacedTemplateUID expects the trainer PodTemplate with this UID to be replaced.
 		wantReplacedTemplateUID types.UID
 
-		wantCheck        kueue.AdmissionCheckState
-		wantTransitioned bool
+		wantCheck                    kueue.AdmissionCheckState
+		wantPodSetUpdatesByPatchMode *patchModePodSetUpdates
+		wantTransitioned             bool
 		// wantTransitionTime is the expected transition time of a check that does
 		// not transition, if it is not one hour ago.
 		wantTransitionTime metav1.Time
@@ -505,9 +505,10 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: retainedPodSetUpdates},
-			wantTransitioned: true,
-			wantBuffers:      map[string]int32{trainerBufferName: 0},
+			wantCheck:                    kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
+			wantPodSetUpdatesByPatchMode: &patchModePodSetUpdates{ssa: gatedTrainer, mergePatch: nil},
+			wantTransitioned:             true,
+			wantBuffers:                  map[string]int32{trainerBufferName: 0},
 		},
 		"keeps the buffers while the workload is not admitted yet": {
 			workload: baseWorkload.Clone().
@@ -551,10 +552,10 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 				State:               kueue.CheckStateRetry,
 				Message:             "the topology was not assigned within 60s after the check became Ready",
 				RequeueAfterSeconds: new(int32(60)),
-				PodSetUpdates:       retainedPodSetUpdates,
 			},
-			wantTransitioned: true,
-			wantBuffers:      map[string]int32{trainerBufferName: 0},
+			wantPodSetUpdatesByPatchMode: &patchModePodSetUpdates{ssa: gatedTrainer, mergePatch: nil},
+			wantTransitioned:             true,
+			wantBuffers:                  map[string]int32{trainerBufferName: 0},
 		},
 		// The buffers fit only after the timeout of the buffers passed. The check
 		// still gets the full timeout for the topology assignment.
@@ -852,6 +853,13 @@ func testReconcile(t *testing.T, useMergePatch bool) {
 				t.Fatalf("Getting the workload: %v", err)
 			}
 			wantCheck := tc.wantCheck
+			if expected := tc.wantPodSetUpdatesByPatchMode; expected != nil {
+				if useMergePatch {
+					wantCheck.PodSetUpdates = expected.mergePatch
+				} else {
+					wantCheck.PodSetUpdates = expected.ssa
+				}
+			}
 			wantCheck.LastTransitionTime = earlier
 			if !tc.wantTransitionTime.IsZero() {
 				wantCheck.LastTransitionTime = tc.wantTransitionTime
