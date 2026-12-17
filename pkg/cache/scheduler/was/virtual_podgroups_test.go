@@ -110,7 +110,6 @@ func TestVirtualGroupName_LongGroupID(t *testing.T) {
 		wlName     string
 		groupID    string
 		wantPrefix string
-		wantExact  bool
 	}{
 		"pg exact boundary maxWlLen == 0": {
 			prefix:     "pg",
@@ -153,7 +152,6 @@ func TestVirtualGroupName_LongGroupID(t *testing.T) {
 			wlName:     "wl",
 			groupID:    strings.Repeat(".", 250),
 			wantPrefix: "virtual-pg-",
-			wantExact:  true,
 		},
 		"wlName trims to empty when truncated": {
 			prefix:     "pg",
@@ -166,22 +164,12 @@ func TestVirtualGroupName_LongGroupID(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			got := string(virtualGroupName(tc.prefix, tc.wlName, tc.groupID))
-			wantHash := expectedVirtualGroupHash(tc.wlName, tc.groupID)
+			want := tc.wantPrefix + expectedVirtualGroupHash(tc.wlName, tc.groupID)
 			if len(got) > maxPodNameLength {
 				t.Errorf("virtualGroupName() length = %d, exceeds maxPodNameLength %d", len(got), maxPodNameLength)
 			}
-			if tc.wantExact {
-				want := tc.wantPrefix + wantHash
-				if got != want {
-					t.Errorf("virtualGroupName() = %q, want %q", got, want)
-				}
-			} else {
-				if !strings.HasPrefix(got, tc.wantPrefix) {
-					t.Errorf("virtualGroupName() = %q, want prefix %q", got, tc.wantPrefix)
-				}
-				if !strings.HasSuffix(got, "-"+wantHash) {
-					t.Errorf("virtualGroupName() = %q, want hash suffix %q", got, "-"+wantHash)
-				}
+			if got != want {
+				t.Errorf("virtualGroupName() = %q, want %q", got, want)
 			}
 			for _, forbidden := range []string{".-", "--"} {
 				if strings.Contains(got, forbidden) {
