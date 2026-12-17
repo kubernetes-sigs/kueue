@@ -19,7 +19,6 @@ package dynamicquotaorchestrator
 import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -123,15 +122,11 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "100").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		reconcileCount := func(dqoName string) int {
-			return fwk.ObservedLogs.FilterMessage("Reconcile DynamicQuotaOrchestrator").
-				FilterField(zap.String("name", dqoName)).Len()
-		}
 		ginkgo.By("waiting for the unrelated tree's setup reconciles to settle")
-		unrelatedBefore := reconcileCount(dqoC.Name)
+		unrelatedBefore := dqoReconcileCount(dqoC.Name)
 		gomega.Expect(unrelatedBefore).To(gomega.BeNumerically(">", 0))
 		gomega.Eventually(func(g gomega.Gomega) {
-			count := reconcileCount(dqoC.Name)
+			count := dqoReconcileCount(dqoC.Name)
 			stable := count == unrelatedBefore
 			unrelatedBefore = count
 			g.Expect(stable).Should(gomega.BeTrue())
@@ -152,11 +147,11 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "25").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
-			g.Expect(reconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the nominal quota update")
+			g.Expect(dqoReconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the nominal quota update")
 		}, behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("moving the ClusterQueue to B without creating the shared parent Cohort")
-		unrelatedBefore = reconcileCount(dqoC.Name)
+		unrelatedBefore = dqoReconcileCount(dqoC.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			var actual kueue.ClusterQueue
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cqMoved), &actual)).Should(gomega.Succeed())
@@ -178,7 +173,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "50").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
-			g.Expect(reconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the ClusterQueue move")
+			g.Expect(dqoReconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the ClusterQueue move")
 		}, behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("shrinking B's capacity and checking the new owner redistributes")
