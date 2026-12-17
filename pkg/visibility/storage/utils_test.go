@@ -20,22 +20,10 @@ import (
 	"testing"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
-
-type req struct {
-	nsName      string
-	queueName   string
-	queryParams *visibility.PendingWorkloadOptions
-}
-
-type resp struct {
-	wantErr              error
-	wantPendingWorkloads []visibility.PendingWorkload
-}
 
 func TestNewPendingWorkloadPriority(t *testing.T) {
 	// A Workload created when there was no global default priority class and
