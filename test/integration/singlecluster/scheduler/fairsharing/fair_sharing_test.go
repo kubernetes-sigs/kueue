@@ -2821,3 +2821,129 @@ var _ = ginkgo.Describe("Scheduler with AdmissionFairSharing = nil", ginkgo.Labe
 		})
 	})
 })
+
+var _ = ginkgo.Describe("Scheduler with AdmissionFairSharing long sampling interval", ginkgo.Label("feature:fairsharing", "feature:admissionfairsharing"), func() {
+	var (
+		defaultFlavor *kueue.ResourceFlavor
+		ns            *corev1.Namespace
+		check         *kueue.AdmissionCheck
+		cq            *kueue.ClusterQueue
+		lqA           *kueue.LocalQueue
+		lqB           *kueue.LocalQueue
+		wls           []*kueue.Workload
+	)
+
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(
+			&config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		))
+		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
+		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
+
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
+
+		check = utiltestingapi.MakeAdmissionCheck("afs-heap-check").ControllerName("test-controller").Obj()
+		behavioral.MustCreate(ctx, k8sClient, check)
+		behavioral.SetAdmissionCheckActive(ctx, k8sClient, check, metav1.ConditionTrue)
+
+		cq = utiltestingapi.MakeClusterQueue("cq-afs-heap").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).Resource(corev1.ResourceCPU, "4").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyNever}).
+			QueueingStrategy(kueue.StrictFIFO).
+			AdmissionChecks(kueue.AdmissionCheckReference(check.Name)).
+			AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+
+		lqA = utiltestingapi.MakeLocalQueue("lq-a", ns.Name).
+			FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+			ClusterQueue(cq.Name).Obj()
+		lqB = utiltestingapi.MakeLocalQueue("lq-b", ns.Name).
+			FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+			ClusterQueue(cq.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, lqA)
+		behavioral.MustCreate(ctx, k8sClient, lqB)
+		wls = nil
+	})
+
+	ginkgo.AfterEach(func() {
+		for _, wl := range wls {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+		}
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqA, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqB, true)
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, check, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
+	})
+
+	ginkgo.It("rebuilds heap order when a pending entry penalty is dropped before admission", framework.SlowSpec, func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.AdmissionFairSharingAnchorAtQuotaReservation, false)
+		lqAKey := utilqueue.Key(lqA)
+
+		ginkgo.By("Reserving quota for an initial workload on lq-a so an entry penalty is pending")
+		wlInit := utiltestingapi.MakeWorkload("wl-init", ns.Name).
+			Queue(kueue.LocalQueueName(lqA.Name)).
+			Request(corev1.ResourceCPU, "4").Obj()
+		wls = append(wls, wlInit)
+		behavioral.MustCreate(ctx, k8sClient, wlInit)
+		behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, wlInit)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(qManager.AfsUsageLedger.HasPendingPenalty(lqAKey)).To(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("Holding the ClusterQueue and enqueueing pending workloads while lq-a carries the penalty")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			cq.Spec.StopPolicy = new(kueue.Hold)
+			g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+		behavioral.ExpectClusterQueueStatusMetric(cq, metrics.CQStatusPending)
+
+		wlHighPrio := utiltestingapi.MakeWorkload("wl-high-prio", ns.Name).
+			Queue(kueue.LocalQueueName(lqA.Name)).
+			Priority(100).
+			Request(corev1.ResourceCPU, "4").Obj()
+		wlLowPrio := utiltestingapi.MakeWorkload("wl-low-prio", ns.Name).
+			Queue(kueue.LocalQueueName(lqB.Name)).
+			Priority(0).
+			Request(corev1.ResourceCPU, "4").Obj()
+		wls = append(wls, wlHighPrio, wlLowPrio)
+		behavioral.MustCreate(ctx, k8sClient, wlHighPrio)
+		behavioral.MustCreate(ctx, k8sClient, wlLowPrio)
+		// Holding the ClusterQueue unreserves wl-init while keeping its pending entry
+		// penalty on lq-a, so all three workloads sit in the active heap (reported as
+		// inadmissible in metrics while the ClusterQueue is inactive).
+		behavioral.ExpectPendingWorkloadsMetric(cq, 0, 3)
+
+		ginkgo.By("Verifying wl-low-prio is ordered first while lq-a carries the pending penalty")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(qManager.AfsUsageLedger.HasPendingPenalty(lqAKey)).To(gomega.BeTrue())
+			pending := qManager.PendingWorkloadsInfo(kueue.ClusterQueueReference(cq.Name))
+			g.Expect(pending).To(gomega.HaveLen(3))
+			g.Expect(workload.Key(pending[0].Obj)).To(gomega.Equal(workload.Key(wlLowPrio)))
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("Deleting wl-init before admission so lq-a's pending penalty is dropped")
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wlInit, true)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(qManager.AfsUsageLedger.HasPendingPenalty(lqAKey)).To(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+		behavioral.ExpectPendingWorkloadsMetric(cq, 0, 2)
+		behavioral.ExpectReservingActiveWorkloadsMetric(cq, 0)
+
+		ginkgo.By("Unholding the ClusterQueue and verifying higher-priority wl-high-prio is admitted first")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			cq.Spec.StopPolicy = new(kueue.None)
+			g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, wlHighPrio)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlLowPrio)
+	})
+})

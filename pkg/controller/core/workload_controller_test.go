@@ -1900,6 +1900,10 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 		ReserveQuotaAt(makeAdmission(), now).
 		FinishedAt(now).
 		Obj()
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
 
 	cases := map[string]struct {
 		oldWl              *kueue.Workload
@@ -1911,26 +1915,31 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 		// wantPending says whether its record remains. A dropped record is neither.
 		wantFolded  bool
 		wantPending bool
+		wantHead    workload.Reference
 	}{
 		"Pending to Admitted settles the entry penalty": {
 			oldWl:      pending,
 			newWl:      admitted,
 			wantFolded: true,
+			wantHead:   workload.Key(wlBPending),
 		},
 		"QuotaReserved to Admitted settles the entry penalty": {
 			oldWl:      quotaReserved,
 			newWl:      admitted,
 			wantFolded: true,
+			wantHead:   workload.Key(wlBPending),
 		},
 		"Pending to QuotaReserved does not settle the entry penalty": {
 			oldWl:       pending,
 			newWl:       quotaReserved,
 			wantPending: true,
+			wantHead:    workload.Key(wlBPending),
 		},
 		"Admitted to Admitted does not settle the entry penalty again": {
 			oldWl:       admitted,
 			newWl:       admitted,
 			wantPending: true,
+			wantHead:    workload.Key(wlBPending),
 		},
 		"deactivation in the same event does not settle and keeps the record": {
 			// The reservation is still held, so the penalty may yet settle if
@@ -1938,30 +1947,35 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			oldWl:       quotaReserved,
 			newWl:       deactivatedAdmitted,
 			wantPending: true,
+			wantHead:    workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, Pending to QuotaReserved settles the entry penalty": {
 			atQuotaReservation: true,
 			oldWl:              pending,
 			newWl:              quotaReserved,
 			wantFolded:         true,
+			wantHead:           workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, Pending to Admitted settles it in the same event": {
 			atQuotaReservation: true,
 			oldWl:              pending,
 			newWl:              admitted,
 			wantFolded:         true,
+			wantHead:           workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, QuotaReserved to Admitted does not settle it again": {
 			atQuotaReservation: true,
 			oldWl:              quotaReserved,
 			newWl:              admitted,
 			wantPending:        true,
+			wantHead:           workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, deactivation in the same event does not settle and keeps the record": {
 			atQuotaReservation: true,
 			oldWl:              pending,
 			newWl:              deactivatedAdmitted,
 			wantPending:        true,
+			wantHead:           workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, reactivation in place settles the kept record": {
 			// The anchor is the edge into holding quota while active, so the
@@ -1970,11 +1984,13 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			oldWl:              deactivatedReserved,
 			newWl:              quotaReserved,
 			wantFolded:         true,
+			wantHead:           workload.Key(wlBPending),
 		},
 		"at the quota-reservation anchor, finishing in the same event drops the record instead of settling": {
 			atQuotaReservation: true,
 			oldWl:              pending,
 			newWl:              finishedReserved,
+			wantHead:           workload.Key(wlAPending),
 		},
 		"a ClusterQueue that does not admit on usage settles nothing at either anchor": {
 			atQuotaReservation: true,
@@ -1982,6 +1998,7 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			oldWl:              pending,
 			newWl:              quotaReserved,
 			wantPending:        true,
+			wantHead:           workload.Key(wlAPending),
 		},
 	}
 	for name, tc := range cases {
@@ -1994,7 +2011,9 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			cl := utiltesting.NewClientBuilder().Build()
 			recorder := &utiltesting.EventRecorder{}
 			cqCache := schdcache.New(cl, schdcache.WithAdmissionFairSharing(afsConfig))
-			qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithAdmissionFairSharing(afsConfig))
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithAdmissionFairSharing(afsConfig),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
 			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, recorder, WithAdmissionFairSharing(afsConfig))
 
 			ctx, log := utiltesting.ContextWithLog(t)
@@ -2004,10 +2023,21 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			}
 			cq := cqWrapper.Obj()
 			setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
-			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
-			setupLocalQueue(ctx, t, cl, qManager, lq, false)
-			if err := cqCache.AddLocalQueue(lq); err != nil {
-				t.Fatalf("couldn't add the local queue to the scheduler cache: %v", err)
+			for _, lqName := range []string{"lq", "lq-b"} {
+				lq := utiltestingapi.MakeLocalQueue(lqName, "ns").ClusterQueue("cq").Obj()
+				setupLocalQueue(ctx, t, cl, qManager, lq, false)
+				if err := cqCache.AddLocalQueue(lq); err != nil {
+					t.Fatalf("couldn't add local queue %s to the scheduler cache: %v", lqName, err)
+				}
+			}
+
+			// Enqueue pending Workloads before pushing the penalty so higher-priority
+			// wl-a-pending starts at the active heap root while both queues have zero usage.
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-a-pending: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-b-pending: %v", err)
 			}
 
 			// Seed the per-Workload penalty record the scheduler would have
@@ -2030,6 +2060,13 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 			cpu := entry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if folded := !cpu.IsZero(); folded != tc.wantFolded {
 				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Usage)
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("got %d heads, want 1", len(heads))
+			}
+			if got := workload.Key(heads[0].Obj); got != tc.wantHead {
+				t.Errorf("Heads() popped %q, want %q", got, tc.wantHead)
 			}
 		})
 	}
@@ -4439,9 +4476,9 @@ func TestUpdateAfsConsumedUsageReadsAnchoredUsage(t *testing.T) {
 }
 
 // setupAfsPenaltyTest builds the shared fixture for the AFS penalty-lifecycle
-// tests: an active ClusterQueue "cq" admitting on usage, with LocalQueue ns/lq
-// registered in both caches, and a reconciler with AFS enabled and a fake clock
-// at now.
+// tests: an active ClusterQueue "cq" admitting on usage, with LocalQueues ns/lq
+// and ns/lq-b registered in both caches, and a reconciler with AFS enabled and
+// a fake clock at now.
 func setupAfsPenaltyTest(t *testing.T, now time.Time) (*qcache.Manager, *WorkloadReconciler, context.Context, logr.Logger) {
 	t.Helper()
 	return setupAfsPenaltyTestFor(t, now, true)
@@ -4473,20 +4510,24 @@ func setupAfsPenaltyTestFor(t *testing.T, now time.Time, admitsOnUsage bool) (*q
 	}
 	cq := cqWrapper.Obj()
 	setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
-	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
-	setupLocalQueue(ctx, t, cl, qManager, lq, false)
-	if err := cqCache.AddLocalQueue(lq); err != nil {
-		t.Fatalf("couldn't add the local queue to the scheduler cache: %v", err)
+	for _, lqName := range []string{"lq", "lq-b"} {
+		lq := utiltestingapi.MakeLocalQueue(lqName, "ns").ClusterQueue("cq").Obj()
+		setupLocalQueue(ctx, t, cl, qManager, lq, false)
+		if err := cqCache.AddLocalQueue(lq); err != nil {
+			t.Fatalf("couldn't add local queue %s to the scheduler cache: %v", lqName, err)
+		}
 	}
 	return qManager, reconciler, ctx, log
 }
 
 // A Workload deleted between its penalty push and its settlement must have its
 // pending penalty dropped, not settled: the penalty never reaches the consumed
-// history, and it stops inflating the LocalQueue's fair-sharing usage.
+// history, and it stops inflating the LocalQueue's fair-sharing usage. Dropping
+// the last pending penalty must also rebuild the active heap so higher-priority
+// pending Workloads from that LocalQueue pop first.
 func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	qManager, reconciler, _, _ := setupAfsPenaltyTest(t, now)
+	qManager, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
 
 	wl := utiltestingapi.MakeWorkload("wl", "ns").
 		Queue("lq").
@@ -4497,7 +4538,18 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
 		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
-	reconciler.handleDelete(t.Context(), event.TypedDeleteEvent[*kueue.Workload]{Object: wl})
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending); err != nil {
+		t.Fatalf("Adding wl-b-pending: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending); err != nil {
+		t.Fatalf("Adding wl-a-pending: %v", err)
+	}
+
+	reconciler.handleDelete(ctx, event.TypedDeleteEvent[*kueue.Workload]{Object: wl})
 
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
 		t.Errorf("deleting a quota-reserved workload left its entry penalty pending: %v",
@@ -4508,10 +4560,18 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 			t.Errorf("deletion settled the penalty into consumed usage instead of dropping it: got %s CPU", gotCPU.String())
 		}
 	}
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlAPending); got != want {
+		t.Errorf("Heads() popped %q after delete dropped penalty, want %q", got, want)
+	}
 }
 
-// Transitions that make settlement unreachable must drop the pending record,
-// while eviction on the same LocalQueue keeps it (penalty policy unchanged).
+// Transitions that make settlement unreachable must drop the pending record
+// and rebuild the active heap, while eviction on the same LocalQueue keeps it
+// (penalty policy unchanged).
 func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
@@ -4519,6 +4579,10 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 		Queue("lq").
 		Request(corev1.ResourceCPU, "4")
 	quotaReserved := baseWl.Clone().SimpleReserveQuota("cq", "rf", now).Obj()
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
 
 	cases := map[string]struct {
 		oldWl *kueue.Workload
@@ -4526,6 +4590,7 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 		// wantPendingOn maps a LocalQueue key to whether a penalty must still
 		// be pending there after the update.
 		wantPendingOn map[utilqueue.LocalQueueReference]bool
+		wantHead      workload.Reference
 	}{
 		"moving to another LocalQueue drops the record under the previous one": {
 			oldWl: baseWl.Clone().Obj(),
@@ -4533,11 +4598,13 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 			wantPendingOn: map[utilqueue.LocalQueueReference]bool{
 				"ns/lq": false, "ns/lq2": false,
 			},
+			wantHead: workload.Key(wlAPending),
 		},
 		"deactivation with the reservation gone drops the record": {
 			oldWl:         quotaReserved,
 			newWl:         baseWl.Clone().Active(false).Obj(),
 			wantPendingOn: map[utilqueue.LocalQueueReference]bool{"ns/lq": false},
+			wantHead:      workload.Key(wlAPending),
 		},
 		"deactivation that keeps the reservation keeps the record": {
 			// Reactivated in place, the Workload can reach Admitted without a
@@ -4545,25 +4612,37 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 			oldWl:         quotaReserved,
 			newWl:         baseWl.Clone().Active(false).SimpleReserveQuota("cq", "rf", now).Obj(),
 			wantPendingOn: map[utilqueue.LocalQueueReference]bool{"ns/lq": true},
+			wantHead:      workload.Key(wlBPending),
 		},
 		"finishing without admission drops the record": {
 			oldWl:         quotaReserved,
 			newWl:         baseWl.Clone().Finished().Obj(),
 			wantPendingOn: map[utilqueue.LocalQueueReference]bool{"ns/lq": false},
+			wantHead:      workload.Key(wlAPending),
 		},
 		"eviction back to pending on the same LocalQueue keeps the record": {
 			oldWl:         quotaReserved,
 			newWl:         baseWl.Clone().Obj(),
 			wantPendingOn: map[utilqueue.LocalQueueReference]bool{"ns/lq": true},
+			wantHead:      workload.Key(wlBPending),
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			qManager, reconciler, _, _ := setupAfsPenaltyTest(t, now)
+			qManager, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
 			qManager.AfsUsageLedger.PushPenalty("ns/lq", queueafs.WorkloadReference(workload.Key(tc.oldWl)),
 				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
-			reconciler.handleUpdate(t.Context(), event.TypedUpdateEvent[*kueue.Workload]{
+			// Queue pending Workloads after pushing the penalty so lower-usage
+			// wl-b-pending starts at the active heap root.
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-b-pending: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-a-pending: %v", err)
+			}
+
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
 				ObjectOld: tc.oldWl.DeepCopy(),
 				ObjectNew: tc.newWl.DeepCopy(),
 			})
@@ -4577,6 +4656,13 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 			// The subtraction must not materialize an entry for an untracked queue.
 			if _, found := qManager.AfsUsageLedger.Get("ns/lq2"); found {
 				t.Error("the update created a ledger entry for a LocalQueue that had none")
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("got %d heads, want 1", len(heads))
+			}
+			if got := workload.Key(heads[0].Obj); got != tc.wantHead {
+				t.Errorf("Heads() popped %q, want %q", got, tc.wantHead)
 			}
 		})
 	}

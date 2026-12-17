@@ -247,6 +247,16 @@ func (r Usage) MulFloatRoundDown(f float64) Usage {
 	return out
 }
 
+// IsZero reports whether r has no non-zero resource amounts.
+func (r Usage) IsZero() bool {
+	for _, d := range r {
+		if !d.IsZero() {
+			return false
+		}
+	}
+	return true
+}
+
 // MarshalLog logs r as a ResourceList.
 func (r Usage) MarshalLog() any {
 	return r.AsResourceList()
