@@ -307,12 +307,14 @@ sequenceDiagram
 Kueue evicts the workload if any of the following occur. Eviction is Kueue's internal action of revoking admission, it removes the quota reservation, re-suspends the underlying Job, and deletes all associated resources (CapacityBuffers, PodTemplates):
 
 * `timeoutSeconds` elapses before step 5 (buffer does not reach `FitsExistingCapacity` in time)
+* The CapacityBufferConfig is missing while the workload is not admitted, for example because it was deleted
+* The check's parameters do not reference a CapacityBufferConfig while the workload is not admitted
 * A higher-priority workload needs the quota (preemption)
 * The ClusterQueue is deactivated by an admin
 * The workload is deactivated by the user (`.spec.active` set to `false`)
 * An AdmissionCheck is rejected (Milestone 2: infeasibility detected)
 
-After a timeout or preemption, the workload re-enters the queue. A rejected check or `.spec.active: false` deactivates it until it is reactivated. If later re-admitted, new CapacityBuffers are created.
+After a timeout, a missing config, an invalid parameters reference or preemption, the workload re-enters the queue. A rejected check or `.spec.active: false` deactivates it until it is reactivated. If later re-admitted, new CapacityBuffers are created.
 
 **Why hold the Pods?** While the CapacityBuffer exists, the autoscaler keeps its capacity: it does not consolidate those nodes, and if other pods use them, it provisions replacement capacity. Deleting the buffer at admission would end that until the workload Pods are created and scheduled, which can take a while for large workloads. Holding the Pods until they all exist shortens that gap to the time kube-scheduler needs to bind them.
 
@@ -438,8 +440,8 @@ The table lists the proposed behavior for each case.
 | Case | What Kueue does | What the user sees |
 |------|-----------------|--------------------|
 | The AdmissionCheck references a missing CapacityBufferConfig, or a reference with the wrong group or kind | The AdmissionCheck is inactive, so its ClusterQueues are inactive. It becomes active once the config exists. | AdmissionCheck `Active=False`, reason `BadParametersRef` |
-| A workload that is not admitted has a check with no config | The check waits, and no CapacityBuffer is created. | Check `Pending`: "the check is not active" |
-| The CapacityBufferConfig is deleted while workloads use it | The checks of workloads that are not admitted go back to `Pending`, and their ClusterQueues become inactive. Admitted workloads keep running and their checks stay `Ready`, so their remaining buffers are still released once their Pods exist. | Check `Pending`: "the check is not active" for workloads that are not admitted |
+| A workload that is not admitted has a check with no config, or with parameters that do not reference a CapacityBufferConfig | The check is `Retry`, so the workload is evicted, releases its quota, and its CapacityBuffers are deleted. Without this, the workload would keep both, because Kueue does not release the quota reserved in an inactive ClusterQueue. The backoff uses the defaults of `retryStrategy`. The workload stays pending while its ClusterQueue is inactive. | Check `Retry` with `requeueAfterSeconds`: "the CapacityBufferConfig is missing", or "the parameters reference of the check is invalid"; the workload's `Evicted` condition |
+| The CapacityBufferConfig is deleted while workloads use it | Workloads that are not admitted are evicted as in the row above, and their ClusterQueues become inactive. Admitted workloads keep running and their checks stay `Ready`, so their remaining buffers are still released once their Pods exist. | Check `Retry` with `requeueAfterSeconds`: "the CapacityBufferConfig is missing", and the workload's `Evicted` condition, for workloads that are not admitted |
 | No podset of the workload requests a managed resource | No CapacityBuffer is created. | Check `Ready`: "the workload has no podsets requesting managed resources" |
 | The check is added to the ClusterQueue of an admitted workload | No CapacityBuffer is created and the timeout does not apply, so the workload keeps running. | Check `Ready`: "the workload was admitted before the check was added" |
 | CapacityBuffers are created | Kueue waits for every buffer of the check to reach `Provisioning=True` with reason `FitsExistingCapacity`. | Event `CapacityBufferCreated`; check `Pending`: "waiting for CapacityBuffers to fit existing capacity" |
@@ -585,7 +587,8 @@ If the admin wanted both PodSets buffered (e.g., in a capacity-constrained clust
 * Workload eviction: buffer cleaned up, re-created on re-admission.
 * Timeout: buffer pending beyond `timeoutSeconds` leads to check Retry and re-queue.
 * ManagedResources: workload with no managed resources passes check immediately.
-* Config created after its AdmissionCheck: the check becomes active, and the waiting workloads get their CapacityBuffers.
+* Config created after its AdmissionCheck: the check becomes active. A workload that reserved quota before is evicted, and gets its CapacityBuffers on its next quota reservation.
+* Config deleted: a workload that is not admitted is evicted and its CapacityBuffers are deleted. An admitted workload keeps its `Ready` check.
 * PodSets are released one at a time.
 * Gate removal after the feature gate is disabled.
 * TAS: a workload on a TAS flavor with no matching nodes reserves quota with a delayed topology request, and is admitted with a topology assignment after the nodes exist and the buffer fits existing capacity.

@@ -144,7 +144,8 @@ Kueue keeps each PodSet's CapacityBuffer while the Job creates its Pods, so that
 | No PodSet requests a managed resource | `Ready`: "the workload has no podsets requesting managed resources" |
 | `timeoutSeconds` passes before the CapacityBuffers fit | `Retry`: "CapacityBuffers did not fit existing capacity within `<n>`s" |
 | A CapacityBuffer with Kueue's name is not owned by the Workload | `Pending`: "CapacityBuffer `<name>` already exists and is not owned by the workload", and a `FailedCreate` event |
-| The CapacityBufferConfig is missing | `Pending`: "the check is not active", and the ClusterQueue is inactive |
+| The CapacityBufferConfig is missing or deleted before the Workload is admitted | `Retry`: "the CapacityBufferConfig is missing". Kueue evicts the Workload, releases its quota, deletes its CapacityBuffers, and requeues it with the default `retryStrategy`. The ClusterQueue is inactive until the config exists. |
+| The AdmissionCheck's `.spec.parameters` do not reference a CapacityBufferConfig, for example because of a wrong kind, before the Workload is admitted | `Retry`: "the parameters reference of the check is invalid", with the same eviction and requeue as for a missing config. The ClusterQueue is inactive until the reference is fixed. |
 | The check is added to the ClusterQueue of an admitted Workload | `Ready`: "the workload was admitted before the check was added" |
 
 Once the check is `Ready`, Kueue does not check the CapacityBuffers' condition again.
