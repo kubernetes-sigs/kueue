@@ -107,7 +107,7 @@ func (c *localQueueCounts) track(active bool, wInfo *workload.Info) {
 		counts = newParentCounts(c.customLabels, c.parentLabels)
 		c.parentCounts[lqRef] = counts
 	}
-	counts.track(active, wInfo)
+	counts.track(key, active, wInfo)
 }
 
 func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
@@ -121,14 +121,21 @@ func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
 	if tracker.Total() == 0 {
 		delete(trackers, lqRef)
 	}
+	key := variantParentKey(wInfo)
+	if key == "" {
+		return
+	}
 	if lqVariants, ok := variants[lqRef]; ok {
-		removeVariant(lqVariants, wInfo)
+		lqVariants[key]--
+		if lqVariants[key] <= 0 {
+			delete(lqVariants, key)
+		}
 		if len(lqVariants) == 0 {
 			delete(variants, lqRef)
 		}
 	}
 	if counts := c.parentCounts[lqRef]; counts != nil {
-		counts.untrack(active, wInfo)
+		counts.untrack(key, active, wInfo)
 		if len(counts.parents) == 0 {
 			delete(c.parentCounts, lqRef)
 		}

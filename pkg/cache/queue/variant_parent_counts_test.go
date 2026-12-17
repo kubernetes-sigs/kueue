@@ -593,14 +593,15 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 				Creation(time.Now()).
 				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
 				Obj())
+			parentKey := workload.NewReference(defaultNamespace, "parent")
 			for _, s := range tc.steps {
 				switch s {
 				case "refresh":
-					counts.refresh(workload.NewReference(defaultNamespace, "parent"))
+					counts.refresh(parentKey)
 				case "track active", "track inadmissible":
-					counts.track(s == "track active", variant)
+					counts.track(parentKey, s == "track active", variant)
 				default:
-					counts.untrack(s == "untrack active", variant)
+					counts.untrack(parentKey, s == "untrack active", variant)
 				}
 			}
 			if diff := cmp.Diff(0, len(counts.parents)); diff != "" {

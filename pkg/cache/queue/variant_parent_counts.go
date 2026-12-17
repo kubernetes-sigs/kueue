@@ -78,35 +78,41 @@ func parentKeyOfVariant(wl *kueue.Workload) workload.Reference {
 	return workload.NewReference(wl.Namespace, name)
 }
 
-func addVariant(counts map[workload.Reference]int, wInfo *workload.Info) {
-	if key := variantParentKey(wInfo); key != "" {
+// addVariant counts wInfo under its Parent key in counts, and returns the key.
+// Building the key allocates, so a caller passes the returned key on instead of building it again.
+func addVariant(counts map[workload.Reference]int, wInfo *workload.Info) workload.Reference {
+	key := variantParentKey(wInfo)
+	if key != "" {
 		counts[key]++
 	}
+	return key
 }
 
-func removeVariant(counts map[workload.Reference]int, wInfo *workload.Info) {
+// removeVariant reverts addVariant, and returns the key like it.
+func removeVariant(counts map[workload.Reference]int, wInfo *workload.Info) workload.Reference {
 	key := variantParentKey(wInfo)
 	if key == "" {
-		return
+		return ""
 	}
 	counts[key]--
 	if counts[key] <= 0 {
 		delete(counts, key)
 	}
+	return key
 }
 
 // track counts wInfo in counts, and in parentCounts as active, inflight included, when active is true.
 // Must be called with rwm held for writing.
 func (s *variantParentCounts) track(counts map[workload.Reference]int, active bool, wInfo *workload.Info) {
-	addVariant(counts, wInfo)
-	s.parentCounts.track(active, wInfo)
+	key := addVariant(counts, wInfo)
+	s.parentCounts.track(key, active, wInfo)
 }
 
 // untrack reverts track.
 // Must be called with rwm held for writing.
 func (s *variantParentCounts) untrack(counts map[workload.Reference]int, active bool, wInfo *workload.Info) {
-	removeVariant(counts, wInfo)
-	s.parentCounts.untrack(active, wInfo)
+	key := removeVariant(counts, wInfo)
+	s.parentCounts.untrack(key, active, wInfo)
 }
 
 // refreshParent recounts the Parent key after its label values changed.
@@ -310,21 +316,21 @@ func statusIndex(active bool) int {
 	return 0
 }
 
-// track counts the pending Variant wInfo, which is active or inflight when active is true, and recounts its Parent.
-// It ignores wInfo when it is not a ConcurrentAdmission Variant or Workload custom labels are not configured.
-func (t *parentCounts) track(active bool, wInfo *workload.Info) {
-	t.add(active, wInfo, 1)
+// track counts the pending Variant wInfo, which is active or inflight when active is true, and recounts its Parent key.
+// key must be variantParentKey(wInfo), which the callers have already built.
+// It ignores wInfo when key is empty, as for a Workload that is not a ConcurrentAdmission Variant, or when Workload custom labels are not configured.
+func (t *parentCounts) track(key workload.Reference, active bool, wInfo *workload.Info) {
+	t.add(key, active, wInfo, 1)
 }
 
 // untrack reverts track.
-func (t *parentCounts) untrack(active bool, wInfo *workload.Info) {
-	t.add(active, wInfo, -1)
+func (t *parentCounts) untrack(key workload.Reference, active bool, wInfo *workload.Info) {
+	t.add(key, active, wInfo, -1)
 }
 
-// add changes the count of pending Variants like wInfo by delta, and recounts their Parent.
+// add changes the count of pending Variants like wInfo by delta, and recounts their Parent key.
 // A count does not drop below zero, like in LabelValsTracker, so an untrack without its track does not leave the Parent counted.
-func (t *parentCounts) add(active bool, wInfo *workload.Info, delta int32) {
-	key := variantParentKey(wInfo)
+func (t *parentCounts) add(key workload.Reference, active bool, wInfo *workload.Info, delta int32) {
 	if key == "" || !t.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
