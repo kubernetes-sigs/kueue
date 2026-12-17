@@ -554,7 +554,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 	}
 }
 
-// TestRefreshParentConcurrentWithQueueOperations runs a Parent refresh, as after a Parent label change, next to direct ClusterQueue mutations and breakdown reads that don't hold the Manager lock.
+// TestRefreshParentConcurrentWithQueueOperations alternates the Parent label and refreshes the Parent, as after Parent label changes, next to direct ClusterQueue mutations and breakdown reads that don't hold the Manager lock.
 // Run it with -race: the refresh relies on the locks of the per-Parent counts, not on ClusterQueue.rwm.
 func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
@@ -562,7 +562,7 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
 	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b").Obj(),
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
 	})
 	parents := newParentLabels()
 	parents.store(cl, utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq").Label("team", "a").Obj())
@@ -575,14 +575,33 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent")
 	cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().Name("variant-0").Creation(now).Obj()))
 
+	// relabel stores the Parent under team and refreshes it, as the Manager does on a Parent label change.
+	relabel := func(team string) {
+		parents.store(cl, utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq").Label("team", team).Obj())
+		cq.refreshParent(parentKey, lqRef)
+	}
+
 	const iterations = 200
+	otherTeam := map[string]string{"a": "b", "b": "a"}
+	opsDone := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for range iterations {
-			cq.refreshParent(parentKey, lqRef)
+		team := "a"
+		for {
+			select {
+			case <-opsDone:
+				// A queue operation recounts the Parent under its current label, so it can repair a missed refresh.
+				// The last relabel therefore comes after them, to "c", which no earlier relabel used.
+				relabel("c")
+				return
+			default:
+				team = otherTeam[team]
+				relabel(team)
+			}
 		}
 	})
 	wg.Go(func() {
+		defer close(opsDone)
 		for i := range iterations {
 			name := fmt.Sprintf("variant-%d", i+1)
 			cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().Name(name).Creation(now.Add(time.Duration(i+1)*time.Second)).Obj()))
@@ -597,9 +616,18 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	})
 	wg.Wait()
 
-	active, _ := cq.PendingBreakdownInLocalQueue(lqRef)
-	if diff := cmp.Diff(map[string]int{"a": 1}, nonZeroCounts(active)); diff != "" {
-		t.Errorf("PendingBreakdownInLocalQueue() active (-want,+got):\n%s", diff)
+	cqActive, cqInadmissible := cq.PendingBreakdown()
+	lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
+	for _, got := range []struct {
+		name                 string
+		active, inadmissible *metrics.LabelValsTracker
+	}{{"PendingBreakdown()", cqActive, cqInadmissible}, {"PendingBreakdownInLocalQueue()", lqActive, lqInadmissible}} {
+		if diff := cmp.Diff(map[string]int{"c": 1}, nonZeroCounts(got.active)); diff != "" {
+			t.Errorf("%s active (-want,+got):\n%s", got.name, diff)
+		}
+		if diff := cmp.Diff(map[string]int{}, nonZeroCounts(got.inadmissible)); diff != "" {
+			t.Errorf("%s inadmissible (-want,+got):\n%s", got.name, diff)
+		}
 	}
 }
 
