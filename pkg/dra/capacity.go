@@ -300,6 +300,7 @@ func computeCapacityCharge(
 	var maxRounded resource.Quantity
 	var accepted int64
 	hasDimension := false
+	hasValidCharge := false
 
 	for i := range matched {
 		dev := &matched[i]
@@ -307,6 +308,10 @@ func computeCapacityCharge(
 		if !ok {
 			log.V(5).Info("Device has no capacity dimension, skipping",
 				"device", dev.Name, "dimension", capCfg.resourceName)
+			// The allocator skips a device without the dimension only when the request asks for it.
+			if explicitRequest == nil {
+				accepted++
+			}
 			continue
 		}
 		hasDimension = true
@@ -318,9 +323,10 @@ func computeCapacityCharge(
 			continue
 		}
 
-		if accepted == 0 || rounded.Cmp(maxRounded) > 0 {
+		if !hasValidCharge || rounded.Cmp(maxRounded) > 0 {
 			maxRounded = rounded
 		}
+		hasValidCharge = true
 		accepted++
 	}
 
@@ -330,7 +336,7 @@ func computeCapacityCharge(
 			fmt.Errorf("matched devices have no capacity dimension %q", capCfg.resourceName),
 		)}
 	}
-	if accepted == 0 {
+	if !hasValidCharge {
 		return nil, 0, field.ErrorList{field.Invalid(
 			reqPath, nil,
 			fmt.Sprintf("capacity request cannot be satisfied by any matched device's RequestPolicy for dimension %q", capCfg.resourceName),

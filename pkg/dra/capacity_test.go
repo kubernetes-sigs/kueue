@@ -333,6 +333,18 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: pixel, Driver: driverA, DeviceSelector: allDevices}},
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: pixel, Driver: driverB, DeviceSelector: allDevices}},
 		},
+	}, {
+		Name:             "example.com/x",
+		DeviceClassNames: []corev1.ResourceName{"xy.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "x", Driver: driverA, DeviceSelector: allDevices}},
+		},
+	}, {
+		Name:             "example.com/y",
+		DeviceClassNames: []corev1.ResourceName{"xy.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverA, DeviceSelector: allDevices}},
+		},
 	}}); err != nil {
 		t.Fatalf("PopulateFromConfiguration() = %v", err)
 	}
@@ -363,6 +375,15 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		AllowMultipleAllocations(true).
 		Obj()
 
+	noPixelSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").AllowMultipleAllocations(true).
+		Obj()
+	xySliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Device("d-1").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Obj()
 	mixedSliceA := testingdra.MakeResourceSlice("a", driverA).
 		Pool("a", 1, 1).
 		Device("a-0").
@@ -437,6 +458,23 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("100")},
 			},
 		},
+		"a driver whose devices lack the requested dimension is skipped": {
+			slices:  []client.Object{noPixelSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("50")},
+			},
+		},
+		"a device without a dimension the request does not ask for serves the count": {
+			slices:  []client.Object{xySliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 2).CapacityRequests(map[string]string{"x": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {
+					"example.com/x": resource.MustParse("100"),
+					"example.com/y": resource.MustParse("200"),
+				},
+			},
+		},
 		"a request that every driver's RequestPolicy refuses is invalid": {
 			slices:  []client.Object{validValuesSliceA},
 			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
@@ -460,6 +498,7 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 				WithObjects(append([]client.Object{
 					testingdra.MakeDeviceClass("a.example.com").CELSelector(`device.driver == "driver-a.example.com"`).Obj(),
 					testingdra.MakeDeviceClass("both.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("xy.example.com").CELSelector("true").Obj(),
 					rct,
 				}, tc.slices...)...).
 				Build()
