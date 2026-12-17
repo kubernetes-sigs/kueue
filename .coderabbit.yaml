@@ -54,6 +54,15 @@ reviews:
       This behavior is gated by the <FeatureGate> feature gate.
       Do not state whether the feature gate is enabled or disabled by default,
       as this may differ across release branches and cherry-picks.
+      Exception: when the PR changes the feature gate's stage or default,
+      state the new default.
+    * When the PR removes a feature gate from pkg/features/kube_features.go, or
+      changes its stage or default, always suggest a release note, never `NONE`,
+      including for Alpha feature gates. For a removal, add `ACTION REQUIRED:`
+      telling users to remove the feature gate from their configuration before
+      upgrading. Do the same when a feature gate becomes GA with
+      `LockToDefault: true`, for users who set it to the value other than
+      the locked default.
     * Use `NONE` when there is no user-facing change.
     * Use `ACTION REQUIRED:` only when users must take action when upgrading.
 

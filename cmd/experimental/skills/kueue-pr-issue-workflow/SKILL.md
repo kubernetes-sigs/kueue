@@ -61,6 +61,12 @@ wording, the narrow prefix, and the `ACTION REQUIRED:` shape. Do not run
 Detailed, Concise, Balanced, or Rationale variants into the PR body. Use
 `ACTION REQUIRED:` when admission or validation can reject an existing
 object. Leave `NONE` for docs-only, test-only, and refactor-only diffs.
+A diff that removes a feature gate from `pkg/features/kube_features.go`, or
+changes its stage or default, is user-visible, including for Alpha feature
+gates. Follow the feature gate section of
+[kueue-release-notes](../kueue-release-notes/SKILL.md). When that section
+asks for `ACTION REQUIRED:`, the fence holds the sentence and the
+`ACTION REQUIRED:` line.
 
 #### Test intent in Useful notes
 
