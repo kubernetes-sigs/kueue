@@ -1455,7 +1455,6 @@ func TestNewInfo(t *testing.T) {
 						WithResourceReq("example.com/gpu", "-3").Obj()).
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: false},
 			wantInfo: Info{
 				TotalRequests: []PodSetResources{{
 					Name: "a",

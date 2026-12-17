@@ -31,9 +31,8 @@ import (
 
 func TestPodRequests(t *testing.T) {
 	cases := map[string]struct {
-		podSpec corev1.PodSpec
-		want    corev1.ResourceList
-		// wantWithoutOverhead defaults to want when unset.
+		podSpec             corev1.PodSpec
+		want                corev1.ResourceList
 		wantWithoutOverhead corev1.ResourceList
 	}{
 		"valid pod-level request is retained": {
@@ -45,7 +44,8 @@ func TestPodRequests(t *testing.T) {
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
 				},
 			},
-			want: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
+			want:                corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
+			wantWithoutOverhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
 		},
 		// Regression test for #14255.
 		"smaller pod-level request is raised to the container aggregate": {
@@ -57,7 +57,8 @@ func TestPodRequests(t *testing.T) {
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")},
 				},
 			},
-			want: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			want:                corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			wantWithoutOverhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
 		},
 		// Regression test for #14255.
 		"overhead is added after raising the pod-level request": {
@@ -86,7 +87,8 @@ func TestPodRequests(t *testing.T) {
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 				},
 			},
-			want: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("12")},
+			want:                corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("12")},
+			wantWithoutOverhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("12")},
 		},
 		// Regression test for #14255.
 		"restartable init containers use Kubernetes aggregation semantics": {
@@ -109,7 +111,8 @@ func TestPodRequests(t *testing.T) {
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 				},
 			},
-			want: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("9")},
+			want:                corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("9")},
+			wantWithoutOverhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("9")},
 		},
 		// Regression test for #14255.
 		"resource without a pod-level request uses the container aggregate": {
@@ -122,6 +125,10 @@ func TestPodRequests(t *testing.T) {
 				},
 			},
 			want: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("8Gi"),
+			},
+			wantWithoutOverhead: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("2"),
 				corev1.ResourceMemory: resource.MustParse("8Gi"),
 			},
@@ -139,10 +146,11 @@ func TestPodRequests(t *testing.T) {
 					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
 				}}},
 			},
-			want: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			want:                corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			wantWithoutOverhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
 		},
 		// Regression test for #14015. The clamp only shows on a name that only
-		// the pod level asks for: on main the pod-level -3Gi and the 1Gi
+		// the pod level asks for: without it, the pod-level -3Gi and the 1Gi
 		// overhead add up to -2Gi, so quota ends up charging no memory.
 		"a negative pod-level request does not spend the overhead": {
 			podSpec: corev1.PodSpec{
@@ -196,22 +204,15 @@ func TestPodRequests(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			assertResourceList(t, "PodRequests", tc.want, PodRequests(&tc.podSpec))
-			wantWithoutOverhead := tc.want
-			if tc.wantWithoutOverhead != nil {
-				wantWithoutOverhead = tc.wantWithoutOverhead
-			}
-			assertResourceList(t, "PodRequestsWithoutOverhead", wantWithoutOverhead, PodRequestsWithoutOverhead(&tc.podSpec))
+			assertResourceList(t, "PodRequestsWithoutOverhead", tc.wantWithoutOverhead, PodRequestsWithoutOverhead(&tc.podSpec))
 		})
 	}
 }
 
-// assertResourceList compares two ResourceLists, treating equal quantities as
-// equal.
+// assertResourceList compares two ResourceLists.
 func assertResourceList(t *testing.T, funcName string, want, got corev1.ResourceList) {
 	t.Helper()
-	if diff := cmp.Diff(want, got, cmp.Comparer(func(a, b resource.Quantity) bool {
-		return a.Equal(b)
-	})); diff != "" {
+	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("%s() mismatch (-want +got):\n%s", funcName, diff)
 	}
 }

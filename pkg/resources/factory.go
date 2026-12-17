@@ -118,6 +118,8 @@ func podRequests(podSpec *corev1.PodSpec, withOverhead bool) corev1.ResourceList
 		return nil
 	}
 	spec := podSpec
+	// TODO: remove this branch and its helpers with FloorToZero, ~2 releases
+	// after WorkloadValidateResourcesAreNonNegative locks to GA.
 	if hasNegativeRequest(spec) {
 		spec = chargeableSpec(spec)
 	}
