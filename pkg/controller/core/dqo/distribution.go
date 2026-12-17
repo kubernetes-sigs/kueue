@@ -290,6 +290,20 @@ func calculateAllocations(
 }
 
 // applyEffectiveQuotas updates status.effectiveQuotas on all target ClusterQueues and Cohorts in the subtree.
+//
+// The scheduler may preempt more workloads than necessary if it observes
+// a quota decrease before the corresponding increase. To reduce this risk,
+// DQO updates each object at most once per reconcile, in the following order.
+//
+//  1. Increases only.
+//  2. Mixed increases and decreases.
+//  3. Decreases only and unchanged quotas.
+//
+// If an update containing an increase fails, DQO defers all remaining
+// quota changes until the next reconcile.
+//
+// This ordering can temporarily allow overcommit and does not guarantee
+// atomic redistribution. See KEP-12382 for details.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -297,40 +311,32 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) error {
-	var errs []error
+	updates := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
 
-	// Step 1: Apply calculated effective quotas to all target ClusterQueues in the subtree.
-	for i := range targetClusterQueues {
-		clusterQueue := &targetClusterQueues[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.ClusterQueueSubtreeRootRefKind,
-			clusterQueue.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name),
-		)
-		if !equality.Semantic.DeepEqual(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas) {
-			clusterQueue.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, clusterQueue); err != nil {
-				errs = append(errs, fmt.Errorf("updating ClusterQueue %q effectiveQuotas: %w", clusterQueue.Name, err))
-			}
+	var increases, mixed, rest []*updatePlan
+	for i := range updates {
+		p := &updates[i]
+		switch {
+		case !p.hasIncrease:
+			rest = append(rest, p)
+		case p.hasDecrease:
+			mixed = append(mixed, p)
+		default:
+			increases = append(increases, p)
 		}
 	}
 
-	// Step 2: Apply calculated effective quotas to all target Cohorts in the subtree.
-	for i := range targetCohorts {
-		cohort := &targetCohorts[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.CohortSubtreeRootRefKind,
-			cohort.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.CohortSubtreeRootRefKind, cohort.Name),
-		)
-		if !equality.Semantic.DeepEqual(cohort.Status.EffectiveQuotas, newEffectiveQuotas) {
-			cohort.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, cohort); err != nil {
-				errs = append(errs, fmt.Errorf("updating Cohort %q effectiveQuotas: %w", cohort.Name, err))
+	var errs []error
+	for _, p := range slices.Concat(increases, mixed, rest) {
+		if equality.Semantic.DeepEqual(p.effectiveQuotas(), p.final) {
+			continue
+		}
+		p.setEffectiveQuotas(p.final)
+		if err := r.client.Status().Update(ctx, p.obj); err != nil {
+			errs = append(errs, fmt.Errorf("updating %s %q effectiveQuotas: %w", p.kind, p.obj.GetName(), err))
+			if p.hasIncrease {
+				// Defer all remaining quota changes until the next reconcile.
+				break
 			}
 		}
 	}

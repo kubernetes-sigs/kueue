@@ -31,6 +31,7 @@
   - [Source of Truth for Quotas](#source-of-truth-for-quotas)
   - [Proportional distribution and rounding](#proportional-distribution-and-rounding)
   - [Effective quota construction](#effective-quota-construction)
+  - [Order of effective quota updates](#order-of-effective-quota-updates)
   - [Resource transformations and DRA resource mappings](#resource-transformations-and-dra-resource-mappings)
   - [Stale Effective Quota](#stale-effective-quota)
   - [DQO Discovery-only mode](#dqo-discovery-only-mode)
@@ -558,7 +559,8 @@ stateDiagram-v2
 Kueue continues using any persisted `status.effectiveQuotas` values, which may
 represent different allocation versions until a retry succeeds. In particular,
 this status change alone does not prevent transient overcommit during
-redistribution.
+redistribution. See [Order of effective quota updates](#order-of-effective-quota-updates)
+for the values that Kueue can use in the meantime.
 
 This set of condition types and reasons is provisional for Alpha and will be re-evaluated in Beta based on user and operational feedback.
 
@@ -797,6 +799,27 @@ for Cohorts, but capped at the effective nominalQuota for ClusterQueues.
 
 This behavior is subject to be re-evaluated in the later releases.
 
+### Order of effective quota updates
+
+DQO updates `status.effectiveQuotas` one ClusterQueue or Cohort at a time.
+If the scheduler sees a decrease before the corresponding increase, total
+quota can fall below usage and trigger unnecessary preemptions.
+
+For Alpha, DQO writes each object's quotas together at most once per
+reconciliation. Changes to `nominalQuota` determine the write order.
+Removing a positive quota counts as a decrease.
+
+1. Increases only.
+2. Mixed changes (both increases and decreases).
+3. Decreases only or unchanged quotas.
+
+If an increase-only or mixed update fails, DQO stops applying quota changes
+for the remainder of the reconciliation. If a decrease-only update fails, DQO
+continues with the remaining updates.
+
+DQO retries failed reconciliations by recomputing the distribution from the
+current state. Successful updates remain in effect.
+
 ### Resource transformations and DRA resource mappings
 
 DQO does not apply resource transformations or DRA resource mappings during capacity aggregation or distribution.
@@ -954,6 +977,10 @@ Unit tests will cover:
 - application of `effectiveCapacityMultiplier` and its default;
 - scheduling based on `status.effectiveQuotas`
 - `DynamicQuotaOrchestrator` reconcile (discovery, distribution)
+- the order of `status.effectiveQuotas` updates in a redistribution: objects
+  that only increase, then objects with mixed changes, then objects that only
+  decrease, each updated at most once; and after a failed update with
+  an increase, no further quota change
 
 #### Integration Tests
 
@@ -996,6 +1023,7 @@ Integration tests will cover:
 ## Implementation History
 
 - 2026 Aug 09: Initial KEP draft.
+- 2026 Dec 16: Describe the order of effective quota updates: increases before decreases.
 
 ## Drawbacks
 
