@@ -28,12 +28,12 @@ import {
   TableHead,
   TableRow,
 } from "@mui/material";
-import useWebSocket from "./useWebSocket";
-import FlavorTable from "./FlavorTable";
-import "./App.css";
+import useWebSocket from "../hooks/useWebSocket";
+import FlavorTable from "../components/FlavorTable";
+import "../App.css";
 import { Link } from "react-router-dom";
-import ErrorMessage from "./ErrorMessage";
-import { getWorkloadStatus } from "./utils/workloadStatus";
+import ErrorMessage from "../components/ErrorMessage";
+import { getWorkloadStatus } from "../utils/workloadStatus";
 
 const LocalQueueDetail = () => {
   const { namespace, queueName } = useParams();

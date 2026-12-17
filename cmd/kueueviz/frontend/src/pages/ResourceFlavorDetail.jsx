@@ -31,10 +31,10 @@ import {
   FormControlLabel,
   Chip,
 } from "@mui/material";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import { formatTaint, formatToleration } from "./utils/taints";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import { formatTaint, formatToleration } from "../utils/taints";
 
 const ResourceFlavorDetail = () => {
   const { flavorName } = useParams();

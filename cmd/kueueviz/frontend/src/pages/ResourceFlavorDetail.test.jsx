@@ -20,9 +20,9 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import ResourceFlavorDetail from "./ResourceFlavorDetail";
-import useWebSocket from "./useWebSocket";
+import useWebSocket from "../hooks/useWebSocket";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 

@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 import { useEffect, useState } from "react";
-import { buildWebSocketUrl } from "./utils/urlHelper";
-import { useAuth } from "./AuthContext";
+import { buildWebSocketUrl } from "../utils/urlHelper";
+import { useAuth } from "../context/AuthContext";
 
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;

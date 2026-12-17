@@ -4,10 +4,10 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import CohortDetail from "./CohortDetail";
-import * as useWebSocketModule from "./useWebSocket";
+import * as useWebSocketModule from "../hooks/useWebSocket";
 
 // Mock the useWebSocket hook
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 

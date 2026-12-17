@@ -21,6 +21,23 @@ make debug
 
 This will open your browser and enables hot code replacement on the client side.
 
+## Project layout
+
+Sources live in `src`, grouped by role. Put a new file in the folder that
+matches what it is:
+
+- `pages/`: components rendered by a route in `App.jsx`, such as `Workloads`
+  or `ClusterQueueDetail`.
+- `components/`: UI pieces shared by several pages, such as `ErrorMessage`
+  or `ViewYamlButton`.
+- `context/`: React context providers and their hooks, such as `AuthContext`.
+- `hooks/`: custom React hooks, such as `useWebSocket`.
+- `utils/`: plain functions with no React code, such as `urlHelper` or
+  `workloadStatus`.
+- `testing/`: shared test helpers.
+
+Keep each test next to the file it tests.
+
 ## Running tests
 
 Run unit tests:

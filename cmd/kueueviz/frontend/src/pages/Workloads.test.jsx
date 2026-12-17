@@ -20,15 +20,15 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Workloads from "./Workloads";
-import * as useWebSocketModule from "./useWebSocket";
-import { mockWebSocket, renderWithRouter } from "./testing/helpers";
+import * as useWebSocketModule from "../hooks/useWebSocket";
+import { mockWebSocket, renderWithRouter } from "../testing/helpers";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 
 // ViewYamlButton needs an AuthProvider and is not under test here.
-vi.mock("./ViewYamlButton", () => ({
+vi.mock("../components/ViewYamlButton", () => ({
   default: () => null,
 }));
 

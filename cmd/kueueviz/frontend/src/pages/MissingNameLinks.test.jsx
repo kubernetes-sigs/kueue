@@ -21,9 +21,9 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import WorkloadDetail from "./WorkloadDetail";
 import ClusterQueueDetail from "./ClusterQueueDetail";
-import * as useWebSocketModule from "./useWebSocket";
+import * as useWebSocketModule from "../hooks/useWebSocket";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 

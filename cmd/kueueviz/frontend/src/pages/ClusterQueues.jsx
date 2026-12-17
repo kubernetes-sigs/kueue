@@ -16,7 +16,7 @@ limitations under the License.
 
 import React from "react";
 import { Link } from "react-router-dom";
-import useWebSocket from "./useWebSocket";
+import useWebSocket from "../hooks/useWebSocket";
 import {
   Typography,
   Paper,
@@ -29,14 +29,14 @@ import {
   CircularProgress,
   Box,
 } from "@mui/material";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import ViewYamlButton from "./ViewYamlButton";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import ViewYamlButton from "../components/ViewYamlButton";
 import UsageBar, {
   aggregateResourceForQueue,
   computeEffectiveQuota,
   discoverResourceNames,
-} from "./UsageBar";
+} from "../components/UsageBar";
 
 const ClusterQueues = () => {
   const { data: clusterQueues, error } = useWebSocket("/ws/cluster-queues");

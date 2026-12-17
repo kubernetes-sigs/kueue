@@ -16,12 +16,12 @@ limitations under the License.
 
 import { describe, it, expect, vi } from "vitest";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 
 // env.js reads window at load time, which the node environment lacks.
-vi.mock("./env", () => ({ env: {} }));
+vi.mock("../env", () => ({ env: {} }));
 
 import { buildCohortTree } from "./Cohorts";
 

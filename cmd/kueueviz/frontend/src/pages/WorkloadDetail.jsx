@@ -28,10 +28,10 @@ import {
   TableHead,
   TableRow,
 } from "@mui/material";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import { podCount } from "./utils/workloadStatus";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import { podCount } from "../utils/workloadStatus";
 
 export const formatEventTimestamp = (timestamp) => {
   if (!timestamp) return "N/A";

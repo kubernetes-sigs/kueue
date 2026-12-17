@@ -38,10 +38,10 @@ import {
   CircularProgress,
 } from "@mui/material";
 import { ExpandMore, ChevronRight, ViewList, AccountTree } from "@mui/icons-material";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import ViewYamlButton from "./ViewYamlButton";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import ViewYamlButton from "../components/ViewYamlButton";
 
 // Build tree structure from flat cohort list
 export const buildCohortTree = (cohorts) => {

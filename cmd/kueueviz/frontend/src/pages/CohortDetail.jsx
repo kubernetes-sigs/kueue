@@ -28,10 +28,14 @@ import {
   CircularProgress,
   Grid,
 } from "@mui/material";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import UsageBar, { toNumber, formatResourceValue, computeEffectiveQuota } from "./UsageBar";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import UsageBar, {
+  toNumber,
+  formatResourceValue,
+  computeEffectiveQuota,
+} from "../components/UsageBar";
 
 const CohortDetail = () => {
   const { cohortName } = useParams();

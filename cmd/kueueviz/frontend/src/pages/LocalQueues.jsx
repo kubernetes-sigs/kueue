@@ -33,11 +33,11 @@ import {
 } from "@mui/material";
 import React, { useState } from "react";
 import { Link } from "react-router-dom";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import ViewYamlButton from "./ViewYamlButton";
-import { toNumber, formatResourceValue, discoverResourceNames } from "./UsageBar";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import ViewYamlButton from "../components/ViewYamlButton";
+import { toNumber, formatResourceValue, discoverResourceNames } from "../components/UsageBar";
 
 const LocalQueues = () => {
   const [selectedNamespace, setSelectedNamespace] = useState("");
