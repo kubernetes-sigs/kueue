@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -420,14 +421,20 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 		wantFit          bool
 		otherPodSet      *kueue.PodSet
 		resolvedPriority *int32
+		priorityClass    *schedulingv1.PriorityClass
 	}
+	namedClass := utiltesting.MakePriorityClass("training").PriorityValue(100).Obj()
+	nonPreemptingClass := namedClass.DeepCopy()
+	nonPreemptingClass.PreemptionPolicy = new(corev1.PreemptNever)
 	cases := map[string]testCase{
-		"lower priority unmanaged pod":  {priority: -50, count: 2, quota: "8", wantFit: true},
-		"same priority unmanaged pod":   {count: 2, quota: "8"},
-		"pod with a workload reference": {priority: -50, workloadName: "old", count: 2, quota: "8"},
-		"preemption disabled":           {priority: -50, policy: new(corev1.PreemptNever), count: 2, quota: "8"},
-		"cannot place entire job":       {priority: -50, count: 3, quota: "12"},
-		"insufficient quota":            {priority: -50, count: 2, quota: "4"},
+		"lower priority unmanaged pod":            {priority: -50, count: 2, quota: "8", wantFit: true},
+		"same priority unmanaged pod":             {count: 2, quota: "8"},
+		"pod with a workload reference":           {priority: -50, workloadName: "old", count: 2, quota: "8"},
+		"preemption disabled":                     {priority: -50, policy: new(corev1.PreemptNever), count: 2, quota: "8"},
+		"cannot place entire job":                 {priority: -50, count: 3, quota: "12"},
+		"insufficient quota":                      {priority: -50, count: 2, quota: "4"},
+		"named priority class allows preemption":  {count: 2, quota: "8", priorityClass: namedClass, wantFit: true},
+		"named priority class forbids preemption": {count: 2, quota: "8", priorityClass: nonPreemptingClass},
 	}
 	zeroCount := utiltestingapi.MakePodSet("empty", 0).Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
 	zeroCount.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
@@ -445,10 +452,13 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
-			pc := utiltesting.MakePriorityClass("default").PriorityValue(100).Obj()
-			pc.GlobalDefault = true
 			cl := utiltesting.NewFakeClient()
-			if tc.resolvedPriority != nil {
+			switch {
+			case tc.priorityClass != nil:
+				cl = utiltesting.NewFakeClient(tc.priorityClass)
+			case tc.resolvedPriority != nil:
+				pc := utiltesting.MakePriorityClass("default").PriorityValue(100).Obj()
+				pc.GlobalDefault = true
 				cl = utiltesting.NewFakeClient(pc)
 			}
 			cache := schdcache.New(cl)
@@ -479,6 +489,9 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 				Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
 			podSet.Template.Spec.PreemptionPolicy = tc.policy
 			podSet.Template.Spec.Priority = tc.resolvedPriority
+			if tc.priorityClass != nil {
+				podSet.Template.Spec.PriorityClassName = tc.priorityClass.Name
+			}
 			podSets := []kueue.PodSet{*podSet}
 			if tc.otherPodSet != nil {
 				podSets = append(podSets, *tc.otherPodSet)
