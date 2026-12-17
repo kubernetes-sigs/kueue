@@ -470,10 +470,12 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
 				variant.Clone().Name("variant-2").Label("team", "a").Creation(now.Add(2 * time.Second)).Obj(),
+				// A regular Workload under the old label keeps a wrong second decrement of that label visible.
+				regular.Clone().Name("regular").Label("team", "a").Creation(now.Add(3 * time.Second)).Obj(),
 			},
-			inadmissible:        3,
+			inadmissible:        4,
 			updates:             []*kueue.Workload{variant.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).Obj()},
-			wantInadmissible:    map[string]int{"a": 1},
+			wantInadmissible:    map[string]int{"a": 2},
 			wantParents:         []string{"parent"},
 			wantVariantStatuses: []string{"inadmissible"},
 		},
@@ -699,6 +701,18 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				}
 			}
 			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
+			// The Parent replacement can hide a stale count of the LocalQueue, so its own counts are compared with the inadmissible workloads too.
+			wantLQInadmissible := metrics.NewLabelValsTracker()
+			for _, wInfo := range cq.workloads.inadmissible {
+				metrics.TrackWorkload(cl, wantLQInadmissible, wInfo.Obj)
+			}
+			gotLQInadmissible := lqc.inadmissible[lqRef]
+			if gotLQInadmissible == nil {
+				gotLQInadmissible = metrics.NewLabelValsTracker()
+			}
+			if diff := cmp.Diff(nonZeroCounts(wantLQInadmissible), nonZeroCounts(gotLQInadmissible), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("LocalQueue inadmissible counts differ from the inadmissible workloads (-want,+got):\n%s", diff)
+			}
 			var wantParentKeys []workload.Reference
 			for _, name := range tc.wantParents {
 				wantParentKeys = append(wantParentKeys, workload.NewReference(defaultNamespace, name))
