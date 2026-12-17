@@ -459,7 +459,12 @@ func TestProfileSelection(t *testing.T) {
 		Request(corev1.ResourceCPU, "2").
 		Obj()
 	fittingPod.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new("pg")}
+	fittingPod.Spec.SchedulerName = "other-scheduler"
+	before := fittingPod.DeepCopy()
 	res = schedulerSimulator.ScheduleWorkload(ctx, []*corev1.Pod{fittingPod})
+	if diff := cmp.Diff(before, fittingPod); diff != "" {
+		t.Errorf("ScheduleWorkload modified the input pod (-before,+after):\n%s", diff)
+	}
 	if res.Error != nil {
 		t.Fatalf("ScheduleWorkload(fitting) unexpected error: %v", res.Error)
 	}
@@ -1261,6 +1266,25 @@ func (f *fakePreemptionFilter) UnpreemptWorkload(wlKey workload.Reference) {
 
 func (f *fakePreemptionFilter) MayFit() bool {
 	return f.fitFunc(f.preempted)
+}
+
+func TestCopyWithPlacementScheduler(t *testing.T) {
+	first := testingpod.MakePod("first", "default").Obj()
+	first.Spec.SchedulerName = "other-scheduler"
+	second := testingpod.MakePod("second", "default").Obj()
+	pods := []*corev1.Pod{first, second}
+	want := []*corev1.Pod{first.DeepCopy(), second.DeepCopy()}
+	for _, pod := range want {
+		pod.Spec.SchedulerName = placementProfileScheduler
+	}
+
+	got := copyWithPlacementScheduler(pods...)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("copyWithPlacementScheduler() mismatch (-want,+got):\n%s", diff)
+	}
+	if first.Spec.SchedulerName != "other-scheduler" || second.Spec.SchedulerName != "" {
+		t.Error("copyWithPlacementScheduler modified the original scheduler names")
+	}
 }
 
 func TestScheduleWorkload(t *testing.T) {
