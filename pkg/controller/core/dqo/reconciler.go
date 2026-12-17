@@ -26,6 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -111,7 +113,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		).
 		Watches(
 			&kueue.ClusterQueue{},
-			handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs),
+			r.clusterQueueEventHandler(),
 			builder.WithPredicates(participantUpdatePredicate),
 		).
 		Watches(
@@ -206,6 +208,66 @@ func (r *Reconciler) mapDistributingDQOs(ctx context.Context, _ client.Object) [
 		requests = append(requests, ctrl.Request{
 			Name: orchestrator.Name,
 		})
+	}
+	return requests
+}
+
+func (r *Reconciler) clusterQueueEventHandler() handler.EventHandler {
+	broadcast := handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs)
+	return handler.Funcs{
+		// A direct ClusterQueue root can disappear or be recreated, changing
+		// whether another subtree can take over its retained effective quotas.
+		CreateFunc:  broadcast.Create,
+		DeleteFunc:  broadcast.Delete,
+		GenericFunc: broadcast.Generic,
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+			for _, req := range r.mapClusterQueueUpdate(ctx, e.ObjectOld.(*kueue.ClusterQueue), e.ObjectNew.(*kueue.ClusterQueue)) {
+				q.Add(req)
+			}
+		},
+	}
+}
+
+func (r *Reconciler) mapClusterQueueUpdate(ctx context.Context, oldCQ, newCQ *kueue.ClusterQueue) []ctrl.Request {
+	distributingDQOs, err := r.listDistributingDQOs(ctx)
+	if err != nil {
+		r.logger().Error(err, "Failed to list distributing DynamicQuotaOrchestrators")
+		return nil
+	}
+
+	cohorts := sets.New[string]()
+	broadcast := oldCQ.UID != newCQ.UID
+	if !broadcast && len(distributingDQOs) != 0 {
+		for _, parent := range []kueue.CohortReference{oldCQ.Spec.CohortName, newCQ.Spec.CohortName} {
+			_, err := r.walkCohortAncestors(ctx, string(parent), func(name string) bool {
+				if cohorts.Has(name) {
+					return true
+				}
+				cohorts.Insert(name)
+				return false
+			})
+			if err != nil {
+				r.logger().V(4).Info("Broadcasting ClusterQueue update after Cohort ancestry lookup failed", "clusterQueue", klog.KObj(newCQ), "error", err)
+				broadcast = true
+				break
+			}
+		}
+	}
+
+	oldOwner, newOwner := effectiveQuotasOrchestratorRef(oldCQ), effectiveQuotasOrchestratorRef(newCQ)
+	oldIsDQO := oldOwner != nil && isDynamicQuotaOrchestratorRef(*oldOwner)
+	newIsDQO := newOwner != nil && isDynamicQuotaOrchestratorRef(*newOwner)
+	var requests []ctrl.Request
+	for i := range distributingDQOs {
+		dqo := &distributingDQOs[i]
+		root := dqo.Spec.CapacityDistribution.SubtreeRootQuotaRef
+		if broadcast ||
+			(root.Kind == kueuealpha.ClusterQueueSubtreeRootRefKind && root.Name == newCQ.Name) ||
+			(root.Kind == kueuealpha.CohortSubtreeRootRefKind && cohorts.Has(root.Name)) ||
+			(oldIsDQO && oldOwner.Name == dqo.Name) ||
+			(newIsDQO && newOwner.Name == dqo.Name) {
+			requests = append(requests, ctrl.Request{Name: dqo.Name})
+		}
 	}
 	return requests
 }

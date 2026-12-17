@@ -19,7 +19,9 @@ package dynamicquotaorchestrator
 import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -36,10 +38,13 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 		name := func(s string) string { return "handoff-queue-implicit-" + s }
 		rootA := utiltestingapi.MakeCohort(kueue.CohortReference(name("a"))).Parent(kueue.CohortReference(name("org"))).Obj()
 		rootB := utiltestingapi.MakeCohort(kueue.CohortReference(name("b"))).Parent(kueue.CohortReference(name("org"))).Obj()
+		rootC := utiltestingapi.MakeCohort(kueue.CohortReference(name("c"))).Obj()
 		behavioral.MustCreate(ctx, k8sClient, rootA)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rootA, true) })
 		behavioral.MustCreate(ctx, k8sClient, rootB)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rootB, true) })
+		behavioral.MustCreate(ctx, k8sClient, rootC)
+		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rootC, true) })
 
 		cqA := utiltestingapi.MakeClusterQueue(name("qa")).Cohort(kueue.CohortReference(rootA.Name)).
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj()).Obj()
@@ -47,12 +52,16 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj()).Obj()
 		cqB := utiltestingapi.MakeClusterQueue(name("qb")).Cohort(kueue.CohortReference(rootB.Name)).
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj()).Obj()
+		cqC := utiltestingapi.MakeClusterQueue(name("qc")).Cohort(kueue.CohortReference(rootC.Name)).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj()).Obj()
 		behavioral.MustCreate(ctx, k8sClient, cqA)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqA, true) })
 		behavioral.MustCreate(ctx, k8sClient, cqMoved)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqMoved, true) })
 		behavioral.MustCreate(ctx, k8sClient, cqB)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqB, true) })
+		behavioral.MustCreate(ctx, k8sClient, cqC)
+		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqC, true) })
 
 		cpA := utiltestingalpha.MakeCapacityProvider(name("cpa")).ControllerName("example.com/test-provider").
 			OrchestratedFlavors("f1").
@@ -74,23 +83,31 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 				Status: metav1.ConditionTrue,
 				Reason: kueuealpha.CapacityProviderReasonSynchronized,
 			}).Obj()
+		cpC := cpA.DeepCopy()
+		cpC.Name = name("cpc")
 		createCapacityProvider(ctx, k8sClient, cpA)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cpA, true) })
 		createCapacityProvider(ctx, k8sClient, cpB)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cpB, true) })
+		createCapacityProvider(ctx, k8sClient, cpC)
+		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cpC, true) })
 
 		dqoA := utiltestingalpha.MakeDynamicQuotaOrchestrator(name("dqoa")).DiscoveryProvider(cpA.Name, nil).
 			SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, rootA.Name).Obj()
 		dqoB := utiltestingalpha.MakeDynamicQuotaOrchestrator(name("dqob")).DiscoveryProvider(cpB.Name, nil).
 			SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, rootB.Name).Obj()
+		dqoC := utiltestingalpha.MakeDynamicQuotaOrchestrator(name("dqoc")).DiscoveryProvider(cpC.Name, nil).
+			SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, rootC.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, dqoA)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqoA, true) })
 		behavioral.MustCreate(ctx, k8sClient, dqoB)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqoB, true) })
+		behavioral.MustCreate(ctx, k8sClient, dqoC)
+		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqoC, true) })
 
-		ginkgo.By("waiting for both DQOs to distribute their initial capacity")
+		ginkgo.By("waiting for all DQOs to distribute their initial capacity")
 		gomega.Eventually(func(g gomega.Gomega) {
-			for _, dqo := range []*kueuealpha.DynamicQuotaOrchestrator{dqoA, dqoB} {
+			for _, dqo := range []*kueuealpha.DynamicQuotaOrchestrator{dqoA, dqoB, dqoC} {
 				var actual kueuealpha.DynamicQuotaOrchestrator
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(dqo), &actual)).Should(gomega.Succeed())
 				g.Expect(actual.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(
@@ -102,9 +119,44 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "50").Obj()))
 			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqB), dqoB.Name,
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "100").Obj()))
+			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqC), dqoC.Name,
+				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "100").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+		reconcileCount := func(dqoName string) int {
+			return fwk.ObservedLogs.FilterMessage("Reconcile DynamicQuotaOrchestrator").
+				FilterField(zap.String("name", dqoName)).Len()
+		}
+		ginkgo.By("waiting for the unrelated tree's setup reconciles to settle")
+		unrelatedBefore := reconcileCount(dqoC.Name)
+		gomega.Expect(unrelatedBefore).To(gomega.BeNumerically(">", 0))
+		gomega.Eventually(func(g gomega.Gomega) {
+			count := reconcileCount(dqoC.Name)
+			stable := count == unrelatedBefore
+			unrelatedBefore = count
+			g.Expect(stable).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).
+			MustPassRepeatedly(int(behavioral.ShortTimeout/behavioral.Interval) + 1).Should(gomega.Succeed())
+
+		ginkgo.By("changing the source queue's nominal quota and redistributing within A")
+		gomega.Eventually(func(g gomega.Gomega) {
+			var actual kueue.ClusterQueue
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cqA), &actual)).Should(gomega.Succeed())
+			actual.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota = resource.MustParse("30")
+			g.Expect(k8sClient.Update(ctx, &actual)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqA), dqoA.Name,
+				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "75").Obj()))
+			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqMoved), dqoA.Name,
+				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "25").Obj()))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(reconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the nominal quota update")
+		}, behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
+
 		ginkgo.By("moving the ClusterQueue to B without creating the shared parent Cohort")
+		unrelatedBefore = reconcileCount(dqoC.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			var actual kueue.ClusterQueue
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cqMoved), &actual)).Should(gomega.Succeed())
@@ -125,6 +177,9 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqB), dqoB.Name,
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "50").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(reconcileCount(dqoC.Name)-unrelatedBefore).Should(gomega.BeZero(), "unrelated reconciles after the ClusterQueue move")
+		}, behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("shrinking B's capacity and checking the new owner redistributes")
 		setCapacityProviderCapacity(ctx, k8sClient, cpB, utiltestingalpha.MakeNormalizedCapacity().Flavors(
@@ -159,9 +214,9 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator subtree handoff", ginkgo.Label
 					kueuealpha.DynamicQuotaOrchestratorDistributed, kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed))
 			}
 			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqA), dqoA.Name,
-				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "50").Obj()))
+				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "75").Obj()))
 			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqMoved), dqoA.Name,
-				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "50").Obj()))
+				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "25").Obj()))
 			expectClusterQueueOwnedBy(g, client.ObjectKeyFromObject(cqB), dqoB.Name,
 				utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "40").Obj()))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
