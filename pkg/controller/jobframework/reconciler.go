@@ -2432,27 +2432,25 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 		return fmt.Errorf("failure looking up workload slices: %w", err)
 	}
 
-	switch len(workloadSlices) {
-	case 0:
+	if len(workloadSlices) == 0 {
 		// First workload - set origin name to itself.
 		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, wl.Name)
 		return nil
-	case 1:
-		// Scale-up event - link to old slice and carry origin name.
-		oldSlice := workloadSlices[0]
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(&oldSlice)))
-		originName := oldSlice.Annotations[kueue.WorkloadSliceNameAnnotation]
-		if originName == "" {
-			originName = oldSlice.Name
-		}
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
-		return nil
-	default:
-		// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
-		// Failing here, would trigger job re-processing, and hopefully giving a chance to clear up (preempt/deactivate)
-		// old slice.
-		return fmt.Errorf("unexpected workload-slices count: %d", len(workloadSlices))
 	}
+	// Scale-up event - link to the slice the new one replaces (usually the only
+	// one) and carry origin name. An invalid chain fails here, which triggers job
+	// re-processing and gives a chance to clear up (preempt/deactivate) old slices.
+	oldSlice, err := workloadslicing.ReplacementChainHead(workloadSlices)
+	if err != nil {
+		return err
+	}
+	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(oldSlice)))
+	originName := oldSlice.Annotations[kueue.WorkloadSliceNameAnnotation]
+	if originName == "" {
+		originName = oldSlice.Name
+	}
+	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
+	return nil
 }
 
 func getCustomPriorityClassFuncFromJob(job GenericJob) func() string {

@@ -1318,9 +1318,11 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 			}
 
 			log.V(3).Info("Saved Workload admission status", "admitted", workload.IsAdmitted(newWorkload), "assignments", admission.PodSetAssignments)
-			if features.Enabled(features.ElasticJobsViaWorkloadSlices) && oldWorkloadSlice != nil {
-				// Finish the old slice only after the replacement admission succeeds.
-				// The job reconciler handles recovery if finishing the old slice fails.
+			// Finish the old slice once the replacement supersedes it; when that is
+			// only at admission (see ReplacementSupersedes), or when finishing fails,
+			// the job reconciler does it.
+			if features.Enabled(features.ElasticJobsViaWorkloadSlices) && oldWorkloadSlice != nil &&
+				workloadslicing.ReplacementSupersedes(newWorkload, oldWorkloadSlice.WorkloadInfo.Obj) {
 				if err := s.replaceWorkloadSlice(ctx, oldWorkloadSlice.WorkloadInfo.ClusterQueue, e.Obj, oldWorkloadSlice.WorkloadInfo.Obj.DeepCopy()); err != nil {
 					log.Error(err, "Failed to finish old workload slice after admitting replacement; job reconciler will handle recovery")
 				}

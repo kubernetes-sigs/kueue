@@ -277,6 +277,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	ReplacedWorkloadSlicesTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
+	WorkloadSliceScaleUpRejectedTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue, or empty when the pod group has no queue name or its LocalQueue or ClusterQueue is not found",replica_role="one of `leader`, `follower`, or `standalone`"
 	ExcessPodsDeletedTotal *prometheus.CounterVec
 
@@ -871,6 +875,14 @@ The label 'underlying_cause' can have the following values:
 		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 
+	WorkloadSliceScaleUpRejectedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "workload_slice_scale_up_rejected_total",
+			Help:      `The number of scale-up replacement workload slices rejected before admission per 'cluster_queue'. The admitted slice is kept and the job keeps running.`,
+		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
 	ExcessPodsDeletedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: constants.KueueName,
@@ -1443,6 +1455,11 @@ func ReportReplacedWorkloadSlices(cqName kueue.ClusterQueueReference, customLabe
 	ReplacedWorkloadSlicesTotal.WithLabelValues(labels...).Inc()
 }
 
+func ReportWorkloadSliceScaleUpRejected(cqName kueue.ClusterQueueReference, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
+	WorkloadSliceScaleUpRejectedTotal.WithLabelValues(labels...).Inc()
+}
+
 func ReportExcessPodDeleted(cqName kueue.ClusterQueueReference, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
 	ExcessPodsDeletedTotal.WithLabelValues(labels...).Inc()
@@ -1513,6 +1530,7 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ReplacedWorkloadSlicesTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	WorkloadSliceScaleUpRejectedTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ExcessPodsDeletedTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	// Histogram vec, not cleared by gauge cleanup above.
 	WorkloadEvictionLatencySeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
@@ -1938,6 +1956,7 @@ func Register() {
 		AdmittedUntilReadyWaitTime,
 		EvictedWorkloadsTotal,
 		ReplacedWorkloadSlicesTotal,
+		WorkloadSliceScaleUpRejectedTotal,
 		ExcessPodsDeletedTotal,
 		EvictedWorkloadsOnceTotal,
 		PreemptedWorkloadsTotal,

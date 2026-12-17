@@ -190,6 +190,15 @@ const (
 	ElasticJobsViaWorkloadSlicesWithTAS featuregate.Feature = "ElasticJobsViaWorkloadSlicesWithTAS"
 
 	// owner: @neilb-dotcom
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/20859-elastic-slices-tas-provisioning-requests
+	//
+	// Retires the slice an elastic scale-up replaces only once the replacement
+	// is admitted, and keeps that slice when the replacement is evicted or
+	// rejected before it was ever admitted, instead of stopping the job.
+	// Requires ElasticJobsViaWorkloadSlices.
+	ElasticJobsViaWorkloadSlicesReplaceAtAdmission featuregate.Feature = "ElasticJobsViaWorkloadSlicesReplaceAtAdmission"
+
+	// owner: @neilb-dotcom
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/77-dynamically-sized-jobs
 	//
 	// Allows a replacement workload slice to be assigned a different resource
@@ -1149,6 +1158,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASLeaderPodSetFeasibility:                          {TopologyAwareScheduling},
 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
+	ElasticJobsViaWorkloadSlicesReplaceAtAdmission:      {ElasticJobsViaWorkloadSlices},
 	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
 	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices},
 	KueueDRAIntegrationExtendedResource:                 {KueueDRAIntegration},
@@ -1256,6 +1266,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	ElasticJobsViaWorkloadSlicesWithTAS: {
 		{Version: version.MustParse("0.17"), Default: false, PreRelease: featuregate.Alpha},
+	},
+	ElasticJobsViaWorkloadSlicesReplaceAtAdmission: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
