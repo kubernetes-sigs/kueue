@@ -12428,6 +12428,82 @@ func TestSchedulerWhenWorkloadModifiedConcurrently(t *testing.T) {
 	}
 }
 
+// TestSchedulerRebuildsInfoBuiltBeforeRuntimeClassChange covers a queued Info
+// whose effective PodSpecs predate its RuntimeClass's nodeSelector, as a DRA
+// Workload's copy does until its reconcile runs. The first flavor fits the
+// stale spec, but the Pods would carry pool=gpu.
+func TestSchedulerRebuildsInfoBuiltBeforeRuntimeClassChange(t *testing.T) {
+	ns := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).Obj()
+	rc := utiltesting.MakeRuntimeClass("rc", "handler").
+		Scheduling(map[string]string{"pool": "gpu"}).
+		Obj()
+	cpuFlavor := utiltestingapi.MakeResourceFlavor("cpu-pool").NodeLabel("pool", "cpu").Obj()
+	gpuFlavor := utiltestingapi.MakeResourceFlavor("gpu-pool").NodeLabel("pool", "gpu").Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(cpuFlavor.Name).Resource(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(gpuFlavor.Name).Resource(corev1.ResourceCPU, "1").Obj(),
+		).Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	wl := utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lq.Name)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RuntimeClass(rc.Name).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		Obj()
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(ns, rc, cpuFlavor, gpuFlavor, cq, lq, wl).
+		WithStatusSubresource(&kueue.Workload{}).
+		Build()
+	cqCache := schdcache.New(cl)
+	expectations := preemptexpectations.New()
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithPreemptionExpectations(expectations))
+	cqCache.AddOrUpdateResourceFlavor(log, cpuFlavor)
+	cqCache.AddOrUpdateResourceFlavor(log, gpuFlavor)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue in cache: %v", err)
+	}
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue in manager: %v", err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("Inserting localQueue in manager: %v", err)
+	}
+	// Queue the Info as it was built before the class had a nodeSelector.
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wl, workload.WithEffectivePodSpecs(nil)); err != nil {
+		t.Fatalf("Queueing workload: %v", err)
+	}
+
+	scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{}, WithPreemptionExpectations(expectations))
+	wg := sync.WaitGroup{}
+	scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
+		func() { wg.Add(1) },
+		func() { wg.Done() },
+	))
+	ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
+	defer cancel()
+	go qManager.CleanUpOnContext(ctx)
+
+	for range 2 {
+		scheduler.schedule(ctx)
+		wg.Wait()
+	}
+
+	var got kueue.Workload
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &got); err != nil {
+		t.Fatalf("Getting workload: %v", err)
+	}
+	if got.Status.Admission == nil {
+		t.Fatalf("Workload was not admitted, conditions: %v", got.Status.Conditions)
+	}
+	if flavor := got.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]; flavor != kueue.ResourceFlavorReference(gpuFlavor.Name) {
+		t.Errorf("Workload admitted into flavor %q, want %q", flavor, gpuFlavor.Name)
+	}
+}
+
 func TestSchedulerNotifiesWatchersWhenAssumedWorkloadAdmissionFailsWithNotFound(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	ctx, log := utiltesting.ContextWithLog(t)

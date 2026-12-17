@@ -24,6 +24,7 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -924,6 +925,12 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// The scheduler judged the effective PodSpecs this Info carried at checkout,
+	// or skipped it because they predate a RuntimeClass change. A RuntimeClass or
+	// LimitRange change reaches a DRA workload's queued copy only through the
+	// reconcile it triggers, and that reconcile pushes the same charges, which
+	// leaves the workload where this requeue puts it, so retry it right away.
+	effectiveSpecsRefreshed := !equality.Semantic.DeepEqual(info.EffectivePodSpecs, fresh.EffectivePodSpecs)
 	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
 	// and requeue serializes this with AddOrUpdateWorkload so a gate opening
 	// right after Get is still handled by PushOrUpdate.
@@ -939,7 +946,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if (draRequestsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch {
+	if (draRequestsRefreshed || effectiveSpecsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch {
 		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
