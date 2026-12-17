@@ -358,7 +358,7 @@ func TestPendingWorkloadsMetricsCountEachParentOnce(t *testing.T) {
 // The pending workload series of a ClusterQueue and of its LocalQueue count each Parent once.
 // A Parent counts under the label values of the Parent Workload, and under those of a Workload without the custom labels while the Parent is unknown.
 // Each case runs its steps in order, and checks the series of the ClusterQueue "cq" and of its LocalQueue "lq", which holds the Variants, after every step.
-// The Parent can also be in "lq-b" of "cq", or in "lq-x" of "cq-x", which hold no Variant.
+// The Parent can also be in "lq-b" of "cq", or in "lq-x" of "cq-x", which hold no Variant unless a step checks their series too.
 func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 	now := time.Now()
 	variant := utiltestingapi.MakeWorkload("", "ns").
@@ -390,6 +390,9 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 		listedWithLocalQueue []*kueue.Workload
 		// want are the series of the LocalQueue, and of the ClusterQueue while it exists.
 		want map[string]float64
+		// wantLQB are the series of "lq-b", and wantX those of "cq-x" and of its only LocalQueue "lq-x".
+		// They are checked when set, because only the cases with Variants in those queues set them.
+		wantLQB, wantX map[string]float64
 	}
 	cases := map[string][]step{
 		"Variants seen before their Parent in a LocalQueue of another ClusterQueue": {
@@ -512,6 +515,36 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 			// The Variant stays assigned to "lq-b", which then has no Parent counts, while the ClusterQueue still counts the other Variant.
 			{name: "Variant in lq-b left", deleteVariants: []string{"parent-0"}, want: map[string]float64{"active/c": 1}},
 			{name: "Parent label changed", apply: []*kueue.Workload{parent.Clone().Queue("lq").Label("team", "b").Obj()}, want: map[string]float64{"active/b": 1}},
+		},
+		// A Parent that moves between LocalQueues leaves its earlier Variants behind, so its Variants can be in several LocalQueues and ClusterQueues.
+		// A Parent label change then recounts every LocalQueue that holds a Variant, two of them in "cq".
+		"Variants in two LocalQueues of the ClusterQueue and in another ClusterQueue": {
+			{
+				name: "Variants pending",
+				apply: []*kueue.Workload{
+					parent.Clone().Queue("lq").Label("team", "c").Obj(),
+					variant.Clone().Name("parent-0").Label("team", "a").Creation(now).Obj(),
+					variant.Clone().Name("parent-1").Queue("lq-b").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
+					variant.Clone().Name("parent-2").Queue("lq-x").Label("team", "a").Creation(now.Add(2 * time.Second)).Obj(),
+				},
+				want:    map[string]float64{"active/c": 1},
+				wantLQB: map[string]float64{"active/c": 1},
+				wantX:   map[string]float64{"active/c": 1},
+			},
+			{
+				name:    "Parent label changed",
+				apply:   []*kueue.Workload{parent.Clone().Queue("lq").Label("team", "b").Obj()},
+				want:    map[string]float64{"active/b": 1},
+				wantLQB: map[string]float64{"active/b": 1},
+				wantX:   map[string]float64{"active/b": 1},
+			},
+			{
+				name:         "Parent deleted",
+				deleteParent: true,
+				want:         map[string]float64{"active/" + config.UntrackedCustomLabelValue: 1},
+				wantLQB:      map[string]float64{"active/" + config.UntrackedCustomLabelValue: 1},
+				wantX:        map[string]float64{"active/" + config.UntrackedCustomLabelValue: 1},
+			},
 		},
 		"Variant moved to another Parent while checked out": {
 			{
@@ -636,6 +669,19 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 				}
 				if diff := cmp.Diff(s.want, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace})); diff != "" {
 					t.Errorf("%s: LocalQueue series (-want,+got):\n%s", s.name, diff)
+				}
+				if s.wantLQB != nil {
+					if diff := cmp.Diff(s.wantLQB, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "lq-b", "namespace": "ns"})); diff != "" {
+						t.Errorf("%s: lq-b series (-want,+got):\n%s", s.name, diff)
+					}
+				}
+				if s.wantX != nil {
+					if diff := cmp.Diff(s.wantX, pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": cqX.Name})); diff != "" {
+						t.Errorf("%s: cq-x series (-want,+got):\n%s", s.name, diff)
+					}
+					if diff := cmp.Diff(s.wantX, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "lq-x", "namespace": "ns"})); diff != "" {
+						t.Errorf("%s: lq-x series (-want,+got):\n%s", s.name, diff)
+					}
 				}
 			}
 		})
