@@ -346,6 +346,14 @@ func (pc *PreemptionConfigWrapper) Rules(rules ...kueuealpha.PreemptionConfigPre
 	return pc
 }
 
+func (pc *PreemptionConfigWrapper) Label(k, v string) *PreemptionConfigWrapper {
+	if pc.Labels == nil {
+		pc.Labels = make(map[string]string)
+	}
+	pc.Labels[k] = v
+	return pc
+}
+
 // Clone returns a deep copy of the PreemptionConfigWrapper.
 func (pc *PreemptionConfigWrapper) Clone() *PreemptionConfigWrapper {
 	return &PreemptionConfigWrapper{PreemptionConfig: *pc.DeepCopy()}
