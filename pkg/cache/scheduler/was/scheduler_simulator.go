@@ -310,13 +310,14 @@ func (s *wasSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedul
 }
 
 func copyWithPlacementScheduler(pods ...*corev1.Pod) []*corev1.Pod {
+	copies := make([]corev1.Pod, len(pods))
 	copiedPods := make([]*corev1.Pod, len(pods))
 	for i, pod := range pods {
 		// A shallow copy isolates the placement profile override and the simulator's
 		// UID and namespace defaults. The dry run treats nested data as read-only.
-		podCopy := *pod
-		podCopy.Spec.SchedulerName = placementProfileScheduler
-		copiedPods[i] = &podCopy
+		copies[i] = *pod
+		copies[i].Spec.SchedulerName = placementProfileScheduler
+		copiedPods[i] = &copies[i]
 	}
 	return copiedPods
 }
