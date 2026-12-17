@@ -608,6 +608,9 @@ func assignGatedPodsToDomains(
 	psReq *kueue.PodSetTopologyRequest,
 	offset int32,
 	lendFreeCapacity bool) ([]podWithDomain, error) {
+	if psReq == nil || psReq.PodIndexLabel == nil {
+		return assignGatedPodsToDomainsGreedy(log, psa, pods), nil
+	}
 	rankToDomainID := rankToDomainID(psa.TopologyAssignment)
 	rankToPod, ok, err := readRanksIfAvailable(log, psa, pods, psReq, offset, rankToDomainID, lendFreeCapacity)
 	if err != nil {
@@ -752,9 +755,6 @@ func readRanksIfAvailable(log logr.Logger,
 	offset int32,
 	rankToDomainID []utiltas.TopologyDomainID,
 	lendFreeCapacity bool) (map[int]*corev1.Pod, bool, error) {
-	if psReq == nil || psReq.PodIndexLabel == nil {
-		return nil, false, nil
-	}
 	result, err := utiltasranks.ReadRanksForLabels(psa, pods, psReq, offset)
 	if err != nil {
 		switch {
@@ -811,8 +811,9 @@ func rankToDomainID(ta *kueue.TopologyAssignment) []utiltas.TopologyDomainID {
 	rankToDomainID := make([]utiltas.TopologyDomainID, totalPodCount)
 	index := int32(0)
 	for domain := range utiltas.InternalSeqFrom(ta) {
+		domainID := utiltas.DomainID(domain.Values)
 		for s := range domain.Count {
-			rankToDomainID[index+s] = utiltas.DomainID(domain.Values)
+			rankToDomainID[index+s] = domainID
 		}
 		index += domain.Count
 	}
