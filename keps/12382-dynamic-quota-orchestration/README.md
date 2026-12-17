@@ -316,7 +316,8 @@ The sum of the quotas in the subtree can be above the capacity in two cases:
 
 - The aggregated capacity is lower than the sum of the excluded quotas.
 - An administrator raises the quota of an excluded object.
-  The excluded object uses the new quota at once.
+  The excluded object uses the new quota at once if it has no active effective
+  quota.
   The other objects keep their last effective quota until the next
   reconciliation of the DQO.
   While DQO cannot distribute, they keep it until DQO distributes again or the
@@ -333,9 +334,10 @@ ClusterQueues that borrow from the excluded objects, above the capacity.
   `Distributed=True`.
   This condition can be stale, see
   [Condition `Distributed`](#condition-distributed-phase-2-quota-distribution).
-  After the change, check that DQO has lowered the effective quota of the
-  other objects.
-  If DQO does not lower it, lower the quota of the excluded object again.
+  After the change, check that the sum of the quotas in the subtree is not
+  above the aggregated capacity.
+  If the sum stays above the capacity, lower the quota of the excluded object
+  again.
 
 #### An entry that matches no object has no effect
 
