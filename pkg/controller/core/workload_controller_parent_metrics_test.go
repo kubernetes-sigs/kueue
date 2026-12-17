@@ -50,27 +50,55 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 		Label("team", "c").
 		Request(corev1.ResourceCPU, "1")
 	queued := utiltestingapi.MakeWorkload("parent", "ns").UID("parent-uid").Queue("other-lq").Label("team", "c").Request(corev1.ResourceCPU, "1").Obj()
-	// wlEvent is a create event of wl, or an update event from old to wl when old is set.
-	type wlEvent struct{ old, wl *kueue.Workload }
-	cases := map[string][]wlEvent{
+	// wlEvent is a create event of wl, an update event from old to wl when old is set, or a delete event of wl when deleted is set.
+	type wlEvent struct {
+		old, wl *kueue.Workload
+		deleted bool
+	}
+	// The ClusterQueue is not active in the scheduler cache, so its pending workloads count as inadmissible.
+	countedUnderParent := map[string]float64{metrics.PendingStatusInadmissible + "/c": 1}
+	cases := map[string]struct {
+		events []wlEvent
+		// want are the pending workload series of the ClusterQueue and of "lq", which holds the Variants.
+		want map[string]float64
+	}{
 		"pending Parent created after its Variants": {
-			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
-			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
-			{wl: parent.Clone().Obj()},
+			events: []wlEvent{
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+				{wl: parent.Clone().Obj()},
+			},
+			want: countedUnderParent,
 		},
 		"finished Parent created after its Variants": {
-			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
-			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
-			{wl: parent.Clone().Finished().Obj()},
+			events: []wlEvent{
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+				{wl: parent.Clone().Finished().Obj()},
+			},
+			want: countedUnderParent,
 		},
 		"queued Workload updated into a Parent in another LocalQueue": {
-			{wl: queued},
-			{old: queued, wl: parent.Clone().Obj()},
-			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
-			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+			events: []wlEvent{
+				{wl: queued},
+				{old: queued, wl: parent.Clone().Obj()},
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+			},
+			want: countedUnderParent,
+		},
+		// The delete event forgets the label values of the Parent, so its remaining Variants count under those of a Workload without the custom labels.
+		"pending Parent deleted before its Variants": {
+			events: []wlEvent{
+				{wl: parent.Clone().Obj()},
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+				{wl: parent.Clone().Obj(), deleted: true},
+			},
+			want: map[string]float64{metrics.PendingStatusInadmissible + "/" + config.UntrackedCustomLabelValue: 1},
 		},
 	}
-	for name, events := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
@@ -80,37 +108,39 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewClientBuilder().Build()
 			cache := schdcache.New(cl)
+			preemptionExpectations := preemptexpectations.New()
 			queues := qcache.NewManagerForUnitTests(cl, cache,
-				qcache.WithCustomLabels(customLabels), qcache.WithPreemptionExpectations(preemptexpectations.New()))
-			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{})
+				qcache.WithCustomLabels(customLabels), qcache.WithPreemptionExpectations(preemptionExpectations))
+			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{}, WithPreemptionExpectations(preemptionExpectations))
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			setupClusterQueue(ctx, t, cl, queues, cache, cq, false)
 			for _, lqName := range []string{"lq", "other-lq"} {
 				setupLocalQueue(ctx, t, cl, queues, utiltestingapi.MakeLocalQueue(lqName, "ns").ClusterQueue(cq.Name).Obj(), false)
 			}
-			for _, e := range events {
-				if e.old == nil {
-					r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: e.wl})
-				} else {
+			for _, e := range tc.events {
+				switch {
+				case e.deleted:
+					r.handleDelete(ctx, event.TypedDeleteEvent[*kueue.Workload]{Object: e.wl})
+				case e.old != nil:
 					r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: e.old, ObjectNew: e.wl})
+				default:
+					r.handleCreate(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: e.wl})
 				}
 			}
 
-			// The ClusterQueue is not active in the scheduler cache, so its pending workloads count as inadmissible.
-			counted := map[string]float64{metrics.PendingStatusInadmissible + "/c": 1}
-			for gaugeName, tc := range map[string]struct {
+			for gaugeName, series := range map[string]struct {
 				points []testingmetrics.MetricDataPoint
 				want   map[string]float64
 			}{
-				"ClusterQueue":     {testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}), counted},
-				"LocalQueue":       {testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "lq"}), counted},
+				"ClusterQueue":     {testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}), tc.want},
+				"LocalQueue":       {testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "lq"}), tc.want},
 				"other LocalQueue": {testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads, map[string]string{"name": "other-lq"}), map[string]float64{}},
 			} {
 				got := make(map[string]float64)
-				for _, point := range tc.points {
+				for _, point := range series.points {
 					got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
 				}
-				if diff := cmp.Diff(tc.want, got); diff != "" {
+				if diff := cmp.Diff(series.want, got); diff != "" {
 					t.Errorf("%s pending workload series (-want,+got):\n%s", gaugeName, diff)
 				}
 			}
