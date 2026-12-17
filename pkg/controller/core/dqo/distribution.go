@@ -299,23 +299,21 @@ func calculateAllocations(
 //
 // The scheduler can run between two status updates. If DQO decreases a nominal quota before it writes the
 // increase that compensates for it, the total quota can drop below the usage. The scheduler then preempts more
-// workloads than necessary. To keep each object's status update atomic (at most one write per reconcile), DQO
-// writes targets in three categories:
-//  1. Increases only (nominal quota only goes up).
-//  2. Mixed changes (at least one increase and at least one decrease or removed pair).
-//  3. Decreases only and unchanged targets (for expirationTime renewal).
+// workloads than necessary. So DQO writes each target at most once, in this order:
+//  1. Targets that only increase nominal quotas.
+//  2. Targets with mixed changes: at least one increase and at least one decrease.
+//  3. Targets that only decrease nominal quotas, and unchanged targets, which only renew expirationTime.
 //
-// Between updates, and until a failed update succeeds in a later reconcile, the total quota can be above the
-// distributed capacity. When an increase fails (or is skipped), later mixed and decrease targets keep the
-// current quota of the failed flavor and resource while still writing other changes and expirationTime renewals.
-// If the failed flavor or resource is no longer listed in spec.resourceGroups, DQO skips updating that target
-// and treats its own increases as failed for the rest of the reconcile.
+// DQO compares the quotas of a target as a whole, not for each flavor and resource. Between the updates, and
+// until a failed update succeeds in a later reconcile, the total quota can be above the distributed capacity.
+// If an update with an increase fails, the targets with a decrease keep their current quotas until a retry.
+// For these targets, DQO only renews expirationTime, so that the current quotas do not expire in the meantime.
 //
-// The order does not protect three cases. Multiple mixed targets (including cyclic exchanges and un-ordered
-// chains) are each written once in list order, so total quota can still drop briefly between their updates. An
-// expired effective quota is used again only after the ClusterQueue or Cohort controller observes the new
-// expirationTime, which can happen in any order. And the scheduler cache gets ClusterQueue and Cohort updates
-// from two separate watches, so it can apply the decrease of one kind before the increase of the other kind.
+// The order does not protect three cases. Two or more targets with mixed changes are written in list order,
+// so the total quota can drop for a short time between their updates. An expired effective quota is used
+// again only after the ClusterQueue or Cohort controller observes the new expirationTime, which can happen
+// in any order. And the scheduler cache gets ClusterQueue and Cohort updates from two separate watches, so
+// it can apply the decrease of one kind before the increase of the other kind.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -353,25 +351,28 @@ func (r *Reconciler) applyEffectiveQuotas(
 	for i := range updates {
 		p := &updates[i]
 		switch {
-		case len(p.increased) == 0:
+		case !p.hasIncrease:
 			rest = append(rest, p)
-		case len(p.decreased)+len(p.removed) > 0:
+		case p.hasDecrease:
 			mixed = append(mixed, p)
 		default:
 			increases = append(increases, p)
 		}
 	}
 
-	failed := sets.New[quotaKey]()
+	// renewOnly is true after an update with an increase fails. The decreases
+	// then wait for a retry, so that the total quota does not drop.
+	renewOnly := false
 	for _, p := range slices.Concat(increases, mixed, rest) {
-		// A removed flavor or resource cannot be listed in effectiveQuotas, so skip
-		// the target while a compensating increase of that pair failed.
-		if slices.ContainsFunc(p.removed, failed.Has) {
-			failed.Insert(p.increased...)
-			continue
+		quotas := p.final
+		if renewOnly && p.hasDecrease {
+			// Keep the current quotas, and only renew their expirationTime.
+			if quotas = p.renewableQuotas(); quotas == nil {
+				continue
+			}
 		}
-		if !update(p, p.withKeptDecreases(failed)) {
-			failed.Insert(p.increased...)
+		if !update(p, quotas) && p.hasIncrease {
+			renewOnly = true
 		}
 	}
 

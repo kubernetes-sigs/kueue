@@ -17,55 +17,34 @@ limitations under the License.
 package dqo
 
 import (
-	"slices"
-
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/util/sets"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 )
 
 // updatePlan is the planned update of status.effectiveQuotas of one
-// ClusterQueue or Cohort.
+// ClusterQueue or Cohort. It compares the distributed quotas with the quotas
+// that the scheduler uses now for the object as a whole, not for each flavor
+// and resource.
 type updatePlan struct {
 	obj  client.Object
 	kind kueuealpha.SubtreeRootRefKind
 	// final is the distributed effective quotas.
 	final *kueue.EffectiveQuotaStatus
-	// current holds the quotas that the scheduler uses now, by flavor and resource.
-	current map[quotaKey]kueue.ResourceQuota
-	// increased and decreased list the flavor and resource pairs present in final
-	// whose nominal quota is higher or lower than in current. removed lists pairs
-	// with positive nominal quota in current that final no longer lists.
-	increased, decreased, removed []quotaKey
-}
 
-// withKeptDecreases returns a copy of p.final in which every flavor and resource
-// pair in keys whose nominalQuota is lower than in p.current keeps its current
-// quota, including its borrowingLimit and lendingLimit. It returns p.final
-// unchanged when no pair in p.decreased is in keys.
-func (p *updatePlan) withKeptDecreases(keys sets.Set[quotaKey]) *kueue.EffectiveQuotaStatus {
-	if len(keys) == 0 || !slices.ContainsFunc(p.decreased, keys.Has) {
-		return p.final
-	}
-	kept := p.final.DeepCopy()
-	for _, rg := range kept.ResourceGroups {
-		for _, flavor := range rg.Flavors {
-			for i, res := range flavor.Resources {
-				key := quotaKey{flavor: kueuealpha.ResourceFlavorReference(flavor.Name), resource: res.Name}
-				if !keys.Has(key) {
-					continue
-				}
-				if currentQuota, found := p.current[key]; found && currentQuota.NominalQuota.Cmp(res.NominalQuota) > 0 {
-					flavor.Resources[i] = *currentQuota.DeepCopy()
-				}
-			}
-		}
-	}
-	return kept
+	// hasIncrease is true if at least one nominal quota goes up.
+	hasIncrease bool
+	// hasDecrease is true if at least one nominal quota goes down. This
+	// includes a positive nominal quota that final no longer lists.
+	hasDecrease bool
+	// removesQuota is true if final no longer lists a flavor or resource that
+	// has a positive nominal quota now. DQO does not renew such quotas.
+	removesQuota bool
 }
 
 func (p *updatePlan) effectiveQuotas() *kueue.EffectiveQuotaStatus {
@@ -86,6 +65,26 @@ func (p *updatePlan) setEffectiveQuotas(quotas *kueue.EffectiveQuotaStatus) {
 	case *kueue.Cohort:
 		o.Status.EffectiveQuotas = quotas
 	}
+}
+
+// renewableQuotas returns a copy of status.effectiveQuotas of p.obj. DQO renews
+// its expirationTime while a planned decrease waits for a retry. renewableQuotas
+// returns nil if DQO must not renew these quotas: the scheduler does not use
+// them (they are not set or they are expired), another orchestrator wrote them,
+// or they hold a quota that spec.resourceGroups no longer lists.
+func (p *updatePlan) renewableQuotas() *kueue.EffectiveQuotaStatus {
+	var old *kueue.EffectiveQuotaStatus
+	var conditions []metav1.Condition
+	switch o := p.obj.(type) {
+	case *kueue.ClusterQueue:
+		old, conditions = o.Status.EffectiveQuotas, o.Status.Conditions
+	case *kueue.Cohort:
+		old, conditions = o.Status.EffectiveQuotas, o.Status.Conditions
+	}
+	if old == nil || p.removesQuota || utildqo.IsInactive(conditions) || old.OrchestratorRef != p.final.OrchestratorRef {
+		return nil
+	}
+	return old.DeepCopy()
 }
 
 // planEffectiveQuotasUpdates builds the planned status updates for all target
@@ -131,25 +130,23 @@ func planEffectiveQuotasUpdate(
 	currentResourceGroups []kueue.ResourceGroup,
 	final *kueue.EffectiveQuotaStatus,
 ) updatePlan {
-	plan := updatePlan{
-		obj:     obj,
-		kind:    kind,
-		final:   final,
-		current: indexResourceQuotas(currentResourceGroups),
-	}
-	finalQuotas := indexResourceQuotas(final.ResourceGroups)
-	for key, quota := range finalQuotas {
-		switch quota.NominalQuota.Cmp(plan.current[key].NominalQuota) {
+	plan := updatePlan{obj: obj, kind: kind, final: final}
+	current := indexResourceQuotas(currentResourceGroups)
+	desired := indexResourceQuotas(final.ResourceGroups)
+	for key, quota := range desired {
+		switch quota.NominalQuota.Cmp(current[key].NominalQuota) {
 		case 1:
-			plan.increased = append(plan.increased, key)
+			plan.hasIncrease = true
 		case -1:
-			plan.decreased = append(plan.decreased, key)
+			plan.hasDecrease = true
 		}
 	}
 	// A flavor or resource that spec.resourceGroups no longer lists loses its quota.
-	for key, quota := range plan.current {
-		if _, found := finalQuotas[key]; !found && quota.NominalQuota.Sign() > 0 {
-			plan.removed = append(plan.removed, key)
+	for key, quota := range current {
+		if _, found := desired[key]; !found && quota.NominalQuota.Sign() > 0 {
+			plan.hasDecrease = true
+			plan.removesQuota = true
+			break
 		}
 	}
 	return plan
