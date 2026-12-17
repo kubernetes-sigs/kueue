@@ -939,8 +939,12 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		return false, nil
 	}
 
+	var requeueImmediate bool
+	if reason != RequeueReasonNamespaceMismatch {
+		requeueImmediate = draRequestsRefreshed || statusChanged
+	}
 	var added bool
-	if (draRequestsRefreshed || statusChanged) && reason != RequeueReasonNamespaceMismatch {
+	if requeueImmediate {
 		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
