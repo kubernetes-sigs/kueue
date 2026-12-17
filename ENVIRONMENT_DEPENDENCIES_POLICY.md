@@ -138,8 +138,8 @@ for each release: container images, Kubernetes manifests, Helm charts,
 the `kueuectl` binaries, and the accompanying SBOM and OpenVEX
 documents.
 
-- **Container images.** The `kueue` manager, `importer`, and
-  `kueueviz` backend images are multi-stage builds: the Go source is
+- **Container images.** The `kueue` manager and `kueueviz`
+  backend images are multi-stage builds: the Go source is
   compiled as a statically linked binary in the digest-pinned builder
   image and copied into the digest-pinned
   `gcr.io/distroless/static:nonroot` base image, which contains no

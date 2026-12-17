@@ -1252,9 +1252,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"index-label annotation naming an absent label": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1268,9 +1265,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming a label that holds no index": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1285,9 +1279,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming an index outside the group": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1302,9 +1293,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming a label that holds the index": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1314,8 +1302,7 @@ func TestValidateCreate(t *testing.T) {
 		},
 		"index-label annotation naming an absent label, TAS disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:       false,
-				features.TASRejectInvalidPodIndexLabel: true,
+				features.TopologyAwareScheduling: false,
 			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
@@ -1657,6 +1644,24 @@ func TestValidateUpdate(t *testing.T) {
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
 					Field: "metadata.labels[kueue.x-k8s.io/queue-name]",
+				},
+			}.ToAggregate(),
+		},
+		"max exec time changed to an invalid value on a gated pod": {
+			oldPod: testingpod.MakePod("test-pod", "test-ns").
+				Queue("lq1").
+				Label(constants.MaxExecTimeSecondsLabel, "10").
+				KueueSchedulingGate().
+				Obj(),
+			newPod: testingpod.MakePod("test-pod", "test-ns").
+				Queue("lq1").
+				Label(constants.MaxExecTimeSecondsLabel, "0").
+				KueueSchedulingGate().
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.labels[" + constants.MaxExecTimeSecondsLabel + "]",
 				},
 			}.ToAggregate(),
 		},

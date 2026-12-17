@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/resources"
+	"sigs.k8s.io/kueue/pkg/util/orderedgroups"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
@@ -991,10 +992,13 @@ func (s *TASFlavorSnapshot) FindTopologyAssignmentsForFlavor(ctx context.Context
 		defer state.assumedUsage.releaseDevices()
 	}
 
-	groupsOrder, groupedTASRequests := groupByPodSetGroup(flavorTASRequests)
-	for i, groupKey := range groupsOrder {
-		laterGroups := i < len(groupsOrder)-1
-		if reason := s.findGroupAssignments(ctx, state, groupKey, groupedTASRequests[groupKey], laterGroups); reason != "" {
+	groups := groupByPodSetGroup(flavorTASRequests)
+	groupCount := groups.Len()
+	groupIndex := 0
+	for groupKey, trs := range groups.InOrder {
+		laterGroups := groupIndex < groupCount-1
+		groupIndex++
+		if reason := s.findGroupAssignments(ctx, state, groupKey, trs, laterGroups); reason != "" {
 			return state.result
 		}
 	}
@@ -1011,19 +1015,14 @@ type flavorAssignmentState struct {
 	result TASAssignmentsResult
 }
 
-// groupByPodSetGroup groups the TAS requests by PodSet group, and returns the
-// group keys in the order in which they first appear.
-func groupByPodSetGroup(flavorTASRequests FlavorTASRequests) ([]utiltas.PodSetGroupKey, map[utiltas.PodSetGroupKey]FlavorTASRequests) {
-	groupedTASRequests := make(map[utiltas.PodSetGroupKey]FlavorTASRequests)
-	groupsOrder := make([]utiltas.PodSetGroupKey, 0)
+// groupByPodSetGroup groups the TAS requests by PodSet group. Groups follow
+// first-seen order, and the requests inside a group follow request order.
+func groupByPodSetGroup(flavorTASRequests FlavorTASRequests) *orderedgroups.OrderedGroups[utiltas.PodSetGroupKey, TASPodSetRequests] {
+	groups := orderedgroups.NewOrderedGroups[utiltas.PodSetGroupKey, TASPodSetRequests]()
 	for _, tr := range flavorTASRequests {
-		groupKey := utiltas.GroupKeyForPodSet(tr.PodSet)
-		if _, found := groupedTASRequests[groupKey]; !found {
-			groupsOrder = append(groupsOrder, groupKey)
-		}
-		groupedTASRequests[groupKey] = append(groupedTASRequests[groupKey], tr)
+		groups.Insert(utiltas.GroupKeyForPodSet(tr.PodSet), tr)
 	}
-	return groupsOrder, groupedTASRequests
+	return groups
 }
 
 // findGroupAssignments finds the assignments for the PodSets of one group,
@@ -1036,6 +1035,15 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	trs FlavorTASRequests,
 	laterGroups bool,
 ) string {
+	// The placement paths below can assign at most a leader and a worker PodSet.
+	if len(trs) > 2 {
+		reason := fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
+		for _, tr := range trs {
+			state.result[tr.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
+		}
+		return reason
+	}
+
 	opts := state.opts
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload
@@ -2651,15 +2659,7 @@ func (s *TASFlavorSnapshot) selectDomainsForSlices(
 func (s *TASFlavorSnapshot) selectLeaderDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) int {
 	idx := 0
 	for ; sel.remainingLeaderCount > 0 && idx < len(sortedDomain) && s.domainStateOf(sortedDomain[idx]).leaderCount > 0; idx++ {
-		d := sortedDomain[idx]
-		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationLeader] >= sel.remainingSliceCount {
-			// optimize the last domain
-			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, sel.remainingLeaderCount)
-		}
-		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationLeader], sel.remainingSliceCount), true)
-
-		sel.remainingLeaderCount -= s.domainStateOf(d).leaderCount
-		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationLeader]
+		s.selectSliceDomain(sel, sortedDomain[idx:], obligationLeader, state)
 	}
 	return idx
 }
@@ -2668,14 +2668,26 @@ func (s *TASFlavorSnapshot) selectLeaderDomains(sel *domainSelection, sortedDoma
 // of their worker capacity.
 func (s *TASFlavorSnapshot) selectWorkerDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) {
 	for idx := 0; sel.remainingSliceCount > 0 && idx < len(sortedDomain); idx++ {
-		d := sortedDomain[idx]
-		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationNone] >= sel.remainingSliceCount {
-			// optimize the last domain
-			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, 0)
-		}
-		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationNone], sel.remainingSliceCount), false)
+		s.selectSliceDomain(sel, sortedDomain[idx:], obligationNone, state)
+	}
+}
 
-		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationNone]
+// selectSliceDomain selects a domain for the next slices under the given
+// obligation, using BestFit for the closing domain, and updates the selection.
+func (s *TASFlavorSnapshot) selectSliceDomain(sel *domainSelection, candidates []*domain, obligation obligationMask, state *findTopologyAssignmentState) {
+	d := candidates[0]
+	var remainingLeaderCount int32
+	if obligation.hasLeader() {
+		remainingLeaderCount = sel.remainingLeaderCount
+	}
+	if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(d).sliceCount[obligation] >= sel.remainingSliceCount {
+		d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(candidates, state.spreadRules), sel.remainingSliceCount, remainingLeaderCount)
+	}
+	domainState := s.domainStateOf(d)
+	sel.add(d, min(domainState.sliceCount[obligation], sel.remainingSliceCount), obligation.hasLeader())
+	sel.remainingSliceCount -= domainState.sliceCount[obligation]
+	if obligation.hasLeader() {
+		sel.remainingLeaderCount -= domainState.leaderCount
 	}
 }
 
@@ -3329,7 +3341,7 @@ func (s *TASFlavorSnapshot) fillLeaderOnlyLeafCounts(
 	}
 	for id := range state.leaderFeasibleLeaves.Difference(workerFeasible) {
 		leaf := s.leaves[id]
-		if !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+		if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
 			continue
 		}
 		remainingCapacity := s.availableCapacityForLeaf(leaf, requirements, cachingRemainingResourcesEnabled)
@@ -3438,7 +3450,7 @@ func (s *TASFlavorSnapshot) remainingCapacityForLeaf(leaf *leafDomain, simulateE
 func (s *TASFlavorSnapshot) fillLeafCounts(leaf *leafDomain, requirements *topologyAssignmentPodRequirements, state *findTopologyAssignmentState, cachingRemainingResourcesEnabled bool) {
 	// leaf.id contains only the hostname for hostname-level topologies, while
 	// levelValues retain the full domain path needed for this ancestry check.
-	if !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+	if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
 		state.stats.TopologyDomain++
 		return
 	}

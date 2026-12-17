@@ -2,7 +2,11 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,7 +82,8 @@ type Suite struct {
 	*/
 	selectiveLock *sync.Mutex
 
-	client parallel_support.Client
+	client      parallel_support.Client
+	numWillRuns int
 }
 
 func NewSuite() *Suite {
@@ -276,8 +281,16 @@ func (suite *Suite) pushSuiteNode(node Node) error {
 }
 
 func (suite *Suite) pushCleanupNode(node Node) error {
+	// walking the stack is only worth it when the cleanup is rejected
+	errorLocation := func() types.CodeLocation {
+		if usersCodeLocation, ok := findCodeLocationOfUsersCode(); ok {
+			return usersCodeLocation
+		}
+		return node.CodeLocation
+	}
+
 	if suite.phase != PhaseRun || suite.currentNode.IsZero() {
-		return types.GinkgoErrors.PushingCleanupNodeDuringTreeConstruction(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupNodeDuringTreeConstruction(errorLocation())
 	}
 
 	switch suite.currentNode.NodeType {
@@ -286,11 +299,11 @@ func (suite *Suite) pushCleanupNode(node Node) error {
 	case types.NodeTypeBeforeAll, types.NodeTypeAfterAll:
 		node.NodeType = types.NodeTypeCleanupAfterAll
 	case types.NodeTypeReportBeforeEach, types.NodeTypeReportAfterEach, types.NodeTypeReportBeforeSuite, types.NodeTypeReportAfterSuite:
-		return types.GinkgoErrors.PushingCleanupInReportingNode(node.CodeLocation, suite.currentNode.NodeType)
+		return types.GinkgoErrors.PushingCleanupInReportingNode(errorLocation(), suite.currentNode.NodeType)
 	case types.NodeTypeCleanupInvalid, types.NodeTypeCleanupAfterEach, types.NodeTypeCleanupAfterAll, types.NodeTypeCleanupAfterSuite:
-		return types.GinkgoErrors.PushingCleanupInCleanupNode(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupInCleanupNode(errorLocation())
 	case types.NodeTypeOnFailureInvalid, types.NodeTypeOnFailureEach, types.NodeTypeOnFailureAll, types.NodeTypeOnFailureSuite:
-		return types.GinkgoErrors.PushingCleanupInOnFailureNode(node.CodeLocation)
+		return types.GinkgoErrors.PushingCleanupInOnFailureNode(errorLocation())
 	default:
 		node.NodeType = types.NodeTypeCleanupAfterEach
 	}
@@ -663,6 +676,26 @@ func (suite *Suite) isRunningInParallel() bool {
 	return suite.config.ParallelTotal > 1
 }
 
+// willRun announces that the current spec or suite node is about to run.  It must be followed by exactly one processCurrentSpecReport.
+func (suite *Suite) willRun() {
+	suite.reporter.WillRun(suite.currentSpecReport)
+	if suite.isRunningInParallel() {
+		suite.numWillRuns += 1
+		report := suite.currentSpecReport
+		leafLocation := report.LeafNodeLocation
+		leafLocation.FullStackTrace = ""
+		suite.client.PostSpecWillRun(parallel_support.SpecWillRun{
+			Proc:                    suite.config.ParallelProcess,
+			Seq:                     suite.numWillRuns,
+			ContainerHierarchyTexts: report.ContainerHierarchyTexts,
+			LeafNodeType:            report.LeafNodeType,
+			LeafNodeText:            report.LeafNodeText,
+			LeafNodeLocation:        leafLocation,
+			LeafNodeLabels:          report.LeafNodeLabels,
+		})
+	}
+}
+
 func (suite *Suite) processCurrentSpecReport() {
 	suite.reporter.DidRun(suite.currentSpecReport)
 	if suite.isRunningInParallel() {
@@ -701,7 +734,7 @@ func (suite *Suite) runSpecs(description string, suiteLabels Labels, suiteSemVer
 
 	suite.reporter.SuiteWillBegin(suite.report)
 	if suite.isRunningInParallel() {
-		suite.client.PostSuiteWillBegin(suite.report)
+		suite.client.PostSuiteWillBegin(suite.report, specIdentities(specs))
 	}
 
 	suite.report.SuiteSucceeded = true
@@ -722,7 +755,11 @@ func (suite *Suite) runSpecs(description string, suiteLabels Labels, suiteSemVer
 
 		for {
 			groupedSpecIdx, err := nextIndex()
-			if err != nil {
+			if errors.Is(err, parallel_support.ErrorTreeMismatch) {
+				suite.report.SpecialSuiteFailureReasons = append(suite.report.SpecialSuiteFailureReasons, "Parallel processes built different spec trees")
+				suite.report.SuiteSucceeded = false
+				break
+			} else if err != nil {
 				suite.report.SpecialSuiteFailureReasons = append(suite.report.SpecialSuiteFailureReasons, fmt.Sprintf("Failed to iterate over specs:\n%s", err.Error()))
 				suite.report.SuiteSucceeded = false
 				break
@@ -780,6 +817,17 @@ func (suite *Suite) runSpecs(description string, suiteLabels Labels, suiteSemVer
 	return suite.report.SuiteSucceeded
 }
 
+// specIdentities describes every spec by its full text and location, sorted so that processes can compare the specs they built as a multiset.
+// Insertion order inside an Ordered container may differ between processes (iterating over a map) and doesn't change how specs are shared.
+func specIdentities(specs Specs) []string {
+	identities := make([]string, len(specs))
+	for i := range specs {
+		identities[i] = specs[i].Text() + "  (" + specs[i].FirstNodeWithType(types.NodeTypeIt).CodeLocation.String() + ")"
+	}
+	sort.Strings(identities)
+	return identities
+}
+
 func (suite *Suite) runBeforeSuite(numSpecsThatWillBeRun int) {
 	beforeSuiteNode := suite.suiteNodes.FirstNodeWithType(types.NodeTypeBeforeSuite | types.NodeTypeSynchronizedBeforeSuite)
 	if !beforeSuiteNode.IsZero() && numSpecsThatWillBeRun > 0 {
@@ -792,7 +840,7 @@ func (suite *Suite) runBeforeSuite(numSpecsThatWillBeRun int) {
 		}
 		suite.selectiveLock.Unlock()
 
-		suite.reporter.WillRun(suite.currentSpecReport)
+		suite.willRun()
 		suite.runSuiteNode(beforeSuiteNode)
 		if suite.currentSpecReport.State.Is(types.SpecStateSkipped) {
 			suite.report.SpecialSuiteFailureReasons = append(suite.report.SpecialSuiteFailureReasons, "Suite skipped in BeforeSuite")
@@ -814,7 +862,7 @@ func (suite *Suite) runAfterSuiteCleanup(numSpecsThatWillBeRun int) {
 		}
 		suite.selectiveLock.Unlock()
 
-		suite.reporter.WillRun(suite.currentSpecReport)
+		suite.willRun()
 		suite.runSuiteNode(afterSuiteNode)
 		suite.processCurrentSpecReport()
 	}
@@ -831,7 +879,7 @@ func (suite *Suite) runAfterSuiteCleanup(numSpecsThatWillBeRun int) {
 			}
 			suite.selectiveLock.Unlock()
 
-			suite.reporter.WillRun(suite.currentSpecReport)
+			suite.willRun()
 			suite.runSuiteNode(cleanupNode)
 			suite.processCurrentSpecReport()
 		}
@@ -1010,7 +1058,7 @@ func (suite *Suite) runReportSuiteNodesIfNeedBe(nodeType types.NodeType) {
 		}
 		suite.selectiveLock.Unlock()
 
-		suite.reporter.WillRun(suite.currentSpecReport)
+		suite.willRun()
 		suite.runReportSuiteNode(node, suite.report)
 		suite.processCurrentSpecReport()
 	}
@@ -1346,4 +1394,55 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// findCodeLocationOfUsersCode returns the user's call into a library that registered a cleanup through GinkgoT(), when
+// the stack shows that one did.
+// A direct DeferCleanup is the user's own call, so it keeps its code location.  The walk ends at reflect because
+// DescribeTableSubtree calls the user's body through reflect.Value.Call.
+func findCodeLocationOfUsersCode() (types.CodeLocation, bool) {
+	pc := make([]uintptr, 100)
+	n := runtime.Callers(2, pc)
+	frames := runtime.CallersFrames(pc[:n])
+	stack := []runtime.Frame{}
+	for {
+		frame, more := frames.Next()
+		stack = append(stack, frame)
+		if !more {
+			break
+		}
+	}
+
+	isGinkgoCode := func(frame runtime.Frame) bool {
+		return types.IsGinkgoFunction(frame.Function) && !isGinkgoTestCode(frame.Function)
+	}
+
+	start, viaGinkgoT := 0, false
+	for start < len(stack) && isGinkgoCode(stack[start]) {
+		viaGinkgoT = viaGinkgoT || strings.Contains(stack[start].Function, "ginkgo/v2/internal/testingtproxy.")
+		start++
+	}
+	if !viaGinkgoT {
+		return types.CodeLocation{}, false
+	}
+
+	end := start
+	for end < len(stack) && !isGinkgoCode(stack[end]) && !hasAnyPrefix(stack[end].Function, "runtime.", "testing.", "reflect.") {
+		end++
+	}
+
+	// end == start: the user's code never ran.  end == len(stack): the stack was cut off before it left the user's code.
+	if end == start || end == len(stack) {
+		return types.CodeLocation{}, false
+	}
+	return types.CodeLocation{FileName: stack[end-1].File, LineNumber: stack[end-1].Line}, true
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }

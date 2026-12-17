@@ -1,3 +1,135 @@
+## v0.21.2
+
+Changes since `v0.21.1`:
+
+## Actions Required Before Upgrading
+
+### (No, really, you MUST read this before you upgrade)
+
+- **Minor releases:** Review the `.0` release notes for each new minor version you cross; see: [`v0.20.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.0), [`v0.21.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.0).
+- **Patch releases:** Review the patch release notes leading up to this version, but *only* within this minor release line; see: [`v0.21.1`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.1).
+
+## Changes by Kind
+
+### Feature
+
+- Helm: add `integrationWebhooks.objectSelector` to set an objectSelector on the webhooks of the job integrations, so that objects not managed by Kueue do not depend on the availability of the Kueue webhook server. (#21301, @Anvil-Late)
+
+### Bug or Regression
+
+- CLI: Fixed a bug where `kueuectl list workload` failed when the user had no access to the ClusterQueue pendingworkloads visibility endpoint. The command now lists workloads with an empty `POSITION IN QUEUE` column and prints a warning. (#21218, @DevaanshPathak)
+- CLI: Fixed a bug where the JOB TYPE column of `kueuectl list workload` omitted the API group, for example showing `job` instead of `job.batch`. (#20944, @boaz2026)
+- CapacityBuffer: Fixed a bug where a long generated CapacityBuffer name could end its truncated prefix with a dot, so the API server rejected the CapacityBuffer and its PodTemplate and the admission check never became Ready. (#21133, @dundysm)
+- ConfigurablePreemptions: Kueue now retries inadmissible workloads when their ClusterQueue adds, removes, or changes its PreemptionConfig reference. (#21195, @iluv7)
+- DynamicQuotaOrchestrator: Fixed a bug where a quota redistribution could decrease the effective quota of one ClusterQueue or Cohort before it increased the effective quota of another one, which could make the scheduler preempt more workloads than necessary. (#21328, @pajakd)
+- FairSharing: Fix non-deterministic preemption victim selection with AdmissionFairSharing when the classical preemption candidate order cache is disabled. (#20982, @chengjoey)
+- Fixed classical preemption missing a valid combination of same-queue preemption and cohort quota reclamation when the preempting ClusterQueue was already at nominal quota. (#21158, @iluv7)
+- JobFramework: Fixed a bug where Kueue kept retrying a job start, and kept its quota, when the API server rejected the start as invalid, for example when Pod template annotations exceeded the size limit. The Workload now finishes with reason FailedToStart. Pod groups and other composable jobs keep the previous behavior. (#21141, @liurenzhang)
+- KueuePopulator: Fixed a bug where a ClusterQueue without a namespaceSelector was treated as matching all namespaces instead of none, so LocalQueues were created for a ClusterQueue that admits no Workloads from those namespaces. (#21129, @dundysm)
+- KueueViz: Fixed a bug where the Workloads page always showed "No" in the Preempted column and "N/A" in the Preemption Reason column, even for preempted workloads. (#21040, @unaimeds)
+- MultiKueue & TAS: Fixed a bug where a ClusterQueue with a MultiKueue AdmissionCheck reported `Active` with reason `Ready` when the Topology of its TAS flavor was missing on the manager cluster, even though it could not admit any Workload. The ClusterQueue now reports `TopologyNotFound`. (#21165, @nikhil3495)
+- MultiKueue: Allow quota release and reset member Pod status on the manager when a Pod group workload is evicted. (#21038, @vic-comm)
+- MultiKueue: Fixed a bug where Kueue could suspend a running child job, such as the RayCluster of an autoscaled RayJob, on a worker cluster during a workload-slice replacement when `SkipChildJobSuspension` was disabled. `MultiKueueRayInTreeAutoscaling` no longer requires `SkipChildJobSuspension`. (#21164, @kevin85421)
+- Pod, AppWrapper and Kubeflow Jobs: Fixed a bug where a suspended job could change its `kueue.x-k8s.io/max-exec-time-seconds` label to an invalid value, such as `0`, and then run without a maximum execution time. (#21137, @YevheniiOrlovEngineering)
+- PreemptionLimits: fix the reported retry time after a limit is lowered while its window holds more preemptions than the new limit; workloads are now requeued when the limit allows preemptions again. (#21031, @dundysm)
+- PriorityBooster: Fixed a bug where the controller could overwrite a manually set `spec.priorityBoost` if a Workload moved out of scope during reconciliation. The controller now emits `PriorityBoostSet` and `PriorityBoostCleared` only after the update succeeds. (#21035, @rishabhraj1572)
+- ProvisioningRequest: Fixed a bug where, with `podSetMergePolicy` set, only the first PodSet of each merged group got the ProvisioningRequest annotations and the `podSetUpdates` node selector, so Pods of the other PodSets could schedule outside the provisioned capacity. (#20980, @thc1006)
+- Scheduling: Fixed a bug where a ClusterQueue with `stopPolicy: Hold`, or one being deleted, kept the quota its Workloads borrowed from the cohort, so other ClusterQueues could not reclaim it by preemption. (#21026, @lkhun9311)
+- Scheduling: Fixed a bug where a Workload waiting for its requeue backoff could be admitted before the backoff ended when its LocalQueue or ClusterQueue was added, for example after a Kueue restart. (#21155, @Jssim710)
+- Scheduling: Fixed a bug where a `Workload` whose preemption gate opened while inflight in a scheduling cycle could be requeued as inadmissible and remain stuck until another cluster event occurred. (#21255, @kevin85421)
+- Scheduling: Treat deleted workloads (`deletionTimestamp !=0`) as not admissible. This fixes an issue where a deleted workload waiting for its finalizers to finish could trigger unnecessary preemptions or take up quota. (#21282, @kshalot)
+- TAS: Fixed a bug where balanced placement could assign fewer Pods than the PodSet count for a PodSet with a preferred topology and multi-layer slice constraints. (#21266, @dundysm)
+- TAS: Fixed a crash of kueue-controller-manager when `KubeSchedulerDeepIntegration` placed a Workload on a Node outside the ResourceFlavor topology, leaving that Workload pending with `SchedulingSimulationFailed`. (#20967, @HarshithaMS005)
+- TAS: When an elastic Job with a slice topology request shrinks and its Pods have ranks (for example an Indexed Job), Kueue now releases the topology capacity of the slices that are no longer needed. A partially used slice stays reserved. (#20976, @nsega)
+- Workload: Fixed a bug where, with the `WorkloadValidationForPodSetMetadata` feature gate enabled (the default), a Workload that already stored invalid labels or annotations in its PodSet templates could not be evicted or deactivated, and stayed in Terminating after deletion. Kueue now validates that metadata on update only when it changes. (#21036, @panyuti-ai)
+
+### Other (Cleanup or Flake)
+
+- MultiKueue: optimize performance of working with multi-workload Jobs, such as LWS, by only triggering SyncJob for one of them. (#21229, @mbobrovskyi)
+- TAS: Reduced scheduling cycle latency when `TASResidualPodAccounting` is enabled and many TAS Pods are bound, by updating the residual Pod usage on Pod and Workload events instead of checking every bound Pod in each cycle. (#21027, @laxmi-333)
+
+## v0.21.1
+
+Changes since `v0.21.0`:
+
+## Actions Required Before Upgrading
+
+### (No, really, you MUST read this before you upgrade)
+
+- **Minor releases:** Review the `.0` release notes for each new minor version you cross; see: [`v0.20.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.0), [`v0.21.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.0).
+
+- Helm: Fixed `helm upgrade --reuse-values` keeping the previous release's image tags for the Kueue, KueueViz, Kueue Populator and Kueue Priority Booster images. The images now follow the chart's `appVersion` unless an image tag is set.                                                                                                                                                                                                                       
+                                                                                                                                                                                                                                       
+  If your release was installed from a chart published before this fix, `--reuse-values` keeps the old image tags. For the first upgrade, use `--reset-then-reuse-values` or set the image tags explicitly. (#20323, @mbobrovskyi)
+ - Kueue-priority-booster: Fixed a bug where a negative `timeSharing.negativeBoost` raised the priority of admitted Workloads instead of lowering it. The booster now fails to start when `timeSharing.negativeBoost` is negative.
+  
+  If your kueue-priority-booster configuration sets a negative `timeSharing.negativeBoost`, change it to the positive value (for example, `-100000` to `100000`) before upgrading. (#20653, @boaz2026)
+ - SparkApplication: Kueue now includes inline driver and executor template init containers in quota reservations for Spark 3.0 and later.
+  
+  Check available quota before upgrading, as new or readmitted applications may remain pending if the corrected requests exceed available quota. If a template init container was identical to a role-level one at admission, a running application can keep its previous reservation after the template request changes until the application restarts. (#20346, @rishabhraj1572)
+ - WaitForPodsReady: Fixed a bug where adding `kueue.x-k8s.io/queue-name` did not check an unchanged `kueue.x-k8s.io/wait-for-pods-ready` annotation against `waitForPodsReady.maxTimeoutOnWorkload`, so an unmanaged RayJob, RayCluster, RayService, or SparkApplication could become managed with `timeoutSeconds` or `recoveryTimeoutSeconds` above the maximum.
+  Before adding `kueue.x-k8s.io/queue-name` to an existing object whose annotation exceeds `waitForPodsReady.maxTimeoutOnWorkload`, lower `timeoutSeconds` and `recoveryTimeoutSeconds` to that maximum, or raise the configuration. This applies when `WorkloadLevelWaitForPodsReady` is enabled. An unchanged annotation on an object that already has a queue-name label is still accepted. (#20284, @HarshithaMS005)
+ 
+## Changes by Kind
+
+### Feature
+
+- Scheduling: Improved classical preemption performance when selecting candidates from many ClusterQueues with the candidate-order cache enabled. (#20793, @fat-catTW)
+- WorkloadPriorityClass: With the `JobsWatchWorkloadPriorityClasses` feature gate (Beta, enabled by default), Kueue reconciles the jobs that name a WorkloadPriorityClass when that class is created, so a job created before its class no longer waits up to about 17 minutes for its Workload. (#20561, @thc1006)
+
+### Bug or Regression
+
+- AFS: Fixed a bug where a LocalQueue with `stopPolicy` `Hold` or `HoldAndDrain` stopped sampling its consumed usage, so a Workload that finished or was evicted while the queue was stopped was undercounted after the queue resumed. While the queue is stopped, its running Workloads are now ranked as preemption victims by the usage sampled so far rather than the value frozen when it stopped. (#19267, @YevheniiOrlovEngineering)
+- AdmissionChecks: Fixed a bug where a Workload with a rejected AdmissionCheck could stay active and keep its quota when the check message was too long. (#20023, @kenilghetia)
+- AdmissionChecks: Fixed premature admission of Workloads whose managed resource requests or limits were declared only at pod level. (#20268, @Om-Beast)
+- CLI: Fixed a bug where `kueuectl create resourceflavor` accepted `--tolerations` values with an empty key and either `=` or no effect, such as `=`, `=:NoSchedule`, or `:`. These values are now rejected with an `invalid toleration spec` error. (#20745, @Dasmat13)
+- CLI: Fixed a bug where `kueuectl list pods --for pod/NAME` could omit Pod group members when some members used the group-name label and others used the annotation. (#20041, @weizhoublue)
+- CapacityBuffer: Fixed a bug where the admission check could not create its PodTemplate when a PodSet had a volumeMount without a matching volume, an ephemeral container, a container without an image, or a volumeDevice not backed by a PersistentVolumeClaim or Ephemeral volume, so the Workload was not admitted. (#20685, @ivnovakov)
+- ConfigurablePreemptions: Retry inadmissible workloads when the labels of their ClusterQueue's PreemptionConfig change, so a PreemptionLimit that stops selecting the PreemptionConfig no longer keeps them blocked. (#19952, @extrem21)
+- DRA: Fixed a bug where deleting a ResourceClaimTemplate and creating it again under the same name did not make Kueue recompute the quota charge of a pending Workload whose Pods are created after admission, such as a Job's. The Workload could be admitted with less quota than its Pods use, or wait for more quota than the new template needs. (#20632, @thc1006)
+- DynamicQuotaOrchestrator: Fix a bug where an orchestrator stayed blocked with EffectiveQuotasConflict after an external controller released the effective quota of a ClusterQueue or Cohort in its subtree. (#20270, @YevheniiOrlovEngineering)
+- FairSharing: Fixed a bug where a LocalQueue with a pending AFS entry penalty could update its status in a tight loop, notably while its ClusterQueue was inactive. Kueue now samples AFS usage once per usage sampling interval, so the LocalQueue AFS status can lag by up to one interval while a penalty is pending. (#20723, @yindia)
+- Importer: Fixed a bug where `End pods list` logs appeared only after all namespaces were listed, in reverse order. The importer now logs it when each namespace's Pod listing finishes. (#20293, @fat-catTW)
+- KueueViz: Fix authentication and authorization bypass on non-WebSocket API routes when sending an `Upgrade: websocket` header, and skip secondary-watch authorization checks for already-rejected WebSocket requests. (#20599, @pajakd)
+- KueueViz: Fixed implicit Cohorts, referenced by a ClusterQueue or another Cohort without a Cohort object, missing from the Cohorts page and failing to open. (#20469, @onkar717)
+- MultiKueue: Fixed a bug where a batch/Job could stay active on the manager cluster and keep holding quota after the worker cluster preempted and quickly re-admitted it. (#20877, @tenzen-y)
+- MultiKueue: Fixed a bug where a job created while its LocalQueue had `stopPolicy` set to `Hold` or `HoldAndDrain` did not get `spec.managedBy` set to `kueue.x-k8s.io/multikueue`, so MultiKueue rejected its Workload after the LocalQueue was resumed and the job never ran. (#20119, @henry3260)
+- MultiKueue: Fixed a bug where an evicted batch Job could keep its quota indefinitely when its remote Job was removed before the worker cluster reported that its Pods terminated. (#20909, @mimowo)
+- MultiKueue: Fixed a bug where the `Active` condition of a MultiKueueCluster could keep its previous status after the referenced ClusterProfile was deleted, instead of reporting that the ClusterProfile is not found. (#20294, @ekam-walia)
+- MultiKueue: Fixed a bug where, when two MultiKueueClusters pointed to the same worker cluster and the one admitting an unfinished Workload disconnected, garbage collection on the other MultiKueueCluster could delete the running remote Workload and job before `workerLostTimeout`. Cleanup is now deferred while the admitting cluster is disconnected. (#20204, @apullo777)
+- Observability: Fixed a bug where `kueue_cohort_subtree_quota` and `kueue_cohort_subtree_resource_reservations` could keep a stale value when ClusterQueues in the same Cohort tree were reconciled concurrently. (#20015, @ivnovakov)
+- Observability: Fixed a bug where truncated condition and event messages could end with a broken multi-byte character, shown as U+FFFD. Kueue now truncates these messages at a character boundary. (#20024, @kenilghetia)
+- Observability: Workload creation errors for LeaderWorkerSet, StatefulSet, and DisaggregatedSet are now reported as `FailedCreateWorkload` `Warning` events on the owning object. (#20333, @ekam-walia)
+- Pod: Fixed a bug where a pod group could remove the `kueue.x-k8s.io/resource-in-use` finalizer from a same-named Workload owned by another controller when that Workload carried the `kueue.x-k8s.io/is-group-workload` annotation. (#19266, @YevheniiOrlovEngineering)
+- PreemptionLimits: Blocking PreemptionLimit reference added to Workload condition messages will be now deterministic in case of many limits elapsing at the same time. (#20608, @dkaluza)
+- ProvisioningRequest: Fixed a bug where `podSetMergePolicy: IdenticalWorkloadSchedulingRequirements` could merge PodSets that need different resources when a resource, such as a GPU, was set only in container limits. Kueue now keeps those PodSets separate, so the ProvisioningRequest has one PodTemplate for each. Some cluster autoscalers accept only one PodTemplate per ProvisioningRequest. (#20068, @thc1006)
+- ProvisioningRequest: Fixed a bug where `podSetMergePolicy: IdenticalWorkloadSchedulingRequirements` merged PodSets whose Pods had different RuntimeClass overheads, so the ProvisioningRequest could ask for the wrong capacity; these PodSets now get separate PodTemplates, and the GKE cluster autoscaler supports only one PodTemplate per ProvisioningRequest. (#20484, @thc1006)
+- ProvisioningRequest: Fixed a bug where `podSetMergePolicy: IdenticalWorkloadSchedulingRequirements` merged PodSets whose init containers had the same requests but differed in which of them were sidecars (`restartPolicy: Always`), so the ProvisioningRequest could ask for the wrong capacity for the Pods of one of them. These PodSets now get separate PodTemplates, but the GKE cluster autoscaler supports only one PodTemplate per ProvisioningRequest. (#20490, @thc1006)
+- ProvisioningRequest: Fixed a bug where a PodTemplate created for a ProvisioningRequest could remain owned by the Workload due to informer cache delay, preventing it from being deleted together with the ProvisioningRequest. (#20213, @ekam-walia)
+- ProvisioningRequest: Fixed a bug where a `provreq.kueue.x-k8s.io/` Job annotation that overrides a ProvisioningRequestConfig parameter made Kueue delete and recreate the ProvisioningRequest on every reconcile, so the admission check stayed Pending. Kueue now also replaces the ProvisioningRequest of a pending admission check when the request still carries a parameter that was removed from the ProvisioningRequestConfig. If the admission check is already Ready, that request is deleted and not replaced. (#20743, @thc1006)
+- ProvisioningRequest: Fixed a bug where workloads using block-mode volumeClaimTemplates could fail to create ProvisioningRequest PodTemplates. (#20550, @vladikkuzn)
+- ResourceFlavor: Fixed a bug where the webhook accepted a toleration whose value kube-apiserver rejects for Pods, so Jobs admitted with that ResourceFlavor could not start. Such values are now rejected when a ResourceFlavor is created or its tolerations change. (#20735, @nikhil3495)
+- Scheduling: Fixed a bug that could leave Workloads waiting for an unrelated scheduling event after deleting a child Cohort freed quota in its former parent Cohort. (#20686, @Leeminjing)
+- StatefulSet, LeaderWorkerSet & DisaggregatedSet: Added the alpha `ValidateEffectiveRequestsOnPodTemplateUpdate` feature gate, disabled by default, which makes Kueue reject Pod template updates of a managed object that change the quota Kueue computes for its Pods, such as adding a container limit without a request, changing a Pod-level limit without a Pod-level request, or turning an init container into a sidecar, so that the quota of the Workload no longer goes out of date. (#20373, @unaimeds)
+- TAS & ElasticJobsViaWorkloadSlices: Fixed a bug where replacement Pods of an elastic workload could stay gated forever when `ElasticJobsViaWorkloadSlicesWithTAS` was enabled. (#20591, @mykysha)
+- TAS: Fixed a bug where `kueue_admission_checks_wait_time_seconds` and `kueue_local_queue_admission_checks_wait_time_seconds` reported 0 for Workloads admitted on the delayed topology second pass, for example after a ProvisioningRequest. (#20760, @YevheniiOrlovEngineering)
+- TAS: Fixed a bug where a pending Workload could prevent admission of Workloads in independent topology spreading groups in a BestEffortFIFO ClusterQueue. (#20053, @Om-Beast)
+- TAS: Fixed a bug where kueue-controller-manager could crash when an elastic Workload's PodSet group leader scaled up from zero while its workers kept or reduced their count, with the `ElasticJobsViaWorkloadSlicesWithTAS` feature gate enabled. (#20547, @nsega)
+- TAS: Fixed a bug where replacing a non-TAS Pod with one that omits a previously requested resource could leave pending workloads unnotified of newly available capacity on its node. (#20541, @yuluo-yx)
+- TAS: Fixed a race condition where concurrent Node updates during a scheduling cycle could cause TAS flavor snapshots and node feasibility evaluators (including the scheduler simulator and DRA checker) to observe inconsistent node sets and readiness states. (#20382, @mimowo)
+- TAS: Reduced scheduler memory allocations and snapshot latency when `TASResidualPodAccounting` is enabled
+  by caching active Workload reservation metadata in the TAS cache across snapshots. (#20708, @mimowo)
+- TAS: When `TASResidualPodAccounting` is enabled, a node that recovers after failed-node replacement now remains charged for its still-bound Pods until they terminate or are deleted. (#20580, @gola)
+- WAS: Share a single virtual PodGroup across PodSets in a PodSet group that share a required topology, offsetting their pod index labels accordingly. (#20349, @alien1403)
+
+### Other (Cleanup or Flake)
+
+- Importer: The error reported when a Pod is deleted and recreated with the same name during import now includes "pod was replaced during import". (#20639, @payjain)
+- TAS: Reduce the amount of allocated memory when looking for feasible nodes by shallow copying `PodSet` templates. (#20437, @kshalot)
+- TAS: Reduced scheduler memory usage, allocations, and scheduling cycle latency when `TASResidualPodAccounting` is enabled by indexing bound TAS Pod usage directly by Workload instead of copying Pods in a second `podtracker.Tracker`. (#20804, @mimowo)
+- TrainJob: Improved the error reported when the TrainingRuntime or ClusterTrainingRuntime lookup fails: it now includes the underlying API error instead of always saying "not found". With `TopologyAwareScheduling` enabled, the TrainJob webhook now returns the status of that error, for example 404 NotFound instead of 403 Forbidden. (#20588, @ekam-walia)
+- Update LWS compile-time dependency to v1.1.0. (#20790, @dependabot[bot])
+
 ## v0.21.0
 
 Changes since `v0.20.0`:

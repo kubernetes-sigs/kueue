@@ -17,6 +17,7 @@ package sparkapplication
 import (
 	sparkappv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 )
@@ -61,6 +62,12 @@ func MakeSparkApplication(name, ns string) *SparkApplicationWrapper {
 func (w *SparkApplicationWrapper) Clone() *SparkApplicationWrapper {
 	clone := w.DeepCopy()
 	return &SparkApplicationWrapper{*clone}
+}
+
+// UID sets the UID of the SparkApplication.
+func (w *SparkApplicationWrapper) UID(uid string) *SparkApplicationWrapper {
+	w.ObjectMeta.UID = types.UID(uid)
+	return w
 }
 
 // Image sets the container image for the SparkApplication.

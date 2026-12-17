@@ -62,8 +62,6 @@ func asyncAssertionFunc(m dsl.Matcher) {
 	m.Match(
 		`$_.Eventually($f, $*_)`,
 		`$_.Consistently($f, $*_)`,
-		`$_.EventuallyWithOffset($_, $f, $*_)`,
-		`$_.ConsistentlyWithOffset($_, $f, $*_)`,
 	).
 		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
 		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
@@ -81,4 +79,38 @@ func quantityEqual(m dsl.Matcher) {
 		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
 		Suggest(`!$q.Equal($r)`).
 		Report(`use !$q.Equal($r) instead of comparing Cmp with 0`)
+}
+
+// errorMatcherWithMessage reports BeForbiddenError or BeInvalidError combined
+// with a separate substring check of the error message. Use
+// BeForbiddenErrorWithMessage or BeInvalidErrorWithMessage from
+// test/util/behavioral/integration instead. To check more than one substring,
+// combine the *WithMessage matcher with gomega.MatchError.
+func errorMatcherWithMessage(m dsl.Matcher) {
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeForbiddenError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.SatisfyAll($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeForbiddenError(), $*_)`,
+		`$_.And($*_, $_.BeForbiddenError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.And($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeForbiddenError(), $*_)`,
+	).
+		Where(!m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeForbiddenErrorWithMessage instead of combining BeForbiddenError with a message check`)
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeInvalidError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.SatisfyAll($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeInvalidError(), $*_)`,
+		`$_.And($*_, $_.BeInvalidError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.And($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeInvalidError(), $*_)`,
+	).
+		Where(!m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeInvalidErrorWithMessage instead of combining BeInvalidError with a message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeForbiddenError()); $g.Expect($err.Error()).To($_.ContainSubstring($_))`,
+		`$g.Expect($err).Should($_.BeForbiddenError()); $g.Expect($err.Error()).Should($_.ContainSubstring($_))`,
+	).
+		Report(`use BeForbiddenErrorWithMessage instead of a separate message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeInvalidError()); $g.Expect($err.Error()).To($_.ContainSubstring($_))`,
+		`$g.Expect($err).Should($_.BeInvalidError()); $g.Expect($err.Error()).Should($_.ContainSubstring($_))`,
+	).
+		Report(`use BeInvalidErrorWithMessage instead of a separate message check`)
 }

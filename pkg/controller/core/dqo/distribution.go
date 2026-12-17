@@ -296,6 +296,20 @@ func calculateAllocations(
 // applyEffectiveQuotas updates status.effectiveQuotas on all target ClusterQueues and Cohorts in the subtree,
 // and returns when the earliest expirationTime among them needs renewal. With a ttl of 0 it writes no expirationTime
 // and returns the zero time.
+//
+// The scheduler may preempt more workloads than necessary if it observes
+// a quota decrease before the corresponding increase. To reduce this risk,
+// DQO updates each object at most once per reconcile, in the following order.
+//
+//  1. Increases only.
+//  2. Mixed increases and decreases.
+//  3. Decreases only and renewals.
+//
+// If an update containing an increase fails, DQO defers all remaining
+// quota changes until the next reconcile, but continues eligible renewals.
+//
+// This ordering can temporarily allow overcommit and does not guarantee
+// atomic redistribution. See KEP-12382 for details.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -304,55 +318,56 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) (time.Time, error) {
+	updates := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
+
 	var errs []error
 	var earliest time.Time
-	// The clock is read per target, so a long pass does not write an
+	// The clock is read per update, so a long pass does not write an
 	// expirationTime that has already passed.
-	setExpirationTime := func(oldEffectiveQuotas, newEffectiveQuotas *kueue.EffectiveQuotaStatus) {
-		if ttl == 0 {
-			return
+	update := func(target *updatePlan, effectiveQuotas *kueue.EffectiveQuotaStatus) bool {
+		old := target.effectiveQuotas()
+		if ttl > 0 {
+			effectiveQuotas.ExpirationTime = nextExpirationTime(old, effectiveQuotas, ttl, r.clock.Now())
+			if earliest.IsZero() || effectiveQuotas.ExpirationTime.Time.Before(earliest) {
+				earliest = effectiveQuotas.ExpirationTime.Time
+			}
 		}
-		newEffectiveQuotas.ExpirationTime = nextExpirationTime(oldEffectiveQuotas, newEffectiveQuotas, ttl, r.clock.Now())
-		if earliest.IsZero() || newEffectiveQuotas.ExpirationTime.Time.Before(earliest) {
-			earliest = newEffectiveQuotas.ExpirationTime.Time
+		if equality.Semantic.DeepEqual(old, effectiveQuotas) {
+			return true
+		}
+		target.setEffectiveQuotas(effectiveQuotas)
+		if err := r.client.Status().Update(ctx, target.obj); err != nil {
+			errs = append(errs, fmt.Errorf("updating %s %q effectiveQuotas: %w", target.kind, target.obj.GetName(), err))
+			return false
+		}
+		return true
+	}
+
+	var increases, mixed, rest []*updatePlan
+	for i := range updates {
+		p := &updates[i]
+		switch {
+		case !p.hasIncrease:
+			rest = append(rest, p)
+		case p.hasDecrease:
+			mixed = append(mixed, p)
+		default:
+			increases = append(increases, p)
 		}
 	}
 
-	// Step 1: Apply calculated effective quotas to all target ClusterQueues in the subtree.
-	for i := range targetClusterQueues {
-		clusterQueue := &targetClusterQueues[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.ClusterQueueSubtreeRootRefKind,
-			clusterQueue.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name),
-		)
-		setExpirationTime(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas)
-		if !equality.Semantic.DeepEqual(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas) {
-			clusterQueue.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, clusterQueue); err != nil {
-				errs = append(errs, fmt.Errorf("updating ClusterQueue %q effectiveQuotas: %w", clusterQueue.Name, err))
+	renewOnly := false
+	for _, p := range slices.Concat(increases, mixed, rest) {
+		if renewOnly {
+			if current := p.renewableQuotas(); current != nil {
+				update(p, current)
 			}
+			continue
 		}
-	}
 
-	// Step 2: Apply calculated effective quotas to all target Cohorts in the subtree.
-	for i := range targetCohorts {
-		cohort := &targetCohorts[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.CohortSubtreeRootRefKind,
-			cohort.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.CohortSubtreeRootRefKind, cohort.Name),
-		)
-		setExpirationTime(cohort.Status.EffectiveQuotas, newEffectiveQuotas)
-		if !equality.Semantic.DeepEqual(cohort.Status.EffectiveQuotas, newEffectiveQuotas) {
-			cohort.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, cohort); err != nil {
-				errs = append(errs, fmt.Errorf("updating Cohort %q effectiveQuotas: %w", cohort.Name, err))
-			}
+		if !update(p, p.final) && p.hasIncrease {
+			// Defer all remaining quota changes until the next reconcile.
+			renewOnly = true
 		}
 	}
 

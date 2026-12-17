@@ -157,9 +157,9 @@ for cluster in ${WORKER_CLUSTERS}; do
     kubectl --context "kind-${cluster}" create clusterrolebinding multikueue-crb-queues \
       --clusterrole=multikueue-role-queues \
       --serviceaccount=kueue-system:${SERVICE_ACCOUNT} 2>/dev/null || true
-    
+
     # Create a secret bound to the new service account
-    kubectl --context "kind-${cluster}" apply -f - <<EOF 
+    kubectl --context "kind-${cluster}" apply -f - <<EOF
 apiVersion: v1
 kind: Secret
 metadata:

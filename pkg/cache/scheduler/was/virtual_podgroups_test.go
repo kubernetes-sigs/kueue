@@ -17,6 +17,8 @@ limitations under the License.
 package was
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -48,7 +50,7 @@ func TestVirtualPodGroupName(t *testing.T) {
 			checkLen: true,
 		},
 		"long name with dot and hyphen at truncation boundary stripped": {
-			wlName:         strings.Repeat("a", 235) + ".-" + strings.Repeat("b", 50),
+			wlName:         strings.Repeat("a", 234) + ".-" + strings.Repeat("b", 50),
 			checkLen:       true,
 			forbidContains: []string{".-", "--"},
 		},
@@ -88,6 +90,110 @@ func TestVirtualGroupName_LongNamePreservesHashSuffix(t *testing.T) {
 	}
 }
 
+func expectedVirtualGroupHash(wlName, groupID string) string {
+	h := sha1.New()
+	if groupID != "" {
+		h.Write([]byte(wlName + "\n" + groupID))
+	} else {
+		h.Write([]byte(wlName))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:hashLength]
+}
+
+func TestVirtualGroupName_LongGroupID(t *testing.T) {
+	boundaryGroupID := "g.podsetgroup." + strings.Repeat("a", 221)
+	fullGroupID := "g.podsetgroup." + strings.Repeat("a", 256)
+	shortGroupIDForEmptyWl := "g.podsetgroup." + strings.Repeat("a", 200)
+
+	tests := map[string]struct {
+		prefix     string
+		wlName     string
+		groupID    string
+		wantPrefix string
+	}{
+		"pg exact boundary maxWlLen == 0": {
+			prefix:     "pg",
+			wlName:     "wl",
+			groupID:    boundaryGroupID,
+			wantPrefix: "virtual-pg-" + boundaryGroupID + "-",
+		},
+		"cpg negative maxWlLen": {
+			prefix:     "cpg",
+			wlName:     "wl",
+			groupID:    boundaryGroupID,
+			wantPrefix: "virtual-cpg-" + boundaryGroupID + "-",
+		},
+		"pg 256-char podSetGroupName": {
+			prefix:     "pg",
+			wlName:     "wl",
+			groupID:    fullGroupID,
+			wantPrefix: "virtual-pg-" + fullGroupID[:236] + "-",
+		},
+		"cpg 256-char podSetGroupName": {
+			prefix:     "cpg",
+			wlName:     "wl",
+			groupID:    fullGroupID,
+			wantPrefix: "virtual-cpg-" + fullGroupID[:235] + "-",
+		},
+		"pg boundary groupID (235 chars) ending in dot": {
+			prefix:     "pg",
+			wlName:     "wl",
+			groupID:    strings.Repeat("a", 234) + ".",
+			wantPrefix: "virtual-pg-" + strings.Repeat("a", 234) + "-",
+		},
+		"long groupID with dot and hyphen at truncation boundary": {
+			prefix:     "pg",
+			wlName:     "wl",
+			groupID:    strings.Repeat("a", 234) + ".-" + strings.Repeat("b", 20),
+			wantPrefix: "virtual-pg-" + strings.Repeat("a", 234) + "-",
+		},
+		"all-dot groupID exceeding maxBodyLen": {
+			prefix:     "pg",
+			wlName:     "wl",
+			groupID:    strings.Repeat(".", 250),
+			wantPrefix: "virtual-pg-",
+		},
+		"wlName trims to empty when truncated": {
+			prefix:     "pg",
+			wlName:     strings.Repeat(".", 25) + "a",
+			groupID:    shortGroupIDForEmptyWl,
+			wantPrefix: "virtual-pg-" + shortGroupIDForEmptyWl + "-",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := string(virtualGroupName(tc.prefix, tc.wlName, tc.groupID))
+			want := tc.wantPrefix + expectedVirtualGroupHash(tc.wlName, tc.groupID)
+			if len(got) > maxPodNameLength {
+				t.Errorf("virtualGroupName() length = %d, exceeds maxPodNameLength %d", len(got), maxPodNameLength)
+			}
+			if got != want {
+				t.Errorf("virtualGroupName() = %q, want %q", got, want)
+			}
+			for _, forbidden := range []string{".-", "--"} {
+				if strings.Contains(got, forbidden) {
+					t.Errorf("virtualGroupName() = %q contains forbidden substring %q", got, forbidden)
+				}
+			}
+		})
+	}
+
+	t.Run("distinct long groupIDs and workloads produce distinct names", func(t *testing.T) {
+		base := "g.podsetgroup." + strings.Repeat("a", 250)
+		sameWlGroup1 := virtualGroupName("pg", "wl-1", base+"1")
+		sameWlGroup2 := virtualGroupName("pg", "wl-1", base+"2")
+		otherWlGroup1 := virtualGroupName("pg", "wl-2", base+"1")
+
+		if sameWlGroup1 == sameWlGroup2 {
+			t.Errorf("expected distinct names for distinct long groupIDs, got identical %q", sameWlGroup1)
+		}
+		if sameWlGroup1 == otherWlGroup1 {
+			t.Errorf("expected distinct names for distinct workloads with identical long groupID, got identical %q", sameWlGroup1)
+		}
+	})
+}
+
 func testPG(wlName, groupID, topology string, count int32, parentGroupID string) *schedulingv1beta1.PodGroup {
 	pg := newVPG(virtualGroupName("pg", wlName, groupID), "default", topology, count)
 	if parentGroupID != "" {
@@ -109,6 +215,22 @@ func testLeafName(wlName, groupID string) string {
 }
 
 func TestBuildVirtualPodGroups(t *testing.T) {
+	longGroupName := strings.Repeat("a", 256)
+	longGroupID := "g.podsetgroup." + longGroupName
+	checkGroupNameLengths := func(t *testing.T, res *WorkloadVirtualPodGroups) {
+		t.Helper()
+		for _, pg := range res.PodGroups {
+			if len(pg.Name) > maxPodNameLength {
+				t.Errorf("PodGroup %q length %d exceeds maxPodNameLength %d", pg.Name, len(pg.Name), maxPodNameLength)
+			}
+		}
+		for _, cpg := range res.CompositePodGroups {
+			if len(cpg.Name) > maxPodNameLength {
+				t.Errorf("CompositePodGroup %q length %d exceeds maxPodNameLength %d", cpg.Name, len(cpg.Name), maxPodNameLength)
+			}
+		}
+	}
+
 	cases := map[string]struct {
 		workload               *kueue.Workload
 		wantPodGroups          []*schedulingv1beta1.PodGroup
@@ -471,6 +593,59 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 					t.Errorf("expected leaf PG for root 3 to be %q, got %q", want, got)
 				}
 			},
+		},
+		"long podset group name sharing a required topology shares one leaf PodGroup": {
+			workload: utiltestingapi.MakeWorkload("wl-long-group", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).
+						RequiredTopologyRequest("kubernetes.io/hostname").
+						PodSetGroup(longGroupName).
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 2).
+						RequiredTopologyRequest("kubernetes.io/hostname").
+						PodSetGroup(longGroupName).
+						Obj(),
+				).Obj(),
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-long-group", longGroupID, "kubernetes.io/hostname", 3, ""),
+			},
+			checkFn: func(t *testing.T, res *WorkloadVirtualPodGroups) {
+				checkGroupNameLengths(t, res)
+				wantLeaf := testLeafName("wl-long-group", longGroupID)
+				if got := res.LeafPGForPod("leader", 0); got != wantLeaf {
+					t.Errorf("expected leaf PG for leader to be %q, got %q", wantLeaf, got)
+				}
+				for i := range 2 {
+					if got := res.LeafPGForPod("workers", i); got != wantLeaf {
+						t.Errorf("expected leaf PG for worker %d to be %q, got %q", i, wantLeaf, got)
+					}
+				}
+			},
+		},
+		"long podset group name with enclosing CompositePodGroup and sliced PodSet": {
+			workload: utiltestingapi.MakeWorkload("wl-long-group-cpg", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup(longGroupName).
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 4).
+						RequiredTopologyRequest("cloud.com/block").
+						SliceRequiredTopologyConstraints(
+							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 2},
+						).
+						PodSetGroup(longGroupName).
+						Obj(),
+				).Obj(),
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-long-group-cpg", "p.leader", "cloud.com/block", 1, longGroupID),
+				testPG("wl-long-group-cpg", "s.psworkers-l0-s0", "cloud.com/rack", 2, longGroupID),
+				testPG("wl-long-group-cpg", "s.psworkers-l0-s1", "cloud.com/rack", 2, longGroupID),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-long-group-cpg", longGroupID, "cloud.com/block", 3, ""),
+			},
+			checkFn: checkGroupNameLengths,
 		},
 	}
 

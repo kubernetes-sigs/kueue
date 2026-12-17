@@ -20,7 +20,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 )
 
 // PriorityBoostReconciler watches Workload objects and, once a workload has
@@ -119,11 +119,16 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if !r.workloadInScope(&wl) {
-		return ctrl.Result{}, r.clearBoostIfPresent(ctx, &wl, log)
+	// When the Workload is out of scope, leave newBoost at zero to clear a controller-managed negative boost.
+	var newBoost int32
+	var requeueAfter time.Duration
+	if r.workloadInScope(&wl) {
+		newBoost, requeueAfter = r.computeBoost(&wl)
+	} else if wl.Spec.PriorityBoost == nil || *wl.Spec.PriorityBoost >= 0 {
+		// Preserve manual boosts and skip Workloads that have no boost.
+		return ctrl.Result{}, nil
 	}
 
-	newBoost, requeueAfter := r.computeBoost(&wl)
 	// Skip Patch only when the field already matches computeBoost's target. Do not use
 	// requeueAfter != 0 alone: while admitted inside timeSharingInterval, newBoost is 0 and
 	// requeueAfter is positive, but a stale boost must still be cleared.
@@ -132,22 +137,29 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
-	patch := client.MergeFrom(wl.DeepCopy())
-	if newBoost != 0 {
-		r.setBoost(&wl, newBoost)
-	} else {
-		r.clearBoost(&wl)
-	}
-
-	if err := r.client.Patch(ctx, &wl, patch); err != nil {
+	// clientutil.Patch includes the observed resourceVersion by default. Return conflicts
+	// so the next reconcile recomputes the boost. WithRetryOnConflict would apply
+	// the stale newBoost to the re-fetched Workload.
+	if err := clientutil.Patch(ctx, r.client, &wl, func() (bool, error) {
+		if newBoost != 0 {
+			wl.Spec.PriorityBoost = &newBoost
+		} else {
+			wl.Spec.PriorityBoost = nil
+		}
+		return true, nil
+	}); err != nil {
 		return ctrl.Result{}, err
 	}
 	if newBoost != 0 {
+		r.recorder.Eventf(&wl, nil, corev1.EventTypeNormal, "PriorityBoostSet", "PriorityBoostSet",
+			"Set spec.priorityBoost=%d after time-sharing window", newBoost)
 		log.V(3).Info("Set spec.priorityBoost after time-sharing window",
 			"workload", klog.KObj(&wl),
 			"priorityBoost", newBoost,
 			"requeueAfter", requeueAfter)
 	} else {
+		r.recorder.Eventf(&wl, nil, corev1.EventTypeNormal, "PriorityBoostCleared", "PriorityBoostCleared",
+			"Cleared spec.priorityBoost (workload not in scope, not admitted, or feature disabled)")
 		log.V(3).Info("Removed spec.priorityBoost",
 			"workload", klog.KObj(&wl))
 	}
@@ -162,35 +174,6 @@ func (r *PriorityBoostReconciler) hasDesiredBoost(wl *kueue.Workload, newBoost i
 		return wl.Spec.PriorityBoost == nil
 	}
 	return wl.Spec.PriorityBoost != nil && *wl.Spec.PriorityBoost == newBoost
-}
-
-func (r *PriorityBoostReconciler) setBoost(wl *kueue.Workload, newBoost int32) {
-	wl.Spec.PriorityBoost = &newBoost
-	r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "PriorityBoostSet", "PriorityBoostSet",
-		"Set spec.priorityBoost=%d after time-sharing window", newBoost)
-}
-
-func (r *PriorityBoostReconciler) clearBoost(wl *kueue.Workload) {
-	wl.Spec.PriorityBoost = nil
-	r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "PriorityBoostCleared", "PriorityBoostCleared",
-		"Cleared spec.priorityBoost (workload not in scope, not admitted, or feature disabled)")
-}
-
-// clearBoostIfPresent patches the workload to remove spec.priorityBoost only
-// when it holds a controller-managed (negative) value. Manually-set values
-// (zero or positive) are left untouched.
-func (r *PriorityBoostReconciler) clearBoostIfPresent(ctx context.Context, wl *kueue.Workload, log logr.Logger) error {
-	if wl.Spec.PriorityBoost == nil || *wl.Spec.PriorityBoost >= 0 {
-		return nil
-	}
-	patch := client.MergeFrom(wl.DeepCopy())
-	r.clearBoost(wl)
-	if err := r.client.Patch(ctx, wl, patch); err != nil {
-		return err
-	}
-	log.V(3).Info("Removed spec.priorityBoost",
-		"workload", klog.KObj(wl))
-	return nil
 }
 
 func (r *PriorityBoostReconciler) SetupWithManager(mgr ctrl.Manager) error {

@@ -2,5 +2,6 @@
 
 approvers:
 - infra-approvers
+- kueue-code-approvers
 reviewers:
 - infra-reviewers

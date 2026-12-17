@@ -441,13 +441,17 @@ func quotaToAdd(wl *workload.Info, requestedQuota resources.FlavorResourceQuanti
 // Resolved once per attempt: both algorithms evaluate several triggers, and the
 // PreemptionConfig must not be re-read for each of them.
 // Returns nil if the ConfigurablePreemptions feature is disabled, or the ClusterQueue
-// references no PreemptionConfig.
+// references no PreemptionConfig or one that is not in the snapshot.
 func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logger, cq *schdcache.ClusterQueueSnapshot, preemptor *workload.Info) *configurable.PreemptionEvaluator {
 	if !features.Enabled(features.ConfigurablePreemptions) || cq == nil || cq.PreemptionConfigName == nil {
 		return nil
 	}
-	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, p.client, p.limitsSnapshot, p.preemptionExpectations,
-		*cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
+	if cq.PreemptionConfig == nil {
+		log.Error(nil, "PreemptionConfig not found, skipping configurable preemptions", "preemptionConfigName", *cq.PreemptionConfigName)
+		return nil
+	}
+	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
+		preemptor, p.candidatesOrdering(log, cq.Name))
 }
 
 // candidatesOrdering returns the order in which the preemption candidates are

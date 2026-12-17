@@ -42,6 +42,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -53,6 +55,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -66,7 +69,7 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(Snapshot{}, "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
 	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
@@ -1174,6 +1177,661 @@ func TestSnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotTreeMembershipOfInactiveClusterQueues checks which ClusterQueues the snapshot keeps in the Cohort tree.
+// TestSnapshot ignores the unexported fields of the hierarchy, so it does not check the edges.
+func TestSnapshotTreeMembershipOfInactiveClusterQueues(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	testCases := map[string]struct {
+		cqs     []*kueue.ClusterQueue
+		cohorts []*kueue.Cohort
+		rfs     []*kueue.ResourceFlavor
+		wls     []*kueue.Workload
+		// deletedRFs are deleted from the cache after the ClusterQueues and Workloads are added.
+		deletedRFs []kueue.ResourceFlavorReference
+		// terminatingCQs are marked as terminating, as the ClusterQueue controller does when the ClusterQueue is being deleted.
+		terminatingCQs []kueue.ClusterQueueReference
+		topologies     []*kueue.Topology
+		// objects are stored in the client of the cache, for example the LocalQueues that admission fair sharing reads.
+		objects []client.Object
+		// localQueueGetErr is returned by the client of the cache for every LocalQueue it gets.
+		localQueueGetErr     error
+		admissionFairSharing *config.AdmissionFairSharing
+		// wantCohortCycle means the Cohorts close a cycle, which the cache reports as ErrCohortHasCycle.
+		wantCohortCycle bool
+		featureGates    map[featuregate.Feature]bool
+		wantErr         error
+		// wantChildCQs lists the ClusterQueues of each Cohort in the snapshot tree.
+		wantChildCQs map[kueue.CohortReference][]kueue.ClusterQueueReference
+		// wantStandaloneCQs lists the ClusterQueues in the snapshot that have no Cohort.
+		wantStandaloneCQs []kueue.ClusterQueueReference
+		// wantCQUsage is the usage of each listed ClusterQueue in the snapshot.
+		wantCQUsage map[kueue.ClusterQueueReference]resources.FlavorResourceQuantities
+		// wantTASFlavors lists the TAS flavors that each listed ClusterQueue in the snapshot can use.
+		wantTASFlavors map[kueue.ClusterQueueReference][]kueue.ResourceFlavorReference
+		// wantLocalQueueFSUsage is the LocalQueue fair sharing usage of each Workload of each listed ClusterQueue in the snapshot.
+		// A nil usage means that the snapshot does not calculate it.
+		wantLocalQueueFSUsage map[kueue.ClusterQueueReference]map[workload.Reference]*float64
+		wantInactive          sets.Set[kueue.ClusterQueueReference]
+		// wantCohortUsage is the usage of each Cohort, and also the sum of the usage of its ClusterQueues in the snapshot tree.
+		// The cases set no lending limits, so all of a ClusterQueue's usage counts in its Cohort.
+		wantCohortUsage map[kueue.CohortReference]resources.FlavorResourceQuantities
+	}{
+		"active clusterQueue in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"cq", "lender"},
+			},
+			wantCohortUsage: map[kueue.CohortReference]resources.FlavorResourceQuantities{
+				"cohort": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"clusterQueue with stopPolicy Hold in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"held", "lender"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("held"),
+			wantCohortUsage: map[kueue.CohortReference]resources.FlavorResourceQuantities{
+				"cohort": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"terminating clusterQueue in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("terminating").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("terminating").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			terminatingCQs: []kueue.ClusterQueueReference{"terminating"},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"lender", "terminating"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("terminating"),
+			wantCohortUsage: map[kueue.CohortReference]resources.FlavorResourceQuantities{
+				"cohort": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"clusterQueue with a deleted resourceFlavor in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("missing-flavor").
+					Cohort("cohort").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj(),
+						*utiltestingapi.MakeFlavorQuotas("deleted").Resource(corev1.ResourceCPU, "2").Obj(),
+					).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("default").Obj(),
+				utiltestingapi.MakeResourceFlavor("deleted").Obj(),
+			},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("missing-flavor").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			deletedRFs: []kueue.ResourceFlavorReference{"deleted"},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"lender", "missing-flavor"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("missing-flavor"),
+			wantCohortUsage: map[kueue.CohortReference]resources.FlavorResourceQuantities{
+				"cohort": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"clusterQueue in a cohort cycle": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").Cohort("cycle-a").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("cycle-a").Parent("cycle-b").Obj(),
+				utiltestingapi.MakeCohort("cycle-b").Parent("cycle-a").Obj(),
+			},
+			wantCohortCycle: true,
+			wantInactive:    sets.New[kueue.ClusterQueueReference]("cq"),
+		},
+		"clusterQueue with unsynced TAS usage in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+			},
+			// The Topology does not exist, so the TAS cache of the flavor is not initialized.
+			rfs: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("tas-flavor").TopologyName("missing-topology").Obj(),
+			},
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": nil,
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("cq"),
+		},
+		"clusterQueue with stopPolicy Hold in a cohort cycle": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").Cohort("cycle-a").StopPolicy(kueue.Hold).Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("cycle-a").Parent("cycle-b").Obj(),
+				utiltestingapi.MakeCohort("cycle-b").Parent("cycle-a").Obj(),
+			},
+			wantCohortCycle: true,
+			wantInactive:    sets.New[kueue.ClusterQueueReference]("held"),
+		},
+		"clusterQueue with stopPolicy Hold in a cohort while TopologyAwareScheduling is disabled": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"held", "lender"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("held"),
+			wantCohortUsage: map[kueue.CohortReference]resources.FlavorResourceQuantities{
+				"cohort": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"clusterQueue with stopPolicy Hold without a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					StopPolicy(kueue.Hold).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("admitted", "").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			wantStandaloneCQs: []kueue.ClusterQueueReference{"held"},
+			wantInactive:      sets.New[kueue.ClusterQueueReference]("held"),
+			wantCQUsage: map[kueue.ClusterQueueReference]resources.FlavorResourceQuantities{
+				"held": {{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(6_000)},
+			},
+		},
+		"clusterQueue with stopPolicy Hold and synced TAS usage in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("lender").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{
+				utiltestingapi.MakeResourceFlavor("tas-flavor").TopologyName("topology").Obj(),
+			},
+			topologies:   []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"held", "lender"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("held"),
+			wantTASFlavors: map[kueue.ClusterQueueReference][]kueue.ResourceFlavorReference{
+				"held":   {"tas-flavor"},
+				"lender": {"tas-flavor"},
+			},
+		},
+		"clusterQueue with stopPolicy Hold and admission fair sharing in a cohort": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			objects:              []client.Object{utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("held").Obj()},
+			admissionFairSharing: &config.AdmissionFairSharing{},
+			featureGates:         map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"held"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("held"),
+			wantLocalQueueFSUsage: map[kueue.ClusterQueueReference]map[workload.Reference]*float64{
+				"held": {"ns/borrowing": new(0.0)},
+			},
+		},
+		"clusterQueue with stopPolicy Hold and no admission scope while admission fair sharing is configured": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			objects:              []client.Object{utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("held").Obj()},
+			admissionFairSharing: &config.AdmissionFairSharing{},
+			featureGates:         map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
+			wantChildCQs: map[kueue.CohortReference][]kueue.ClusterQueueReference{
+				"cohort": {"held"},
+			},
+			wantInactive: sets.New[kueue.ClusterQueueReference]("held"),
+			wantLocalQueueFSUsage: map[kueue.ClusterQueueReference]map[workload.Reference]*float64{
+				"held": {"ns/borrowing": nil},
+			},
+		},
+		// The LocalQueue lookup fails with an error other than NotFound, so the snapshot cannot be built.
+		"clusterQueue with stopPolicy Hold and admission fair sharing whose LocalQueue lookup fails": {
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("held").
+					Cohort("cohort").
+					StopPolicy(kueue.Hold).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Obj(),
+			},
+			rfs: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+			wls: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("borrowing", "ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "6").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("held").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "6").Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			localQueueGetErr:     errors.New("get failed"),
+			admissionFairSharing: &config.AdmissionFairSharing{},
+			featureGates:         map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
+			wantErr:              cmpopts.AnyError,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, log := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.objects...)
+			if tc.localQueueGetErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*kueue.LocalQueue); ok {
+							return tc.localQueueGetErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			var options []Option
+			if tc.admissionFairSharing != nil {
+				options = append(options, WithAdmissionFairSharing(tc.admissionFairSharing))
+			}
+			cache := New(builder.Build(), options...)
+			for _, rf := range tc.rfs {
+				cache.AddOrUpdateResourceFlavor(log, rf)
+			}
+			for _, topology := range tc.topologies {
+				cache.AddOrUpdateTopology(log, topology)
+			}
+			cycleErrs := 0
+			for _, cohort := range tc.cohorts {
+				if err := cache.AddOrUpdateCohort(cohort); err != nil {
+					if !tc.wantCohortCycle || !errors.Is(err, ErrCohortHasCycle) {
+						t.Fatalf("Failed adding Cohort %q: %v", cohort.Name, err)
+					}
+					cycleErrs++
+				}
+			}
+			if tc.wantCohortCycle && cycleErrs == 0 {
+				t.Fatal("Expected the Cohorts to form a cycle, but no Cohort reported ErrCohortHasCycle")
+			}
+			for _, cq := range tc.cqs {
+				if err := cache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Failed adding ClusterQueue: %v", err)
+				}
+			}
+			for _, wl := range tc.wls {
+				cache.AddOrUpdateWorkload(ctx, log, wl)
+			}
+			for _, rfName := range tc.deletedRFs {
+				cache.DeleteResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(rfName)).Obj())
+			}
+			for _, cqName := range tc.terminatingCQs {
+				cache.TerminateClusterQueue(cqName)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Unexpected error while building snapshot (-want,+got):\n%s", diff)
+			}
+			if err != nil {
+				return
+			}
+
+			gotChildCQs := make(map[kueue.CohortReference][]kueue.ClusterQueueReference)
+			gotCohortUsage := make(map[kueue.CohortReference]resources.FlavorResourceQuantities)
+			gotChildCQsUsage := make(map[kueue.CohortReference]resources.FlavorResourceQuantities)
+			for cohortName, cohort := range snapshot.Cohorts() {
+				gotChildCQs[cohortName] = nil
+				gotCohortUsage[cohortName] = cohort.ResourceNode.Usage
+				childCQsUsage := make(resources.FlavorResourceQuantities)
+				for _, cq := range cohort.ChildCQs() {
+					gotChildCQs[cohortName] = append(gotChildCQs[cohortName], cq.Name)
+					for fr, amount := range cq.ResourceNode.Usage {
+						childCQsUsage[fr] = childCQsUsage[fr].Add(amount)
+					}
+				}
+				slices.Sort(gotChildCQs[cohortName])
+				gotChildCQsUsage[cohortName] = childCQsUsage
+			}
+			if diff := cmp.Diff(tc.wantChildCQs, gotChildCQs, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected ClusterQueues of Cohorts in the snapshot tree (-want,+got):\n%s", diff)
+			}
+
+			for _, cq := range tc.cqs {
+				cqName := kueue.ClusterQueueReference(cq.Name)
+				var wantParent kueue.CohortReference
+				for cohortName, childCQs := range tc.wantChildCQs {
+					if slices.Contains(childCQs, cqName) {
+						wantParent = cohortName
+					}
+				}
+				cqSnapshot := snapshot.ClusterQueue(cqName)
+				wantStandalone := slices.Contains(tc.wantStandaloneCQs, cqName)
+				switch {
+				case wantStandalone && cqSnapshot == nil:
+					t.Errorf("ClusterQueue %q is missing from the snapshot, want it without a Cohort", cqName)
+				case wantStandalone && cqSnapshot.HasParent():
+					t.Errorf("ClusterQueue %q is a child of Cohort %q in the snapshot, want it without a Cohort", cqName, cqSnapshot.Parent().GetName())
+				case wantStandalone:
+				case wantParent == "" && cqSnapshot != nil:
+					t.Errorf("ClusterQueue %q is in the snapshot, want it left out", cqName)
+				case wantParent != "" && cqSnapshot == nil:
+					t.Errorf("ClusterQueue %q is missing from the snapshot, want it in Cohort %q", cqName, wantParent)
+				case wantParent != "" && (!cqSnapshot.HasParent() || cqSnapshot.Parent().GetName() != wantParent):
+					t.Errorf("ClusterQueue %q is not a child of Cohort %q in the snapshot", cqName, wantParent)
+				}
+			}
+
+			if diff := cmp.Diff(tc.wantInactive, snapshot.InactiveClusterQueueSets, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected InactiveClusterQueueSets (-want,+got):\n%s", diff)
+			}
+
+			for cqName, wantUsage := range tc.wantCQUsage {
+				if cqSnapshot := snapshot.ClusterQueue(cqName); cqSnapshot != nil {
+					if diff := cmp.Diff(wantUsage, cqSnapshot.ResourceNode.Usage, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected usage of ClusterQueue %q in the snapshot (-want,+got):\n%s", cqName, diff)
+					}
+				}
+			}
+
+			for cqName, wantFlavors := range tc.wantTASFlavors {
+				if cqSnapshot := snapshot.ClusterQueue(cqName); cqSnapshot != nil {
+					gotFlavors := slices.Sorted(maps.Keys(cqSnapshot.TASFlavors))
+					if diff := cmp.Diff(wantFlavors, gotFlavors, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected TAS flavors of ClusterQueue %q in the snapshot (-want,+got):\n%s", cqName, diff)
+					}
+				}
+			}
+
+			for cqName, wantFSUsage := range tc.wantLocalQueueFSUsage {
+				if cqSnapshot := snapshot.ClusterQueue(cqName); cqSnapshot != nil {
+					gotFSUsage := make(map[workload.Reference]*float64, len(cqSnapshot.Workloads))
+					for key, wl := range cqSnapshot.Workloads {
+						gotFSUsage[key] = wl.LocalQueueFSUsage
+					}
+					if diff := cmp.Diff(wantFSUsage, gotFSUsage); diff != "" {
+						t.Errorf("Unexpected LocalQueue fair sharing usage of the Workloads of ClusterQueue %q in the snapshot (-want,+got):\n%s", cqName, diff)
+					}
+				}
+			}
+
+			if tc.wantCohortUsage != nil {
+				if diff := cmp.Diff(tc.wantCohortUsage, gotCohortUsage, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Unexpected usage of Cohorts in the snapshot (-want,+got):\n%s", diff)
+				}
+				if diff := cmp.Diff(tc.wantCohortUsage, gotChildCQsUsage, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Unexpected usage of the ClusterQueues of Cohorts in the snapshot tree (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestSnapshotPreemptionConfig(t *testing.T) {
+	type cqPreemptionConfig struct {
+		Name   *string
+		Config *kueuealpha.PreemptionConfig
+	}
+	configV1 := utiltestingalpha.MakePreemptionConfig("config").Obj()
+	configV2 := utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj()
+	testCases := map[string]struct {
+		disableGate bool
+		// configs are added to the cache in order, so a later one updates an
+		// earlier one with the same name.
+		configs []*kueuealpha.PreemptionConfig
+		// deleted are deleted from the cache after configs are added.
+		deleted []string
+		want    map[kueue.ClusterQueueReference]cqPreemptionConfig
+	}{
+		"PreemptionConfig in the cache": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV1},
+				"cq-none": {},
+			},
+		},
+		"updated PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1, configV2},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV2},
+				"cq-none": {},
+			},
+		},
+		"deleted PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			deleted: []string{"config"},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"PreemptionConfig not in the cache": {
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"ConfigurablePreemptions disabled": {
+			disableGate: true,
+			configs:     []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {},
+				"cq-none": {},
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, !tc.disableGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, cq := range []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj(),
+				utiltestingapi.MakeClusterQueue("cq-none").Obj(),
+			} {
+				if err := cache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Failed adding ClusterQueue: %v", err)
+				}
+			}
+			for _, pc := range tc.configs {
+				cache.AddOrUpdatePreemptionConfig(pc)
+			}
+			for _, name := range tc.deleted {
+				cache.DeletePreemptionConfig(name)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			got := make(map[kueue.ClusterQueueReference]cqPreemptionConfig, len(tc.want))
+			for cqName := range tc.want {
+				cq := snapshot.ClusterQueue(cqName)
+				got[cqName] = cqPreemptionConfig{Name: cq.PreemptionConfigName, Config: cq.PreemptionConfig}
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected PreemptionConfigs in the snapshot (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSnapshotKeepsPreemptionConfig checks that each snapshot has its own copy
+// of the PreemptionConfig: a change to one snapshot's copy does not reach the
+// cache, and a snapshot keeps the version it was taken with when the cache later
+// replaces or deletes it, so one scheduling cycle uses one version of the rules.
+func TestSnapshotKeepsPreemptionConfig(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+	cq := utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed adding ClusterQueue: %v", err)
+	}
+	takeSnapshot := func() *Snapshot {
+		t.Helper()
+		snapshot, err := cache.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("unexpected error while building snapshot: %v", err)
+		}
+		return snapshot
+	}
+
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj())
+	takeSnapshot().ClusterQueue("cq").PreemptionConfig.Labels["version"] = "changed in a snapshot"
+	snapshotV1 := takeSnapshot()
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj())
+	snapshotV2 := takeSnapshot()
+	cache.DeletePreemptionConfig("config")
+	snapshotDeleted := takeSnapshot()
+
+	want := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj(),
+		"taken with version 2": utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj(),
+		"taken after delete":   nil,
+	}
+	got := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": snapshotV1.ClusterQueue("cq").PreemptionConfig,
+		"taken with version 2": snapshotV2.ClusterQueue("cq").PreemptionConfig,
+		"taken after delete":   snapshotDeleted.ClusterQueue("cq").PreemptionConfig,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected PreemptionConfigs in the snapshots (-want,+got):\n%s", diff)
+	}
+}
+
 func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
 	testCases := map[string]struct {
@@ -1422,86 +2080,151 @@ func TestSnapshotUsesTASNodesOf(t *testing.T) {
 		utiltestingapi.MakeResourceFlavor("tas-rack-zone-a").TopologyName("rack").NodeLabel("zone", "a").Obj(),
 		utiltestingapi.MakeResourceFlavor("non-tas-zone-a").NodeLabel("zone", "a").Obj(),
 	}
-	makeNode := func(name string, labels map[string]string) *corev1.Node {
-		n := node.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse("2"),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready()
-		for k, v := range labels {
-			n = n.Label(k, v)
-		}
-		return n.Obj()
-	}
+	readyNode := node.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
 	nodes := []*corev1.Node{
-		makeNode("node-zone-a-pool-p", map[string]string{"zone": "a", "pool": "p", "rack": "r1"}),
-		makeNode("node-zone-a", map[string]string{"zone": "a", "rack": "r1"}),
+		readyNode.Clone().Name("node-zone-a-pool-p").
+			Label(corev1.LabelHostname, "node-zone-a-pool-p").
+			Label("zone", "a").Label("pool", "p").Label("rack", "r1").Obj(),
+		readyNode.Clone().Name("node-zone-a").
+			Label(corev1.LabelHostname, "node-zone-a").
+			Label("zone", "a").Label("rack", "r1").Obj(),
 	}
-	// admittedWorkload returns a Workload admitted with the flavor and, unless
-	// the level is empty, assigned to the domain of that topology level.
-	admittedWorkload := func(flavor kueue.ResourceFlavorReference, level, domain string) *kueue.Workload {
-		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			Request(corev1.ResourceCPU, "1")
-		psa := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-			Assignment(corev1.ResourceCPU, flavor, "1")
-		if level != "" {
-			ps = ps.RequiredTopologyRequest(level)
-			psa = psa.TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{level}).
-				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{domain}, 1).Obj()).
-				Obj())
-		}
-		return utiltestingapi.MakeWorkload("wl", "").
-			PodSets(*ps.Obj()).
-			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa.Obj()).Obj(), now).
-			Obj()
-	}
-
 	testCases := map[string]struct {
 		workload *kueue.Workload
 		flavors  []kueue.ResourceFlavorReference
 		want     bool
 	}{
 		"workload on the same flavor as the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    true,
 		},
 		"workload on another flavor, on a node shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-pool-p", corev1.LabelHostname, "node-zone-a-pool-p"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-pool-p", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a-pool-p"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    true,
 		},
 		"workload on another flavor, on a node not shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
+			want:    false,
 		},
 		"workload on a node of only one of the checked flavors": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
+			want:    true,
 		},
 		// Only flavors with a hostname leaf level account for the usage of each
 		// other on the nodes they share.
 		"workload on a node shared with a checked flavor without a hostname leaf level": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
+			want:    false,
 		},
 		"workload on a flavor without a hostname leaf level, on a rack named like a node of the checked flavor": {
-			workload: admittedWorkload("tas-rack-zone-a", "rack", "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest("rack").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-rack-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    false,
 		},
 		// Workloads without TAS run pods on nodes too, but Kueue tracks those pods
 		// only as non-TAS usage of the nodes, not as TAS usage of the workload, so
 		// such workloads never count as using the nodes of the checked flavor.
 		"workload on a flavor without TAS, on nodes shared with the checked flavor": {
-			workload: admittedWorkload("non-tas-zone-a", "", ""),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "non-tas-zone-a", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    false,
 		},
 	}
 	for name, tc := range testCases {
@@ -1991,7 +2714,7 @@ func TestSnapshotAddRemoveWorkload(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2575,7 +3298,7 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2611,6 +3334,7 @@ func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node,
 func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 	cases := map[string]struct {
 		simulatorFactory     simulator.Factory
+		planner              kueue.AssignmentPlannerName
 		draEnabled           bool
 		wantNativeChecker    bool
 		wantSimulatorChecker bool
@@ -2622,26 +3346,40 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 		"native evaluator only, gate off": {},
 		"with simulator factory, gate on": {
 			simulatorFactory:     &stubSimulatorFactory{},
+			planner:              kueue.KubeSchedulerShallowIntegration,
 			draEnabled:           true,
 			wantNativeChecker:    true,
 			wantSimulatorChecker: true,
 		},
 		"with simulator factory, gate off": {
 			simulatorFactory: &stubSimulatorFactory{},
+			planner:          kueue.KubeSchedulerShallowIntegration,
+		},
+		"with simulator factory and the WAS planner, gate on": {
+			simulatorFactory:     &stubSimulatorFactory{},
+			planner:              kueue.KubeSchedulerDeepIntegration,
+			draEnabled:           true,
+			wantNativeChecker:    true,
+			wantSimulatorChecker: true,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			sliEnabled := tc.simulatorFactory != nil
+			deep := tc.planner == kueue.KubeSchedulerDeepIntegration
 			features.SetFeatureGateDuringTest(t, features.KueueDRADeviceFeasibility, tc.draEnabled)
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, sliEnabled)
-			ctx, _ := utiltesting.ContextWithLog(t)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, deep)
+			ctx, log := utiltesting.ContextWithLog(t)
 
 			opts := []Option{}
 			if tc.simulatorFactory != nil {
 				opts = append(opts, WithSimulatorFactory(tc.simulatorFactory))
 			}
 			cache := New(utiltesting.NewFakeClient(), opts...)
+			if tc.planner != "" {
+				addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true, planner: tc.planner})
+			}
 			snap, err := cache.Snapshot(ctx)
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
@@ -2652,8 +3390,12 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if snap.NativeNodeEvaluator == nil {
 				t.Errorf("snapshot NativeNodeEvaluator is nil, want non-nil")
 			}
-			if got := snap.SchedulerSimulator != nil; got != sliEnabled {
-				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, sliEnabled)
+			sim := snap.ShallowSimulator
+			if deep {
+				sim = snap.DeepSimulator
+			}
+			if got := sim != nil; got != sliEnabled {
+				t.Errorf("snapshot simulator set = %v, want %v", got, sliEnabled)
 			}
 			isDRAWrapped := func(v any) bool {
 				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
@@ -2661,8 +3403,116 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeChecker {
 				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeChecker)
 			}
-			if got := isDRAWrapped(snap.SchedulerSimulator); got != tc.wantSimulatorChecker {
-				t.Errorf("snapshot SchedulerSimulator wrapped by DRA checker = %v, want %v", got, tc.wantSimulatorChecker)
+			if got := isDRAWrapped(sim); got != tc.wantSimulatorChecker {
+				t.Errorf("snapshot simulator wrapped by DRA checker = %v, want %v", got, tc.wantSimulatorChecker)
+			}
+		})
+	}
+}
+
+type simulatorTestClusterQueue struct {
+	name    string
+	tas     bool
+	planner kueue.AssignmentPlannerName
+	// inactive makes the ClusterQueue use a missing flavor besides the TAS one.
+	inactive bool
+}
+
+func addSimulatorTestClusterQueues(ctx context.Context, t *testing.T, log logr.Logger, cache *Cache, cqs ...simulatorTestClusterQueue) {
+	t.Helper()
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("tas").TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("plain").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
+	for _, cq := range cqs {
+		flavors := []string{"plain"}
+		switch {
+		case cq.inactive:
+			flavors = []string{"tas", "missing"}
+		case cq.tas:
+			flavors = []string{"tas"}
+		}
+		var quotas []kueue.FlavorQuotas
+		for _, flavor := range flavors {
+			quotas = append(quotas, *utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, "1").Obj())
+		}
+		wrapper := utiltestingapi.MakeClusterQueue(cq.name).ResourceGroup(quotas...)
+		if cq.planner != "" {
+			wrapper.Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(cq.planner))
+		}
+		if err := cache.AddClusterQueue(ctx, wrapper.Obj()); err != nil {
+			t.Fatalf("Adding ClusterQueue %q: %v", cq.name, err)
+		}
+	}
+}
+
+func TestSnapshotSetsUpOnlyTheNeededSimulators(t *testing.T) {
+	cases := map[string]struct {
+		deepIntegration bool
+		cqs             []simulatorTestClusterQueue
+		wantShallow     bool
+		wantDeep        bool
+	}{
+		"no ClusterQueue": {
+			deepIntegration: true,
+		},
+		"KueueNative with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "native", tas: true}},
+		},
+		"shallow integration with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "shallow", tas: true, planner: kueue.KubeSchedulerShallowIntegration}},
+			wantShallow:     true,
+		},
+		"WAS planner with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration}},
+			wantDeep:        true,
+		},
+		"both planners with a TAS flavor": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", tas: true, planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration},
+			},
+			wantShallow: true,
+			wantDeep:    true,
+		},
+		"no TAS flavor": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", planner: kueue.KubeSchedulerDeepIntegration},
+			},
+		},
+		"inactive ClusterQueues": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", inactive: true, planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", inactive: true, planner: kueue.KubeSchedulerDeepIntegration},
+			},
+		},
+		"WAS planner annotation without SchedulerLibraryDeepIntegration": {
+			cqs:         []simulatorTestClusterQueue{{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration}},
+			wantShallow: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(&stubSimulatorFactory{}))
+			addSimulatorTestClusterQueues(ctx, t, log, cache, tc.cqs...)
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Snapshot() returned error: %v", err)
+			}
+			if got := snap.ShallowSimulator != nil; got != tc.wantShallow {
+				t.Errorf("snapshot ShallowSimulator set = %v, want %v", got, tc.wantShallow)
+			}
+			if got := snap.DeepSimulator != nil; got != tc.wantDeep {
+				t.Errorf("snapshot DeepSimulator set = %v, want %v", got, tc.wantDeep)
 			}
 		})
 	}
@@ -2670,9 +3520,13 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 
 func TestSnapshotErrorsWhenSimulatorNotConfigured(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
-	ctx, _ := utiltesting.ContextWithLog(t)
+	ctx, log := utiltesting.ContextWithLog(t)
 
 	cache := New(utiltesting.NewFakeClient())
+	if _, err := cache.Snapshot(ctx); err != nil {
+		t.Fatalf("Snapshot() without a ClusterQueue which needs a simulator returned error: %v", err)
+	}
+	addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true})
 	snap, err := cache.Snapshot(ctx)
 	if err == nil {
 		t.Fatalf("Snapshot() returned nil error, want error; snap = %v", snap)
@@ -2955,5 +3809,66 @@ func TestSnapshotReleaseWorkloadUsage(t *testing.T) {
 				t.Error("revert lost the kept workload's accounted usage")
 			}
 		})
+	}
+}
+
+type removalRecordingSimulator struct {
+	simulator.SchedulerSimulator
+	removed []workload.Reference
+}
+
+func (s *removalRecordingSimulator) PreemptWorkload(_ context.Context, wlKey workload.Reference) (func() error, error) {
+	s.removed = append(s.removed, wlKey)
+	return func() error { return nil }, nil
+}
+
+func TestSimulatePodRemovalUsesTheSimulatorOfThePlanner(t *testing.T) {
+	cases := map[string]struct {
+		planner     kueue.AssignmentPlannerName
+		wantShallow []workload.Reference
+		wantDeep    []workload.Reference
+	}{
+		"KueueNative": {
+			planner: kueue.KueueNative,
+		},
+		"shallow integration": {
+			planner:     kueue.KubeSchedulerShallowIntegration,
+			wantShallow: []workload.Reference{"default/victim"},
+		},
+		"WAS planner": {
+			planner:  kueue.KubeSchedulerDeepIntegration,
+			wantDeep: []workload.Reference{"default/victim"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+			victim := workload.NewInfo(log, utiltestingapi.MakeWorkload("victim", "default").Obj())
+			shallow, deep := &removalRecordingSimulator{}, &removalRecordingSimulator{}
+			snap := &Snapshot{
+				Manager:          hierarchy.NewManager(newCohortSnapshot),
+				ShallowSimulator: shallow,
+				DeepSimulator:    deep,
+			}
+			cq := &ClusterQueueSnapshot{AssignmentPlanner: tc.planner}
+			snap.SimulatePodRemoval(ctx, log, cq, []*workload.Info{victim})()
+			if diff := cmp.Diff(tc.wantShallow, shallow.removed); diff != "" {
+				t.Errorf("Unexpected Workloads removed from the shallow simulator (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantDeep, deep.removed); diff != "" {
+				t.Errorf("Unexpected Workloads removed from the deep simulator (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSimulatorForNilClusterQueue(t *testing.T) {
+	snap := &Snapshot{
+		ShallowSimulator: &removalRecordingSimulator{},
+		DeepSimulator:    &removalRecordingSimulator{},
+	}
+	if got := snap.SimulatorFor(nil); got != nil {
+		t.Errorf("SimulatorFor(nil) = %v, want nil", got)
 	}
 }

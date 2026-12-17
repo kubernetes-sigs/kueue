@@ -194,6 +194,12 @@ type scheduleTestConfig struct {
 	unorderedWorkloads bool
 }
 
+func (s *Scheduler) scheduleIfReady(ctx context.Context) {
+	if s.queues.HasReadyHeadsForTest() {
+		s.schedule(ctx)
+	}
+}
+
 // runScheduleTestCases runs the shared "build client → schedule → assert" procedure for
 // the core scheduling tests, including the WorkloadRequestUseMergePatch on/off double run.
 func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string]scheduleTestCase) {
@@ -304,6 +310,11 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					for i := range tc.topologies {
 						cqCache.AddOrUpdateTopology(log, &tc.topologies[i])
 					}
+					for _, obj := range tc.objects {
+						if pc, ok := obj.(*kueuealpha.PreemptionConfig); ok {
+							cqCache.AddOrUpdatePreemptionConfig(pc.DeepCopy())
+						}
+					}
 					for i := range tc.nodes {
 						cqCache.TASCache().SyncNode(&tc.nodes[i])
 					}
@@ -374,7 +385,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 							rawSnapshots[info.Obj] = info.Obj.DeepCopy()
 						}
 					}
-					scheduler.schedule(ctx)
+					scheduler.scheduleIfReady(ctx)
 					wg.Wait()
 					for raw, original := range rawSnapshots {
 						if diff := cmp.Diff(original, raw); diff != "" {

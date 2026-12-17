@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -98,25 +97,19 @@ func NewPreemptionEvaluator(
 }
 
 // NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator of the given preemptor for
-// the PreemptionConfig with the given name, within the given limitsSnapshot. It returns nil if
-// the PreemptionConfig cannot be read, or if ConfigurablePreemptionLimits is enabled and
-// limitsSnapshot is nil or a PreemptionLimit in it is invalid.
+// the given PreemptionConfig, within the given limitsSnapshot. It returns nil if
+// ConfigurablePreemptionLimits is enabled and limitsSnapshot is nil or a PreemptionLimit in
+// it is invalid.
 func NewEvaluatorForPreemptionConfig(
 	ctx context.Context,
 	log logr.Logger,
 	clock clock.Clock,
-	cl client.Client,
+	preemptionConfig *kueuealpha.PreemptionConfig,
 	limitsSnapshot *limits.PreemptionLimitsSnapshot,
 	preemptionExpectations *expectations.Store,
-	preemptionConfigName string,
 	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
-	preemptionConfig := &kueuealpha.PreemptionConfig{}
-	if err := cl.Get(ctx, client.ObjectKey{Name: preemptionConfigName}, preemptionConfig); err != nil {
-		log.Error(err, "Failed to get PreemptionConfig", "preemptionConfigName", preemptionConfigName)
-		return nil
-	}
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
@@ -126,7 +119,7 @@ func NewEvaluatorForPreemptionConfig(
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfigName)
+			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfig.Name)
 			return nil
 		}
 	}

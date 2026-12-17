@@ -37,6 +37,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 )
 
 var (
@@ -113,7 +114,7 @@ func NewResourceFlavorCmd(clientGetter clientgetter.ClientGetter, streams generi
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	cmd.Flags().StringToStringVar(&o.NodeLabels, nodeLabelsFlagName, nil,
 		"Labels that associate the ResourceFlavor with Nodes that have the same labels.")

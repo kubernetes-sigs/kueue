@@ -154,7 +154,7 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 	}
 
 	if features.Enabled(features.ConfigurablePreemptions) {
-		pcRec := NewPreemptionConfigReconciler(qManager, cc, opts.RoleTracker)
+		pcRec := NewPreemptionConfigReconciler(mgr.GetClient(), qManager, cc, opts.RoleTracker)
 		if err := pcRec.SetupWithManager(mgr); err != nil {
 			return "PreemptionConfig", err
 		}

@@ -231,6 +231,37 @@ func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
 	return merged
 }
 
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
+
+// ResetLocalStatus clears the active and ready Pod counts copied from the
+// remote Job. No job controller updates a Job managed by MultiKueue, so if the
+// remote Job is removed before its final status is copied back, nothing else
+// sets status.active to zero and the evicted Workload keeps its quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := batchv1.Job{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if _, _, finished := fromObject(&localJob).Finished(ctx); finished {
+		return nil
+	}
+	if localJob.Status.Active == 0 && ptr.Deref(localJob.Status.Ready, 0) == 0 {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		// Change only the fields needed for IsActive to return false.
+		localJob.Status.Active = 0
+		// The API server rejects more ready Pods than active ones.
+		if localJob.Status.Ready != nil {
+			localJob.Status.Ready = new(int32(0))
+		}
+		return true, nil
+	})
+}
+
 func (b *multiKueueAdapter) DeleteRemoteObject(ctx context.Context, _ client.Client, remoteClient client.Client, key types.NamespacedName) error {
 	job := batchv1.Job{}
 	job.SetName(key.Name)
