@@ -29,7 +29,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
@@ -62,10 +61,11 @@ import (
 )
 
 const (
-	// admissionCheckLabelKey records which AdmissionCheck a CapacityBuffer was created for.
-	// An AdmissionCheck name longer than a label value allows is recorded in the
-	// annotation with the same key instead, see bufferCheck.
-	admissionCheckLabelKey = "kueue.x-k8s.io/capacity-buffer-admission-check"
+	// admissionCheckAnnotationKey records which AdmissionCheck a CapacityBuffer
+	// and its PodTemplate were created for. It is an annotation because an
+	// AdmissionCheck name can be longer than a label value allows. Buffers created
+	// by Kueue v0.21 have a label with the same key instead, see bufferCheck.
+	admissionCheckAnnotationKey = "kueue.x-k8s.io/capacity-buffer-admission-check"
 	// podSetLabelKey records which PodSet a CapacityBuffer was created for.
 	podSetLabelKey = "kueue.x-k8s.io/capacity-buffer-podset"
 
@@ -547,14 +547,7 @@ func (c *Controller) createCapacityBuffer(
 		constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
 		podSetLabelKey:                   string(ps.Name),
 	}
-	var annotations map[string]string
-	// AdmissionCheck names can be longer than a label value, and the API server
-	// rejects both objects for such a label.
-	if len(check) <= validation.LabelValueMaxLength {
-		labels[admissionCheckLabelKey] = string(check)
-	} else {
-		annotations = map[string]string{admissionCheckLabelKey: string(check)}
-	}
+	annotations := map[string]string{admissionCheckAnnotationKey: string(check)}
 
 	pt, err := c.buildPodTemplate(ctx, wl, name, labels, ps, psa)
 	if err != nil {
@@ -687,13 +680,16 @@ func (c *Controller) deleteCapacityBuffers(ctx context.Context, buffers []*autos
 	return nil
 }
 
-// bufferCheck returns the AdmissionCheck the buffer was created for. It is in
-// the label, or in the annotation when the name does not fit a label value.
+// bufferCheck returns the AdmissionCheck the buffer was created for. Buffers
+// created by Kueue v0.21 record it in a label rather than the annotation; reading
+// the label keeps them matched to their check after an upgrade instead of
+// deleting them as stale.
+// TODO: stop reading the label once buffers created by v0.21 are gone.
 func bufferCheck(cb *autoscaling.CapacityBuffer) kueue.AdmissionCheckReference {
-	if check, found := cb.Labels[admissionCheckLabelKey]; found {
+	if check, found := cb.Annotations[admissionCheckAnnotationKey]; found {
 		return kueue.AdmissionCheckReference(check)
 	}
-	return kueue.AdmissionCheckReference(cb.Annotations[admissionCheckLabelKey])
+	return kueue.AdmissionCheckReference(cb.Labels[admissionCheckAnnotationKey])
 }
 
 // allBuffersReady reports whether every buffer has Provisioning=True with
