@@ -249,7 +249,7 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75.Clone().Obj()},
 			},
 		},
-		"a failed increase does not block the other increases": {
+		"a failed increase defers the other increases": {
 			cohorts: []*kueue.Cohort{root.Clone().Obj()},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-a").Cohort("root").
@@ -267,16 +267,9 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 			},
 			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
 			wantErr:          errInjectedStatusUpdate,
-			// cq-c still gains memory. cq-a keeps its quotas.
+			// cq-c does not gain memory, and cq-a keeps its quotas.
 			wantStatusUpdates: []statusUpdate{
 				{Kind: "ClusterQueue", Name: "cq-b", EffectiveQuotas: cpu75.Clone().Obj()},
-				{
-					Kind: "ClusterQueue",
-					Name: "cq-c",
-					EffectiveQuotas: utiltestingapi.MakeEffectiveQuotaStatus().
-						ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceMemory, "75").Obj())).
-						Obj(),
-				},
 			},
 		},
 		"a failed increase defers removing a resource no longer in spec.resourceGroups": {
