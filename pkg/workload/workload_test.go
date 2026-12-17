@@ -3572,34 +3572,27 @@ func TestSetQuotaReservation(t *testing.T) {
 	}
 
 	// test cases.
-	type args struct {
+	tests := map[string]struct {
 		workload  *kueue.Workload
 		admission *kueue.Admission
-	}
-	tests := map[string]struct {
-		args args
-		want *kueue.Workload
+		want      *kueue.Workload
 	}{
 		"WorkloadWithoutConditions": {
-			args: args{
-				workload:  baseWorkload.Clone().Obj(),
-				admission: admission,
-			},
+			workload:  baseWorkload.Clone().Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Condition(newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionTrue, quotaReservedReason, quotaReservedMessage, now)).
 				Obj(),
 		},
 		"WorkloadWithActiveConditions": {
-			args: args{
-				workload: baseWorkload.Clone().
-					Conditions(
-						newCondition(kueue.WorkloadEvicted, metav1.ConditionTrue, "TestEvictedReason", "test evicted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadPreempted, metav1.ConditionTrue, "TestPreemptedReason", "test preempted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, "TestReason", "test message", fiveMinutesAgo),
-					).Obj(),
-				admission: admission,
-			},
+			workload: baseWorkload.Clone().
+				Conditions(
+					newCondition(kueue.WorkloadEvicted, metav1.ConditionTrue, "TestEvictedReason", "test evicted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadPreempted, metav1.ConditionTrue, "TestPreemptedReason", "test preempted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, "TestReason", "test message", fiveMinutesAgo),
+				).Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
@@ -3610,15 +3603,13 @@ func TestSetQuotaReservation(t *testing.T) {
 				Obj(),
 		},
 		"WorkloadWithInactiveConditions": {
-			args: args{
-				workload: baseWorkload.Clone().
-					Conditions(
-						newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadPreempted, metav1.ConditionFalse, quotaReservedReason, "Previously: test preempted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, quotaReservedReason, quotaReservedMessage, fiveMinutesAgo),
-					).Obj(),
-				admission: admission,
-			},
+			workload: baseWorkload.Clone().
+				Conditions(
+					newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadPreempted, metav1.ConditionFalse, quotaReservedReason, "Previously: test preempted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, quotaReservedReason, quotaReservedMessage, fiveMinutesAgo),
+				).Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
@@ -3631,8 +3622,8 @@ func TestSetQuotaReservation(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			SetQuotaReservation(tt.args.workload, tt.args.admission, testClock)
-			if diff := cmp.Diff(tt.want, tt.args.workload); diff != "" {
+			SetQuotaReservation(tt.workload, tt.admission, testClock)
+			if diff := cmp.Diff(tt.want, tt.workload); diff != "" {
 				t.Errorf("SetQuotaReservation() (-want +got):\n%s", diff)
 			}
 		})
