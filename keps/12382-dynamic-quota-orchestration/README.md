@@ -926,15 +926,6 @@ This behavior is subject to be re-evaluated in the later releases.
 
 ### Order of effective quota updates
 
-DQO updates `status.effectiveQuotas` of one ClusterQueue or Cohort at a time,
-and the scheduler can run between two updates. If DQO decreases a quota before
-it increases the quota that compensates for it, the sum of the quotas can be
-lower than the usage for a short time. The scheduler then preempts more
-workloads than necessary.
-
-For Alpha, DQO compares the quotas of an object as a whole, not for each
-`(ResourceFlavor, resource)` pair. DQO updates each object at most once in a
-reconciliation, in this order:
 DQO updates `status.effectiveQuotas` one ClusterQueue or Cohort at a time.
 If the scheduler sees a decrease before the corresponding increase, total
 quota can fall below usage and trigger unnecessary preemptions.
@@ -1231,7 +1222,7 @@ Unit tests will cover:
 - the order of `status.effectiveQuotas` updates in a redistribution: objects
   that only increase, then objects with mixed changes, then objects that only
   decrease or renew, each updated at most once; and after a failed update with
-  an increase, no further decrease and only renewals of the current quotas
+  an increase, no further quota change and only renewals of the current quotas
 
 #### Integration Tests
 
