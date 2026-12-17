@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
 
 var _ simulator.Factory = (*wasSimulatorFactory)(nil)
@@ -156,6 +157,10 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 		}
 
 		wlKey := workload.Key(wl)
+		// Real Pods of a Variant are tracked under its Parent Workload.
+		if parentName := concurrentadmission.GetParentWorkloadName(wl); parentName != "" {
+			wlKey = workload.NewReference(wl.Namespace, parentName)
+		}
 		tracker.RemoveWorkload(wlKey)
 
 		for _, vPod := range vPods {

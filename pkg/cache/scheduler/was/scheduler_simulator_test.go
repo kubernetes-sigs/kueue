@@ -958,6 +958,122 @@ func TestSnapshotVirtualPodsDeduplication(t *testing.T) {
 	}
 }
 
+func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
+	ctx := t.Context()
+
+	node1 := testingnode.MakeNode("node1").
+		Label(corev1.LabelHostname, "node1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	node2 := testingnode.MakeNode("node2").
+		Label(corev1.LabelHostname, "node2").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	nodes := []*corev1.Node{node1, node2}
+
+	wl := utiltestingapi.MakeWorkload("wl1-h100", "default").
+		UID("wl1-h100-uid").
+		ControllerReference(
+			kueue.SchemeGroupVersion.WithKind("Workload"),
+			"wl1",
+			"wl1-uid",
+		).
+		PodSets(kueue.PodSet{
+			Name:  "main",
+			Count: 2,
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "c"}},
+				},
+			},
+		}).
+		Admission(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(kueue.PodSetAssignment{
+					Name:  "main",
+					Count: new(int32(2)),
+					TopologyAssignment: utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node1"}, 1).Obj()).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node2"}, 1).Obj()).
+						Obj(),
+				}).
+				Obj(),
+		).
+		Obj()
+
+	simulatorFactory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+	if err != nil {
+		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+	}
+
+	// Track 1 real pod on node1 for wl1
+	realPod := testingpod.MakePod("real-pod-1", "default").
+		UID("real-pod-1-uid").
+		Annotation(kueue.WorkloadAnnotation, "wl1").
+		NodeName("node1").
+		StatusPhase(corev1.PodRunning).
+		Obj()
+	podTracker := &podtracker.Tracker{}
+	podTracker.Track(realPod)
+
+	schedulerSimulator, err := simulatorFactory.NewSimulator(ctx, nodes, podTracker, simulator.WithAssumedWorkloads([]*kueue.Workload{wl}))
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	wasSim := schedulerSimulator.(*wasSimulator)
+
+	variantPods := wasSim.pods.PodsForWorkload(
+		workload.NewReference("default", "wl1-h100"),
+	)
+
+	if len(variantPods) != 2 {
+		t.Errorf("Expected 2 variant pods, got %d", len(variantPods))
+	}
+
+	parentPods := wasSim.pods.PodsForWorkload(
+		workload.NewReference("default", "wl1"),
+	)
+
+	if len(parentPods) != 0 {
+		t.Errorf("Expected 0 parent pods, got %d", len(parentPods))
+	}
+
+	if got := len(wasSim.pods.Pods()); got != 2 {
+		t.Errorf("Expected 2 simulated pods, got %d", got)
+	}
+
+	for _, p := range variantPods {
+		if !strings.HasPrefix(p.Name, "virtual-wl1-h100-main-") {
+			t.Errorf("Expected virtual pod, got real pod %q", p.Name)
+		}
+	}
+
+	// Replacing real Pods in a simulator must leave the factory's physical
+	// Pod state available for subsequent scheduling cycles.
+	nextSimulator, err := simulatorFactory.NewSimulator(ctx, nodes, podTracker)
+	if err != nil {
+		t.Fatalf("Next snapshot failed: %v", err)
+	}
+	nextPods := nextSimulator.(*wasSimulator).pods.PodsForWorkload(workload.NewReference("default", "wl1"))
+	if diff := cmp.Diff([]*corev1.Pod{realPod}, nextPods); diff != "" {
+		t.Errorf("Virtual replacement changed tracked real pods (-want,+got):\n%s", diff)
+	}
+	if got := podTracker.Untrack(types.NamespacedName{Namespace: "default", Name: realPod.Name}); got != "node1" {
+		t.Errorf("Untrack() = %q, want node1", got)
+	}
+	if got := len(wasSim.pods.Pods()); got != 2 {
+		t.Errorf("Factory mutation changed earlier snapshot: got %d pods, want 2", got)
+	}
+}
+
 func TestPreemptVirtualPods(t *testing.T) {
 	ctx := t.Context()
 
