@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -35,6 +36,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -269,6 +271,47 @@ var _ = ginkgo.Describe("TAS topology spreading", func() {
 			ginkgo.By("verifying the second Workload was forced onto the other block", func() {
 				gomega.Expect(blockOf(wl2)).To(gomega.Equal("b2"))
 			})
+		})
+
+		ginkgo.It("should admit a Workload from a different default spreading group", func() {
+			// The integration suite drives Workloads directly and supplies no
+			// Job controller. Keep its synthetic Workloads out of orphan cleanup.
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinishOrphanedWorkloads, false)
+
+			// Pin every Workload to b1. A's first replica fits, and b1 still has
+			// room for B, whose default selector does not count A's replicas.
+			podSet := utiltestingapi.MakePodSet("main", 1).
+				RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
+				NodeSelector(map[string]string{utiltesting.DefaultBlockTopologyLevel: "b1"}).
+				Request(corev1.ResourceCPU, "1").
+				Annotations(map[string]string{
+					kueue.PodSetTopologySpreadingAnnotation: fmt.Sprintf(`{"rules":[{"topologyKey":%q,"maxShareAllowingPlacement":"0.5"}]}`, utiltesting.DefaultBlockTopologyLevel),
+				})
+			base := utiltestingapi.MakeWorkload("a-1", ns.Name).
+				Queue(kueue.LocalQueueName(localQueue.Name)).PodSets(*podSet.Obj()).JobUID("job-a")
+			first := base.Clone().Obj()
+			behavioral.MustCreate(ctx, k8sClient, first)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, first)
+
+			blocked := base.Clone().Name("a-2").Obj()
+			behavioral.MustCreate(ctx, k8sClient, blocked)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(gomega.Succeed())
+				cond := apimeta.FindStatusCondition(blocked.Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Message).To(gomega.ContainSubstring("topology spreading excluded 1 topology domain"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// This arrives after the queue has stored the first group's no-fit hash.
+			other := base.Clone().Name("b-1").JobUID("job-b").Obj()
+			behavioral.MustCreate(ctx, k8sClient, other)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, other)
+			gomega.Expect(blockOf(other)).To(gomega.Equal("b1"))
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(blocked)).To(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should still admit a Preferred-spread Workload into the over-allowance block if that block still has room", func() {

@@ -409,9 +409,6 @@ func TestReconcileRequeue(t *testing.T) {
 			wantResult: reconcile.Result{RequeueAfter: 25 * time.Minute},
 		},
 		"gate off ignores leftover scheduling state and evicts at the normal timeout": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueue: true,
-			},
 			reconcilerOpts: []Option{
 				WithWaitForPodsReady(&waitForPodsReadyConfig{
 					timeout:                     3 * time.Minute,
@@ -501,10 +498,7 @@ func TestReconcileRequeue(t *testing.T) {
 			},
 		},
 		"keep a workload delegated to a MultiKueue worker until the timeout is exceeded": {
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			reconcilerOpts: []Option{
 				WithWaitForPodsReady(&waitForPodsReadyConfig{
 					timeout:                     30 * time.Minute,
@@ -556,10 +550,7 @@ func TestReconcileRequeue(t *testing.T) {
 			wantResult: reconcile.Result{RequeueAfter: 25 * time.Minute},
 		},
 		"evict a workload delegated to a MultiKueue worker with the WaitForStart cause when the timeout is exceeded": {
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			reconcilerOpts: []Option{
 				WithWaitForPodsReady(&waitForPodsReadyConfig{
 					timeout:                     3 * time.Second,

@@ -161,7 +161,7 @@ func testMovedToAnotherDQOSubtree(t *testing.T, moveCohort, implicitParent bool)
 		}
 		gotFlavor := quotas.ResourceGroups[0].Flavors[0]
 		wantCPU := resource.MustParse(cpu)
-		if quotas.OrchestratorRef.Name != owner || string(gotFlavor.Name) != flavor || gotFlavor.Resources[0].NominalQuota.Cmp(wantCPU) != 0 {
+		if quotas.OrchestratorRef.Name != owner || string(gotFlavor.Name) != flavor || !gotFlavor.Resources[0].NominalQuota.Equal(wantCPU) {
 			t.Errorf("%s: effective quotas = %+v, want owner %s, flavor %s, cpu %s", name, quotas, owner, flavor, cpu)
 		}
 	}

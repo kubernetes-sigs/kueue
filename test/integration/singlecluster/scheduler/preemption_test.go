@@ -26,6 +26,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,7 +42,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -58,7 +58,8 @@ const (
 // setResizeCount updates the workload's first PodSet spec count, simulating an
 // elastic Job scaling itself up or down.
 func setResizeCount(wl *kueue.Workload, count int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		updated := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), updated)).Should(gomega.Succeed())
 		updated.Spec.PodSets[0].Count = count
@@ -72,7 +73,8 @@ func setResizeCount(wl *kueue.Workload, count int32) {
 // value; effective usage is min(spec, admission), so the effective granted count
 // is what matters here.
 func expectAdmittedCount(wl *kueue.Workload, want int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		got := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).Should(gomega.Succeed())
 		g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
@@ -87,7 +89,8 @@ func expectAdmittedCount(wl *kueue.Workload, want int32) {
 // assignment carries the given partial-preemption target (nil means no target
 // is set: retainedCount stays in place after release and is never cleared).
 func expectPreemptionRetainedCount(wl *kueue.Workload, want *int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		got := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).Should(gomega.Succeed())
 		g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
@@ -419,6 +422,73 @@ var _ = ginkgo.Describe("Preemption", func() {
 			cQPath := "/" + cq.Name
 			behavioral.ExpectPreemptedCondition(ctx, k8sClient, kueue.InClusterQueueReason, metav1.ConditionTrue, lowWl, highWl, string(highWl.UID), "job-uid", cQPath, cQPath)
 		})
+
+		ginkgo.It("Should not preempt Workloads when a pending Workload has deletionTimestamp set", func() {
+			const testFinalizer = "example.com/hold-deletion"
+
+			ginkgo.By("Admitting a very-high-priority blocker and a low-priority Workload that fill the ClusterQueue")
+			blockerWl := utiltestingapi.MakeWorkload("blocker-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(veryHighPriority).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			lowWl := utiltestingapi.MakeWorkload("low-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(lowPriority).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, blockerWl)
+			behavioral.MustCreate(ctx, k8sClient, lowWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, blockerWl, lowWl)
+
+			ginkgo.By("Creating a pending high-priority Workload with a finalizer that cannot fit while blocker runs")
+			deletingHighWl := utiltestingapi.MakeWorkload("deleting-high-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(highPriority).
+				Request(corev1.ResourceCPU, "4").
+				Finalizers(testFinalizer).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, deletingHighWl)
+			defer func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var latest kueue.Workload
+					err := k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latest)
+					if apierrors.IsNotFound(err) {
+						return
+					}
+					g.Expect(err).To(gomega.Succeed())
+					if len(latest.Finalizers) > 0 {
+						latest.Finalizers = nil
+						g.Expect(k8sClient.Update(ctx, &latest)).To(gomega.Succeed())
+					}
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}()
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, deletingHighWl)
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1)
+
+			ginkgo.By("Deleting the pending high-priority Workload so deletionTimestamp is set while finalizer retains it")
+			gomega.Expect(k8sClient.Delete(ctx, deletingHighWl)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latest)).To(gomega.Succeed())
+				g.Expect(latest.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 0)
+
+			ginkgo.By("Finishing the blocker Workload and verifying the deleting Workload does not preempt the low-priority Workload")
+			integration.FinishWorkloads(ctx, k8sClient, blockerWl)
+			behavioral.ExpectReservingActiveWorkloadsMetric(cq, 1)
+
+			gomega.Consistently(func(g gomega.Gomega) {
+				var latestLow, latestHigh kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowWl), &latestLow)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&latestLow)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(&latestLow)).To(gomega.BeFalse())
+
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latestHigh)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&latestHigh)).To(gomega.BeFalse())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
 	})
 
 	ginkgo.Context("In a ClusterQueue that is part of a cohort", func() {
@@ -672,7 +742,6 @@ var _ = ginkgo.Describe("Preemption", func() {
 		})
 
 		ginkgo.It("Should preempt all necessary workloads in concurrent scheduling with the same priority (RecomputeAssignmentUponPreemptionTargetsOverlap=true)", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.RecomputeAssignmentUponPreemptionTargetsOverlap, true)
 			var betaWls []*kueue.Workload
 			for i := range 3 {
 				wl := utiltestingapi.MakeWorkload(fmt.Sprintf("beta-%d", i), ns.Name).
@@ -840,6 +909,187 @@ var _ = ginkgo.Describe("Preemption", func() {
 			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq1.Name, highWl)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl)
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, lowWl)
+		})
+	})
+
+	ginkgo.Context("When the borrowing ClusterQueue is inactive", func() {
+		var (
+			lenderCQ, borrowerCQ *kueue.ClusterQueue
+			lenderQ, borrowerQ   *kueue.LocalQueue
+			// borrowerFlavor is used only by the borrowing ClusterQueue, so deleting it does not deactivate the lender.
+			borrowerFlavor *kueue.ResourceFlavor
+		)
+
+		ginkgo.BeforeEach(func() {
+			borrowerFlavor = utiltestingapi.MakeResourceFlavor("inactive-borrower-flavor").Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowerFlavor)
+
+			lenderCQ = utiltestingapi.MakeClusterQueue("inactive-borrower-lender-cq").
+				Cohort("inactive-borrower-cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("alpha").Resource(corev1.ResourceCPU, "4").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+				}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, lenderCQ)
+			lenderQ = utiltestingapi.MakeLocalQueue("inactive-borrower-lender-q", ns.Name).ClusterQueue(lenderCQ.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, lenderQ)
+
+			borrowerCQ = utiltestingapi.MakeClusterQueue("inactive-borrower-cq").
+				Cohort("inactive-borrower-cohort").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("alpha").Resource(corev1.ResourceCPU, "0").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(borrowerFlavor.Name).Resource(corev1.ResourceCPU, "0").Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowerCQ)
+			borrowerQ = utiltestingapi.MakeLocalQueue("inactive-borrower-q", ns.Name).ClusterQueue(borrowerCQ.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowerQ)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lenderQ, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, borrowerQ, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lenderCQ, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, borrowerCQ, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, borrowerFlavor, true)
+		})
+
+		ginkgo.It("should reclaim the quota the ClusterQueue borrows when its stopPolicy is Hold", func() {
+			ginkgo.By("Admitting a Workload that borrows all of the lender's quota")
+			borrowingWl := utiltestingapi.MakeWorkload("borrowing", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, borrowerCQ.Name, borrowingWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, borrowingWl)
+
+			ginkgo.By("Setting the stopPolicy of the borrowing ClusterQueue to Hold")
+			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, borrowerCQ, kueue.Hold)
+			gomega.Eventually(func(g gomega.Gomega) {
+				var cq kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerCQ), &cq)).To(gomega.Succeed())
+				cond := apimeta.FindStatusCondition(cq.Status.Conditions, kueue.ClusterQueueActive)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(gomega.Equal(kueue.ClusterQueueActiveReasonStopped))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that the inactive ClusterQueue does not admit a new Workload")
+			frozenWl := utiltestingapi.MakeWorkload("frozen", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, frozenWl)
+			behavioral.ExpectWorkloadsToBeFrozen(ctx, k8sClient, borrowerCQ.Name, frozenWl)
+
+			ginkgo.By("Creating a Workload within the lender's nominal quota")
+			lenderWl := utiltestingapi.MakeWorkload("lender", ns.Name).
+				Queue(kueue.LocalQueueName(lenderQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, lenderWl)
+
+			ginkgo.By("Checking that the borrowing Workload is preempted and the lender's Workload is admitted")
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, borrowingWl)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, lenderCQ.Name, lenderWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lenderWl)
+		})
+
+		ginkgo.It("should reclaim the quota the ClusterQueue borrows when it is being deleted", func() {
+			ginkgo.By("Admitting a Workload that borrows all of the lender's quota")
+			borrowingWl := utiltestingapi.MakeWorkload("borrowing", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, borrowerCQ.Name, borrowingWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, borrowingWl)
+
+			ginkgo.By("Deleting the borrowing ClusterQueue")
+			gomega.Expect(k8sClient.Delete(ctx, borrowerCQ)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var cq kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerCQ), &cq)).To(gomega.Succeed())
+				cond := apimeta.FindStatusCondition(cq.Status.Conditions, kueue.ClusterQueueActive)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(gomega.Equal(kueue.ClusterQueueActiveReasonTerminating))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that the inactive ClusterQueue does not admit a new Workload")
+			frozenWl := utiltestingapi.MakeWorkload("frozen", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, frozenWl)
+			behavioral.ExpectWorkloadsToBeFrozen(ctx, k8sClient, borrowerCQ.Name, frozenWl)
+
+			ginkgo.By("Creating a Workload within the lender's nominal quota")
+			lenderWl := utiltestingapi.MakeWorkload("lender", ns.Name).
+				Queue(kueue.LocalQueueName(lenderQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, lenderWl)
+
+			ginkgo.By("Checking that the borrowing Workload is preempted and the lender's Workload is admitted")
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, borrowingWl)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, lenderCQ.Name, lenderWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lenderWl)
+		})
+
+		ginkgo.It("should reclaim the quota the ClusterQueue borrows when one of its ResourceFlavors is deleted", func() {
+			ginkgo.By("Admitting a Workload that borrows all of the lender's quota")
+			borrowingWl := utiltestingapi.MakeWorkload("borrowing", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, borrowerCQ.Name, borrowingWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, borrowingWl)
+
+			ginkgo.By("Deleting a ResourceFlavor of the borrowing ClusterQueue")
+			gomega.Expect(k8sClient.Delete(ctx, borrowerFlavor)).To(gomega.Succeed())
+			// A ResourceFlavor in use keeps its finalizer, so the deletion completes only after the finalizer is removed.
+			gomega.Eventually(func(g gomega.Gomega) {
+				var rf kueue.ResourceFlavor
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerFlavor), &rf)).To(gomega.Succeed())
+				rf.Finalizers = nil
+				g.Expect(k8sClient.Update(ctx, &rf)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var cq kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerCQ), &cq)).To(gomega.Succeed())
+				cond := apimeta.FindStatusCondition(cq.Status.Conditions, kueue.ClusterQueueActive)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(gomega.Equal(kueue.ClusterQueueActiveReasonFlavorNotFound))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that the inactive ClusterQueue does not admit a new Workload")
+			frozenWl := utiltestingapi.MakeWorkload("frozen", ns.Name).
+				Queue(kueue.LocalQueueName(borrowerQ.Name)).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, frozenWl)
+			behavioral.ExpectWorkloadsToBeFrozen(ctx, k8sClient, borrowerCQ.Name, frozenWl)
+
+			ginkgo.By("Creating a Workload within the lender's nominal quota")
+			lenderWl := utiltestingapi.MakeWorkload("lender", ns.Name).
+				Queue(kueue.LocalQueueName(lenderQ.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, lenderWl)
+
+			ginkgo.By("Checking that the borrowing Workload is preempted and the lender's Workload is admitted")
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, borrowingWl)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, borrowingWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, lenderCQ.Name, lenderWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lenderWl)
 		})
 	})
 
@@ -1641,8 +1891,6 @@ var _ = ginkgo.Describe("Preemption", func() {
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueOrchestratedPreemption, true)
-
 			cq = utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("alpha").Resource(corev1.ResourceCPU, "2").Obj()).
 				Preemption(kueue.ClusterQueuePreemption{
@@ -1716,8 +1964,6 @@ var _ = ginkgo.Describe("Preemption", func() {
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueOrchestratedPreemption, true)
-
 			cq = utiltestingapi.MakeClusterQueue("cq").
 				QueueingStrategy(kueue.StrictFIFO).
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("alpha").Resource(corev1.ResourceCPU, "2").Obj()).
@@ -1848,7 +2094,7 @@ var _ = ginkgo.Describe("Preemption", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
 				got := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(got)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
 				g.Expect(ptr.Deref(got.Status.Admission.PodSetAssignments[0].Count, -1)).Should(gomega.BeEquivalentTo(int32(5)))
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)

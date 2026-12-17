@@ -65,6 +65,10 @@ const (
 	RequeueReasonNoFit                  RequeueReason = "NoFit"
 	RequeueReasonPreemptionNoCandidates RequeueReason = "PreemptionNoCandidates"
 	RequeueReasonSnapshotFailed         RequeueReason = "SnapshotFailed"
+	// RequeueReasonDeferredMidCycle marks a workload that was popped mid-cycle,
+	// currently by fair sharing refill, and deferred to the next cycle without
+	// acting on its assignment.
+	RequeueReasonDeferredMidCycle RequeueReason = "DeferredMidCycle"
 )
 
 // QuotaReservedReason represents the reason for the WorkloadQuotaReserved condition
@@ -310,6 +314,7 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			inadmissible:          make(inadmissibleWorkloads),
 			inadmissibleTracker:   metrics.NewLabelValsTracker(),
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
+			variantResources:      newVariantPendingResources(),
 			schedulingHashes:      newSchedulingHashCounts(),
 			variantParents:        newVariantParentCounts(),
 			inflight:              make(map[workload.Reference]*workload.Info),
@@ -361,6 +366,14 @@ func (c *ClusterQueue) AddFromLocalQueue(q *LocalQueue, roleTracker *roletracker
 		}
 		// A workload already tracked as inadmissible stays there; retrying it
 		// is owned by the requeue paths, which respect the backoff time.
+		// As in PushOrUpdate, park an untracked workload until backoffWaitingTimeExpired.
+		if !c.backoffWaitingTimeExpired(info) {
+			key := workload.Key(info.Obj)
+			if c.workloads.GetTracked(key) == nil {
+				c.workloads.InsertInadmissible(key, info)
+			}
+			continue
+		}
 		if c.workloads.PushActiveIfNotPresent(info) {
 			added = true
 		}
@@ -562,8 +575,14 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 		}
 		c.pw.set(key, c.queueingStrategy == kueue.BestEffortFIFO, wInfo.LastEvaluatedGeneration)
 	} else if c.pw.matches(key, false, 0) {
-		log.V(3).Info("Clearing preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj), "reason", reason)
-		c.pw.clear()
+		if reason == RequeueReasonDeferredMidCycle {
+			// A mid-cycle deferral does not evaluate the workload, so a preemptor
+			// keeps its record until it is evaluated again in the next cycle.
+			log.V(4).Info("Keeping preemptor workload deferred mid-cycle", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj))
+		} else {
+			log.V(3).Info("Clearing preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj), "reason", reason)
+			c.pw.clear()
+		}
 	}
 	c.workloads.ForgetInflightByKey(key)
 
@@ -792,11 +811,11 @@ func buildSnapshotSort(
 			if _, exists := usageCache[lqKey]; exists {
 				continue
 			}
-			var consumed, penalty corev1.ResourceList
+			var consumed, penalty queueafs.Usage
 			if afsUsageLedger != nil {
 				if entry, found := afsUsageLedger.Get(lqKey); found {
-					consumed = entry.Resources.DeepCopy()
-					penalty = entry.PendingPenalty().DeepCopy()
+					consumed = entry.Usage
+					penalty = entry.PendingPenalty()
 				}
 			}
 			lqWeight := lookupLQWeight(lqWeights, lqKey)
@@ -829,7 +848,7 @@ func (c *ClusterQueue) Info(key workload.Reference) *workload.Info {
 func (c *ClusterQueue) trackedInfo(key workload.Reference) *workload.Info {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
-	return c.workloads.Get(key)
+	return c.workloads.GetTracked(key)
 }
 
 // Active returns true if the queue is active
@@ -854,6 +873,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
 		immediate = reason != RequeueReasonNamespaceMismatch
 	} else {
 		immediate = reason == RequeueReasonFailedAfterNomination ||
+			reason == RequeueReasonDeferredMidCycle ||
 			reason == RequeueReasonSnapshotFailed ||
 			reason == RequeueReasonPendingPreemption ||
 			reason == RequeueReasonPendingMigration ||

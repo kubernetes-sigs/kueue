@@ -142,7 +142,6 @@ var _ = ginkgo.Describe("Job controller with multiple failed TAS nodes", func() 
 
 	ginkgo.It("evicts on a failed replacement when both features are enabled", framework.SlowSpec, func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceMultipleFailedNodes, true)
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, true)
 		job := testingjob.MakeJob("job", ns.Name).
 			Queue(kueue.LocalQueueName(lq.Name)).
 			PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").

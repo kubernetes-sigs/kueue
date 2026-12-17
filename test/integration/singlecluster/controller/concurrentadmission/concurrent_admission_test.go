@@ -40,7 +40,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -57,7 +56,8 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "concurrent-")
 	})
 
-	ginkgo.AfterEach(func() {
+	// Clean up the namespace before the nested AfterEach blocks delete ClusterQueues.
+	ginkgo.JustAfterEach(func() {
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 	})
 
@@ -89,7 +89,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			if additionalFlavor != nil {
@@ -308,6 +307,43 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1)
 			})
 		})
+
+		ginkgo.It("Should count the parent workload's requests once in the ClusterQueue pending resources", func() {
+			parentWl := utiltestingapi.MakeWorkload("parent-wl-resource-pending", ns.Name).
+				Request(corev1.ResourceCPU, "100").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ParentVariant().
+				Obj()
+
+			ginkgo.By("Creating the parent workload requiring more quota than available", func() {
+				behavioral.MustCreate(ctx, k8sClient, parentWl)
+			})
+
+			ginkgo.By("Verifying both variants are queued and tried by the scheduler", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					list := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					for _, flavor := range []string{flavorReservation.Name, flavorSpot.Name} {
+						variant := getVariantByFlavor(list, parentWl.Name, flavor)
+						g.Expect(variant).ToNot(gomega.BeNil(), "Variant for %s not found", flavor)
+						cond := apimeta.FindStatusCondition(variant.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(cond).ToNot(gomega.BeNil(), "Variant for %s has no QuotaReserved condition", flavor)
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(cond.Reason).NotTo(gomega.Equal(kueue.WorkloadQuotaReservedReasonPendingEvaluation),
+							"Variant for %s is not tried by the scheduler yet", flavor)
+					}
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Verifying the pending CPU counts the parent's request once, ignoring the 2 variants", func() {
+				behavioral.ExpectCQResourcePendingMetric(cq, string(corev1.ResourceCPU), gomega.Equal(100.0))
+				gomega.Consistently(func(g gomega.Gomega) {
+					v, err := testutil.GetGaugeMetricValue(kueuemetrics.ClusterQueueResourcePending.WithLabelValues(cq.Name, string(corev1.ResourceCPU), roletracker.RoleStandalone))
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(v).To(gomega.Equal(100.0))
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+		})
 	})
 
 	ginkgo.When("Should migrate to a target flavor if quota is released", func() {
@@ -336,7 +372,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
@@ -517,7 +552,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
@@ -622,7 +656,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
@@ -717,7 +750,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorProvReq, true)
@@ -941,7 +973,7 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variantProvReq), variantProvReq)).To(gomega.Succeed())
 					g.Expect(workload.HasQuotaReservation(variantProvReq)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(variantProvReq)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(variantProvReq)).To(gomega.BeFalse())
 					g.Expect(variantProvReq.Status.AdmissionChecks).To(gomega.BeComparableTo([]kueue.AdmissionCheckState{{
 						Name:  acRef,
 						State: kueue.CheckStatePending,
@@ -996,7 +1028,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
@@ -1085,7 +1116,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorOnDemand, true)
@@ -1168,7 +1198,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
@@ -1253,7 +1282,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
 		})
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
@@ -1362,7 +1390,6 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, plainLQ, caLQ)
 		})
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, plainLQ, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, caLQ, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, plainCQ, true)

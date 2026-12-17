@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -154,10 +156,11 @@ verify-checks: \
 	verify-helm-verify \
 	verify-helm-unit-test \
 	verify-npm-depcheck \
+	verify-npm-lint \
+	verify-npm-format-check \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
-	verify-rbac \
 	verify-skills-lint \
 	verify-ray-version
 
@@ -189,7 +192,7 @@ _ls_repo_files = $(1)=$$(git -c core.quotePath=false ls-files --cached --others 
 	$(1)=$$(printf '%s\n' "$$$(1)" | while IFS= read -r f; do if [ -e "$$f" ]; then printf '%s\n' "$$f"; fi; done); \
 	if [ -z "$$$(1)" ]; then echo "No files match: $(2)" >&2; exit 1; fi
 
-# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/)
+# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/) and vendored npm packages (node_modules/)
 # from the target list — golangci-lint's path/generated exclusions only filter reported
 # issues, not the analysis work, so they must be excluded before the linter runs.
 # Label module totals and command timings so parallel workers remain distinguishable.
@@ -206,7 +209,7 @@ define _ci_lint_recipe
 			exec "$(PROJECT_DIR)/hack/make-timed-shell.sh" -c "$$1" sh "$$2"' sh ' \
 		cd "$$1" || exit 1; \
 		dirs=$$($(GO_CMD) list -f "{{.Dir}}" ./... \
-			| grep -vE "/(client-go|internal/mocks)(/|$$)" \
+			| grep -vE "/(client-go|internal/mocks|node_modules)(/|$$)" \
 			| sed "s|^$$(pwd)/|./|"); \
 		[ -n "$$dirs" ] || exit 0; \
 		$(GOLANGCI_LINT) run -v $(GOLANGCI_LINT_FIX) \
@@ -287,8 +290,18 @@ cd $(PROJECT_DIR)/test/helm && $(GO_CMD) test -count=1 ./...
 endef
 
 define _npm_depcheck_recipe
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_lint_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_format_check_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _kustomize_build_verify_recipe
@@ -304,13 +317,10 @@ define _kustomization_resources_verify_recipe
 YQ=$(YQ) $(PROJECT_DIR)/hack/testing/kustomization/verify.sh
 endef
 
-define _rbac_verify_recipe
-$(PROJECT_DIR)/hack/testing/rbac/verify_manifests.sh
-endef
-
 # Validates skills against https://agentskills.io/specification
 define _skills_lint_recipe
 mkdir -p $(ARTIFACTS)
+$(CONTAINER_ENGINE) image inspect $(SKILLSAW_IMAGE) >/dev/null 2>&1 || $(NETWORK_RETRY) -- $(CONTAINER_ENGINE) pull $(SKILLSAW_IMAGE)
 $(CONTAINER_ENGINE) run --rm $(CONTAINER_USERNS_OPTS) --user "$(shell id -u):$(shell id -g)" $(CONTAINER_SECURITY_OPTS) -v $(PROJECT_DIR):/workspace$(VOLUME_FLAGS) -v $(ARTIFACTS):/out$(VOLUME_FLAGS) $(SKILLSAW_IMAGE) -q --config /workspace/cmd/experimental/skills/.skillsaw.yaml --output /out/skillsaw-summary.html
 endef
 
@@ -397,6 +407,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
 
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
+
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
 	$(_kustomization_set_image_test_recipe)
@@ -438,12 +456,20 @@ verify-helm-verify: verify-tree-prereqs helm ## Helm verification after generati
 	$(_helm_verify_recipe)
 
 .PHONY: verify-helm-unit-test
-verify-helm-unit-test: verify-tree-prereqs helm helm-unittest-plugin ## Helm unit tests after generation
+verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm unit tests after generation
 	$(_helm_unit_test_recipe)
 
 .PHONY: verify-npm-depcheck
 verify-npm-depcheck: verify-tree-prereqs prepare-release-branch ## Depcheck after generation
 	$(_npm_depcheck_recipe)
+
+.PHONY: verify-npm-lint
+verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks after generation
+	$(_npm_lint_recipe)
+
+.PHONY: verify-npm-format-check
+verify-npm-format-check: verify-tree-prereqs prepare-release-branch ## Prettier checks after generation
+	$(_npm_format_check_recipe)
 
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
@@ -456,10 +482,6 @@ verify-rbac-role-coverage: verify-tree-prereqs yq ## Verify every resource grant
 .PHONY: verify-kustomization-resources
 verify-kustomization-resources: verify-tree-prereqs yq ## Verify manifests shipped by the Helm chart are listed in kustomizations after generation
 	$(_kustomization_resources_verify_recipe)
-
-.PHONY: verify-rbac
-verify-rbac: verify-tree-prereqs ## Verify RBAC subject and roleRef relationships after generation
-	$(_rbac_verify_recipe)
 
 .PHONY: verify-skills-lint
 verify-skills-lint: ## Lint agent skills with skillsaw
@@ -487,6 +509,18 @@ ci-lint: golangci-lint
 lint-fix: ## Fix issues found by golangci-lint where possible.
 lint-fix: GOLANGCI_LINT_FIX=--fix
 lint-fix: ci-lint
+
+# The npm fix targets run the local npm, not the container: the container
+# checks cannot write their changes back to the source tree.
+.PHONY: npm-lint-fix
+npm-lint-fix: ## Fix ESLint findings in the KueueViz frontend and e2e tests where possible. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run lint:fix
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run lint:fix
+
+.PHONY: npm-format
+npm-format: ## Format the KueueViz frontend and e2e tests with Prettier. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run format
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run format
 
 .PHONY: lint-api
 lint-api: golangci-lint-kal ## Run API-specific linting with custom config.
@@ -529,12 +563,20 @@ helm-verify: helm helm-lint ## Validate Helm chart rendering with various config
 	$(_helm_verify_recipe)
 
 .PHONY: helm-unit-test
-helm-unit-test: helm helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
+helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
 	$(_helm_unit_test_recipe)
 
 .PHONY: npm-depcheck
 npm-depcheck: ## Verify frontend and e2e npm dependencies.
 	$(_npm_depcheck_recipe)
+
+.PHONY: npm-lint
+npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
+	$(_npm_lint_recipe)
+
+.PHONY: npm-format-check
+npm-format-check: ## Run Prettier checks for the KueueViz frontend and e2e tests.
+	$(_npm_format_check_recipe)
 
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.
@@ -548,9 +590,11 @@ rbac-role-coverage-verify: yq ## Validate every resource granted to the manager 
 kustomization-resources-verify: yq ## Validate manifests shipped by the Helm chart are listed in kustomizations.
 	$(_kustomization_resources_verify_recipe)
 
-.PHONY: rbac-verify
-rbac-verify: ## Verify RBAC subject and roleRef relationships (standalone).
-	$(_rbac_verify_recipe)
+.PHONY: trivy-scan
+trivy-scan: PLATFORMS=$(HOST_IMAGE_PLATFORM)
+trivy-scan: PUSH=--load
+trivy-scan: image-build ## Build the manager image and scan it for fixed vulnerabilities with Trivy.
+	$(PROJECT_DIR)/hack/testing/trivy/scan.sh $(IMAGE_TAG)
 
 .PHONY: verify-website-links
 verify-website-links: ## Check for broken internal links on the public website.

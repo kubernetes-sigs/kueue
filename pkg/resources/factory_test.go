@@ -128,9 +128,7 @@ func TestPodRequests(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := PodRequests(&tc.podSpec)
-			if diff := cmp.Diff(tc.want, got, cmp.Comparer(func(a, b resource.Quantity) bool {
-				return a.Cmp(b) == 0
-			})); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("PodRequests() mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -225,7 +223,6 @@ func TestNewRequestsFromMapDoesNotShareTheInput(t *testing.T) {
 
 // Building the slice from the input map skips the MapRequests allocation.
 func TestNewRequestsFromMapVectorizedAllocatesLessThanTheMapPath(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, true)
 	in := map[corev1.ResourceName]int64{
 		corev1.ResourceCPU:    1000,
 		corev1.ResourceMemory: 2048,

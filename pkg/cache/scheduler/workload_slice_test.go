@@ -249,7 +249,7 @@ func TestReplacedWorkloadSliceUsage(t *testing.T) {
 					t.Fatalf("Step %d: getting usage: %v", i, err)
 				}
 				gotCPU := stats.ReservedResources[0].Resources[0].Total
-				if want := resource.MustParse(s.wantCPU); gotCPU.Cmp(want) != 0 {
+				if want := resource.MustParse(s.wantCPU); !gotCPU.Equal(want) {
 					t.Errorf("Step %d: reserved CPU = %s, want %s", i, gotCPU.String(), want.String())
 				}
 				snapshot, err := cache.Snapshot(ctx)

@@ -37,7 +37,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -208,7 +208,7 @@ var _ = ginkgo.Describe("CapacityBuffer admission check", ginkgo.Label("area:sin
 			gomega.Eventually(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				_, evicted := workloadevict.IsEvictedByAdmissionCheck(wl)
+				_, evicted := workload.IsEvictedByAdmissionCheck(wl)
 				g.Expect(evicted).To(gomega.BeTrue())
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})

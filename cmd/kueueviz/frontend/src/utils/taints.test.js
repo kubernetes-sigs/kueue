@@ -14,27 +14,56 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, it, expect } from 'vitest';
-import { formatTaint, formatToleration } from './taints';
+import { describe, it, expect } from "vitest";
+import { formatTaint, formatToleration } from "./taints";
 
-describe('formatTaint', () => {
+describe("formatTaint", () => {
   it.each([
-    ['key, value and effect', { key: 'gpu', value: 'true', effect: 'NoSchedule' }, 'gpu=true:NoSchedule'],
-    ['no value', { key: 'node-role.kubernetes.io/control-plane', effect: 'NoSchedule' }, 'node-role.kubernetes.io/control-plane:NoSchedule'],
-    ['empty value from the nodes list', { key: 'spot', value: '', effect: 'NoExecute' }, 'spot:NoExecute'],
-  ])('%s', (_, taint, want) => {
+    [
+      "key, value and effect",
+      { key: "gpu", value: "true", effect: "NoSchedule" },
+      "gpu=true:NoSchedule",
+    ],
+    [
+      "no value",
+      { key: "node-role.kubernetes.io/control-plane", effect: "NoSchedule" },
+      "node-role.kubernetes.io/control-plane:NoSchedule",
+    ],
+    [
+      "empty value from the nodes list",
+      { key: "spot", value: "", effect: "NoExecute" },
+      "spot:NoExecute",
+    ],
+  ])("%s", (_, taint, want) => {
     expect(formatTaint(taint)).toBe(want);
   });
 });
 
-describe('formatToleration', () => {
+describe("formatToleration", () => {
   it.each([
-    ['Equal with value', { key: 'gpu', operator: 'Equal', value: 'true', effect: 'NoSchedule' }, 'gpu=true:NoSchedule'],
-    ['operator omitted', { key: 'gpu', value: 'true' }, 'gpu=true'],
-    ['Exists with key', { key: 'spot', operator: 'Exists', effect: 'NoSchedule' }, 'spot:NoSchedule op=Exists'],
-    ['Exists without key tolerates everything', { operator: 'Exists' }, 'op=Exists'],
-    ['tolerationSeconds', { key: 'node.kubernetes.io/not-ready', operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 300 }, 'node.kubernetes.io/not-ready:NoExecute op=Exists for 300s'],
-  ])('%s', (_, toleration, want) => {
+    [
+      "Equal with value",
+      { key: "gpu", operator: "Equal", value: "true", effect: "NoSchedule" },
+      "gpu=true:NoSchedule",
+    ],
+    ["operator omitted", { key: "gpu", value: "true" }, "gpu=true"],
+    [
+      "Exists with key",
+      { key: "spot", operator: "Exists", effect: "NoSchedule" },
+      "spot:NoSchedule op=Exists",
+    ],
+    ["Exists without key tolerates everything", { operator: "Exists" }, "op=Exists"],
+    [
+      "tolerationSeconds",
+      {
+        key: "node.kubernetes.io/not-ready",
+        operator: "Exists",
+        effect: "NoExecute",
+        tolerationSeconds: 300,
+      },
+      "node.kubernetes.io/not-ready:NoExecute op=Exists for 300s",
+    ],
+  ])("%s", (_, toleration, want) => {
     expect(formatToleration(toleration)).toBe(want);
   });
 });

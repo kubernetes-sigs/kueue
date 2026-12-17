@@ -22,7 +22,6 @@ import (
 	"iter"
 
 	"k8s.io/apimachinery/pkg/labels"
-	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
@@ -30,11 +29,13 @@ import (
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 )
 
-func newNativeNodeEvaluator() simulator.NodeFeasibilityEvaluator {
-	return &nativeNodeEvaluator{}
+func newNativeNodeEvaluator(nodesSnapshot *nodesSnapshot) simulator.NodeFeasibilityEvaluator {
+	return &nativeNodeEvaluator{nodesSnapshot: nodesSnapshot}
 }
 
-type nativeNodeEvaluator struct{}
+type nativeNodeEvaluator struct {
+	nodesSnapshot *nodesSnapshot
+}
 
 func (s *nativeNodeEvaluator) FindFeasibleNodes(
 	ctx context.Context,
@@ -48,26 +49,29 @@ func (s *nativeNodeEvaluator) FindFeasibleNodes(
 	respectNodeAffinityPreferredEnabled := features.Enabled(features.TASRespectNodeAffinityPreferred)
 
 	for candidate := range candidates {
-		exclusionStats.TotalNodes++
 		nodeObj := candidate.GetNode()
 		domainID := candidate.GetID()
+
+		if nodeObj != nil && !s.nodesSnapshot.isSchedulableAndReady(nodeObj.Name) {
+			continue
+		}
+		exclusionStats.TotalNodes++
 
 		// 0. Cast to matching candidate
 		matchedCandidate, ok := candidate.(simulator.MatchedCandidate)
 		if !ok {
 			return nil, fmt.Errorf("failed to cast candidate %T to simulator.MatchedCandidate", candidate)
 		}
-
 		if nodeObj == nil {
 			feasibleCandidates = append(feasibleCandidates, matchedCandidate)
 			continue
 		}
+
 		// 1. Check Tolerations against Node Taints
 		nodeTaints := nodeObj.Spec.Taints
-		taint, untolerated := corev1helpers.FindMatchingUntoleratedTaint(logger, nodeTaints, requirements.Tolerations, utiltaints.IsSchedulingTaint, true)
-		if untolerated {
+		if taint := utiltaints.FindUntoleratedSchedulingTaint(logger, nodeTaints, requirements.Tolerations, true); taint != nil {
 			logger.V(5).Info("Excluding node with untolerated taint", "domainID", domainID, "taint", taint)
-			exclusionStats.RecordExclusion(simulator.ExclusionTaints, &taint)
+			exclusionStats.RecordExclusion(simulator.ExclusionTaints, taint)
 			continue
 		}
 

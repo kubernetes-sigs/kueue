@@ -133,6 +133,16 @@
   stage: Deprecated
   from: "0.18"
   to: "0.18"
+- feature: DynamicResourceAllocation
+  default: false
+  stage: Alpha
+  from: "0.14"
+  to: "0.17"
+- feature: DynamicResourceAllocation
+  default: false
+  stage: Deprecated
+  from: "0.18"
+  to: "0.18"
 - feature: SanitizePodSets
   default: true
   stage: Beta
@@ -288,3 +298,13 @@
   stage: Deprecated
   from: "0.19"
   to: "0.20"
+- feature: DeferRayServiceFinalizationForRedisCleanup
+  default: true
+  stage: Beta
+  from: "0.19"
+  to: "0.19"
+- feature: DeferRayServiceFinalizationForRedisCleanup
+  default: false
+  stage: Deprecated
+  from: "0.20"
+  to: "0.21"

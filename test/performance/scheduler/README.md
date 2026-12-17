@@ -176,8 +176,8 @@ cohorts:
   # TAS workloads add devices: the number of devices each pod claims
 ```
 
-No kube-scheduler runs, so ResourceClaims are never allocated and devices are never consumed.
-The test measures the cost of the check, not device contention.
+No kube-scheduler runs, so ResourceClaims are never allocated.
+Kueue still holds the devices of admitted Workloads, which can limit later admissions.
 
 ```bash
 make run-tas-dra-performance-scheduler
@@ -185,6 +185,27 @@ make test-tas-dra-performance-scheduler
 ```
 
 Performance thresholds are defined in `configs/tas-dra/rangespec.yaml`.
+
+The config `configs/tas-dra-attributes/generator.yaml` runs the same scenario with devices that
+carry string and version attributes, as a GPU driver publishes, and a DeviceClass selector that
+reads the device type as well as the driver. It sets two more fields:
+
+```yaml
+dra:
+  deviceAttributes:          # attributes set on every device, in the driver's domain
+    type: {string: gpu}
+    driverVersion: {version: 550.0.0}
+  deviceClassSelector: >-    # CEL selector of the DeviceClass, matching the driver by default
+    device.driver == 'gpu.perf.example.com' &&
+    device.attributes['gpu.perf.example.com'].type == 'gpu'
+```
+
+```bash
+make run-tas-dra-attributes-performance-scheduler
+make test-tas-dra-attributes-performance-scheduler
+```
+
+Performance thresholds are defined in `configs/tas-dra-attributes/rangespec.yaml`. They are loose because no CI job runs this config yet.
 
 ## Admission Fair Sharing Tests
 

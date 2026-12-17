@@ -7,20 +7,13 @@ description: >
   Run a MultiKueue scheduled External Framework Job.
 ---
 
-{{< feature-state state="alpha" for_version="v0.14" >}}
+{{< feature-state state="beta" for_version="v0.15" >}}
 
 ## Before you begin
 
 1. Check the [MultiKueue installation guide](/docs/tasks/manage/setup_multikueue) on how to properly setup MultiKueue clusters.
 
-2. Enable the `MultiKueueAdaptersForCustomJobs` feature gate. This feature is in Alpha and is disabled by default.
-
-   To enable the feature, add the `--feature-gates=MultiKueueAdaptersForCustomJobs=true` flag to the Kueue controller manager's arguments. For example, you can apply it to your deployment with the following command:
-
-   ```bash
-   kubectl patch deployment kueue-controller-manager -n kueue-system \
-     --type='json' -p='[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--feature-gates=MultiKueueAdaptersForCustomJobs=true"}]'
-   ```
+2. Make sure the `MultiKueueAdaptersForCustomJobs` feature gate is enabled. It is enabled by default since v0.15.
 
 3. Ensure the Kueue controller has permissions for your external GVK. Example for Tekton PipelineRuns:
 

@@ -28,7 +28,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
-	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
 	workloadrayjob "sigs.k8s.io/kueue/pkg/controller/jobs/rayjob"
@@ -93,8 +92,6 @@ var _ = ginkgo.Describe("RayCluster Webhook", func() {
 					mgr.GetFieldIndexer(),
 					mgr.GetEventRecorder(constants.JobControllerName),
 					opts...)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = indexer.Setup(ctx, mgr.GetFieldIndexer())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = raycluster.SetupIndexes(ctx, mgr.GetFieldIndexer())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())

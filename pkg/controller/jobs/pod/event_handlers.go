@@ -63,6 +63,16 @@ func reconcileRequestForPodGroup(namespace, groupName string) reconcile.Request 
 	}
 }
 
+// podToReconcileRequests maps a Pod to the request that reconciles it: its
+// group's when it is in one, since a request for the Pod alone fails there.
+func podToReconcileRequests(_ context.Context, obj client.Object) []reconcile.Request {
+	p, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{reconcileRequestForPod(p)}
+}
+
 // podEventHandler will convert reconcile requests for pods in group from "<namespace>/<pod-name>" to
 // "group/<namespace>/<group-name>".
 type podEventHandler struct {

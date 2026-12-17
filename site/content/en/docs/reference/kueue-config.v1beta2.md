@@ -90,7 +90,9 @@ true and the job's namespace matches ManagedJobsNamespaceSelector.</p>
    <p>WaitForPodsReady is configuration to provide a time-based all-or-nothing
 scheduling semantics for Jobs, by ensuring all pods are ready (running
 and passing the readiness probe) within the specified time. If the timeout
-is exceeded, then the workload is evicted.</p>
+is exceeded, then the workload is evicted.
+Defaults to empty, which enables it with the defaults of each field.
+Enabling the DisableWaitForPodsReady feature gate disables it.</p>
 </td>
 </tr>
 <tr><td><code>clientConnection</code><br/>
@@ -820,11 +822,9 @@ key with the PodSet count.</p>
 </td>
 <td>
    <p>DeviceClassNames enumerates the DeviceClasses represented by this resource name.
-Each device class name must be a valid qualified name consisting of an optional DNS subdomain prefix
-followed by a slash and a DNS label, or just a DNS label.
-DNS labels consist of lower-case alphanumeric characters or hyphens,
-and must start and end with an alphanumeric character.
-DNS subdomain prefixes follow the same rules as DNS labels but can contain periods.
+Each name must be a valid DeviceClass name, which is a DNS subdomain:
+lower-case alphanumeric characters, hyphens or periods,
+starting and ending with an alphanumeric character.
 The total length of each name must not exceed 253 characters.</p>
 </td>
 </tr>
@@ -1564,7 +1564,8 @@ firstAvailable request that also names an unlisted DeviceClass. While the
 KueueDRAIntegrationExtendedResource feature gate is enabled, Kueue does not charge
 requests for an extended resource backed by a listed DeviceClass either.
 A DeviceClass listed here must not appear in DeviceClassMappings.
-Each name follows the rules of DeviceClassMapping.DeviceClassNames.
+Each name must be a valid DeviceClass name, which is a DNS subdomain of at most
+253 characters, as in DeviceClassMapping.DeviceClassNames.
 At most 16 names are allowed.
 Requires the KueueDRAExcludeDeviceClasses feature gate.</p>
 </td>
@@ -1689,7 +1690,8 @@ which is used to ensure that all Pods are ready within the specified time.</p>
 <td>
    <p>Timeout defines the time for an admitted workload to reach the
 PodsReady=true condition. When the timeout is exceeded, the workload
-evicted and requeued in the same cluster queue.</p>
+is evicted and requeued in the same cluster queue.
+Defaults to 30 minutes.</p>
 </td>
 </tr>
 <tr><td><code>blockAdmission</code><br/>

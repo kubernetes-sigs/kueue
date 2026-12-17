@@ -200,7 +200,9 @@ type ComposableJob interface {
 	// ConstructComposableWorkload builds a new Workload from all members of the ComposableJob.
 	ConstructComposableWorkload(ctx context.Context, c client.Client, r events.EventRecorder, labelKeysToCopy, annotationsToCopy sets.Set[string]) (*kueue.Workload, error)
 
-	// ListChildWorkloads returns all workloads related to the composable job.
+	// ListChildWorkloads returns the workloads owned by the composable job. A workload
+	// that matches the job, for example by name, but is owned by another object is left
+	// out, so an empty result doesn't mean that no such workload exists.
 	ListChildWorkloads(ctx context.Context, c client.Client, parent types.NamespacedName) (*kueue.WorkloadList, error)
 
 	// FindMatchingWorkloads returns related workloads: the matching ComposableJob workload

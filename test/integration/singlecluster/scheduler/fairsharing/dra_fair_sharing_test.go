@@ -188,6 +188,10 @@ var _ = ginkgo.Describe("DRA with Admission Fair Sharing", ginkgo.Label("feature
 				lqAGPU := lqAConsumed["whole-gpus"]
 				lqBCPU := lqBConsumed[corev1.ResourceCPU]
 
+				g.Expect(lqACPU.AsApproximateFloat64()).To(gomega.BeNumerically(">", 0))
+				g.Expect(lqAGPU.AsApproximateFloat64()).To(gomega.BeNumerically(">", 0))
+				g.Expect(lqBCPU.AsApproximateFloat64()).To(gomega.BeNumerically(">", 0))
+
 				lqATotal := lqACPU.AsApproximateFloat64() + lqAGPU.AsApproximateFloat64()
 				lqBTotal := lqBCPU.AsApproximateFloat64()
 

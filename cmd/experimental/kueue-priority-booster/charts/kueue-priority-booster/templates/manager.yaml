@@ -1,3 +1,4 @@
+{{- $imageTag := .Values.kueuePriorityBooster.image.tag | cat -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -48,7 +49,7 @@ spec:
       - args:
         - "--config=/etc/kueue/controller_manager_config.yaml"
         - "--zap-log-level=2"
-        image: "{{ .Values.kueuePriorityBooster.image.repository }}:{{ .Values.kueuePriorityBooster.image.tag }}"
+        image: "{{ .Values.kueuePriorityBooster.image.repository }}:{{ $imageTag | default .Chart.AppVersion }}"
         imagePullPolicy: {{ .Values.kueuePriorityBooster.image.pullPolicy }}
         name: manager
         securityContext:

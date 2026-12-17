@@ -218,7 +218,6 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
 			cl := utiltesting.NewClientBuilder().
-				WithObjects(preemptionConfig).
 				WithLists(&kueue.WorkloadList{Items: tc.admitted}).
 				Build()
 			cqCache := schdcache.New(cl)
@@ -244,7 +243,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			}
 			preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 			preemptor.ClusterQueue = "a"
-			evaluator := NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, preemptionLimits, preemptionExpectations, preemptionConfig.Name, preemptor, candidatesByName)
+			evaluator := NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), preemptionConfig, preemptionLimits, preemptionExpectations, preemptor, candidatesByName)
 
 			// When
 			calls := 1
@@ -307,6 +306,20 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		UID("zero-b-uid").
 		Limit(0).WindowSeconds(windowSeconds).
 		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj()
+	globalLimitA := utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).
+		UID("limit-a-uid").
+		Limit(1).WindowSeconds(windowSeconds)
+	globalLimitB := utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).
+		UID("limit-b-uid").
+		Limit(1).WindowSeconds(windowSeconds)
+	perCQALimitB := utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
+		UID("limit-b-uid").
+		Limit(1).WindowSeconds(windowSeconds).
+		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}})
+	perCQBLimitA := utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
+		UID("limit-a-uid").
+		Limit(1).WindowSeconds(windowSeconds).
+		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}})
 
 	type recordedEvent struct {
 		ts       time.Time
@@ -442,6 +455,88 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
 			},
 		},
+		"candidate blocked by multiple limits with equal RetryAt records lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*globalLimitB.Obj(),
+				*globalLimitA.Obj(),
+			},
+			recordedEvents: []recordedEvent{
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(globalLimitB.Obj(), policy.GlobalAggregationKey)},
+				},
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(globalLimitA.Obj(), policy.GlobalAggregationKey)},
+				},
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+				RetryAt:     new(now.Add(40 * time.Second)),
+			},
+		},
+		"candidate blocked by multiple non-expiring limits records lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*globalLimitB.Clone().Limit(0).Obj(),
+				*globalLimitA.Clone().Limit(0).Obj(),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+			},
+		},
+		"candidates blocked by limits with equal RetryAt record lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*perCQALimitB.Obj(),
+				*perCQBLimitA.Obj(),
+			},
+			recordedEvents: []recordedEvent{
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(perCQALimitB.Obj(), "a")},
+				},
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(perCQBLimitA.Obj(), "b")},
+				},
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
+				RetryAt:     new(now.Add(40 * time.Second)),
+			},
+		},
+		"candidates blocked by non-expiring limits record lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*perCQALimitB.Clone().Limit(0).Obj(),
+				*perCQBLimitA.Clone().Limit(0).Obj(),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
+			},
+		},
 		"RetryAt from earlier FindCandidates call is preserved when subsequent call hits no limits": {
 			config:           multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{*perPreempteeCQLimit},
@@ -473,11 +568,7 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 			for i := range tc.admitted {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
-			builder := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: tc.admitted})
-			if tc.config != nil {
-				builder = builder.WithObjects(tc.config)
-			}
-			cl := builder.Build()
+			cl := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: tc.admitted}).Build()
 			cqCache := schdcache.New(cl)
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			for _, cq := range clusterQueues {
@@ -499,7 +590,7 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 			if tc.config != nil {
 				preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 				preemptor.ClusterQueue = "a"
-				evaluator = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, limitsSnapshot, preemptexpectations.New(), tc.config.Name, preemptor, candidatesByName)
+				evaluator = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), tc.config, limitsSnapshot, preemptexpectations.New(), preemptor, candidatesByName)
 			}
 
 			frsPerCall := tc.frsPerCall

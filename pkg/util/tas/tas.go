@@ -215,3 +215,12 @@ func PodSetSliceRequiredTopologyConstraints(tr *kueue.PodSetTopologyRequest) []k
 		{Topology: *tr.PodSetSliceRequiredTopology, Size: size},
 	}
 }
+
+// OutermostSliceSize returns the slice size of the outermost layer: 1 without slices, 0 when the size is not set.
+func OutermostSliceSize(tr *kueue.PodSetTopologyRequest) int32 {
+	constraints := PodSetSliceRequiredTopologyConstraints(tr)
+	if len(constraints) == 0 {
+		return 1
+	}
+	return max(constraints[0].Size, 0)
+}

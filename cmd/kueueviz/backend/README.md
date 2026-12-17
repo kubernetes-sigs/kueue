@@ -83,6 +83,32 @@ CLI flags take precedence over environment variables.
 | `/ws/workload/{namespace}/{workload_name}`        | Streams updates for a specific workload |
 | `/ws/workload/{namespace}/{workload_name}/events` | Streams events for a specific workload  |
 
+### Dashboard pagination
+
+`/ws/workloads/dashboard` accepts optional `page` (zero-based) and `pageSize`
+(1–100) query parameters, plus the existing `namespace` filter. Supplying either
+pagination parameter enables pagination; defaults are page 0 and 25 rows.
+Responses include `workloads.pagination` (`page`, `pageSize`, `totalCount`) and
+`workloads.finishedCount`. Out-of-range pages are clamped to the last page,
+including after live deletions. Invalid parameters return HTTP 400 or WebSocket
+close code 4000 with an explanation.
+
+Requests without pagination parameters retain the legacy unpaginated response.
+The frontend renders that response without pagination controls, allowing either
+component to roll out first.
+
+Pagination limits full Workloads and attached pod details to the current page.
+`workloads.preemptions` contains lightweight summaries (`uid`, `namespace`,
+`name`, `reason`, `lastTransitionTime`) of all currently preempted Workloads in
+the authorized namespace scope, so alerts remain independent of page selection.
+This summary grows with the number of preempted Workloads. UID links include
+visible Workloads and their referenced preemptors within the same scope.
+
+The backend scans cached Workloads to calculate totals and sort by namespace/name,
+and lists pods in namespaces represented on the page. It uses the informer cache,
+not Kubernetes API continuation tokens. Pagination reduces response size and pod
+enrichment; it does not bound the cached Workload scan or namespace pod lists.
+
 ### REST API
 
 | Endpoint                                          | Description                             |

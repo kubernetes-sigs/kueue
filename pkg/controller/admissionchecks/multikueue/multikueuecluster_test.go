@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -64,16 +66,19 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 var (
-	errInvalidConfig = errors.New("invalid kubeconfig")
-	errCannotWatch   = errors.New("client cannot watch")
+	errInvalidConfig             = errors.New("invalid kubeconfig")
+	errCannotWatch               = errors.New("client cannot watch")
+	errUnsupportedAccessProvider = errors.New("unsupported access provider")
 )
 
 const (
@@ -161,7 +166,7 @@ func (t *testClusterProfileAccessProvider) BuildConfigFromCP(clusterprofile *inv
 			return testRestConfig(), nil
 		}
 	}
-	return nil, errors.New("unsupported access provider")
+	return nil, errUnsupportedAccessProvider
 }
 
 func testRestConfig() *rest.Config {
@@ -227,6 +232,7 @@ func TestUpdateConfig(t *testing.T) {
 		reconcileFor     string
 		remoteClients    map[string]*remoteClient
 		clusters         []kueue.MultiKueueCluster
+		cachedClusters   []kueue.MultiKueueCluster
 		secrets          []corev1.Secret
 		clusterprofiles  []inventoryv1alpha2.ClusterProfile
 		cpAccessProvider clusterProfileAccessProvider
@@ -369,7 +375,7 @@ func TestUpdateConfig(t *testing.T) {
 				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
 			},
 			wantCancelCalled: 1,
-			wantErr:          fmt.Errorf("failed to load client config, reason: BadKubeConfig, error: %w", errors.New("kubeconfig path must not be empty")),
+			wantErr:          errKubeConfigPathEmpty,
 		},
 		"missing cluster is removed": {
 			reconcileFor: "worker2",
@@ -552,7 +558,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: InsecureKubeConfig, error: %w", errors.New("tokenFile is not allowed")),
+			wantErr: errTokenFileNotAllowed,
 		},
 		"missing kubeconfig secret": {
 			reconcileFor: "worker1",
@@ -598,7 +604,7 @@ func TestUpdateConfig(t *testing.T) {
 				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
 			},
 			wantCancelCalled: 1,
-			wantErr:          fmt.Errorf("failed to load client config, reason: InsecureKubeConfig, error: %w", errors.New("tokenFile is not allowed")),
+			wantErr:          errTokenFileNotAllowed,
 		},
 		"use cluster profile": {
 			reconcileFor: "worker1",
@@ -657,7 +663,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("unsupported access provider")),
+			wantErr: errUnsupportedAccessProvider,
 		},
 		"cluster profile not found": {
 			reconcileFor: "worker1",
@@ -677,7 +683,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantClusters: []kueue.MultiKueueCluster{
 				*utiltestingapi.MakeMultiKueueCluster("worker1").
 					ClusterProfile("worker1").
-					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: clusterprofiles.multicluster.x-k8s.io \"worker1\" not found", 1).
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
 					Generation(1).
 					Obj(),
 			},
@@ -709,7 +715,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: MultiKueueClusterProfileFeatureDisabled, error: %w", errors.New("MultiKueueClusterProfile feature gate is disabled")),
+			wantErr: errClusterProfileGateDisabled,
 		},
 		"cluster profile API not served yet": {
 			reconcileFor: "worker1",
@@ -738,7 +744,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("the ClusterProfile API is not served")),
+			wantErr: errClusterProfileAPINotServed,
 		},
 		"path with feature gate off emits deprecation warning": {
 			reconcileFor: "worker1",
@@ -795,7 +801,35 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"invalid": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadRestConfig, error: %w", errors.New("bearerTokenFile is not allowed")),
+			wantErr: errBearerTokenFileNotAllowed,
+		},
+		"stale cached status matching the new condition is not skipped": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			cachedClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
+					Generation(1).
+					ResourceVersion("1").
+					Obj(),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{supportedProviders: map[string]bool{}},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
+			wantErr:           errStatusUpdateFailed,
 		},
 	}
 
@@ -807,6 +841,19 @@ func TestUpdateConfig(t *testing.T) {
 			builder = builder.WithLists(&corev1.SecretList{Items: tc.secrets})
 			builder = builder.WithLists(&inventoryv1alpha2.ClusterProfileList{Items: tc.clusterprofiles})
 			builder = builder.WithStatusSubresource(slices.Map(tc.clusters, func(c *kueue.MultiKueueCluster) client.Object { return c })...)
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if mkc, isMKC := obj.(*kueue.MultiKueueCluster); isMKC {
+						for i := range tc.cachedClusters {
+							if tc.cachedClusters[i].Name == key.Name {
+								tc.cachedClusters[i].DeepCopyInto(mkc)
+								return nil
+							}
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
 			c := builder.Build()
 
 			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
@@ -851,13 +898,8 @@ func TestUpdateConfig(t *testing.T) {
 
 			cancelCalledCount = 0
 			res, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: tc.reconcileFor})
-			if diff := cmp.Diff(gotErr, tc.wantErr, cmp.Comparer(func(a, b error) bool {
-				if a == nil || b == nil {
-					return a == b
-				}
-				return a.Error() == b.Error()
-			})); diff != "" {
-				t.Errorf("unexpected reconcile error: \nwant:\n%v\ngot:%v\n", tc.wantErr, gotErr)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected reconcile error (-want/+got):\n%s", diff)
 			}
 
 			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
@@ -1917,15 +1959,27 @@ func TestSetRemoteClientConfigDoesNotBlockOtherClusters(t *testing.T) {
 }
 
 func TestValidateKubeConfigPath(t *testing.T) {
-	allowedDir := t.TempDir()
+	root := t.TempDir()
+	allowedDir := filepath.Join(root, "kueue")
+	// A sibling directory whose name starts with the name of the allowed dir.
+	siblingDir := filepath.Join(root, "kueue-other")
+	for _, dir := range []string{allowedDir, siblingDir} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+	}
 	// Create a real file under the allowed dir to test symlink resolution.
 	validFile := filepath.Join(allowedDir, "worker.kubeconfig")
 	if err := os.WriteFile(validFile, []byte("test"), 0644); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
+	siblingFile := filepath.Join(siblingDir, "worker.kubeconfig")
+	if err := os.WriteFile(siblingFile, []byte("test"), 0644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
 
 	// Create a symlink inside allowedDir that points outside.
-	externalFile := filepath.Join(t.TempDir(), "external-secret")
+	externalFile := filepath.Join(root, "external-secret")
 	if err := os.WriteFile(externalFile, []byte("token"), 0644); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
@@ -1938,8 +1992,7 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		path          string
 		allowedPrefix string
 		featureGate   bool
-		wantErr       bool
-		errContains   string
+		wantErr       error
 	}{
 		"safe FG disabled allows any path (legacy)": {
 			path:          "/any/arbitrary/path",
@@ -1954,51 +2007,44 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		"empty path": {
 			path:          "",
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "must not be empty",
+			wantErr:       errKubeConfigPathEmpty,
 			featureGate:   true,
 		},
 		"path with dot-dot traversal": {
 			path:          filepath.Join(allowedDir, "..", "etc", "passwd"),
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "cannot resolve kubeconfig path symlinks",
+			wantErr:       fs.ErrNotExist,
 			featureGate:   true,
 		},
 		"path outside prefix": {
-			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			path:          externalFile,
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "cannot resolve kubeconfig path symlinks",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"relative path rejected": {
 			path:          "relative/path/file",
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "must be absolute",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"symlink escape rejected": {
 			path:          symlink,
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "not under",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"SA token path rejected": {
 			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
 			allowedPrefix: "/etc/multikueue/kubeconfigs",
-			wantErr:       true,
-			errContains:   "not under",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"prefix name collision": {
-			// /etc/kueue-other should not match prefix /etc/kueue
-			path:          "/etc/kueue-other/file",
-			allowedPrefix: "/etc/kueue",
-			wantErr:       true,
-			errContains:   "not under",
+			// kueue-other should not match prefix kueue
+			path:          siblingFile,
+			allowedPrefix: allowedDir,
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 	}
@@ -2007,15 +2053,8 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.MultiKueueKubeConfigPathValidation, tc.featureGate)
 			_, err := validateKubeConfigPath(t.Context(), tc.path, tc.allowedPrefix)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tc.errContains)
-				}
-				if !strings.Contains(err.Error(), tc.errContains) {
-					t.Errorf("error %q does not contain %q", err.Error(), tc.errContains)
-				}
-			} else if err != nil {
-				t.Errorf("unexpected error: %v", err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 		})
 	}
@@ -2251,7 +2290,6 @@ func TestClientConfigToRESTConfig(t *testing.T) {
 }
 
 func TestClientConfigRateLimiterSharedAcrossRESTConfigCopies(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.MultiKueueReuseClientConnectionConfigForWorkers, true)
 	config := &clientConfig{
 		Kubeconfig: []byte(testKubeconfig("worker1")),
 		ClientConnection: &configapi.ClientConnection{
@@ -2352,6 +2390,47 @@ func TestClustersReconcilerWorkerClientConstruction(t *testing.T) {
 				t.Errorf("unexpected constructed client RateLimiter presence: want %t, got %t", tc.wantRateLimiter, got)
 			}
 		})
+	}
+}
+
+func TestClustersReconcilerClearsMetricsOfRemovedCluster(t *testing.T) {
+	counters := map[string]*prometheus.CounterVec{
+		"dispatched": metrics.MultiKueueWorkloadsDispatchedTotal,
+		"admitted":   metrics.MultiKueueWorkloadsAdmittedTotal,
+		"evicted":    metrics.MultiKueueWorkloadsEvictedTotal,
+	}
+	for _, vec := range counters {
+		vec.Reset()
+		t.Cleanup(vec.Reset)
+	}
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+	reconciler := newClustersReconciler(getClientBuilder(ctx).Build(), TestNamespace,
+		withAdapters(adapters),
+		withEventRecorder(&utiltesting.EventRecorder{}),
+	)
+
+	// The same ClusterQueue references both workers.
+	for _, cluster := range []string{"worker1", "worker2"} {
+		metrics.ReportMultiKueueWorkloadDispatched("cq1", cluster, nil)
+		metrics.ReportMultiKueueWorkloadAdmitted("cq1", cluster, nil)
+		metrics.ReportMultiKueueWorkloadEvicted("cq1", cluster, kueue.WorkloadEvictedByPreemption, nil)
+	}
+
+	// worker1 has no MultiKueueCluster, as after its deletion.
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+
+	// worker1 series are dropped, while other clusters keep their series.
+	for name, vec := range counters {
+		if got := len(testingmetrics.CollectFilteredGaugeVec(vec, map[string]string{"cluster": "worker1"})); got != 0 {
+			t.Errorf("expected worker1 %s series to be dropped, got %d series", name, got)
+		}
+		if got := len(testingmetrics.CollectFilteredGaugeVec(vec, map[string]string{"cluster": "worker2"})); got != 1 {
+			t.Errorf("expected worker2 %s series to remain, got %d series", name, got)
+		}
 	}
 }
 

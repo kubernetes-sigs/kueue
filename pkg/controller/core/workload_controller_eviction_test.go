@@ -319,7 +319,7 @@ func TestReconcileEviction(t *testing.T) {
 						Reason:  "DeactivatedDueToAdmissionCheck",
 						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check-1"`,
 					},
-					// In a real cluster this condition would be removed but it cant be in the fake cluster
+					// In a real cluster this condition would be removed but it can't be in the fake cluster
 					metav1.Condition{
 						Type:    kueue.WorkloadDeactivationTarget,
 						Status:  metav1.ConditionTrue,

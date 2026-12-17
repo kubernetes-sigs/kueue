@@ -22,7 +22,6 @@ package v1alpha1
 // with apply.
 type CapacityDistributionApplyConfiguration struct {
 	// subtreeRootQuotaRef identifies the root of the quota subtree.
-	//
 	SubtreeRootQuotaRef *CapacityDistributionSubtreeRootRefApplyConfiguration `json:"subtreeRootQuotaRef,omitempty"`
 	// effectiveQuotasTTLSeconds is how long, in seconds, the effective quota
 	// written by this DQO stays valid without renewal. When set, DQO sets

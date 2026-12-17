@@ -136,7 +136,6 @@ func TestBaseWebhookDefault(t *testing.T) {
 		"job in managed namespace gets the default workload priority class label": {
 			defaultWpcExist:              true,
 			managedJobsNamespaceSelector: unmanagedNsSelector,
-			featureGates:                 map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			job:                          utiljob.MakeJob("job", metav1.NamespaceDefault).Obj(),
 			want: utiljob.MakeJob("job", metav1.NamespaceDefault).
 				WorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).
@@ -146,7 +145,6 @@ func TestBaseWebhookDefault(t *testing.T) {
 		"job in unmanaged namespace should not get the default workload priority class label": {
 			defaultWpcExist:              true,
 			managedJobsNamespaceSelector: unmanagedNsSelector,
-			featureGates:                 map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			job:                          utiljob.MakeJob("job", "unmanaged-ns").Obj(),
 			want:                         utiljob.MakeJob("job", "unmanaged-ns").Obj(),
 			namespaces:                   unmanagedNs,
@@ -176,8 +174,9 @@ func TestBaseWebhookDefault(t *testing.T) {
 				}
 			}
 			if tc.featureGates[features.MultiKueue] {
-				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("multikueue", metav1.NamespaceDefault).
-					ClusterQueue("cluster-queue").Obj()); err != nil {
+				lq := utiltestingapi.MakeLocalQueue("multikueue", metav1.NamespaceDefault).
+					ClusterQueue("cluster-queue").Obj()
+				if err := queueManager.AddLocalQueue(ctx, lq); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 				cq := *utiltestingapi.MakeClusterQueue("cluster-queue").
@@ -185,6 +184,9 @@ func TestBaseWebhookDefault(t *testing.T) {
 					Obj()
 				if err := cqCache.AddClusterQueue(ctx, &cq); err != nil {
 					t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				}
+				if err := cqCache.AddLocalQueue(lq); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", lq.Namespace, lq.Name, err)
 				}
 				ac := utiltestingapi.MakeAdmissionCheck("admission-check").
 					ControllerName(kueue.MultiKueueControllerName).

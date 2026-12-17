@@ -23,6 +23,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/duration"
 	testingclock "k8s.io/utils/clock/testing"
@@ -31,6 +32,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -44,6 +46,46 @@ var _ = ginkgo.Describe("Kueuectl List", func() {
 
 	ginkgo.AfterEach(func() {
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.When("List Pods", func() {
+		var labelPod, annotationPod, otherPod *corev1.Pod
+		ginkgo.BeforeEach(func() {
+			labelPod = testingpod.MakePod("train-0", ns.Name).GroupNameLabel("train").Obj()
+			annotationPod = testingpod.MakePod("train-1", ns.Name).GroupNameAnnotation("train").Obj()
+			otherPod = testingpod.MakePod("other-0", ns.Name).GroupNameAnnotation("other").Obj()
+			behavioral.MustCreate(ctx, k8sClient, labelPod)
+			behavioral.MustCreate(ctx, k8sClient, annotationPod)
+			behavioral.MustCreate(ctx, k8sClient, otherPod)
+		})
+
+		ginkgo.It("Should list mixed Pod group members only in the label-based Pod's namespace", func() {
+			otherNs := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ns-other-")
+			ginkgo.DeferCleanup(func() {
+				gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, otherNs)).To(gomega.Succeed())
+			})
+			sameGroupNamePod := testingpod.MakePod("train-other-ns", otherNs.Name).GroupNameLabel("train").Obj()
+			behavioral.MustCreate(ctx, k8sClient, sameGroupNamePod)
+
+			output, errOutput := executeKueuectl(cfg, []string{"list", "pods", "-A", "--for", "pod/" + labelPod.Name})
+			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring("listing all Pods in namespace %q", ns.Name))
+			gomega.Expect(output.String()).To(gomega.ContainSubstring(labelPod.Name))
+			gomega.Expect(output.String()).To(gomega.ContainSubstring(annotationPod.Name))
+			gomega.Expect(output.String()).NotTo(gomega.ContainSubstring(otherPod.Name))
+			gomega.Expect(output.String()).NotTo(gomega.ContainSubstring(sameGroupNamePod.Name))
+		})
+
+		ginkgo.It("Should list mixed Pod group members as JSON for an annotation-based Pod", func() {
+			output, errOutput := executeKueuectl(cfg, []string{"list", "pods", "--namespace", ns.Name, "--for", "pod/" + annotationPod.Name, "-o", "json"})
+			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring("listing all Pods in namespace %q", ns.Name))
+
+			var pods corev1.PodList
+			gomega.Expect(json.Unmarshal(output.Bytes(), &pods)).To(gomega.Succeed())
+			gomega.Expect(pods.Items).To(gomega.ConsistOf(
+				gomega.HaveField("Name", labelPod.Name),
+				gomega.HaveField("Name", annotationPod.Name),
+			))
+		})
 	})
 
 	ginkgo.When("List LocalQueue", func() {
@@ -273,6 +315,23 @@ wl2                                             very-long-local-queue-name      
 					duration.HumanDuration(executeTime.Sub(wl1.CreationTimestamp.Time)),
 					duration.HumanDuration(executeTime.Sub(wl2.CreationTimestamp.Time)),
 				)))
+		})
+
+		ginkgo.It("Should print workloads list with the API group in JOB TYPE", func() {
+			wlOwned := utiltestingapi.MakeWorkload("wl-owned", ns.Name).
+				Queue("lq1").
+				OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "job1-uid").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOwned)
+
+			executeTime := time.Now()
+			output, errOutput := executeKueuectl(cfg, []string{"list", "workload", "--field-selector",
+				fmt.Sprintf("metadata.name=%s", wlOwned.Name), "--namespace", ns.Name}, withClock(testingclock.NewFakeClock(executeTime)))
+			gomega.Expect(errOutput.String()).Should(gomega.BeEmpty())
+			gomega.Expect(output.String()).Should(gomega.Equal(fmt.Sprintf(`NAME       JOB TYPE    JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl-owned   job.batch   job1       lq1                         PENDING                                   %s
+`,
+				duration.HumanDuration(executeTime.Sub(wlOwned.CreationTimestamp.Time)))))
 		})
 
 		ginkgo.It("Should filter workloads by status.admission.clusterQueue field selector", func() {

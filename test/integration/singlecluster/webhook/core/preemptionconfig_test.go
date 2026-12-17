@@ -22,8 +22,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 const (
@@ -67,8 +67,7 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 
 				err := k8sClient.Create(ctx, pc)
 				if wantErrMessage != "" {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrMessage))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErrMessage))
 					return
 				}
 				gomega.Expect(err).To(gomega.Succeed())
@@ -115,8 +114,7 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 
 				err := k8sClient.Create(ctx, pc)
 				if wantErrMessage != "" {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrMessage))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErrMessage))
 					return
 				}
 				gomega.Expect(err).To(gomega.Succeed())
@@ -265,8 +263,7 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
 				fetched.Spec.Rules[0].CandidateSelectors[0].NumericLabels[0].MinValue = new(maxValue + 1)
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(minMaxValueErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(minMaxValueErrorMessage))
 			})
 
 			ginkgo.By("Allowing an update that sets minValue equal to maxValue", func() {
@@ -289,8 +286,7 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
 				fetched.Spec.Rules[0].CandidateSelectors[0].NumericLabels[0].MinValue = new(int32(-1))
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(negativeValueErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(negativeValueErrorMessage))
 			})
 
 			ginkgo.By("Rejecting an update that sets negative maxValue", func() {
@@ -299,8 +295,7 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 				fetched.Spec.Rules[0].CandidateSelectors[0].NumericLabels[0].MinValue = nil
 				fetched.Spec.Rules[0].CandidateSelectors[0].NumericLabels[0].MaxValue = new(int32(-1))
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(negativeValueErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(negativeValueErrorMessage))
 			})
 		})
 	})

@@ -23,7 +23,7 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -91,7 +91,6 @@ var _ jobframework.GenericJob = (*RayService)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*RayService)(nil)
 var _ jobframework.JobWithManagedBy = (*RayService)(nil)
 var _ jobframework.ElasticWorkloadNameProvider = (*RayService)(nil)
-var _ jobframework.JobWithSkip = (*RayService)(nil)
 var _ jobframework.JobWithCustomEquivalenceOptions = (*RayService)(nil)
 var _ jobframework.JobWithPartialPreemption = (*RayService)(nil)
 
@@ -111,7 +110,7 @@ func (j *RayService) IsSuspended() bool {
 }
 
 func (j *RayService) IsActive() bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
 }
 
 func (j *RayService) Suspend() {
@@ -120,17 +119,6 @@ func (j *RayService) Suspend() {
 		return
 	}
 	j.Spec.Suspend = true
-}
-
-// If GCS fault tolerance is enabled, a Redis cleanup K8s Job may be created to clean up the RayCluster's Redis namespace.
-// Defer the finalization of the RayService's Workload until the cleanup Job completes, to avoid the Redis cleanup Job hanging.
-//
-// TODO(#12820): this is gated by DeferRayServiceFinalizationForRedisCleanup as a temporary workaround. Remove the gate
-// once the generic FinishOrphanedWorkloads owner-deletion check lands.
-func (j *RayService) Skip(context.Context) bool {
-	return features.Enabled(features.DeferRayServiceFinalizationForRedisCleanup) &&
-		!j.DeletionTimestamp.IsZero() &&
-		rayutils.IsGCSFaultToleranceEnabled(&j.Spec.RayClusterSpec, j.Annotations)
 }
 
 func (j *RayService) GVK() schema.GroupVersionKind {
@@ -209,7 +197,7 @@ func (j *RayService) SetManagedBy(managedBy *string) {
 }
 
 func (j *RayService) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
 }
 
 func (j *RayService) GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error) {

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	"sigs.k8s.io/kueue/pkg/dra"
@@ -57,7 +58,13 @@ type ClusterQueueSnapshot struct {
 	Labels map[string]string
 	// AssignmentPlanner configures which assignment planner
 	// the ClusterQueue's Workloads prefer to use.
-	// Defaults to KueueNative when the annotation is not set.
+	// Set to:
+	//  - KueueNative when SchedulerLibraryIntegration disabled.
+	//  - KubeSchedulerShallowIntegration when SchedulerLibraryIntegration enabled
+	//    but SchedulerLibraryDeepIntegration disabled,
+	//  - the value of the ClusterQueue's PreferredAssignmentPlannerAnnotation
+	//    when SchedulerLibraryDeepIntegration enabled.
+	//
 	AssignmentPlanner  kueue.AssignmentPlannerName
 	draBackedResources *dra.ExtendedResourceCache
 	ResourceGroups     []resourcegroups.ResourceGroup
@@ -68,6 +75,9 @@ type ClusterQueueSnapshot struct {
 	WorkloadsNotReady sets.Set[workload.Reference]
 	NamespaceSelector labels.Selector
 	Preemption        kueue.ClusterQueuePreemption
+	// PreemptionConfig is a copy of the PreemptionConfig named by PreemptionConfigName,
+	// or nil when the Cache does not hold that PreemptionConfig.
+	PreemptionConfig *kueuealpha.PreemptionConfig
 	// PreemptionConfigName is the name of the PreemptionConfig referenced by the ClusterQueue.
 	// Only present when the ConfigurablePreemptions feature gate is enabled.
 	PreemptionConfigName      *string

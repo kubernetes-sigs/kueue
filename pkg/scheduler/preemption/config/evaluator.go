@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -68,13 +67,10 @@ type PreemptionEvaluator struct {
 	// blockingLimit holds information about the preemption limit blocking the
 	// selection of some candidates. If multiple PreemptionLimits are blocking
 	// selection, it contains the limit expected to unlock candidates at the
-	// earliest possible time. If selection is blocked and the limit is not
-	// expected to elapse at any point, RetryAt is nil; otherwise
-	// retryAt <= blockingLimit.RetryAt.
+	// earliest possible time (breaking ties by lexicographically smallest limit
+	// name). If selection is blocked and the limit is not expected to elapse at
+	// any point, RetryAt is nil; otherwise retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
-	// newCandidateFilters is replaced in tests to add WorkloadTimeFilters.
-	// TODO(#17600): Drop once NewCandidateFilters builds them.
-	newCandidateFilters func(logr.Logger, time.Time, *kueuealpha.PreemptionConfigPreemptionCandidateSelector, *workload.Info, *schdcache.Snapshot) (filters.CandidateFilters, []*filters.FilterBuildError)
 }
 
 // NewPreemptionEvaluator returns the PreemptionEvaluator of the given preemptor for the
@@ -90,37 +86,30 @@ func NewPreemptionEvaluator(
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
 	return &PreemptionEvaluator{
-		ctx:                 ctx,
-		log:                 log,
-		clock:               clock,
-		config:              config,
-		preemptionLimiter:   preemptionLimiter,
-		preemptor:           preemptor,
-		candidatesOrdering:  candidatesOrdering,
-		newCandidateFilters: filters.NewCandidateFilters,
+		ctx:                ctx,
+		log:                log,
+		clock:              clock,
+		config:             config,
+		preemptionLimiter:  preemptionLimiter,
+		preemptor:          preemptor,
+		candidatesOrdering: candidatesOrdering,
 	}
 }
 
 // NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator of the given preemptor for
-// the PreemptionConfig with the given name, within the given limitsSnapshot. It returns nil if
-// the PreemptionConfig cannot be read, or if ConfigurablePreemptionLimits is enabled and
-// limitsSnapshot is nil or a PreemptionLimit in it is invalid.
+// the given PreemptionConfig, within the given limitsSnapshot. It returns nil if
+// ConfigurablePreemptionLimits is enabled and limitsSnapshot is nil or a PreemptionLimit in
+// it is invalid.
 func NewEvaluatorForPreemptionConfig(
 	ctx context.Context,
 	log logr.Logger,
 	clock clock.Clock,
-	cl client.Client,
+	preemptionConfig *kueuealpha.PreemptionConfig,
 	limitsSnapshot *limits.PreemptionLimitsSnapshot,
 	preemptionExpectations *expectations.Store,
-	preemptionConfigName string,
 	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
-	preemptionConfig := &kueuealpha.PreemptionConfig{}
-	if err := cl.Get(ctx, client.ObjectKey{Name: preemptionConfigName}, preemptionConfig); err != nil {
-		log.Error(err, "Failed to get PreemptionConfig", "preemptionConfigName", preemptionConfigName)
-		return nil
-	}
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
@@ -130,7 +119,7 @@ func NewEvaluatorForPreemptionConfig(
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfigName)
+			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfig.Name)
 			return nil
 		}
 	}
@@ -357,7 +346,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 		ruleReference := policy.PreemptionConfigRuleReference(rule.Name)
 		retryAtByUID := map[types.UID]*time.Time{}
 		for selectorIndex, selector := range rule.CandidateSelectors {
-			filter, buildErrs := p.newCandidateFilters(p.log, now, &selector, p.preemptor, snapshot)
+			filter, buildErrs := filters.NewCandidateFilters(p.log, now, &selector, p.preemptor, snapshot)
 			if len(buildErrs) > 0 {
 				for _, bErr := range buildErrs {
 					errs = append(errs, fmt.Errorf("preemptionConfig %q rule %q candidateSelectors[%d]: %w", p.config.Name, rule.Name, selectorIndex, bErr))

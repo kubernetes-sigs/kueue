@@ -18,6 +18,7 @@ package dra
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,7 +107,7 @@ func (r resourceClaimsForPod) withFromDevices(fromDevices []int) []*resourceapi.
 }
 
 // keyForNode names the claims node needs, for caching counts. Each key is computed on
-// first use.
+// first use. It is a digest, because the count cache keeps it for every node.
 func (r *resourceClaimsForPod) keyForNode(node *corev1.Node) (string, error) {
 	fromDevices := r.fromDevices(node)
 	switch len(fromDevices) {
@@ -146,7 +147,7 @@ func cachedClaimsKey(key *string, claims []*resourceapi.ResourceClaim) (string, 
 	if err != nil {
 		return "", err
 	}
-	*key = string(encoded)
+	*key = fmt.Sprintf("%x", sha256.Sum256(encoded))
 	return *key, nil
 }
 

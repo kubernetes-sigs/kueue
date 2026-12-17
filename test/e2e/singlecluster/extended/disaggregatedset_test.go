@@ -23,7 +23,6 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,7 +38,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingds "sigs.k8s.io/kueue/pkg/util/testingjobs/disaggregatedset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -193,7 +191,7 @@ var _ = ginkgo.Describe("DisaggregatedSet integration", ginkgo.Label("area:singl
 		wl := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(admitted), wl)).To(gomega.Succeed())
 		gomega.Expect(wl.UID).To(gomega.Equal(admitted.UID))
-		gomega.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+		gomega.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 		gomega.Expect(wl.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadAdmitted))
 	}
 
@@ -278,7 +276,7 @@ var _ = ginkgo.Describe("DisaggregatedSet integration", ginkgo.Label("area:singl
 		ginkgo.By("scaling back to one slice, which releases the quota of the removed slice", func() {
 			update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) { ds.Spec.Slices = new(int32(1)) })
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, sliceKey(ds, 1), &kueue.Workload{}))).To(gomega.BeTrue())
+				g.Expect(k8sClient.Get(ctx, sliceKey(ds, 1), &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			expectPodsRunning(ds, 0, client.MatchingLabels{disaggregatedsetv1.SliceLabelKey: "1"})
 			expectPodsRunning(ds, 1, client.MatchingLabels{disaggregatedsetv1.SliceLabelKey: "0"})
@@ -301,7 +299,7 @@ var _ = ginkgo.Describe("DisaggregatedSet integration", ginkgo.Label("area:singl
 				}
 			})
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, sliceKey(ds, 0), &kueue.Workload{}))).To(gomega.BeTrue())
+				g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			expectPodsRunning(ds, 0, nil)
 		})

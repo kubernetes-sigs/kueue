@@ -113,16 +113,6 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.21"
-- name: DeferRayServiceFinalizationForRedisCleanup
-  versionedSpecs:
-  - default: true
-    lockToDefault: false
-    preRelease: Beta
-    version: "0.19"
-  - default: false
-    lockToDefault: false
-    preRelease: Deprecated
-    version: "0.20"
 - name: DeploymentJobUIDLabel
   versionedSpecs:
   - default: true
@@ -141,6 +131,10 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.19"
+  - default: false
+    lockToDefault: false
+    preRelease: Deprecated
+    version: "0.21"
 - name: DisaggregatedSetIntegration
   versionedSpecs:
   - default: false
@@ -293,6 +287,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: JobsWatchWorkloadPriorityClasses
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.22"
 - name: KubeRayEvictOnInconsistentTopologyRequest
   versionedSpecs:
   - default: false
@@ -917,6 +917,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: ValidateEffectiveRequestsOnPodTemplateUpdate
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.22"
 - name: ValidateRayAndSparkJobUpdates
   versionedSpecs:
   - default: true

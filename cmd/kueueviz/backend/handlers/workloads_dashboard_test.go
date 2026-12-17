@@ -29,11 +29,11 @@ import (
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 type fakeDashboardClient struct {
-	workloads []kueueapi.Workload
+	workloads []kueue.Workload
 	pods      []corev1.Pod
 
 	podListCallsByNamespace map[string]int
@@ -50,7 +50,7 @@ func (d *fakeDashboardClient) List(_ context.Context, list ctrlclient.ObjectList
 	}
 
 	switch l := list.(type) {
-	case *kueueapi.WorkloadList:
+	case *kueue.WorkloadList:
 		for _, workload := range d.workloads {
 			if listOpts.Namespace == "" || workload.Namespace == listOpts.Namespace {
 				l.Items = append(l.Items, workload)
@@ -79,7 +79,7 @@ func (d *fakeDashboardClient) GetInformerForKind(_ context.Context, _ schema.Gro
 
 func TestFetchWorkloadsDashboardDataDoesNotListPodsPerWorkload(t *testing.T) {
 	client := &fakeDashboardClient{
-		workloads: []kueueapi.Workload{
+		workloads: []kueue.Workload{
 			makeDashboardWorkload("wl-1", "ns-1", "wl-uid-1", "job-uid-1"),
 			makeDashboardWorkload("wl-2", "ns-1", "wl-uid-2", "job-uid-2"),
 		},
@@ -90,7 +90,7 @@ func TestFetchWorkloadsDashboardDataDoesNotListPodsPerWorkload(t *testing.T) {
 	}
 	h := &Handlers{client: client}
 
-	_, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{})
+	_, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestFetchWorkloadsDashboardDataDoesNotListPodsPerWorkload(t *testing.T) {
 
 func TestFetchWorkloadsDashboardDataKeepsPodsNamespaceScoped(t *testing.T) {
 	client := &fakeDashboardClient{
-		workloads: []kueueapi.Workload{
+		workloads: []kueue.Workload{
 			makeDashboardWorkload("wl-1", "ns-1", "wl-uid-1", "job-uid-1"),
 			makeDashboardWorkload("wl-2", "ns-2", "wl-uid-2", "job-uid-2"),
 		},
@@ -119,7 +119,7 @@ func TestFetchWorkloadsDashboardDataKeepsPodsNamespaceScoped(t *testing.T) {
 	}
 	h := &Handlers{client: client}
 
-	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{})
+	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestFetchWorkloadsDashboardDataKeepsPodsNamespaceScoped(t *testing.T) {
 
 func TestFetchWorkloadsDashboardDataSkipsPodsWithoutControllerUID(t *testing.T) {
 	client := &fakeDashboardClient{
-		workloads: []kueueapi.Workload{
+		workloads: []kueue.Workload{
 			makeDashboardWorkload("wl-1", "ns-1", "wl-uid-1", "job-uid-1"),
 			// Pod group Workloads have no job UID label.
 			{Name: "pod-group-1", Namespace: "ns-1", UID: "wl-uid-2"},
@@ -160,7 +160,7 @@ func TestFetchWorkloadsDashboardDataSkipsPodsWithoutControllerUID(t *testing.T) 
 	}
 	h := &Handlers{client: client}
 
-	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{})
+	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 	unrelatedPod := corev1.Pod{Name: "unrelated", Namespace: "ns-1"}
 
 	cases := map[string]struct {
-		workload kueueapi.Workload
+		workload kueue.Workload
 		pods     []corev1.Pod
 		wantPods []string
 	}{
@@ -196,7 +196,7 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 			wantPods: []string{"job-wl-0"},
 		},
 		"pod group named by label": {
-			workload: kueueapi.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
+			workload: kueue.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
 			pods: []corev1.Pod{
 				{Name: "group-0", Namespace: "ns-1", Labels: map[string]string{"kueue.x-k8s.io/pod-group-name": "group"}},
 				{Name: "group-1", Namespace: "ns-1", Labels: map[string]string{"kueue.x-k8s.io/pod-group-name": "group"}},
@@ -205,7 +205,7 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 			wantPods: []string{"group-0", "group-1"},
 		},
 		"pod group named by annotation": {
-			workload: kueueapi.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
+			workload: kueue.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
 			pods: []corev1.Pod{
 				{Name: "group-0", Namespace: "ns-1", Annotations: map[string]string{"kueue.x-k8s.io/pod-group-name": "group"}},
 				unrelatedPod,
@@ -213,7 +213,7 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 			wantPods: []string{"group-0"},
 		},
 		"pod group with a prebuilt Workload": {
-			workload: kueueapi.Workload{Name: "prebuilt", Namespace: "ns-1", UID: "wl-uid-1"},
+			workload: kueue.Workload{Name: "prebuilt", Namespace: "ns-1", UID: "wl-uid-1"},
 			pods: []corev1.Pod{
 				{Name: "group-0", Namespace: "ns-1", Labels: map[string]string{
 					"kueue.x-k8s.io/pod-group-name":         "group",
@@ -224,7 +224,7 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 			wantPods: []string{"group-0"},
 		},
 		"pod group named like the Workload but with another prebuilt Workload": {
-			workload: kueueapi.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
+			workload: kueue.Workload{Name: "group", Namespace: "ns-1", UID: "wl-uid-1"},
 			pods: []corev1.Pod{
 				{Name: "group-0", Namespace: "ns-1", Annotations: map[string]string{
 					"kueue.x-k8s.io/pod-group-name":         "group",
@@ -247,12 +247,12 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			client := &fakeDashboardClient{
-				workloads: []kueueapi.Workload{tc.workload},
+				workloads: []kueue.Workload{tc.workload},
 				pods:      tc.pods,
 			}
 			h := &Handlers{client: client}
 
-			got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{})
+			got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "ns-1", middleware.Identity{}, nil)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -286,8 +286,8 @@ func dashboardWorkloadItems(t *testing.T, got any) []workloadResult {
 	return items
 }
 
-func makeDashboardWorkload(name, namespace, uid, jobUID string) kueueapi.Workload {
-	return kueueapi.Workload{
+func makeDashboardWorkload(name, namespace, uid, jobUID string) kueue.Workload {
+	return kueue.Workload{
 		Name:      name,
 		Namespace: namespace,
 		UID:       types.UID(uid),
@@ -309,14 +309,14 @@ func makeDashboardPod(name, namespace, controllerUID string) corev1.Pod {
 
 func TestFetchWorkloadsDashboardDataWorkloadsByUIDIncludesNamespace(t *testing.T) {
 	client := &fakeDashboardClient{
-		workloads: []kueueapi.Workload{
+		workloads: []kueue.Workload{
 			makeDashboardWorkload("wl-1", "ns-1", "wl-uid-1", "job-uid-1"),
 			makeDashboardWorkload("wl-1", "ns-2", "wl-uid-2", "job-uid-2"),
 		},
 	}
 	h := &Handlers{client: client}
 
-	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{})
+	got, _, err := h.fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

@@ -22,7 +22,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -80,7 +80,7 @@ var _ = ginkgo.Describe("Zero-count flavor retry", ginkgo.Label("area:scheduler"
 		// before the next scheduling attempt, without changing either PodSet.
 		setFakeSubResourcePatchResponseHookSpec(func(obj client.Object, err error) (fakeClientUsage, error) {
 			wl, ok := obj.(*kueue.Workload)
-			if err == nil && ok && client.ObjectKeyFromObject(wl) == rootKey && meta.IsStatusConditionFalse(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
+			if err == nil && ok && client.ObjectKeyFromObject(wl) == rootKey && apimeta.IsStatusConditionFalse(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
 				pauseOnce.Do(func() {
 					close(paused)
 					select {

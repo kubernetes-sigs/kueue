@@ -36,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
@@ -52,6 +53,21 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
+
+// nodeReadinessSnapshot returns a nodesSnapshot that records only which of the
+// given nodes are unschedulable or not Ready.
+func nodeReadinessSnapshot(nodes []*corev1.Node) *nodesSnapshot {
+	var unschedulableOrNotReady sets.Set[string]
+	for _, n := range nodes {
+		if n.Spec.Unschedulable || !tas.IsNodeStatusConditionTrue(n.Status.Conditions, corev1.NodeReady) {
+			if unschedulableOrNotReady == nil {
+				unschedulableOrNotReady = sets.New[string]()
+			}
+			unschedulableOrNotReady.Insert(n.Name)
+		}
+	}
+	return &nodesSnapshot{unschedulableOrNotReadyNodes: unschedulableOrNotReady}
+}
 
 type testDomainSpec struct {
 	domain domain
@@ -2221,9 +2237,76 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 				snapshot.updateTASUsage(tas.DomainID([]string{"b1", "r1"}),
 					oneCPU.ScaledUp(int64(tc.priorRackUsage)), add, tc.priorRackUsage)
 			}
-			gotFit := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator())).Failure() == nil
+			gotFit := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)))).Failure() == nil
 			if gotFit != tc.wantFit {
 				t.Errorf("FindTopologyAssignmentsForFlavor() fit = %t, want %t", gotFit, tc.wantFit)
+			}
+		})
+	}
+}
+
+func TestFindAssignmentsForPodSetGroup(t *testing.T) {
+	const groupName = "training"
+	const oversizedGroupReason = "PodSet group has 3 PodSets, exceeding the TAS limit of 2"
+	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
+	leader := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("leader", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	workers := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("workers", 2).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             2,
+		SinglePodRequests: oneCPU,
+	}
+	evaluator := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("evaluator", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	nodes := []*corev1.Node{node.MakeNode("n1").Label(corev1.LabelHostname, "n1").StatusAllocatable(corev1.ResourceList{
+		corev1.ResourceCPU:  resource.MustParse("8"),
+		corev1.ResourcePods: resource.MustParse("10"),
+	}).Ready().Obj()}
+
+	cases := map[string]struct {
+		requests FlavorTASRequests
+		want     TASAssignmentsResult
+	}{
+		"two PodSets are placed together": {
+			requests: FlavorTASRequests{leader, workers},
+			want: TASAssignmentsResult{
+				"leader": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+				"workers": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 2}},
+				}},
+			},
+		},
+		"three PodSets receive a placement failure": {
+			requests: FlavorTASRequests{leader, workers, evaluator},
+			want: TASAssignmentsResult{
+				"leader":    {FailureReason: oversizedGroupReason},
+				"workers":   {FailureReason: oversizedGroupReason},
+				"evaluator": {FailureReason: oversizedGroupReason},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			tree := newTopologyTree([]string{corev1.LabelHostname}, nodes, 0)
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
+			for _, simulateEmpty := range []bool{false, true} {
+				got := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests,
+					WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))),
+					WithSimulateEmpty(simulateEmpty))
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("FindTopologyAssignmentsForFlavor(simulateEmpty=%t) mismatch (-want,+got):\n%s", simulateEmpty, diff)
+				}
 			}
 		})
 	}
@@ -2248,11 +2331,11 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	leaves := slices.Collect(snapshot.leavesOf(snapshot.usageDomain("r1")))
 	if len(leaves) != 2 {
-		t.Fatalf("usageDomain(\"r1\") holds %d leaves, want rack r1's 2 leaves", len(leaves))
+		t.Fatalf(`usageDomain("r1") holds %d leaves, want rack r1's 2 leaves`, len(leaves))
 	}
 	for _, leaf := range leaves {
 		if leaf.node.Name == "r1" {
-			t.Error("usageDomain(\"r1\") resolved to the node named \"r1\" instead of the rack")
+			t.Error(`usageDomain("r1") resolved to the node named "r1" instead of the rack`)
 		}
 	}
 
@@ -2262,7 +2345,7 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	declaredSnapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, declaredTree)
 	declaredLeaves := slices.Collect(declaredSnapshot.leavesOf(declaredSnapshot.usageDomain("node-a")))
 	if len(declaredLeaves) != 1 || declaredLeaves[0].node.Name != "node-a" {
-		t.Errorf("usageDomain(\"node-a\") holds %d leaves, want the node-a leaf", len(declaredLeaves))
+		t.Errorf(`usageDomain("node-a") holds %d leaves, want the node-a leaf`, len(declaredLeaves))
 	}
 }
 
@@ -2330,7 +2413,7 @@ func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
 		Count:             1,
 	}
 
-	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, "", nil, nil, newNativeNodeEvaluator(), nil)
+	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason == "" {
 		t.Error("findTopologyAssignment() reported a fit while simulating an empty flavor, want none: the rack's two CPUs went to Pods of this same Workload")
 	}
@@ -2390,7 +2473,7 @@ func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T)
 		Count: 2,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in the preferred rack", reason)
 	}
@@ -2441,7 +2524,7 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 		Count:             6,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the six Pods to fit across both racks", reason)
 	}
@@ -2495,7 +2578,7 @@ func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
 		Count:             1,
 	}
 
-	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, "", nil, nil, newNativeNodeEvaluator(), nil); reason != "" {
+	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil); reason != "" {
 		t.Errorf("findTopologyAssignment() = %q, want the Pod to fit on the node named r1, which is in rack r2", reason)
 	}
 }
@@ -2547,7 +2630,7 @@ func TestTwoPodSetsShareTheDomainBudget(t *testing.T) {
 	}
 
 	// Two PodSets of one Pod each need two CPUs, one more than the rack keeps.
-	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{podSet("ps-a"), podSet("ps-b")}, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
+	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{podSet("ps-a"), podSet("ps-b")}, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))))
 	if result.Failure() == nil {
 		var total int32
 		for _, podSetResult := range result {
@@ -2623,7 +2706,7 @@ func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
 			workers := podSet("workers", oneCPU, tc.workerCount)
 			leader := podSet("leader", tc.leaderRequests, 1)
 
-			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
+			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 			if reason != "" {
 				t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in rack r2", reason)
 			}
@@ -2682,7 +2765,8 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 	}}
 
 	// Control: with no usage recorded, both devices are free.
-	empty, err := fc.snapshot(ctx, log, nil)
+	nodesSnapshot := tasCache.nodesCache.snapshot()
+	empty, err := fc.snapshot(ctx, log, nodesSnapshot, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
@@ -2692,7 +2776,7 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 
 	fc.addUsage(log, "wl1", singleDevice)
 	fc.addUsage(log, "wl2", singleDevice)
-	snapshot, err := fc.snapshot(ctx, log, nil)
+	snapshot, err := fc.snapshot(ctx, log, nodesSnapshot, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
@@ -2845,7 +2929,6 @@ func (s *nodeDerefFeasibilityEvaluator) FindFeasibleNodes(
 // reach the simulator. The WAS simulator reads the node without a nil check.
 func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, false)
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
 	ctx, log := utiltesting.ContextWithLog(t)
@@ -3360,7 +3443,6 @@ func TestValidateSpreadingLevels(t *testing.T) {
 // PodSet name, so an entry serving the leader the workers' leaves shows up here as the
 // leader on a node its own nodeSelector forbids.
 func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const (
 		blockLabel = "cloud.provider.com/topology-block"
@@ -3460,7 +3542,7 @@ func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
 				// the other.
 				for cycle := range 2 {
 					for _, simulateEmpty := range []bool{false, true} {
-						opts := []FindTopologyAssignmentsOption{WithWorkloadInfo(wl), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator())}
+						opts := []FindTopologyAssignmentsOption{WithWorkloadInfo(wl), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)))}
 						if simulateEmpty {
 							opts = append(opts, WithSimulateEmpty(true))
 						}

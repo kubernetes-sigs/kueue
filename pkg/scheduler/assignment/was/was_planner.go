@@ -31,11 +31,10 @@ import (
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
-	"sigs.k8s.io/kueue/pkg/constants"
-	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -75,7 +74,7 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	}
 
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs.LeafPGForPod)
+	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
 		return
@@ -168,7 +167,7 @@ func (p *wasPlanner) schedule(
 	pods []*corev1.Pod,
 	opts ...simulator.ScheduleOption,
 ) (podSetPlacementSummary, podSetFailureSummary, []workload.Reference, error) {
-	schedulingResult := p.snapshot.SchedulerSimulator.ScheduleWorkload(ctx, pods, opts...)
+	schedulingResult := p.snapshot.DeepSimulator.ScheduleWorkload(ctx, pods, opts...)
 	if schedulingResult.Error != nil {
 		return nil, nil, nil, fmt.Errorf("failed to schedule workload: %w", schedulingResult.Error)
 	}
@@ -181,7 +180,7 @@ func (p *wasPlanner) scheduleWithPreemption(
 	pods []*corev1.Pod,
 	assignment flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
-	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.SchedulerSimulator)) {
+	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.DeepSimulator)) {
 		placementSummary, failures, preemptedWorkloads, err := p.schedule(
 			ctx,
 			pods,
@@ -215,21 +214,11 @@ func (p *wasPlanner) scheduleWithPreemption(
 }
 
 func recordSimulationFailures(assignment *flavorassigner.Assignment, failures podSetFailureSummary) {
+	statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(failures))
 	for psRef, summary := range failures {
-		assignment.ResolvePodSetFailure(
-			psRef,
-			flavorassigner.NoFit,
-			summary.asStatus().WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
-		)
+		statuses[psRef] = summary.asStatus().WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed)
 	}
-	if features.Enabled(features.UnadmittedWorkloadsObservability) {
-		for psRef := range failures {
-			psa := assignment.PodSetAssignmentByName(psRef)
-			for _, flv := range psa.Flavors {
-				psa.MarkFlavorAttempt(flv.Name, flavorassigner.NoFit, kueue.WorkloadQuotaReservedReasonSimulationFailed)
-			}
-		}
-	}
+	assignment.ResolvePodSetFailures(statuses, flavorassigner.NoFit)
 }
 
 // groupByPodSet groups the PodPlacements by PodSet
@@ -248,7 +237,7 @@ func groupByPodSet(
 		if !ok {
 			continue
 		}
-		psRef := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		psRef := utilpod.PodSetName(pod)
 		if placement.IsSuccess() {
 			placementSummary.countPodPlacement(psRef, placement.Node)
 		} else {
@@ -291,12 +280,12 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	revert := func() error {
 		var errs []error
 		for _, pg := range addedPGs {
-			if err := p.snapshot.SchedulerSimulator.RemovePodGroup(ctx, pg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemovePodGroup(ctx, pg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove pod group %q from simulator: %w", pg.Name, err))
 			}
 		}
 		for _, cpg := range addedCPGs {
-			if err := p.snapshot.SchedulerSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove composite pod group %q from simulator: %w", cpg.Name, err))
 			}
 		}
@@ -304,14 +293,14 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	}
 
 	for _, cpg := range vPgs.CompositePodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add composite pod group %q to simulator: %w", cpg.Name, err), revertErr)
 		}
 		addedCPGs = append(addedCPGs, cpg)
 	}
 	for _, pg := range vPgs.PodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddPodGroup(ctx, pg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddPodGroup(ctx, pg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add pod group %q to simulator: %w", pg.Name, err), revertErr)
 		}

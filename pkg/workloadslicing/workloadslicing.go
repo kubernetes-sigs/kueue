@@ -43,8 +43,6 @@ import (
 	slicesutil "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 // Workload slicing refers to a specialized Kueue feature designed to support workload scaling up.
@@ -184,7 +182,7 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 		option(&opts)
 	}
 	wls, err := listMatchingWorkloadSlices(ctx, c, namespace, sliceName, func(wl *kueue.Workload) bool {
-		return workload.IsAdmitted(wl) && (opts.includeFinished || !workloadfinish.IsFinished(wl)) && !workloadevict.IsEvicted(wl) &&
+		return workload.IsAdmitted(wl) && (opts.includeFinished || !workload.IsFinished(wl)) && !workload.IsEvicted(wl) &&
 			(!opts.excludeVariants || !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsVariant(wl))
 	})
 	if err != nil {
@@ -201,10 +199,20 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 	return latestAdmittedWl, nil
 }
 
+// PreviousAdmittedSlice returns the latest admitted, non-evicted slice in wl's
+// chain, or nil when there is none or it is wl itself. Finished (replaced)
+// slices are included because their pods remain the running capacity baseline
+// while a successor waits.
+func PreviousAdmittedSlice(ctx context.Context, c client.Client, wl *kueue.Workload) (*kueue.Workload, error) {
+	prev, err := FindLatestAdmittedWorkloadForSlice(ctx, c, wl.Namespace, SliceName(wl), WithFinishedWorkloads())
+	if err != nil || prev == nil || prev.Name == wl.Name {
+		return nil, err
+	}
+	return prev, nil
+}
+
 // PreviousAdmittedPodSetCounts returns the effective PodSet counts of the
-// latest admitted, non-evicted slice in wl's chain other than wl itself, or
-// nil when there is none. Finished (replaced) slices are included because
-// their pods remain the running capacity baseline while a successor waits.
+// slice that PreviousAdmittedSlice returns, or nil when there is none.
 // Counts are the granted counts capped by the count after reclaim, so a
 // predecessor admitted for 3 with 1 pod reclaimed is a baseline of 2, the
 // same way quota accounting sees it.
@@ -212,8 +220,8 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 // This is the baseline an incremental scale-up (e.g. a ProvisioningRequest or
 // a partial atomic scale-up) should subtract from wl's own counts.
 func PreviousAdmittedPodSetCounts(ctx context.Context, c client.Client, wl *kueue.Workload) (workload.PodSetsCounts, error) {
-	prev, err := FindLatestAdmittedWorkloadForSlice(ctx, c, wl.Namespace, SliceName(wl), WithFinishedWorkloads())
-	if err != nil || prev == nil || prev.Name == wl.Name {
+	prev, err := PreviousAdmittedSlice(ctx, c, wl)
+	if err != nil || prev == nil {
 		return nil, err
 	}
 	return workload.ExtractGrantedPodSetCountsAfterReclaim(prev), nil
@@ -232,7 +240,7 @@ func sortAndFilterNotFinishedWorkloads(workloads []kueue.Workload) []kueue.Workl
 
 	// Filter out workloads with activated "Finished" condition.
 	return slices.DeleteFunc(workloads, func(w kueue.Workload) bool {
-		return workloadfinish.IsFinished(&w)
+		return workload.IsFinished(&w)
 	})
 }
 
@@ -279,7 +287,7 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 		return nil, err
 	}
 	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workloadevict.IsEvicted(&workloads[i]) {
+		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
 			return &workloads[i], nil
 		}
 	}
@@ -305,7 +313,7 @@ func ScaledUp(workload *kueue.Workload) bool {
 // replaced and finishes them.
 func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload) error {
 	wls, err := listMatchingWorkloadSlices(ctx, clnt, wl.Namespace, SliceName(wl), func(candidate *kueue.Workload) bool {
-		return !workloadfinish.IsFinished(candidate)
+		return !workload.IsFinished(candidate)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to find prebuilt workload slices: %w", err)
@@ -322,7 +330,7 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 		if !replaced.Has(workload.Key(predecessor)) {
 			continue
 		}
-		if err := workloadfinish.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice", clk); err != nil {
+		if err := workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice", clk); err != nil {
 			return err
 		}
 		log.V(3).Info("Finished workload slice that was not finished by the scheduler", "workload", klog.KObj(predecessor))
@@ -336,7 +344,7 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 // not full admission.
 func replacementTarget(wl *kueue.Workload) *workload.Reference {
 	key := ReplacementForKey(wl)
-	if key == nil || !workload.HasQuotaReservation(wl) || workloadevict.IsEvicted(wl) || workloadfinish.IsFinished(wl) {
+	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsEvicted(wl) || workload.IsFinished(wl) {
 		return nil
 	}
 	return key
@@ -361,7 +369,7 @@ func normalizeActiveSlices(
 	replacements := make(map[workload.Reference]*kueue.Workload)
 	for i := range workloads {
 		wl := &workloads[i]
-		if replKey := ReplacementForKey(wl); replKey != nil && !workloadevict.IsEvicted(wl) {
+		if replKey := ReplacementForKey(wl); replKey != nil && !workload.IsEvicted(wl) {
 			if existing, ok := replacements[*replKey]; !ok || (!workload.HasQuotaReservation(existing) && workload.HasQuotaReservation(wl)) {
 				replacements[*replKey] = wl
 			}
@@ -373,7 +381,7 @@ func normalizeActiveSlices(
 	var latestWithQuotaReservation, pendingReplacement, latestNonEvicted *kueue.Workload
 	for i := range workloads {
 		wl := &workloads[i]
-		if workloadevict.IsEvicted(wl) {
+		if workload.IsEvicted(wl) {
 			continue
 		}
 		// The input is already sorted oldest-first with a UID tie-break, so the
@@ -442,7 +450,7 @@ func normalizeActiveSlices(
 		if _, replaced := replacements[workload.Key(wl)]; replaced {
 			reason, message = kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice"
 		}
-		if err := workloadfinish.Finish(ctx, clnt, wl, reason, message, clk); err != nil {
+		if err := workload.Finish(ctx, clnt, wl, reason, message, clk); err != nil {
 			return nil, err
 		}
 		log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", reason)

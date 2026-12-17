@@ -56,7 +56,9 @@ updates:
       - "area/dependency"
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: "daily"
     labels:
@@ -75,19 +77,17 @@ updates:
   - package-ecosystem: "docker"
     directories:
       - "/"
-      - "/cmd/importer"
       - "/cmd/experimental/kueue-populator"
       - "/cmd/experimental/kueue-priority-booster"
       - "/cmd/kueueviz/backend"
       - "/cmd/kueueviz/frontend"
-      - "/hack/debugpod"
       - "/hack/images/distroless"
       - "/hack/images/golang"
       - "/hack/releasing/krew-release-bot"
       - "/hack/testing/agnhost"
       - "/hack/testing/cypress"
-      - "/hack/testing/depcheck"
       - "/hack/testing/linkchecker"
+      - "/hack/testing/npm"
       - "/hack/testing/prometheus"
       - "/hack/testing/prometheus-operator"
       - "/hack/testing/ray"
@@ -95,6 +95,7 @@ updates:
       - "/hack/testing/shellcheck"
       - "/hack/testing/skillsaw"
       - "/hack/testing/spark"
+      - "/hack/testing/trivy"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -144,18 +145,32 @@ updates:
       mui-packages:
         patterns:
           - "@mui/*"
+      # Prettier output can change even in patch releases; one PR keeps reformatting separate from other bumps.
+      prettier:
+        patterns:
+          - "prettier"
       # vite, @vitejs/*, and vitest share peer/version expectations; one PR avoids npm ERESOLVE in CI.
       vite-stack:
         patterns:
           - "vite"
           - "@vitejs/*"
           - "vitest"
+      # @eslint/js requires the matching eslint major; one PR avoids npm ERESOLVE in CI.
+      eslint-stack:
+        patterns:
+          - "eslint"
+          - "@eslint/*"
+          - "eslint-plugin-*"
       all:
         update-types:
           - "minor"
           - "patch"
         exclude-patterns:
           - "@mui/*"
+          - "prettier"
           - "vite"
           - "@vitejs/*"
           - "vitest"
+          - "eslint"
+          - "@eslint/*"
+          - "eslint-plugin-*"

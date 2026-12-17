@@ -37,6 +37,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 )
 
 var (
@@ -113,7 +114,7 @@ func NewResourceFlavorCmd(clientGetter clientgetter.ClientGetter, streams generi
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	cmd.Flags().StringToStringVar(&o.NodeLabels, nodeLabelsFlagName, nil,
 		"Labels that associate the ResourceFlavor with Nodes that have the same labels.")
@@ -335,7 +336,8 @@ func parseToleration(str string) (corev1.Toleration, error) {
 		return toleration, fmt.Errorf("invalid toleration spec: %v", str)
 	}
 
-	if len(key) == 0 && len(value) > 0 {
+	hasEquals := strings.Contains(str, "=")
+	if len(key) == 0 && (len(effect) == 0 || hasEquals) {
 		return toleration, fmt.Errorf("invalid toleration spec: %v", str)
 	}
 
@@ -359,7 +361,7 @@ func parseToleration(str string) (corev1.Toleration, error) {
 	}
 
 	toleration.Key = key
-	if len(key) == 0 || !strings.Contains(str, "=") {
+	if !hasEquals {
 		toleration.Operator = corev1.TolerationOpExists
 	} else {
 		toleration.Operator = corev1.TolerationOpEqual

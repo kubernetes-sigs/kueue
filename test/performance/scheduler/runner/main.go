@@ -387,7 +387,7 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 			case <-ctx.Done():
 				// nothing to do here
 			default:
-				errCh <- fmt.Errorf("command: %s", err)
+				errCh <- fmt.Errorf("command: %w", err)
 			}
 		}
 

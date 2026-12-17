@@ -54,14 +54,23 @@ import (
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 var snapCmpOpts = cmp.Options{
 	// ignore zero values during comparison, as we consider
 	// zero FlavorResource usage to be same as no map entry.
 	cmpopts.IgnoreMapEntries(func(_ resources.FlavorResource, v resources.Amount) bool { return v.CmpInt64(0) == 0 }),
-	cmpopts.IgnoreFields(schdcache.Snapshot{}, "hostnameLeafTASFlavors", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(
+		schdcache.Snapshot{},
+		"ShallowSimulator",
+		"DeepSimulator",
+		"NativeNodeEvaluator",
+		"DRAChecker",
+		"hostnameLeafTASFlavors",
+		"nodesSnapshot",
+		"candidateOrderCache",
+		"residualTASPods",
+	),
 	cmp.AllowUnexported(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}),
 	cmpopts.IgnoreFields(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}, "cohortFactory"),
 	cmpopts.IgnoreFields(schdcache.CohortSnapshot{}, "Cohort"),
@@ -4371,7 +4380,6 @@ func TestPreemption(t *testing.T) {
 				ctx, log := utiltesting.ContextWithLog(t)
 				cl := utiltesting.NewClientBuilder().
 					WithLists(&kueue.WorkloadList{Items: tc.admitted}).
-					WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{tc.config}}).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
 						SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
@@ -4379,6 +4387,9 @@ func TestPreemption(t *testing.T) {
 					Build()
 
 				cqCache := schdcache.New(cl)
+				if tc.config.Name != "" {
+					cqCache.AddOrUpdatePreemptionConfig(tc.config.DeepCopy())
+				}
 				for _, flv := range flavors {
 					cqCache.AddOrUpdateResourceFlavor(log, flv)
 				}
@@ -4848,7 +4859,7 @@ func TestIssuePreemptionsStatusPatch(t *testing.T) {
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
 				t.Fatalf("Failed getting target workload: %v", err)
 			}
-			if workloadevict.IsEvicted(&gotTarget) {
+			if workload.IsEvicted(&gotTarget) {
 				t.Error("Target workload should not be marked evicted")
 			}
 			if !store.Satisfied(log, client.ObjectKeyFromObject(targetWl)) {
@@ -4880,7 +4891,7 @@ func TestIssuePreemptionsStatusPatch(t *testing.T) {
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
 				t.Fatalf("Failed getting target workload: %v", err)
 			}
-			if !workloadevict.IsEvicted(&gotTarget) {
+			if !workload.IsEvicted(&gotTarget) {
 				t.Error("Target workload should be evicted in the next cycle")
 			}
 			wantEvents := []utiltesting.EventRecord{
@@ -5309,6 +5320,63 @@ func TestPriorityInfo(t *testing.T) {
 			if gotEff != tc.wantEffective || gotBase != tc.wantBase || gotBoost != tc.wantBoost {
 				t.Errorf("priorityInfo() = (%d, %d, %d), want (%d, %d, %d)",
 					gotEff, gotBase, gotBoost, tc.wantEffective, tc.wantBase, tc.wantBoost)
+			}
+		})
+	}
+}
+
+func TestClassicalReclaimAfterQuotaShrink(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	// Both queues now have 4 CPUs, but B still holds its previous quota of 8.
+	quota := utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()
+	cases := map[string]struct {
+		incomingCPU string
+		b1CPU       string
+		b2CPU       string
+		wantTargets []string
+	}{
+		"preempt in A and reclaim from B": {
+			incomingCPU: "4", b1CPU: "4", b2CPU: "4",
+			wantTargets: []string{"a-old", "b-1"},
+		},
+		"reclaim would leave A borrowing": {
+			// Removing a-old and b-1 would leave 5 CPUs available in the cohort, but A owns only 4.
+			incomingCPU: "5", b1CPU: "5", b2CPU: "3",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			fixture := newStrategyFixture(ctx, t, log, strategyFixtureCfg{
+				now:     now,
+				flavors: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+				clusterQueues: []*kueue.ClusterQueue{
+					utiltestingapi.MakeClusterQueue("a").Cohort("cohort").ResourceGroup(*quota).
+						Preemption(kueue.ClusterQueuePreemption{
+							WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+							ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+						}).Obj(),
+					utiltestingapi.MakeClusterQueue("b").Cohort("cohort").ResourceGroup(*quota).Obj(),
+				},
+				admitted: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("a-old", "").Priority(0).Request(corev1.ResourceCPU, "4").
+						SimpleReserveQuota("a", "default", now).Obj(),
+					*utiltestingapi.MakeWorkload("b-1", "").Priority(100).Request(corev1.ResourceCPU, tc.b1CPU).
+						SimpleReserveQuota("b", "default", now).Obj(),
+					*utiltestingapi.MakeWorkload("b-2", "").Priority(100).Request(corev1.ResourceCPU, tc.b2CPU).
+						SimpleReserveQuota("b", "default", now).Obj(),
+				},
+				incoming: utiltestingapi.MakeWorkload("a-new", "").Priority(10).Request(corev1.ResourceCPU, tc.incomingCPU).Obj(),
+				targetCQ: "a",
+			})
+			strategies := classicalPreemptionStrategy(ctx, fixture.preemptor, fixture.pCtx)
+			var got []string
+			for _, target := range fixture.preemptor.GetTargetsWithStrategy(ctx, strategies) {
+				got = append(got, target.WorkloadInfo.Obj.Name)
+			}
+			slices.Sort(got)
+			if diff := cmp.Diff(tc.wantTargets, got); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
 			}
 		})
 	}

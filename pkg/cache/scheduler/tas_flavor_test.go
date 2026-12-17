@@ -173,7 +173,7 @@ func TestTASFlavorCacheNodeLabelsConcurrentAccess(t *testing.T) {
 	t.Logf("matches per reader: %v", matches)
 }
 
-func TestStoreTreeReturnsNewest(t *testing.T) {
+func TestStoreTree(t *testing.T) {
 	cache := &TASFlavorCache{}
 	newer := &topologyTree{generation: 2}
 	if got := cache.storeTree(newer); got != newer {
@@ -181,8 +181,8 @@ func TestStoreTreeReturnsNewest(t *testing.T) {
 	}
 
 	older := &topologyTree{generation: 1}
-	if got := cache.storeTree(older); got != newer {
-		t.Fatal("storeTree returned an older tree instead of the cached tree")
+	if got := cache.storeTree(older); got != older {
+		t.Fatal("storeTree did not return the older tree passed by the caller")
 	}
 	if got := cache.cachedTree(); got != newer {
 		t.Fatal("storeTree replaced the cached tree with an older tree")

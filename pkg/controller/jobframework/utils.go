@@ -38,13 +38,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/orderedgroups"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
-	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 )
 
@@ -98,31 +96,14 @@ func sanitizeContainer(container *corev1.Container) {
 	}
 }
 
-// RecordWorkloadCreationLatency records the latency between job creation and workload creation.
-// It also records it for the Workload's LocalQueue when queues exposes metrics for that LocalQueue.
-func RecordWorkloadCreationLatency(
-	ctx context.Context,
-	job client.Object,
-	jobKind string,
-	wl *kueue.Workload,
-	queues *qcache.Manager,
-	customLabels *metrics.CustomLabels,
-	tracker *roletracker.RoleTracker,
-) {
-	if job.GetGeneration() > 1 {
-		ctrl.LoggerFrom(ctx).V(4).Info("Skip recording the workload creation metrics as the owner generation is already greater than 1", "generation", job.GetGeneration())
-		return
+// RecordLocalQueueMetrics returns a callback that records LocalQueue metrics
+// for wl when queues is non-nil.
+func RecordLocalQueueMetrics(queues *qcache.Manager, wl *kueue.Workload) func(func()) {
+	if queues == nil {
+		return nil
 	}
-	jobCreationTime := job.GetCreationTimestamp().Time
-	wlCreationTime := wl.CreationTimestamp.Time
-	latency := wlCreationTime.Sub(jobCreationTime)
-	metrics.RecordWorkloadCreationLatency(jobKind, latency, tracker)
-	lqKey := utilqueue.KeyFromWorkload(wl)
-	// Unit tests and out-of-tree integrations can build reconcilers without WithQueues.
-	if queues != nil {
-		queues.RecordLocalQueueMetrics(lqKey, func() {
-			metrics.RecordLocalQueueWorkloadCreationLatency(metrics.LQRefFromWorkload(wl), jobKind, latency, customLabels.LQGet(lqKey), tracker)
-		})
+	return func(fn func()) {
+		queues.RecordLocalQueueMetrics(utilqueue.KeyFromWorkload(wl), fn)
 	}
 }
 

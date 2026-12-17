@@ -28,9 +28,8 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
-	"sigs.k8s.io/kueue/pkg/constants"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
 
 // podOwners resolves which admitted Workload a Pod, and so a claim, belongs to.
@@ -125,10 +124,8 @@ func workloadAliases(assumed []*kueue.Workload) map[workload.Reference][]*kueue.
 	for _, wl := range assumed {
 		wlKey := workload.Key(wl)
 		aliases[wlKey] = append(aliases[wlKey], wl)
-		for _, name := range []string{wl.Annotations[kueue.WorkloadSliceNameAnnotation], concurrentadmission.GetParentWorkloadName(wl)} {
-			if ref := workload.NewReference(wl.Namespace, name); name != "" && ref != wlKey {
-				aliases[ref] = append(aliases[ref], wl)
-			}
+		for _, alias := range workload.Aliases(wl) {
+			aliases[alias] = append(aliases[alias], wl)
 		}
 	}
 	return aliases
@@ -204,7 +201,7 @@ func (o *podOwners) boundPods(usesDevices func(*corev1.PodSpec) bool, claimsAllo
 		if pod.DeletionTimestamp != nil || !usesDevices(&pod.Spec) || !claimsAllocated(pod) {
 			continue
 		}
-		psName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		psName := utilpod.PodSetName(pod)
 		for _, wlKey := range o.podWorkloads(pod, false) {
 			if bound[wlKey] == nil {
 				bound[wlKey] = make(map[kueue.PodSetReference]map[string]int32)

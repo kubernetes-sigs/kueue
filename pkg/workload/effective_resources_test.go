@@ -307,10 +307,10 @@ func TestEffectivePodSpecsOwnOverhead(t *testing.T) {
 	).Obj()
 	effective := EffectivePodSpecs(wl, inputs)
 	effective[0].Overhead[corev1.ResourceCPU] = resource.MustParse("9")
-	if got := overhead[corev1.ResourceCPU]; got.Cmp(resource.MustParse("1")) != 0 {
+	if got := overhead[corev1.ResourceCPU]; !got.Equal(resource.MustParse("1")) {
 		t.Errorf("editing effective view changed resolved inputs: got CPU %s, want 1", got.String())
 	}
-	if got := effective[1].Overhead[corev1.ResourceCPU]; got.Cmp(resource.MustParse("1")) != 0 {
+	if got := effective[1].Overhead[corev1.ResourceCPU]; !got.Equal(resource.MustParse("1")) {
 		t.Errorf("editing one PodSet changed another: got CPU %s, want 1", got.String())
 	}
 	if len(wl.Spec.PodSets[0].Template.Spec.Overhead) != 0 {
@@ -475,10 +475,10 @@ func TestInfoDefaultRefreshWithUnchangedTotalRequests(t *testing.T) {
 	if info.SchedulingHash == oldHash {
 		t.Fatal("effective init requests changed but scheduling hash was reused")
 	}
-	if got := info.PodSpec(0).InitContainers[0].Resources.Requests[corev1.ResourceCPU]; got.Cmp(resource.MustParse("2")) != 0 {
+	if got := info.PodSpec(0).InitContainers[0].Resources.Requests[corev1.ResourceCPU]; !got.Equal(resource.MustParse("2")) {
 		t.Errorf("init CPU = %s, want 2", got.String())
 	}
-	if got := snapshot.PodSpec(0).InitContainers[0].Resources.Requests[corev1.ResourceCPU]; got.Cmp(resource.MustParse("1")) != 0 {
+	if got := snapshot.PodSpec(0).InitContainers[0].Resources.Requests[corev1.ResourceCPU]; !got.Equal(resource.MustParse("1")) {
 		t.Errorf("updating Info mutated an existing snapshot: %s", got.String())
 	}
 	if diff := cmp.Diff(original, wl); diff != "" {

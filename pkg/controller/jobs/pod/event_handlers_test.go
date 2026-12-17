@@ -22,13 +22,16 @@ import (
 	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
 func TestWorkloadHandlerDelete(t *testing.T) {
@@ -72,6 +75,49 @@ func TestWorkloadHandlerDelete(t *testing.T) {
 
 			q := &utiltesting.MockTypedRateLimitingInterface{}
 			(&workloadHandler{}).Delete(ctx, event.DeleteEvent{Object: tc.workload}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected reconcile requests (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWorkloadPriorityClassHandlerCreate(t *testing.T) {
+	cases := map[string]struct {
+		pods         []client.Object
+		wantRequests []reconcile.Request
+	}{
+		"a Pod outside a group is enqueued under its own key": {
+			pods: []client.Object{testingpod.MakePod("pod", "ns").WorkloadPriorityClass("high").Obj()},
+			wantRequests: []reconcile.Request{
+				{Namespace: "ns", Name: "pod"},
+			},
+		},
+		"a Pod in a group enqueues its group": {
+			pods: []client.Object{testingpod.MakePod("pod", "ns").GroupNameLabel("group").WorkloadPriorityClass("high").Obj()},
+			wantRequests: []reconcile.Request{
+				{Namespace: "group/ns", Name: "group"},
+			},
+		},
+		"the Pods of a group enqueue the group once": {
+			pods: []client.Object{
+				testingpod.MakePod("pod-a", "ns").GroupNameLabel("group").WorkloadPriorityClass("high").Obj(),
+				testingpod.MakePod("pod-b", "ns").GroupNameLabel("group").WorkloadPriorityClass("high").Obj(),
+			},
+			wantRequests: []reconcile.Request{
+				{Namespace: "group/ns", Name: "group"},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.pods...).Build()
+			h := jobframework.NewWorkloadPriorityClassHandler(cl, gvk, podToReconcileRequests)
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Create(ctx, event.CreateEvent{Object: utiltestingapi.MakeWorkloadPriorityClass("high").Obj()}, q)
 
 			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
 				t.Errorf("Unexpected reconcile requests (-want +got):\n%s", diff)

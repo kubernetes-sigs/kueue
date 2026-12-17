@@ -187,6 +187,15 @@ var _ = ginkgo.Describe("NetworkPolicies", func() {
 
 		container := probe.Spec.Containers[0].Name
 
+		// kind programs NetworkPolicy rules asynchronously. A dial started
+		// before those rules are installed succeeds, so Consistently fails on
+		// its first probe. Wait for a denial, then require the port to stay closed.
+		expectUnlistedPortDenied := func(g gomega.Gomega) {
+			_, _, err := e2e.KExecute(ctx, cfg, restClient, ns.Name, probe.Name, container,
+				connectCmd(listenerIP, unlistedPort))
+			g.Expect(err).To(gomega.HaveOccurred())
+		}
+
 		ginkgo.By("Reaching the listed port, which shows the listener is up", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				_, _, err := e2e.KExecute(ctx, cfg, restClient, ns.Name, probe.Name, container,
@@ -195,12 +204,14 @@ var _ = ginkgo.Describe("NetworkPolicies", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("Waiting until the unlisted port is denied", func() {
+			gomega.Eventually(expectUnlistedPortDenied, behavioral.Timeout, behavioral.Interval).
+				Should(gomega.Succeed())
+		})
+
 		ginkgo.By("Failing to reach the unlisted port on the same pod", func() {
-			gomega.Consistently(func(g gomega.Gomega) {
-				_, _, err := e2e.KExecute(ctx, cfg, restClient, ns.Name, probe.Name, container,
-					connectCmd(listenerIP, unlistedPort))
-				g.Expect(err).To(gomega.HaveOccurred())
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			gomega.Consistently(expectUnlistedPortDenied, behavioral.ConsistentDuration, behavioral.ShortInterval).
+				Should(gomega.Succeed())
 		})
 	})
 })

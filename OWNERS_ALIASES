@@ -3,6 +3,8 @@ aliases:
     - mimowo
     - sohankunkerkar
     - tenzen-y
+  kueue-code-approvers:
+    - kshalot
   kueue-reviewers:
     - mbobrovskyi
     - mimowo
@@ -22,25 +24,59 @@ aliases:
   kueueviz-reviewers:
     - danylott
     - mykysha
+  multikueue-approvers:
+    - mbobrovskyi
+    - olekzabl
+  multikueue-reviewers:
+    - kevin85421
   concurrent-admission-reviewers:
     - ivnovakov
+  configurable-preemptions-reviewers:
+    - dkaluza
+    - Nilsachy
+  tas-reviewers:
+    - reruno
+  appwrapper-integration-approvers:
+    - mbobrovskyi
   deployment-integration-approvers:
     - mbobrovskyi
   deployment-integration-reviewers:
     - vladikkuzn
+  job-integration-approvers:
+    - mbobrovskyi
+  job-integration-reviewers:
+    - vladikkuzn
+  jobset-integration-approvers:
+    - mbobrovskyi
+  kubeflow-integration-approvers:
+    - mbobrovskyi
   leaderworkerset-integration-approvers:
     - mbobrovskyi
   leaderworkerset-integration-reviewers:
+    - henry3260
     - vladikkuzn
+  mpijob-integration-approvers:
+    - mbobrovskyi
   pod-integration-approvers:
     - mbobrovskyi
   pod-integration-reviewers:
     - vladikkuzn
+  ray-integration-approvers:
+    - mbobrovskyi
+  ray-integration-reviewers:
+    - kevin85421
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
+    - henry3260
     - vladikkuzn
+  trainjob-integration-approvers:
+    - mbobrovskyi
   jobframework-implementation-approvers:
+    - mbobrovskyi
+  jobframework-implementation-reviewers:
+    - vladikkuzn
+  webhooks-approvers:
     - mbobrovskyi
   kueue-priority-booster-reviewers:
     - vladikkuzn
@@ -49,6 +85,8 @@ aliases:
     - kannon92
   dependency-emeritus-approvers:
     - pbundyra
+  workload-approvers:
+    - mbobrovskyi
   test-approvers:
     - mbobrovskyi
     - olekzabl
@@ -65,6 +103,7 @@ aliases:
   agent-approvers:
     - amy
     - kannon92
+    - vladikkuzn
   agent-reviewers:
     - vladikkuzn
     - amy
@@ -73,10 +112,16 @@ aliases:
     - pbundyra
   hugo-approvers:
     - mbobrovskyi
+  site-reviewers:
+    - vladikkuzn
+  visibility-approvers:
+    - mbobrovskyi
   infra-approvers:
     - mbobrovskyi
   infra-reviewers:
     - vladikkuzn
+  stats-reviewers:
+    - reruno
   release-team:
     - mbobrovskyi
     - Singularity23x0

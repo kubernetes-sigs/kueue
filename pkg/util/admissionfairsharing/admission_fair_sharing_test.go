@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,6 +32,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
@@ -99,7 +101,7 @@ func TestCalculateEntryPenaltyWithDRAResources(t *testing.T) {
 		"gpu-logical":      resource.MustParse("2"),
 	}
 
-	penalty := CalculateEntryPenalty(totalRequests, afs)
+	penalty := CalculateEntryPenalty(queueafs.UsageFromResourceList(totalRequests), afs).AsResourceList()
 
 	// Penalty should include both cpu and DRA logical resource
 	if _, exists := penalty[corev1.ResourceCPU]; !exists {
@@ -126,16 +128,18 @@ func TestCalculateEntryPenaltyWithLongHalfLife(t *testing.T) {
 		UsageHalfLifeTime:     metav1.Duration{Duration: 168 * time.Hour},
 	}
 
-	penalty := CalculateEntryPenalty(corev1.ResourceList{
+	requests := corev1.ResourceList{
 		corev1.ResourceCPU: resource.MustParse("2"),
 		"nvidia.com/gpu":   resource.MustParse("1"),
-	}, afs)
-
-	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, "nvidia.com/gpu"} {
-		got := penalty[name]
-		if got.Sign() <= 0 {
-			t.Errorf("Unexpected %s penalty, expecting a positive value got %s", name, got.String())
-		}
+	}
+	// Below one milli-unit, and rounded down so the penalty never overshoots.
+	want := corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("687527n"),
+		"nvidia.com/gpu":   resource.MustParse("343763n"),
+	}
+	got := CalculateEntryPenalty(queueafs.UsageFromResourceList(requests), afs)
+	if diff := cmp.Diff(want, got.AsResourceList()); diff != "" {
+		t.Errorf("CalculateEntryPenalty() (-want,+got):\n%s", diff)
 	}
 }
 
@@ -149,18 +153,18 @@ const (
 // Regression test: with a long half-life the per-sample contribution is below one
 // milli-unit, and must still accumulate across samples instead of being dropped.
 func TestCalculateDecayedConsumedAccumulatesSubMilli(t *testing.T) {
-	usage := corev1.ResourceList{
+	usage := queueafs.UsageFromResourceList(corev1.ResourceList{
 		corev1.ResourceCPU: resource.MustParse("2"),
 		"nvidia.com/gpu":   resource.MustParse("1"),
-	}
+	})
 
-	consumed := corev1.ResourceList{}
+	consumed := queueafs.Usage{}
 	var prevCPU, prevGPU resource.Quantity
 	for sample := 1; sample <= 3; sample++ {
 		consumed = CalculateDecayedConsumed(consumed, usage, samplingElapsed, longHalfLifeTime)
 
-		cpu := consumed[corev1.ResourceCPU]
-		gpu := consumed["nvidia.com/gpu"]
+		cpu := consumed[corev1.ResourceCPU].AsQuantity()
+		gpu := consumed["nvidia.com/gpu"].AsQuantity()
 		if cpu.Cmp(prevCPU) <= 0 {
 			t.Errorf("sample %d: cpu did not grow, got %s after %s", sample, cpu.String(), prevCPU.String())
 		}
@@ -178,17 +182,17 @@ func TestCalculateDecayedConsumedConvergesToUsage(t *testing.T) {
 	const samplesPerHalfLife = 2016 // 168h / 5m
 
 	usage := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
-	consumed := corev1.ResourceList{}
+	consumed := queueafs.Usage{}
 
 	// 1 - 0.5^n of the way to usage after n half-lives.
 	wantAfterHalfLife := map[int]string{1: "1", 2: "1500m", 3: "1750m"}
 
 	for halfLives := 1; halfLives <= 3; halfLives++ {
 		for range samplesPerHalfLife {
-			consumed = CalculateDecayedConsumed(consumed, usage, samplingElapsed, longHalfLifeTime)
+			consumed = CalculateDecayedConsumed(consumed, queueafs.UsageFromResourceList(usage), samplingElapsed, longHalfLifeTime)
 		}
 
-		got := consumed[corev1.ResourceCPU]
+		got := consumed[corev1.ResourceCPU].AsQuantity()
 		want := resource.MustParse(wantAfterHalfLife[halfLives])
 		// Allow a milli-unit of accumulated rounding over thousands of samples.
 		tolerance := resource.MustParse("1m")
@@ -204,15 +208,49 @@ func TestCalculateDecayedConsumedConvergesToUsage(t *testing.T) {
 	}
 }
 
+// Each term is rounded before the sum (#13621); rounding the sum once would
+// give 2062228n on the second sample.
+func TestCalculateDecayedConsumedExactDigits(t *testing.T) {
+	cases := map[string]struct {
+		consumed corev1.ResourceList
+		usage    corev1.ResourceList
+		want     corev1.ResourceList
+	}{
+		"first sample from an empty history": {
+			consumed: corev1.ResourceList{},
+			usage:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+			want:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1031291n")},
+		},
+		"each term is rounded before the sum": {
+			consumed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1031291n")},
+			usage:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+			want:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2062227n")},
+		},
+		"history without current usage only decays": {
+			consumed: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")},
+			usage:    corev1.ResourceList{},
+			want:     corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("17173963365066905508n")},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := CalculateDecayedConsumed(queueafs.UsageFromResourceList(tc.consumed), queueafs.UsageFromResourceList(tc.usage), samplingElapsed, longHalfLifeTime)
+			if diff := cmp.Diff(tc.want, got.AsResourceList()); diff != "" {
+				t.Errorf("CalculateDecayedConsumed() (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestCalculateDecayedConsumedKeepsLargeQuantitiesPositive(t *testing.T) {
 	for _, size := range []string{"16Gi", "1Ti", "64Ti"} {
 		t.Run(size, func(t *testing.T) {
 			consumed := CalculateDecayedConsumed(
-				corev1.ResourceList{},
-				corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(size)},
+				queueafs.Usage{},
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(size)}),
 				samplingElapsed, longHalfLifeTime)
 
-			mem := consumed[corev1.ResourceMemory]
+			mem := consumed[corev1.ResourceMemory].AsQuantity()
 			if mem.Sign() <= 0 {
 				t.Errorf("Unexpected memory, expecting a positive value got %s", mem.String())
 			}
@@ -298,7 +336,7 @@ func TestCalculateUsageWithDRA(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := CalculateUsage(tc.consumed, tc.penalty, tc.lqWeight, tc.resWeights)
+			got := CalculateUsage(queueafs.UsageFromResourceList(tc.consumed), queueafs.UsageFromResourceList(tc.penalty), tc.lqWeight, tc.resWeights)
 			if got != tc.wantUsage {
 				t.Errorf("CalculateUsage() = %v, want %v", got, tc.wantUsage)
 			}
@@ -329,7 +367,7 @@ func TestCalculateUsageWithNonPositiveWeight(t *testing.T) {
 	// last in the admission order, never NaN (which would sort it first).
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := CalculateUsage(tc.consumed, corev1.ResourceList{}, tc.lqWeight, nil)
+			got := CalculateUsage(queueafs.UsageFromResourceList(tc.consumed), queueafs.Usage{}, tc.lqWeight, nil)
 			if math.IsNaN(got) {
 				t.Fatalf("CalculateUsage() = NaN, want +Inf")
 			}

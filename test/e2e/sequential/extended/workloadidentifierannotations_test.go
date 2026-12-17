@@ -74,9 +74,6 @@ var _ = ginkgo.Describe("WorkloadIdentifierAnnotations", ginkgo.Ordered, ginkgo.
 	ginkgo.Context("with WorkloadIdentifierAnnotations enabled", func() {
 		ginkgo.BeforeAll(func() {
 			e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *config.Configuration) {
-				if cfg.FeatureGates == nil {
-					cfg.FeatureGates = make(map[string]bool, 1)
-				}
 				cfg.FeatureGates[string(features.WorkloadIdentifierAnnotations)] = true
 			})
 		})

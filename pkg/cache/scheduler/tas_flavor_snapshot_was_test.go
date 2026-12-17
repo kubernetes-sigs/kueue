@@ -27,6 +27,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -70,6 +71,7 @@ func wasSnapshotWithVictim(t *testing.T, ns, name string) (*TASFlavorSnapshot, s
 	if err != nil {
 		t.Fatalf("NewSimulator() error = %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 	tree := newTopologyTree([]string{wasRackLabel, corev1.LabelHostname}, nodes, 0)
 	return newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree), schedulerSimulator
 }
@@ -95,7 +97,6 @@ func wantsTheSamePort() FlavorTASRequests {
 // The matching-leaves cache must not answer an empty-cluster question with the result
 // of a normal one. TAS asks both in the same cycle for the same PodSet.
 func TestMatchingLeavesCacheSeparatesSimulateEmpty(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASCacheNodeMatchResults, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	snapshot, schedulerSimulator := wasSnapshotWithVictim(t, "default", "victim")
@@ -113,7 +114,6 @@ func TestMatchingLeavesCacheSeparatesSimulateEmpty(t *testing.T) {
 // Releasing a Workload changes what the simulator reports, and so does putting it
 // back, so the cached leaf sets cannot outlive either.
 func TestMatchingLeavesCacheFollowsPreemption(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASCacheNodeMatchResults, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	const (
@@ -156,7 +156,6 @@ func TestMatchingLeavesCacheFollowsPreemption(t *testing.T) {
 // Pods that are still running.
 func TestLeaderFeasibilityFollowsSimulateEmpty(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	snapshot, schedulerSimulator := wasSnapshotWithVictim(t, "default", "victim")
 
