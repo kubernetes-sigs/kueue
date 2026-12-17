@@ -2851,9 +2851,6 @@ func TestMatchingClusterQueues(t *testing.T) {
 // TestMatchingClusterQueuesAfterUpdate covers ClusterQueues that remain in the
 // hierarchy manager after an update error or while their Cohort is cyclic.
 func TestMatchingClusterQueuesAfterUpdate(t *testing.T) {
-	teamSelector := func(team string) *metav1.LabelSelector {
-		return &metav1.LabelSelector{MatchLabels: map[string]string{"team": team}}
-	}
 	addCohortCycle := func(t *testing.T, cache *Cache) {
 		t.Helper()
 		if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("cycle-a").Parent("cycle-b").Obj()); err != nil {
@@ -2875,7 +2872,7 @@ func TestMatchingClusterQueuesAfterUpdate(t *testing.T) {
 				addCohortCycle(t, cache)
 				cq := utiltestingapi.MakeClusterQueue("cq").
 					Cohort("cycle-a").
-					NamespaceSelector(teamSelector("eng")).
+					NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "eng"}}).
 					Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
 					t.Fatalf("Adding ClusterQueue to cyclic Cohort: %v", err)
@@ -2888,7 +2885,7 @@ func TestMatchingClusterQueuesAfterUpdate(t *testing.T) {
 			setup: func(t *testing.T, cache *Cache) {
 				ctx, log := utiltesting.ContextWithLog(t)
 				cq := utiltestingapi.MakeClusterQueue("cq").
-					NamespaceSelector(teamSelector("eng")).
+					NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "eng"}}).
 					Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
 					t.Fatal(err)
@@ -2896,7 +2893,7 @@ func TestMatchingClusterQueuesAfterUpdate(t *testing.T) {
 				addCohortCycle(t, cache)
 				updated := utiltestingapi.MakeClusterQueue("cq").
 					Cohort("cycle-a").
-					NamespaceSelector(teamSelector("ops")).
+					NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "ops"}}).
 					Obj()
 				if err := cache.UpdateClusterQueue(log, updated); err != nil {
 					t.Fatalf("Updating ClusterQueue into cyclic Cohort: %v", err)
@@ -2909,7 +2906,7 @@ func TestMatchingClusterQueuesAfterUpdate(t *testing.T) {
 			setup: func(t *testing.T, cache *Cache) {
 				ctx, _ := utiltesting.ContextWithLog(t)
 				cq := utiltestingapi.MakeClusterQueue("cq").
-					NamespaceSelector(teamSelector("not a valid label value")).
+					NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "not a valid label value"}}).
 					Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err == nil {
 					t.Fatal("Expected failure when adding cq with an unparsable selector")
@@ -3227,17 +3224,20 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "10").Obj(),
 		).
 		Obj()
-	makeWorkload := func(rv string, flavor kueue.ResourceFlavorReference) *kueue.Workload {
-		return utiltestingapi.MakeWorkload("wl", "ns").
-			ResourceVersion(rv).
-			PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
-			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
-				PodSets(utiltestingapi.MakePodSetAssignment("main").
-					Assignment(corev1.ResourceCPU, flavor, "1").
-					Obj()).
-				Obj(), now).
-			Obj()
-	}
+	baseWl := utiltestingapi.MakeWorkload("wl", "ns").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj())
+	onDemandWl := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
+				Assignment(corev1.ResourceCPU, "on-demand", "1").
+				Obj()).
+			Obj(), now)
+	spotWl := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
+				Assignment(corev1.ResourceCPU, "spot", "1").
+				Obj()).
+			Obj(), now)
 
 	cases := map[string]struct {
 		cached *kueue.Workload
@@ -3254,8 +3254,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 		wantUsage       resources.FlavorResourceQuantities
 	}{
 		"same resourceVersion replaces the cached workload": {
-			cached:      makeWorkload("1", "on-demand"),
-			update:      makeWorkload("1", "spot"),
+			cached:      onDemandWl.Clone().ResourceVersion("1").Obj(),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: true,
 			wantRV:      "1",
 			wantUsage: resources.FlavorResourceQuantities{
@@ -3263,8 +3263,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"different resourceVersion leaves the cached workload unchanged": {
-			cached:      makeWorkload("2", "on-demand"),
-			update:      makeWorkload("1", "spot"),
+			cached:      onDemandWl.Clone().ResourceVersion("2").Obj(),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 			wantRV:      "2",
 			wantUsage: resources.FlavorResourceQuantities{
@@ -3272,44 +3272,46 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"workload not in the cache is not added": {
-			update:      makeWorkload("1", "spot"),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 		},
 		"workload from a removed ClusterQueue is not re-added": {
-			cached:             makeWorkload("1", "on-demand"),
+			cached:             onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue: true,
-			update:             makeWorkload("1", "spot"),
+			update:             spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated:        false,
 		},
 		"workload from a re-created ClusterQueue that misses it is not added": {
-			cached:               makeWorkload("1", "on-demand"),
+			cached:               onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue:   true,
 			recreateClusterQueue: true,
-			update:               makeWorkload("1", "spot"),
+			update:               spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated:          false,
 		},
 		"stale assignment to a removed ClusterQueue is left unchanged": {
-			cached:             makeWorkload("1", "on-demand"),
+			cached:             onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue: true,
 			staleAssignment:    true,
-			update:             makeWorkload("1", "spot"),
+			update:             spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated:        false,
 		},
 		"stale assignment to a re-created ClusterQueue that misses it is left unchanged": {
-			cached:               makeWorkload("1", "on-demand"),
+			cached:               onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue:   true,
 			recreateClusterQueue: true,
 			staleAssignment:      true,
-			update:               makeWorkload("1", "spot"),
+			update:               spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated:          false,
 		},
 		"admission naming a ClusterQueue that is not in the cache leaves the cached workload unchanged": {
-			cached: makeWorkload("1", "on-demand"),
-			update: func() *kueue.Workload {
-				w := makeWorkload("1", "spot")
-				w.Status.Admission.ClusterQueue = "missing"
-				return w
-			}(),
+			cached: onDemandWl.Clone().ResourceVersion("1").Obj(),
+			update: baseWl.Clone().ResourceVersion("1").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("missing").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "spot", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
 			wantUpdated: false,
 			wantRV:      "1",
 			wantUsage: resources.FlavorResourceQuantities{
@@ -3317,11 +3319,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"same resourceVersion without a quota reservation removes the workload": {
-			cached: makeWorkload("1", "on-demand"),
-			update: utiltestingapi.MakeWorkload("wl", "ns").
-				ResourceVersion("1").
-				PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
-				Obj(),
+			cached:      onDemandWl.Clone().ResourceVersion("1").Obj(),
+			update:      baseWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 			wantRemoved: true,
 		},

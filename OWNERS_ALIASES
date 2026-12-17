@@ -3,6 +3,8 @@ aliases:
     - mimowo
     - sohankunkerkar
     - tenzen-y
+  kueue-code-approvers:
+    - kshalot
   kueue-reviewers:
     - mbobrovskyi
     - mimowo

@@ -20,7 +20,6 @@ import (
 	"maps"
 	"slices"
 
-	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -41,13 +40,7 @@ func (n *nonTasUsageCache) markResidualTASPod(pod tasPodUsageValue) {
 	if n.residualTASNodeUsage == nil {
 		n.residualTASNodeUsage = make(map[string]resources.Requests)
 	}
-	usage := n.residualTASNodeUsage[pod.node]
-	if usage == nil {
-		usage = resources.NewRequests()
-		n.residualTASNodeUsage[pod.node] = usage
-	}
-	usage.Add(pod.usage)
-	usage.Add(resources.OnePodRequest)
+	addPodNodeUsage(n.residualTASNodeUsage, pod.node, pod.usage)
 }
 
 // unmarkResidualTASPod stops counting the Pod as residual, if it was. It
@@ -59,14 +52,7 @@ func (n *nonTasUsageCache) unmarkResidualTASPod(key client.ObjectKey) (string, r
 		return "", resources.Amount{}
 	}
 	delete(n.residualTASPods, key)
-	usage := n.residualTASNodeUsage[pod.node]
-	usage.Sub(pod.usage)
-	usage.Sub(resources.OnePodRequest)
-	pods := usage.ResourceValue(corev1.ResourcePods)
-	if pods.Sign() <= 0 {
-		delete(n.residualTASNodeUsage, pod.node)
-	}
-	return pod.node, pods
+	return pod.node, subtractPodNodeUsage(n.residualTASNodeUsage, pod.node, pod.usage)
 }
 
 // refreshResidualTASPods checks again whether a reservation covers the Pods
@@ -77,11 +63,7 @@ func (n *nonTasUsageCache) refreshResidualTASPods(refs []workload.Reference) {
 		if ref == "" {
 			continue
 		}
-		for _, pod := range n.tasPodsByWorkload[ref] {
-			n.unmarkResidualTASPod(pod.podKey)
-			n.markResidualTASPod(*pod)
-		}
-		for _, pod := range n.tasPodsBySliceWorkload[ref] {
+		for pod := range n.tasPodsReferencing(ref) {
 			n.unmarkResidualTASPod(pod.podKey)
 			n.markResidualTASPod(*pod)
 		}

@@ -266,7 +266,7 @@ image-presubmit:
 	BUILDX_BUILDER="$$builder" $(MAKE) -j1 \
 		IMAGE_BUILD_GOMAXPROCS="$(IMAGE_PRESUBMIT_GOMAXPROCS)" \
 		IMAGE_BUILD_GO_PARALLELISM="$(IMAGE_PRESUBMIT_GO_PARALLELISM)" \
-		image-build importer-image kueueviz-image kueue-populator-image kueue-priority-booster-image
+		image-build kueueviz-image kueue-populator-image kueue-priority-booster-image
 
 # Build the multiplatform container image locally and push to repo.
 .PHONY: image-local-push
@@ -293,7 +293,7 @@ image-build:
 
 .PHONY: image-pushing-periodic
 image-pushing-periodic:
-	$(MAKE) -j3 debug-image-push importer-image-push ray-project-mini-image-build-push
+	$(MAKE) ray-project-mini-image-build-push
 
 .PHONY: image-pushing-postsubmit
 image-pushing-postsubmit:
@@ -483,49 +483,6 @@ update-security-insights: yq
 	$(YQ) e '.header.project-release = "$(shell echo "$(GIT_TAG)" | $(SED) 's/v//g')"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.distribution-points[0] = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/manifests.yaml"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.dependencies.sbom[0].sbom-file = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/kueue-$(GIT_TAG).spdx.json"' -i SECURITY-INSIGHTS.yaml
-
-
-##@ Debug
-
-# Build an image that can be used with kubectl debug
-# Developers don't need to build this image, as it will be available as us-central1-docker.pkg.dev/k8s-staging-images/kueue/debug
-.PHONY: debug-image-push
-debug-image-push: ## Build and push the debug image to the registry
-	$(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/debug:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/debug:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--push ./hack/debugpod
-
-# Build the importer binary
-.PHONY: importer-build
-importer-build:
-	$(GO_BUILD_ENV) $(GO_CMD) build -ldflags="$(LD_FLAGS)" -o bin/importer cmd/importer/main.go
-
-.PHONY: importer-image-build
-importer-image-build: IMAGE_BUILD_CMD := $(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD)
-importer-image-build:
-	$(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/importer:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/importer:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
-		--build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
-		--build-arg CGO_ENABLED=$(CGO_ENABLED) \
-		$(PUSH) \
-		$(IMAGE_BUILD_EXTRA_OPTS) \
-		-f ./cmd/importer/Dockerfile ./
-
-.PHONY: importer-image-push
-importer-image-push: PUSH=--push
-importer-image-push: importer-image-build
-
-# Build a docker local us-central1-docker.pkg.dev/k8s-staging-images/kueue/importer image
-.PHONY: importer-image
-importer-image: PLATFORMS=$(HOST_IMAGE_PLATFORM)
-importer-image: PUSH=--load
-importer-image: importer-image-build
-
 
 # Build the kueueviz dashboard images (frontend and backend)
 .PHONY: kueueviz-image-build

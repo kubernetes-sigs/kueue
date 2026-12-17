@@ -19,7 +19,7 @@ type: docs
 ## Building presubmit images
 
 Run `make image-presubmit` to build the manager for all configured `PLATFORMS`
-and load host-platform importer, KueueViz backend/frontend, populator, and
+and load host-platform KueueViz backend/frontend, populator, and
 priority-booster images. The target uses one temporary BuildKit builder so Go
 compilation caches are shared across the builds, and removes the builder and
 its cache when the command finishes or a build fails. Existing image targets

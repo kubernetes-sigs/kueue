@@ -22,20 +22,22 @@ import App from "./App";
 
 // Every page is covered by its own tests. Replace them with markers so that
 // this file only verifies the routing and the authentication guard.
-vi.mock("./Dashboard", () => ({ default: () => <div>page:dashboard</div> }));
-vi.mock("./Workloads", () => ({ default: () => <div>page:workloads</div> }));
-vi.mock("./LocalQueues", () => ({ default: () => <div>page:local-queues</div> }));
-vi.mock("./ClusterQueues", () => ({ default: () => <div>page:cluster-queues</div> }));
-vi.mock("./ResourceFlavors", () => ({ default: () => <div>page:resource-flavors</div> }));
-vi.mock("./Cohorts", () => ({ default: () => <div>page:cohorts</div> }));
-vi.mock("./WorkloadDetail", () => ({ default: () => <div>page:workload-detail</div> }));
-vi.mock("./LocalQueueDetail", () => ({ default: () => <div>page:local-queue-detail</div> }));
-vi.mock("./ClusterQueueDetail", () => ({ default: () => <div>page:cluster-queue-detail</div> }));
-vi.mock("./ResourceFlavorDetail", () => ({
+vi.mock("./pages/Dashboard", () => ({ default: () => <div>page:dashboard</div> }));
+vi.mock("./pages/Workloads", () => ({ default: () => <div>page:workloads</div> }));
+vi.mock("./pages/LocalQueues", () => ({ default: () => <div>page:local-queues</div> }));
+vi.mock("./pages/ClusterQueues", () => ({ default: () => <div>page:cluster-queues</div> }));
+vi.mock("./pages/ResourceFlavors", () => ({ default: () => <div>page:resource-flavors</div> }));
+vi.mock("./pages/Cohorts", () => ({ default: () => <div>page:cohorts</div> }));
+vi.mock("./pages/WorkloadDetail", () => ({ default: () => <div>page:workload-detail</div> }));
+vi.mock("./pages/LocalQueueDetail", () => ({ default: () => <div>page:local-queue-detail</div> }));
+vi.mock("./pages/ClusterQueueDetail", () => ({
+  default: () => <div>page:cluster-queue-detail</div>,
+}));
+vi.mock("./pages/ResourceFlavorDetail", () => ({
   default: () => <div>page:resource-flavor-detail</div>,
 }));
-vi.mock("./CohortDetail", () => ({ default: () => <div>page:cohort-detail</div> }));
-vi.mock("./Login", () => ({ default: () => <div>page:login</div> }));
+vi.mock("./pages/CohortDetail", () => ({ default: () => <div>page:cohort-detail</div> }));
+vi.mock("./pages/Login", () => ({ default: () => <div>page:login</div> }));
 
 vi.mock("./utils/urlHelper", () => ({ getBackendHttpUrl: () => "http://backend" }));
 

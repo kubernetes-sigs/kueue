@@ -31,7 +31,7 @@ type PreemptionConfigPreemptionRuleApplyConfiguration struct {
 	// name is the identifier of the preemption rule.
 	Name *string `json:"name,omitempty"`
 	// preemptorSelector is a label selector indicating which workloads can trigger preemptions
-	// using this rule. Accepts all workloads if not set.
+	// using this rule. Defaults to an empty selector, which accepts all workloads.
 	PreemptorSelector *v1.LabelSelectorApplyConfiguration `json:"preemptorSelector,omitempty"`
 	// preemptorPriorityClassSelector filters which preempting workloads can activate this rule
 	// based on their priority class (matched against spec.priorityClassRef).

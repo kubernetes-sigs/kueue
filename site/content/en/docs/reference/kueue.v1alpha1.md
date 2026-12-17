@@ -1069,7 +1069,7 @@ Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 <td>
    <p>labelSelector defines label selector constraints on candidate Workloads.
-Accepts all if not set.</p>
+Defaults to an empty selector, which accepts all Workloads.</p>
 </td>
 </tr>
 <tr><td><code>numericLabels</code><br/>
@@ -1164,7 +1164,7 @@ and the candidate workloads eligible for preemption.</p>
 </td>
 <td>
    <p>preemptorSelector is a label selector indicating which workloads can trigger preemptions
-using this rule. Accepts all workloads if not set.</p>
+using this rule. Defaults to an empty selector, which accepts all workloads.</p>
 </td>
 </tr>
 <tr><td><code>preemptorPriorityClassSelector</code><br/>
@@ -1426,7 +1426,7 @@ An empty selector ({}) matches all PreemptionConfigs.</p>
 </td>
 <td>
    <p>preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
-If not set, this limit applies to preempting workloads from all ClusterQueues.</p>
+Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 </tr>
 <tr><td><code>preempteeClusterQueueSelector</code><br/>
@@ -1434,7 +1434,7 @@ If not set, this limit applies to preempting workloads from all ClusterQueues.</
 </td>
 <td>
    <p>preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
-If not set, this limit applies to preemptee workloads from all ClusterQueues.</p>
+Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 </tr>
 <tr><td><code>limit</code> <B>[Required]</B><br/>

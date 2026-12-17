@@ -1,7 +1,7 @@
 ---
 title: "Use Custom Preemption Configurations"
 date: 2026-11-23
-weight: 7
+weight: 120
 description: >
   Set up and verify declarative preemption configurations, time-based candidate filters, and sliding-window preemption limits using PreemptionConfig and PreemptionLimit.
 ---
