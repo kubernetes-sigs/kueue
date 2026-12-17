@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -413,15 +414,17 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 	const rack = "example.com/rack"
 	features.SetFeatureGateDuringTest(t, features.PartialAdmission, true)
 	type testCase struct {
-		priority         int32
-		workloadName     string
-		policy           *corev1.PreemptionPolicy
-		count            int
-		quota            string
-		wantFit          bool
-		otherPodSet      *kueue.PodSet
-		resolvedPriority *int32
-		priorityClass    *schedulingv1.PriorityClass
+		priority                  int32
+		workloadName              string
+		policy                    *corev1.PreemptionPolicy
+		count                     int
+		quota                     string
+		wantFit                   bool
+		otherPodSet               *kueue.PodSet
+		resolvedPriority          *int32
+		priorityClass             *schedulingv1.PriorityClass
+		disableResidualAccounting bool
+		wantNodeCounts            map[string]int32
 	}
 	namedClass := utiltesting.MakePriorityClass("training").PriorityValue(100).Obj()
 	nonPreemptingClass := namedClass.DeepCopy()
@@ -435,6 +438,10 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 		"insufficient quota":                      {priority: -50, count: 2, quota: "4"},
 		"named priority class allows preemption":  {count: 2, quota: "8", priorityClass: namedClass, wantFit: true},
 		"named priority class forbids preemption": {count: 2, quota: "8", priorityClass: nonPreemptingClass},
+	}
+	cases["same priority unmanaged pod with residual accounting disabled"] = testCase{
+		count: 2, quota: "8", wantFit: true, disableResidualAccounting: true,
+		wantNodeCounts: map[string]int32{"a": 1, "b": 1},
 	}
 	zeroCount := utiltestingapi.MakePodSet("empty", 0).Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
 	zeroCount.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
@@ -451,6 +458,7 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, !tc.disableResidualAccounting)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewFakeClient()
 			switch {
@@ -510,6 +518,15 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 			if got := plan.CanFit(); got != tc.wantFit {
 				t.Fatalf("CanFit() = %t, want %t: %s", got, tc.wantFit, plan.Assignment.Message())
 			}
+			if want := tc.wantFit && !tc.disableResidualAccounting; plan.Assignment.NeedsUnmanagedPodPreemption != want {
+				t.Errorf("NeedsUnmanagedPodPreemption = %t, want %t", plan.Assignment.NeedsUnmanagedPodPreemption, want)
+			}
+			if tc.wantNodeCounts != nil {
+				placement := plan.Assignment.PodSetAssignmentByName(podSet.Name).TopologyAssignment
+				if diff := cmp.Diff(tc.wantNodeCounts, utiltas.NodePodCounts(placement)); diff != "" {
+					t.Errorf("Pod counts by node (-want,+got):\n%s", diff)
+				}
+			}
 			if len(plan.PreemptionTargets) != 0 {
 				t.Errorf("expected no Kueue preemption targets, got %v", plan.PreemptionTargets)
 			}
@@ -520,8 +537,8 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 				if err != nil || !fits {
 					t.Fatalf("admission recheck: fits=%t, error=%v", fits, err)
 				}
-				// The next check on the same snapshot must still see the real
-				// occupancy if the incoming Pods can no longer preempt.
+				// With residual accounting enabled, the next check must still
+				// see the unmanaged Pod's usage after the simulation.
 				blocked := wl.Obj.DeepCopy()
 				blocked.Spec.PodSets[0].Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
 				blockedInfo := workload.NewInfo(log, blocked)
@@ -530,8 +547,8 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 				if err != nil {
 					t.Fatalf("assignment after simulation: %v", err)
 				}
-				if next.CanFit() {
-					t.Error("the snapshot lost the unmanaged Pod's original usage")
+				if got := next.CanFit(); got != tc.disableResidualAccounting {
+					t.Errorf("CanFit() with PreemptNever = %t, want %t", got, tc.disableResidualAccounting)
 				}
 			}
 		})
