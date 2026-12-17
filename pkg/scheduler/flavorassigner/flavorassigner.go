@@ -26,7 +26,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 
@@ -1213,9 +1212,8 @@ func (a *FlavorAssigner) checkFlavorForPodSets(
 		podSpec := *a.wl.PodSpec(psID)
 		// The PodSpec is shared, so build a new slice rather than appending to its Tolerations.
 		tolerations := slices.Concat(podSpec.Tolerations, flavor.Spec.Tolerations)
-		taint, untolerated := corev1helpers.FindMatchingUntoleratedTaint(log, flavor.Spec.NodeTaints, tolerations, utiltaints.IsSchedulingTaint, true)
-		if untolerated {
-			status.appendf("untolerated taint %s in flavor %s", taint, flavorName)
+		if taint := utiltaints.FindUntoleratedSchedulingTaint(log, flavor.Spec.NodeTaints, tolerations, true); taint != nil {
+			status.appendf("untolerated taint %s in flavor %s", *taint, flavorName)
 			return status
 		}
 		selector := FlavorSelector(&podSpec, flavorLabelKeys)

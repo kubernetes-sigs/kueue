@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -62,6 +63,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdeployment "sigs.k8s.io/kueue/pkg/util/testingjobs/deployment"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -513,7 +515,6 @@ func TestRun(t *testing.T) {
 	kataRuntimeClass := utiltesting.MakeRuntimeClass("kata", "kata").
 		PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).
 		Obj()
-	verifyRoleRequests := map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true}
 
 	testCases := map[string]struct {
 		initObjects  []client.Object
@@ -534,24 +535,22 @@ func TestRun(t *testing.T) {
 			wantPods: []corev1.Pod{*testingpod.MakePod("test-pod", metav1.NamespaceDefault).Obj()},
 		},
 		"honest group within reservation is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), ungatedGroupPod("p2", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{Key: types.NamespacedName{Name: "p2", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"forged hash requesting more than the role reserves keeps only that pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "1"), gatedGroupPod("p2", "2")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 				{
@@ -563,12 +562,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"pod requesting a resource the role reserves none of is kept gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedOversizedPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedOversizedPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedOversizedPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedOversizedPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -577,19 +575,17 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod requesting less than the role reserves is ungated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedGroupPod("p1", "500m")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "500m")},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "500m")},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{ungatedGroupPod("p1", "500m")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"unknown role name is a permanent error": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
+			wl: wlWithRoleA("1"),
 			pods: []corev1.Pod{
 				*testingpod.MakePod("p1", metav1.NamespaceDefault).
 					Image("", nil).
@@ -611,12 +607,11 @@ func TestRun(t *testing.T) {
 			},
 		},
 		"init-container requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedInitContainerPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedInitContainerPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedInitContainerPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedInitContainerPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -625,12 +620,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"sidecar requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedSidecarPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedSidecarPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedSidecarPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedSidecarPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -639,12 +633,11 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod-level resource requests above the reservation keep the pod gated": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
-			wl:           wlWithRoleA("1"),
-			pods:         []corev1.Pod{gatedPodLevelResourcesPod()},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			wl:       wlWithRoleA("1"),
+			pods:     []corev1.Pod{gatedPodLevelResourcesPod()},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{gatedPodLevelResourcesPod()},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -653,23 +646,21 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose template sets only limits is ungated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("1", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("1", false)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("1", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("1", false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than a limits-only role reserves is kept gated": {
-			featureGates: verifyRoleRequests,
-			wl:           wlWithRoleALimits("1"),
-			pods:         []corev1.Pod{limitsPod("2", true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{limitsPod("2", true)},
+			wl:       wlWithRoleALimits("1"),
+			pods:     []corev1.Pod{limitsPod("2", true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{limitsPod("2", true)},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -678,25 +669,23 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod fitting a role whose requests come from the LimitRange defaultRequest is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "1")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{ungatedGroupPod("p1", "1")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "1")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{ungatedGroupPod("p1", "1")},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"pod requesting more than the LimitRange defaultRequest is kept gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{defaultRequestLimitRange},
-			wl:           wlWithRoleANoRequests,
-			pods:         []corev1.Pod{gatedGroupPod("p1", "2")},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{gatedGroupPod("p1", "2")},
+			initObjects: []client.Object{defaultRequestLimitRange},
+			wl:          wlWithRoleANoRequests,
+			pods:        []corev1.Pod{gatedGroupPod("p1", "2")},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{gatedGroupPod("p1", "2")},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
 				EventType: corev1.EventTypeWarning,
@@ -705,20 +694,18 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"pod with RuntimeClass overhead fitting its role is ungated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
-			wl:           wlWithRoleARuntimeClass,
-			pods:         []corev1.Pod{runtimeClassPod(true)},
-			runInfo:      runInfoRoleA,
-			isGroup:      true,
-			wantPods:     []corev1.Pod{runtimeClassPod(false)},
+			initObjects: []client.Object{kataRuntimeClass},
+			wl:          wlWithRoleARuntimeClass,
+			pods:        []corev1.Pod{runtimeClassPod(true)},
+			runInfo:     runInfoRoleA,
+			isGroup:     true,
+			wantPods:    []corev1.Pod{runtimeClassPod(false)},
 			wantEvents: []utiltesting.EventRecord{
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
 		"RuntimeClass overhead increase keeps an oversized replacement pod gated": {
-			featureGates: verifyRoleRequests,
-			initObjects:  []client.Object{kataRuntimeClass},
+			initObjects: []client.Object{kataRuntimeClass},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
 				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
 					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
@@ -737,7 +724,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead increase still allows a pod fitting the original role": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -755,7 +741,6 @@ func TestRun(t *testing.T) {
 			}},
 		},
 		"RuntimeClass overhead decrease preserves the original role overhead": {
-			featureGates: verifyRoleRequests,
 			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
 				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj()},
 			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
@@ -1829,6 +1814,10 @@ func TestReconciler(t *testing.T) {
 		Queue(localUserQueueName).
 		Request(corev1.ResourceCPU, "1").
 		Image("", nil)
+	noQueuePodWrapper := testingpod.MakePod("pod", "ns").
+		UID("test-uid").
+		Request(corev1.ResourceCPU, "1").
+		Image("", nil)
 
 	podUID := "dc85db45"
 	emptyGroupOwner := &appsv1.StatefulSet{
@@ -1872,6 +1861,9 @@ func TestReconciler(t *testing.T) {
 	testCases := map[string]struct {
 		reconcileKey           *types.NamespacedName
 		initObjects            []client.Object
+		clusterQueues          []kueue.ClusterQueue
+		localQueues            []kueue.LocalQueue
+		withoutSchedulerCache  bool
 		pods                   []corev1.Pod
 		wantPods               []corev1.Pod
 		workloads              []kueue.Workload
@@ -1880,10 +1872,11 @@ func TestReconciler(t *testing.T) {
 		workloadCmpOpts        cmp.Options
 		excessPodsExpectations []keyUIDs
 		// If true, the test will delete workloads before running reconcile
-		deleteWorkloads   bool
-		wantEvents        []utiltesting.EventRecord
-		reconcilerOptions []jobframework.Option
-		featureGates      map[featuregate.Feature]bool
+		deleteWorkloads       bool
+		wantEvents            []utiltesting.EventRecord
+		wantExcessPodsDeleted []testingmetrics.MetricDataPoint
+		reconcilerOptions     []jobframework.Option
+		featureGates          map[featuregate.Feature]bool
 	}{
 		"scheduling gate is removed and node selector is added if workload is admitted": {
 			initObjects: []client.Object{
@@ -3581,7 +3574,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is removed for all pods in the group if workload is admitted": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -3688,7 +3680,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"scheduling gate is kept for a group pod requesting more than its role reserves": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			initObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("unit-test-flavor").NodeLabel(corev1.LabelArchStable, "arm64").Obj(),
 			},
@@ -4364,7 +4355,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for pod group of size 1": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -4457,7 +4447,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"replacement pod should be started for set of Running, Failed, Succeeded pods": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5356,6 +5345,10 @@ func TestReconciler(t *testing.T) {
 					Message:   "Created Workload: ns/test-group",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		"workload is not created while the live pods of the group, without the terminating pod, are fewer than the total": {
 			pods: []corev1.Pod{
@@ -6178,7 +6171,6 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
-			featureGates:    map[featuregate.Feature]bool{features.DeclareWorkloadFailureOnUnretriablePodGroups: true},
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
@@ -6543,6 +6535,9 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"excess pods before wl creation, youngest pods are deleted": {
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue("nonexistent-cq").Obj(),
+			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -6605,6 +6600,224 @@ func TestReconciler(t *testing.T) {
 					Message:   "Excess pod deleted",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
+		},
+		"excess pods without a scheduler cache are counted with an empty ClusterQueue": {
+			withoutSchedulerCache: true,
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "ExcessPodDeleted",
+					Message:   "Excess pod deleted",
+				},
+			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
+		},
+		"excess pods without a queue name, youngest pods are deleted": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			pods: []corev1.Pod{
+				*noQueuePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+				*noQueuePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*noQueuePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "ExcessPodDeleted",
+					Message:   "Excess pod deleted",
+				},
+			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
+		},
+		"excess pods of a held LocalQueue are counted with its ClusterQueue": {
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue(clusterQueueName).Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue(clusterQueueName).StopPolicy(kueue.Hold).Obj(),
+			},
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "ExcessPodDeleted",
+					Message:   "Excess pod deleted",
+				},
+			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": clusterQueueName, "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		"excess pods before admission, youngest pods are deleted": {
 			pods: []corev1.Pod{
@@ -6694,10 +6907,20 @@ func TestReconciler(t *testing.T) {
 					Message:   "Excess pod deleted",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		// In this case, group-total-count is equal to the number of pods in the cluster.
 		// But one of the roles is missing, and another role has an excess pod.
 		"excess pods in pod set after admission, youngest pods are deleted": {
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue(clusterQueueName).Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue(clusterQueueName).Obj(),
+			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -6785,6 +7008,10 @@ func TestReconciler(t *testing.T) {
 					Message:   "Excess pod deleted",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": clusterQueueName, "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		"waiting to observe previous deletion of excess pod, no pods are deleted": {
 			pods: []corev1.Pod{
@@ -6969,6 +7196,10 @@ func TestReconciler(t *testing.T) {
 					Message:   "Excess pod deleted",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		// If an excess pod is already deleted and finalized, but an external finalizer blocks
 		// pod deletion, kueue should ignore such a pod, when creating a workload.
@@ -8644,7 +8875,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"deleted unschedulable pods are finalized": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -9986,12 +10216,23 @@ func TestReconciler(t *testing.T) {
 						}
 					}
 				}
+				cqCache := schdcache.New(kClient)
+				for i := range tc.clusterQueues {
+					if err := cqCache.AddClusterQueue(ctx, &tc.clusterQueues[i]); err != nil {
+						t.Fatalf("Inserting clusterQueue %s in cache: %v", tc.clusterQueues[i].Name, err)
+					}
+				}
+				for i := range tc.localQueues {
+					if err := cqCache.AddLocalQueue(&tc.localQueues[i]); err != nil {
+						t.Fatalf("Inserting queue %s/%s in cache: %v", tc.localQueues[i].Namespace, tc.localQueues[i].Name, err)
+					}
+				}
 				recorder := &utiltesting.EventRecorder{}
-				reconciler, err := NewReconciler(ctx, kClient, indexer, recorder,
-					append(tc.reconcilerOptions,
-						jobframework.WithClock(testingclock.NewFakeClock(now)),
-						jobframework.WithCache(schdcache.New(kClient)),
-					)...)
+				reconcilerOptions := append(tc.reconcilerOptions, jobframework.WithClock(testingclock.NewFakeClock(now)))
+				if !tc.withoutSchedulerCache {
+					reconcilerOptions = append(reconcilerOptions, jobframework.WithCache(cqCache))
+				}
+				reconciler, err := NewReconciler(ctx, kClient, indexer, recorder, reconcilerOptions...)
 				if err != nil {
 					t.Errorf("Error creating the reconciler: %v", err)
 				}
@@ -10006,6 +10247,7 @@ func TestReconciler(t *testing.T) {
 				} else {
 					reconcileRequest = reconcileRequestForPod(&tc.pods[0])
 				}
+				metrics.ExcessPodsDeletedTotal.Reset()
 				_, err = reconciler.Reconcile(ctx, reconcileRequest)
 
 				if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
@@ -10047,6 +10289,11 @@ func TestReconciler(t *testing.T) {
 
 				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.SortSlices(utiltesting.SortEvents)); diff != "" {
 					t.Errorf("unexpected events (-want/+got):\n%s", diff)
+				}
+
+				gotExcessPodsDeleted := testingmetrics.CollectFilteredGaugeVec(metrics.ExcessPodsDeletedTotal, nil)
+				if diff := cmp.Diff(tc.wantExcessPodsDeleted, gotExcessPodsDeleted, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Unexpected kueue_excess_pods_deleted_total (-want,+got):\n%s", diff)
 				}
 			})
 		}
@@ -10847,6 +11094,80 @@ func TestReconciler_UngateGroupWithTerminatingExcessPodWithoutKueueFinalizer(t *
 	}
 }
 
+func TestReconciler_ExcessPodDeletedWhileClusterQueueIsDeleted(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	basePodWrapper := testingpod.MakePod("pod", "ns").
+		Queue("user-queue").
+		Request(corev1.ResourceCPU, "1").
+		Image("", nil).
+		ManagedByKueueLabel().
+		KueueFinalizer().
+		KueueSchedulingGate().
+		GroupNameLabel("test-group").
+		GroupTotalCount("1")
+	pod := *basePodWrapper.
+		Clone().
+		UID("pod-uid").
+		CreationTimestamp(now).
+		Obj()
+	excessPod := *basePodWrapper.
+		Clone().
+		Name("excess-pod").
+		UID("excess-pod-uid").
+		CreationTimestamp(now.Add(time.Minute)).
+		Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+
+	var cqCache *schdcache.Cache
+	clientBuilder := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+		// The ClusterQueue is deleted while the excess pod is being deleted, in the
+		// order of the ClusterQueue delete handler: the cache first, then the metrics.
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			cqCache.DeleteClusterQueue(cq)
+			metrics.ClearDeletedClusterQueueMetrics(kueue.ClusterQueueReference(cq.Name))
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	indexer := utiltesting.AsIndexer(clientBuilder)
+	if err := SetupIndexes(ctx, indexer); err != nil {
+		t.Fatalf("Could not setup indexes: %v", err)
+	}
+	kClient := clientBuilder.
+		WithObjects(utiltesting.MakeNamespace("ns"), &pod, &excessPod).
+		WithStatusSubresource(&kueue.Workload{}).
+		Build()
+
+	cqCache = schdcache.New(kClient)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+	}
+	if err := cqCache.AddLocalQueue(utiltestingapi.MakeLocalQueue("user-queue", "ns").ClusterQueue(cq.Name).Obj()); err != nil {
+		t.Fatalf("Inserting queue in cache: %v", err)
+	}
+
+	reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(testingclock.NewFakeClock(now)), jobframework.WithCache(cqCache))
+	if err != nil {
+		t.Fatalf("Error creating the reconciler: %v", err)
+	}
+
+	metrics.ExcessPodsDeletedTotal.Reset()
+	if _, err := reconciler.Reconcile(ctx, reconcileRequestForPod(&pod)); err != nil {
+		t.Fatalf("Unexpected error in reconcile: %v", err)
+	}
+
+	wantExcessPodsDeleted := []testingmetrics.MetricDataPoint{{
+		Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+		Value:  1,
+	}}
+	gotExcessPodsDeleted := testingmetrics.CollectFilteredGaugeVec(metrics.ExcessPodsDeletedTotal, nil)
+	if diff := cmp.Diff(wantExcessPodsDeleted, gotExcessPodsDeleted); diff != "" {
+		t.Errorf("Unexpected kueue_excess_pods_deleted_total (-want,+got):\n%s", diff)
+	}
+}
+
 func TestPod_IsActive(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
@@ -10883,6 +11204,24 @@ func TestPod_IsActive(t *testing.T) {
 					},
 				},
 			},
+		},
+		"PodGroup_GatedRunning_NotActive": {
+			fields: fields{
+				list: corev1.PodList{
+					Items: []corev1.Pod{
+						{
+							Name: "gated-running",
+							Spec: corev1.PodSpec{
+								SchedulingGates: []corev1.PodSchedulingGate{
+									{Name: podconstants.SchedulingGateName},
+								},
+							},
+							Status: corev1.PodStatus{Phase: corev1.PodRunning},
+						},
+					},
+				},
+			},
+			want: false,
 		},
 		"PodGroup_Active": {
 			fields: fields{

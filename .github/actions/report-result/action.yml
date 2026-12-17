@@ -9,6 +9,10 @@ inputs:
     description: 'Command alias'
     required: false
     default: ''
+  actor:
+    description: 'GitHub login of the user who triggered the command'
+    required: false
+    default: ''
   message:
     description: 'The message/log content to post'
     required: false
@@ -25,6 +29,13 @@ inputs:
     description: 'If true, check the release checklist item tagged with <!-- step:<command> --> in the issue body.'
     required: false
     default: 'false'
+  result:
+    description: >-
+      Optional command outcome recorded in the issue comment marker: success or fail.
+      Appended only when both result and command are non-empty.
+      Consumers must only trust markers in comments authored by github-actions[bot].
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -36,10 +47,12 @@ runs:
         ISSUE_NUMBER: ${{ github.event.issue.number }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_ALIAS: ${{ inputs.alias }}
+        INPUT_ACTOR: ${{ inputs.actor }}
         INPUT_MESSAGE: ${{ inputs.message }}
         INPUT_CLEANUP: ${{ inputs.cleanup }}
         INPUT_KEEP_HISTORY: ${{ inputs.keep-history }}
         INPUT_MARK_DONE: ${{ inputs.mark-done }}
+        INPUT_RESULT: ${{ inputs.result }}
       run: |
         if [[ "$INPUT_CLEANUP" != "true" && "$INPUT_CLEANUP" != "false" ]]; then
           echo "Error: cleanup parameter must be either 'true' or 'false'." >&2
@@ -53,6 +66,11 @@ runs:
 
         if [[ "$INPUT_MARK_DONE" != "true" && "$INPUT_MARK_DONE" != "false" ]]; then
           echo "Error: mark-done parameter must be either 'true' or 'false'." >&2
+          exit 1
+        fi
+
+        if [ -n "$INPUT_RESULT" ] && [[ "$INPUT_RESULT" != "success" && "$INPUT_RESULT" != "fail" ]]; then
+          echo "Error: result parameter must be one of 'success', 'fail', or empty." >&2
           exit 1
         fi
 
@@ -101,5 +119,10 @@ runs:
         gh issue edit "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body-file "$NEW_BODY_FILE"
 
         if [ "$INPUT_CLEANUP" = "false" ] && [ "$INPUT_KEEP_HISTORY" = "true" ] && [ -n "$INPUT_MESSAGE" ]; then
-          gh issue comment "$ISSUE_NUMBER" --body "$INPUT_MESSAGE"
+          COMMENT_BODY="$INPUT_MESSAGE"
+          if [ -n "$INPUT_RESULT" ] && [ -n "$INPUT_COMMAND" ]; then
+            RESULT_TAG="<!-- release-result command=\"${INPUT_COMMAND}\" result=\"${INPUT_RESULT}\" -->"
+            COMMENT_BODY="$(printf '%s\n\n%s' "$INPUT_MESSAGE" "$RESULT_TAG")"
+          fi
+          gh issue comment "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body "$COMMENT_BODY"
         fi

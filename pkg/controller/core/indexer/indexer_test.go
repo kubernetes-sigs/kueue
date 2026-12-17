@@ -585,23 +585,20 @@ func TestSetupToleratesNoMatchErrorForDeviceClass(t *testing.T) {
 
 	cases := map[string]struct {
 		indexer *fakeFieldIndexer
-		wantErr bool
 	}{
 		"DeviceClass API available": {
 			indexer: &fakeFieldIndexer{},
-			wantErr: false,
 		},
 		"DeviceClass API not available (NoKindMatchError)": {
 			indexer: &fakeFieldIndexer{noMatchErr: noMatchErr},
-			wantErr: false,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			err := indexer.Setup(t.Context(), tc.indexer)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("Setup() error = %v, wantErr %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("Setup() error = %v", err)
 			}
 		})
 	}

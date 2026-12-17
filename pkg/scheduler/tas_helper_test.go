@@ -27,7 +27,10 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
@@ -42,6 +45,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -84,6 +88,12 @@ type tasScheduleForTASCase struct {
 	// wantTASNodeReplacements, when non-nil, is kueue_tas_node_replacements_total
 	// after this cycle, keyed by ClusterQueue and result.
 	wantTASNodeReplacements map[string]map[string]int
+	// wantClusterQueueACWaitTime is admission_checks_wait_time_seconds after this cycle,
+	// keyed by ClusterQueue. A nil or empty map means no observations are expected.
+	wantClusterQueueACWaitTime map[string]histogramObservations
+	// wantLocalQueueACWaitTime is local_queue_admission_checks_wait_time_seconds after this
+	// cycle, keyed by namespace/name. A nil or empty map means no observations are expected.
+	wantLocalQueueACWaitTime map[string]histogramObservations
 	// eventCmpOpts are the comparison options for the events
 	eventCmpOpts cmp.Options
 
@@ -98,6 +108,41 @@ type tasScheduleForTASCase struct {
 
 	// scheduleCycles sets how many consecutive schedule cycles to execute (defaults to 1).
 	scheduleCycles int
+}
+
+// histogramObservations is how many values a histogram series observed and their sum.
+type histogramObservations struct {
+	Count uint64
+	Sum   float64
+}
+
+func collectHistogramObservations(t *testing.T, vec prometheus.Collector, keyFn func(labels map[string]string) string) map[string]histogramObservations {
+	t.Helper()
+	ch := make(chan prometheus.Metric)
+	go func() {
+		vec.Collect(ch)
+		close(ch)
+	}()
+	result := make(map[string]histogramObservations)
+	for m := range ch {
+		var dtoMetric dto.Metric
+		if err := m.Write(&dtoMetric); err != nil {
+			t.Fatalf("failed to write metric: %v", err)
+		}
+		if dtoMetric.Histogram == nil || dtoMetric.Histogram.GetSampleCount() == 0 {
+			continue
+		}
+		labels := make(map[string]string, len(dtoMetric.Label))
+		for _, lp := range dtoMetric.Label {
+			labels[lp.GetName()] = lp.GetValue()
+		}
+		key := keyFn(labels)
+		obs := result[key]
+		obs.Count += dtoMetric.Histogram.GetSampleCount()
+		obs.Sum += dtoMetric.Histogram.GetSampleSum()
+		result[key] = obs
+	}
+	return result
 }
 
 // runScheduleForTASCases runs the shared "build client → schedule → assert" procedure for
@@ -154,6 +199,8 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						features.SetFeatureGatesDuringTest(t, tc.featureGates)
 					}
 					metrics.TASNodeReplacementsTotal.Reset()
+					metrics.AdmissionChecksWaitTime.Reset()
+					metrics.LocalQueueAdmissionChecksWaitTime.Reset()
 					ctx, log := utiltesting.ContextWithLog(t)
 					testWls := make([]kueue.Workload, 0, len(tc.workloads))
 					for _, wl := range tc.workloads {
@@ -198,19 +245,21 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						schdcache.WithDeviceTaintRules(true),
 						schdcache.WithFairSharing(tc.fairSharing != nil),
 					}
+					lqMetrics := &metrics.LocalQueueMetricsConfig{Enabled: true, QueueSelector: labels.Everything()}
+					cacheOptions = append(cacheOptions, schdcache.WithLocalQueueMetrics(lqMetrics))
 					if features.Enabled(features.SchedulerLibraryIntegration) {
 						simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
 						if err != nil {
 							t.Fatalf("Failed to initialize WAS scheduling simulator: %v", err)
 						}
-						cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(simulatorFactory))
+						cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simulatorFactory)))
 					}
 					cqCache := schdcache.New(cl, cacheOptions...)
 					fakeClock := testingclock.NewFakeClock(now)
 					preemptionExpectations := preemptexpectations.New()
 					qManager := qcache.NewManagerForUnitTests(cl, cqCache,
 						qcache.WithClock(fakeClock), qcache.WithResourceTransformations(tc.resourceTransformations),
-						qcache.WithPreemptionExpectations(preemptionExpectations))
+						qcache.WithPreemptionExpectations(preemptionExpectations), qcache.WithLocalQueueMetrics(lqMetrics))
 					// Buffered so a DRA Workload handed to the workload controller doesn't block;
 					// draResources below does what that controller would.
 					qManager.SetDRAReconcileChannel(make(chan event.TypedGenericEvent[*kueue.Workload], len(testWls)))
@@ -355,6 +404,18 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 								t.Errorf("tas_node_replacements_total cq=%s result=%s: got %d, want %d", cqName, result, int(val), want)
 							}
 						}
+					}
+					gotClusterQueueACWaitTime := collectHistogramObservations(t, metrics.AdmissionChecksWaitTime, func(labels map[string]string) string {
+						return labels["cluster_queue"]
+					})
+					if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, gotClusterQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
+					}
+					gotLocalQueueACWaitTime := collectHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime, func(labels map[string]string) string {
+						return labels["namespace"] + "/" + labels["name"]
+					})
+					if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, gotLocalQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected local_queue_admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
 					}
 				},
 			)

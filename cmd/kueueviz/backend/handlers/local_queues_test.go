@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -29,6 +30,7 @@ import (
 )
 
 func TestFetchLocalQueues(t *testing.T) {
+	errList := errors.New("boom")
 	objs := []ctrlclient.Object{
 		makeLocalQueue("ns-1", "lq-1", "cq-a"),
 		makeLocalQueue("ns-1", "lq-2", "cq-b"),
@@ -40,7 +42,7 @@ func TestFetchLocalQueues(t *testing.T) {
 		funcs     *interceptor.Funcs
 		namespace string
 		want      []string
-		wantErr   bool
+		wantErr   error
 	}{
 		"empty namespace lists all local queues": {
 			objs: objs,
@@ -56,8 +58,8 @@ func TestFetchLocalQueues(t *testing.T) {
 			namespace: "ns-3",
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -66,10 +68,10 @@ func TestFetchLocalQueues(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 
 			got, err := h.fetchLocalQueues(t.Context(), tc.namespace, middleware.Identity{})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchLocalQueues() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchLocalQueues() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

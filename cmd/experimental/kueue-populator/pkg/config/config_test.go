@@ -18,59 +18,56 @@ package config
 
 import (
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 func TestConfigurationValidate(t *testing.T) {
 	cases := map[string]struct {
 		cfg     Configuration
-		wantErr bool
+		wantErr field.ErrorList
 	}{
 		"default config is valid": {
-			cfg:     Default(),
-			wantErr: false,
+			cfg: Default(),
 		},
 		"static mode with localQueueName is valid": {
 			cfg: Configuration{
 				LocalQueueName:     "my-queue",
 				LocalQueueNameMode: LocalQueueNameModeStatic,
 			},
-			wantErr: false,
 		},
 		"empty mode with localQueueName is valid": {
 			cfg: Configuration{
 				LocalQueueName: "my-queue",
 			},
-			wantErr: false,
 		},
 		"AsClusterQueue mode without localQueueName is valid": {
 			cfg: Configuration{
 				LocalQueueNameMode: LocalQueueNameModeAsClusterQueue,
 			},
-			wantErr: false,
 		},
 		"AsClusterQueue mode with localQueueName is invalid": {
 			cfg: Configuration{
 				LocalQueueName:     "my-queue",
 				LocalQueueNameMode: LocalQueueNameModeAsClusterQueue,
 			},
-			wantErr: true,
+			wantErr: field.ErrorList{field.Invalid(field.NewPath("localQueueName"), nil, "")},
 		},
 		"unsupported mode is invalid": {
 			cfg: Configuration{
 				LocalQueueNameMode: "SomethingElse",
 			},
-			wantErr: true,
+			wantErr: field.ErrorList{field.NotSupported(field.NewPath("localQueueNameMode"), "", []string(nil))},
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			errs := tc.cfg.Validate()
-			if tc.wantErr && len(errs) == 0 {
-				t.Errorf("expected validation errors but got none")
-			}
-			if !tc.wantErr && len(errs) > 0 {
-				t.Errorf("expected no validation errors but got: %v", errs.ToAggregate())
+			if diff := cmp.Diff(tc.wantErr, errs, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}

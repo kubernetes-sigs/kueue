@@ -24,7 +24,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
@@ -119,7 +118,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 	expectNoWorkload := func(key types.NamespacedName) {
 		ginkgo.GinkgoHelper()
 		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &kueue.Workload{}))).To(gomega.BeTrue())
+			g.Expect(k8sClient.Get(ctx, key, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	}
 

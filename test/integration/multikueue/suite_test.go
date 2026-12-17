@@ -65,6 +65,7 @@ import (
 	workloadraycluster "sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
 	workloadrayjob "sigs.k8s.io/kueue/pkg/controller/jobs/rayjob"
 	workloadrayservice "sigs.k8s.io/kueue/pkg/controller/jobs/rayservice"
+	workloadsparkapplication "sigs.k8s.io/kueue/pkg/controller/jobs/sparkapplication"
 	workloadtrainjob "sigs.k8s.io/kueue/pkg/controller/jobs/trainjob"
 	"sigs.k8s.io/kueue/pkg/controller/workloaddispatcher"
 	"sigs.k8s.io/kueue/pkg/dra"
@@ -138,6 +139,7 @@ var depCRDPathsWithoutClusterProfile = []string{
 	behavioral.KfTrainerCrds,
 	behavioral.AutoscalerCrds,
 	behavioral.LeaderWorkerSetCrds,
+	behavioral.SparkOperatorCrds,
 }
 
 func initCluster(c *cluster, setupFnc framework.ManagerSetup, depCRDPaths []string, apiFeatureGates ...string) {
@@ -250,6 +252,7 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 		workloadaw.FrameworkName,
 		workloadtrainjob.FrameworkName,
 		workloadleaderworkerset.FrameworkName,
+		workloadsparkapplication.FrameworkName,
 	} {
 		integrationManager.EnableIntegration(frameworkName)
 	}
@@ -496,6 +499,21 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 	err = workloadleaderworkerset.SetupWebhook(mgr, jobOptions...)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+	err = workloadsparkapplication.SetupIndexes(ctx, mgr.GetFieldIndexer())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	sparkApplicationReconciler, err := workloadsparkapplication.NewReconciler(
+		ctx,
+		mgr.GetClient(),
+		mgr.GetFieldIndexer(),
+		mgr.GetEventRecorder(constants.JobControllerName), jobOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	err = sparkApplicationReconciler.SetupWithManager(mgr)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = workloadsparkapplication.SetupWebhook(mgr, jobOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 	err = provisioning.SetupIndexer(ctx, mgr.GetFieldIndexer())
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -550,6 +568,7 @@ func managerAndMultiKueueSetup(
 
 var _ = ginkgo.BeforeSuite(func() {
 	features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DQOMultiKueueCapacityProvider, true)
+	features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SparkApplicationIntegration, true)
 
 	ginkgo.By("reading dependency CRDs once for all clusters", func() {
 		options := envtest.CRDInstallOptions{

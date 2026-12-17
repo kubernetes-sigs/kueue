@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -36,27 +37,27 @@ func TestFeatureGate(t *testing.T) {
 	}
 }
 
-func TestSetFeatureGatesDuringTest(t *testing.T) {
-	type gateState struct {
-		enabled       bool
-		explicitlySet bool
-	}
-	snapshot := func() map[featuregate.Feature]gateState {
-		state := make(map[featuregate.Feature]gateState)
-		for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
-			state[fg] = gateState{
-				enabled:       Enabled(fg),
-				explicitlySet: utilfeature.DefaultMutableFeatureGate.ExplicitlySet(fg),
-			}
-		}
-		return state
-	}
+type gateState struct {
+	enabled       bool
+	explicitlySet bool
+}
 
+func snapshotFeatureGates() map[featuregate.Feature]gateState {
+	state := make(map[featuregate.Feature]gateState)
+	for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
+		state[fg] = gateState{
+			enabled:       Enabled(fg),
+			explicitlySet: utilfeature.DefaultMutableFeatureGate.ExplicitlySet(fg),
+		}
+	}
+	return state
+}
+
+func TestSetFeatureGatesDuringTest(t *testing.T) {
 	cases := map[string]struct {
 		initial         map[featuregate.Feature]bool
 		directInitial   map[string]bool
 		input           map[featuregate.Feature]bool
-		directInput     map[string]bool
 		wantState       map[featuregate.Feature]bool
 		nestedInput     map[featuregate.Feature]bool
 		wantNestedState map[featuregate.Feature]bool
@@ -97,15 +98,6 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			},
 			input:     map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
 			wantState: map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
-		},
-		"nil overrides guard direct registry changes": {
-			directInput: map[string]bool{string(PartialAdmission): false},
-			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
-		},
-		"empty overrides guard direct registry changes": {
-			input:       map[featuregate.Feature]bool{},
-			directInput: map[string]bool{string(PartialAdmission): false},
-			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
 		},
 		"restore an explicitly overridden value": {
 			initial:   map[featuregate.Feature]bool{PartialAdmission: false},
@@ -185,7 +177,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if tc.directInitial != nil {
-				SetFeatureGatesDuringTest(t, nil)
+				RestoreFeatureGatesAfterTest(t)
 				if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInitial); err != nil {
 					t.Fatalf("failed to initialize inherited feature values: %v", err)
 				}
@@ -193,21 +185,16 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			if len(tc.initial) > 0 {
 				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.initial)
 			}
-			before := snapshot()
+			before := snapshotFeatureGates()
 			t.Run("override", func(t *testing.T) {
 				SetFeatureGatesDuringTest(t, tc.input)
-				if tc.directInput != nil {
-					if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInput); err != nil {
-						t.Fatalf("failed to change feature gates directly: %v", err)
-					}
-				}
 				for fg, want := range tc.wantState {
 					if got := Enabled(fg); got != want {
 						t.Errorf("unexpected state for feature gate %s: got %v, want %v", fg, got, want)
 					}
 				}
 				if tc.nestedInput != nil {
-					beforeNested := snapshot()
+					beforeNested := snapshotFeatureGates()
 					t.Run("nested", func(t *testing.T) {
 						SetFeatureGatesDuringTest(t, tc.nestedInput)
 						for fg, want := range tc.wantNestedState {
@@ -216,13 +203,74 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 							}
 						}
 					})
-					if diff := cmp.Diff(beforeNested, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+					if diff := cmp.Diff(beforeNested, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
 						t.Errorf("nested overrides leaked feature gate state (-before,+after):\n%s", diff)
 					}
 				}
 			})
-			if diff := cmp.Diff(before, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+			if diff := cmp.Diff(before, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
 				t.Errorf("overrides leaked feature gate state (-before,+after):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRestoreFeatureGatesAfterTest(t *testing.T) {
+	before := snapshotFeatureGates()
+	t.Run("direct change", func(t *testing.T) {
+		RestoreFeatureGatesAfterTest(t)
+		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(PartialAdmission): false}); err != nil {
+			t.Fatalf("failed to change feature gates directly: %v", err)
+		}
+		if Enabled(PartialAdmission) {
+			t.Errorf("unexpected state for feature gate %s: got true, want false", PartialAdmission)
+		}
+	})
+	if diff := cmp.Diff(before, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
+		t.Errorf("direct registry changes leaked feature gate state (-before,+after):\n%s", diff)
+	}
+}
+
+func TestLoadAndValidateFeatureGatesDuringTest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cli     string
+		wantErr bool
+	}{
+		"aggregate gates": {cli: "AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false"},
+		"invalid dependencies": {
+			cli:     "ElasticJobsViaWorkloadSlicesWithTAS=true,TopologyAwareScheduling=true,ElasticJobsViaWorkloadSlices=false",
+			wantErr: true,
+		},
+	} {
+		before := snapshotFeatureGates()
+		t.Run(name, func(t *testing.T) {
+			errs := LoadAndValidateFeatureGatesDuringTest(t, tc.cli, nil)
+			if (len(errs) > 0) != tc.wantErr {
+				t.Errorf("got errors %v, want errors: %t", errs, tc.wantErr)
+			}
+		})
+		if diff := cmp.Diff(before, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
+			t.Errorf("load leaked feature gate state (-before,+after):\n%s", diff)
+		}
+	}
+}
+
+func TestSetFeatureGatesDuringTestEmptyOverrides(t *testing.T) {
+	for name, overrides := range map[string]map[featuregate.Feature]bool{
+		"nil":   nil,
+		"empty": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			RestoreFeatureGatesAfterTest(t)
+			want := !Enabled(PartialAdmission)
+			t.Run("empty overrides", func(t *testing.T) {
+				SetFeatureGatesDuringTest(t, overrides)
+				if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(PartialAdmission): want}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if got := Enabled(PartialAdmission); got != want {
+				t.Errorf("empty overrides restored a direct change: got %v, want %v", got, want)
 			}
 		})
 	}
@@ -483,5 +531,743 @@ func TestKueueFeatureGates(t *testing.T) {
 	// PartialAdmission was introduced as Alpha and graduated to Beta.
 	if got := gates[PartialAdmission].PreRelease; got != featuregate.Beta {
 		t.Errorf("PreRelease of %q: got %q, want %q", PartialAdmission, got, featuregate.Beta)
+	}
+}
+
+func TestLoadAndValidateFeatureGates(t *testing.T) {
+	cases := map[string]struct {
+		featureGatesCLI string
+		featureGateMap  map[string]bool
+		ignoreDetail    bool
+		wantErr         field.ErrorList
+	}{
+		"CLI accepts MultiKueue Ray autoscaling when child suspension bypass is disabled": {
+			featureGatesCLI: "MultiKueue=true,ElasticJobsViaWorkloadSlices=true,MultiKueueRayInTreeAutoscaling=true,SkipChildJobSuspension=false",
+		},
+		"configuration accepts MultiKueue Ray autoscaling when child suspension bypass is disabled": {
+			featureGateMap: map[string]bool{
+				string(MultiKueue):                     true,
+				string(ElasticJobsViaWorkloadSlices):   true,
+				string(MultiKueueRayInTreeAutoscaling): true,
+				string(SkipChildJobSuspension):         false,
+			},
+		},
+		"no feature gates is null": {
+			featureGatesCLI: "",
+		},
+		"feature gate cli": {
+			featureGatesCLI: string(
+				KueueDRAIntegration,
+			) + "=false," + string(
+				KueueDRAIntegrationExtendedResource,
+			) + "=false," + string(
+				KueueDRAIntegrationPartitionableDevices,
+			) + "=false," + string(
+				KueueDRAIntegrationConsumableCapacity,
+			) + "=false," + string(
+				KueueDRAIntegrationPrioritizedList,
+			) + "=false",
+		},
+		"cannot specify both feature gates": {
+			featureGatesCLI: string(KueueDRAIntegration) + "=false",
+			featureGateMap: map[string]bool{
+				string(KueueDRAIntegration):                     false,
+				string(KueueDRAIntegrationExtendedResource):     false,
+				string(KueueDRAIntegrationPartitionableDevices): false,
+			},
+
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "feature gates for CLI and configuration cannot both specified",
+				},
+			},
+		},
+		"TopologyAwareScheduling can be disabled while graduated TAS gates remain enabled": {
+			featureGateMap: map[string]bool{
+				string(TASProfileMixed):                             true,
+				string(TASHandleOverlappingFlavors):                 true,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+		},
+		"TopologyAwareScheduling cannot be disabled when dependent TAS gates are enabled": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    true,
+				string(TASRejectFalseUnconstrainedTopology):         true,
+				string(TASNodeFeasibilityForAllLevels):              true,
+				string(TASFailedNodeReplacement):                    true,
+				string(TASFailedNodeReplacementFailFast):            true,
+				string(TASReplaceNodeOnPodTermination):              true,
+				string(TASReplaceNodeOnNodeTaints):                  true,
+				string(TASMultiLayerTopology):                       true,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): true,
+				string(TASGroupedPodSetSlicing):                     true,
+				string(TASLeaderPodSetFeasibility):                  true,
+				string(TASPartialSlices):                            true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		"ElasticJobsViaWorkloadSlicesWithTAS requires ElasticJobsViaWorkloadSlices": {
+			featureGateMap: map[string]bool{
+				string(ElasticJobsViaWorkloadSlicesWithTAS): true,
+				string(TopologyAwareScheduling):             true,
+				string(ElasticJobsViaWorkloadSlices):        false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "ElasticJobsViaWorkloadSlicesWithTAS is enabled, but depends on features that are disabled: [ElasticJobsViaWorkloadSlices]",
+				},
+			},
+		},
+		"ElasticJobsViaWorkloadSlicesWithTAS requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(ElasticJobsViaWorkloadSlicesWithTAS):         true,
+				string(ElasticJobsViaWorkloadSlices):                true,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "ElasticJobsViaWorkloadSlicesWithTAS is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"ElasticJobsViaWorkloadSlicesWithTAS valid when all dependencies enabled": {
+			featureGateMap: map[string]bool{
+				string(ElasticJobsViaWorkloadSlicesWithTAS): true,
+				string(ElasticJobsViaWorkloadSlices):        true,
+				string(TopologyAwareScheduling):             true,
+			},
+		},
+		"multiple FG validation errors at once": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(ElasticJobsViaWorkloadSlicesWithTAS):         true,
+				string(ElasticJobsViaWorkloadSlices):                false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       true,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		// The check only runs when TAS builds a simulator snapshot and every leaf is a
+		// node, so the gate is not useful without them.
+		"KueueDRADeviceFeasibility requires the gates that make the per-node check run": {
+			featureGateMap: map[string]bool{
+				string(KueueDRADeviceFeasibility): true,
+				string(KueueDRAIntegration):       false,
+				// These ride on KueueDRAIntegration, so turning it off would make
+				// them report their own unmet dependency and bury the one under test.
+				string(KueueDRAIntegrationExtendedResource):         false,
+				string(KueueDRAIntegrationPartitionableDevices):     false,
+				string(KueueDRAIntegrationConsumableCapacity):       false,
+				string(KueueDRAIntegrationPrioritizedList):          false,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "KueueDRADeviceFeasibility is enabled, but depends on features that are disabled: [KueueDRAIntegration TASNodeFeasibilityForAllLevels TopologyAwareScheduling]",
+				},
+			},
+		},
+		"KueueDRAIntegrationDeviceTaints requires KueueDRADeviceFeasibility": {
+			featureGateMap: map[string]bool{
+				string(KueueDRAIntegrationDeviceTaints): true,
+				string(KueueDRADeviceFeasibility):       false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "KueueDRAIntegrationDeviceTaints is enabled, but depends on features that are disabled: [KueueDRADeviceFeasibility]",
+				},
+			},
+		},
+		"TASNodeFeasibilityForAllLevels requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              true,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASNodeFeasibilityForAllLevels is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASRecomputeAssignmentWithinSchedulingCycle requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TASRecomputeAssignmentWithinSchedulingCycle): true,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASRecomputeAssignmentWithinSchedulingCycle is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASFailedNodeReplacement requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    true,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFailedNodeReplacement is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASLeaderPodSetFeasibility requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASBalancedPlacement):                        false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  true,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASLeaderPodSetFeasibility is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASResidualPodAccounting requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    true,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASBalancedPlacement):                        false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"default TASResidualPodAccounting requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASBalancedPlacement):                        false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASResidualPodAccounting and TopologyAwareScheduling can both be disabled": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASBalancedPlacement):                        false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+		},
+		"TASResidualPodAccounting valid when TopologyAwareScheduling is enabled": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):  true,
+				string(TASResidualPodAccounting): true,
+			},
+		},
+		"TASBalancedPlacement requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASBalancedPlacement):                        true,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASBalancedPlacement is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASReplaceNodeOnNodeTaints requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  true,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASReplaceNodeOnNodeTaints is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASMultiLayerTopology requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       true,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASMultiLayerTopology is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASTopologySpreading requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+				string(TASTopologySpreading):                        true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASTopologySpreading is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASRejectFalseUnconstrainedTopology requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         true,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASRejectFalseUnconstrainedTopology is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASRespectNodeAffinityPreferred requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASRespectNodeAffinityPreferred):             true,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASRespectNodeAffinityPreferred is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASGroupedPodSetSlicing requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TASGroupedPodSetSlicing):                     true,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASGroupedPodSetSlicing is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASPartialSlices requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TASPartialSlices):                            true,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASPartialSlices is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASFailedNodeReplacementFailFast requires TASFailedNodeReplacement": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):          true,
+				string(TASFailedNodeReplacement):         false,
+				string(TASFailedNodeReplacementFailFast): true,
+				string(TASReplaceNodeOnPodTermination):   false,
+				string(TASMultiLayerTopology):            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFailedNodeReplacementFailFast is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
+				},
+			},
+		},
+		"TASReplaceNodeOnPodTermination requires TASFailedNodeReplacement": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):          true,
+				string(TASFailedNodeReplacement):         false,
+				string(TASFailedNodeReplacementFailFast): false,
+				string(TASReplaceNodeOnPodTermination):   true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASReplaceNodeOnPodTermination is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
+				},
+			},
+		},
+		"disabling TAS failed-node replacement does not require the deferral gate": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):          true,
+				string(TASFailedNodeReplacement):         false,
+				string(TASFailedNodeReplacementFailFast): false,
+				string(TASReplaceNodeOnPodTermination):   false,
+				string(TASMultiLayerTopology):            false,
+			},
+		},
+		"TASFailedNodeReplacementFailFast requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            true,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		"TASReplaceNodeOnPodTermination requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              true,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		"all TAS sub-features valid when TopologyAwareScheduling and TASFailedNodeReplacement enabled": {
+			featureGateMap: map[string]bool{
+				string(TopologyAwareScheduling):                                    true,
+				string(TASFailedNodeReplacement):                                   true,
+				string(TASFailedNodeReplacementFailFast):                           true,
+				string(TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions): true,
+				string(TASReplaceNodeOnPodTermination):                             true,
+				string(TASBalancedPlacement):                                       true,
+				string(TASReplaceNodeOnNodeTaints):                                 true,
+				string(TASMultiLayerTopology):                                      true,
+				string(TASRespectNodeAffinityPreferred):                            true,
+				string(TASGroupedPodSetSlicing):                                    true,
+				string(TASPartialSlices):                                           true,
+				string(TASLeaderPodSetFeasibility):                                 false,
+			},
+		},
+		"KueueDRAIntegrationExtendedResource requires KueueDRAIntegration": {
+			featureGateMap: map[string]bool{
+				string(KueueDRAIntegrationExtendedResource): true,
+				string(KueueDRAIntegration):                 false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		"KueueDRAIntegrationPartitionableDevices requires KueueDRAIntegration": {
+			featureGateMap: map[string]bool{
+				string(KueueDRAIntegrationPartitionableDevices): true,
+				string(KueueDRAIntegration):                     false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+		"KueueDRAIntegrationConsumableCapacity requires KueueDRAIntegration": {
+			featureGateMap: map[string]bool{
+				string(KueueDRAIntegrationConsumableCapacity): true,
+				string(KueueDRAIntegration):                   false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
+				},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := LoadAndValidateFeatureGatesDuringTest(t, tc.featureGatesCLI, tc.featureGateMap)
+			// Ignore "Detail" field when multiple feature gate dependency errors occur (or when ignoreDetail is set/Detail is empty),
+			// because k8s.io/component-base/featuregate iterates over internal Go maps,
+			// making the aggregated error message order non-deterministic across different test runs.
+			ignoreFields := []string{"BadValue"}
+			if tc.ignoreDetail || (len(tc.wantErr) > 0 && tc.wantErr[0].Detail == "") {
+				ignoreFields = append(ignoreFields, "Detail")
+			}
+			if diff := cmp.Diff(tc.wantErr, got, cmpopts.IgnoreFields(field.Error{}, ignoreFields...)); diff != "" {
+				t.Errorf("Unexpected result from LoadAndValidateFeatureGates (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAllAlphaFeatureGates(t *testing.T) {
+	errs := LoadAndValidateFeatureGatesDuringTest(t, "AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false", nil)
+	if len(errs) != 0 {
+		t.Errorf("Expected success for AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false, got %v", errs)
 	}
 }

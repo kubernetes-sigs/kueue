@@ -931,6 +931,11 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	// reconcile it triggers, and that reconcile pushes the same charges, which
 	// leaves the workload where this requeue puts it, so retry it right away.
 	effectiveSpecsRefreshed := !equality.Semantic.DeepEqual(info.EffectivePodSpecs, fresh.EffectivePodSpecs)
+	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
+	// and requeue serializes this with AddOrUpdateWorkload so a gate opening
+	// right after Get is still handled by PushOrUpdate.
+	// TODO(kevin85421): Share ClusterQueue.PushOrUpdate's full admissibility-change check.
+	preemptionGateOpened := workload.HasClosedPreemptionGate(info.Obj) && !workload.HasClosedPreemptionGate(&w)
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -941,8 +946,8 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if (draRequestsRefreshed || effectiveSpecsRefreshed) && reason != RequeueReasonNamespaceMismatch {
-		added = cq.requeueIfNotPresent(log, info, true, reason, quotaReservedReason)
+	if (draRequestsRefreshed || effectiveSpecsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch {
+		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
 	}
@@ -1098,6 +1103,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
 }
 
 // heads returns the heads of the queues and ready second-pass workloads.
+// Keep the ready-work sources in sync with HasReadyHeadsForTest.
 func (m *Manager) heads() []Head {
 	var heads []Head
 	for _, wInfo := range m.secondPassQueue.takeAllReady() {

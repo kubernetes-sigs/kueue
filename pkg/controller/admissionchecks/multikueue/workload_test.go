@@ -939,7 +939,6 @@ func TestWlReconcile(t *testing.T) {
 			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout, Priority: new(handler.LowPriority)},
 		},
 		"tolerations added to the local workload are copied to the admitted remote workload": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -1012,7 +1011,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"remote workload is kept and the job is synced when the worker rejects the added tolerations": {
-			featureGates:         map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: apierrors.NewForbidden(kueue.Resource("workloads"), "wl1", errors.New("podSets are immutable")),
 			managersWorkloads: []kueue.Workload{
@@ -1583,9 +1581,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority boost change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.PriorityBoost:                     true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.PriorityBoost:                 true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1966,8 +1963,7 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"priority change and added tolerations both update the remote workload": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-				features.WorkloadIdentifierAnnotations:     false,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -2110,9 +2106,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"non-Forbidden update error on added tolerations is returned": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			reconcileFor:         "wl1",
 			worker1OnUpdateError: errFake,
 			managersWorkloads: []kueue.Workload{
@@ -4665,9 +4658,11 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		resetErr         error
 		// worker1OnStatusUpdateError fails the status updates on worker1.
 		worker1OnStatusUpdateError error
+		worker1Disconnected        bool
 
-		wantResetKeys []types.NamespacedName
-		wantError     error
+		wantResetKeys    []types.NamespacedName
+		wantRequeueAfter time.Duration
+		wantError        error
 		// wantErrors lists errors that the returned error must all match.
 		wantErrors          []error
 		wantWorker1Workload bool
@@ -4704,6 +4699,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		"wl with reservation admitted by a remote does not reset the local status": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:    []kueue.Workload{*admittedRemoteWorkload.DeepCopy()},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
 			wantWorker1Workload: true,
 		},
 		"wl with a Ready admission check and no visible admitted remote does not reset the local status": {
@@ -4712,6 +4708,61 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 				ReserveQuotaAt(admission, now).
 				ClusterName("worker1").
+				Obj(),
+		},
+		"evicted wl with reservation resets the local status when every worker is available": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			wantResetKeys: []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+		},
+		"evicted wl with reservation does not reset the local status while a worker is unavailable": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			worker1Disconnected: true,
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"wl with reservation that is not evicted yet does not reset the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+			worker1Disconnected: true,
+		},
+		"wl without reservation resets the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),
+			worker1Disconnected: true,
+			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"elastic wl with reservation on the cluster of the slice it replaces does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				ClusterName("worker1").
+				Obj(),
+			wantWorker1Workload: true,
+		},
+		"evicted elastic wl with reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+		},
+		"evicted elastic wl with reservation is not deferred while a worker is unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+			worker1Disconnected: true,
+		},
+		"elastic wl without reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
@@ -4781,7 +4832,9 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 				}).
 				Build())
-			w1remoteClient.connState.markConnected()
+			if !tc.worker1Disconnected {
+				w1remoteClient.connState.markConnected()
+			}
 			cRec.remoteClients["worker1"] = w1remoteClient
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
@@ -4799,7 +4852,10 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				WithClock(t, fakeClock),
 			)
 
-			_, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			gotResult, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			if gotResult.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("unexpected RequeueAfter, want %v, got %v", tc.wantRequeueAfter, gotResult.RequeueAfter)
+			}
 			if len(tc.wantErrors) > 0 {
 				for _, want := range tc.wantErrors {
 					if !errors.Is(gotErr, want) {
@@ -5482,8 +5538,7 @@ func TestFinishLeaderWorkerSetGroupWhenWorkerFailsToAddTolerations(t *testing.T)
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.WorkloadIdentifierAnnotations:     false,
-				features.AllowAddingPodTemplateTolerations: true,
+				features.WorkloadIdentifierAnnotations: false,
 			})
 			ctx, _ := utiltesting.ContextWithLog(t)
 
@@ -6426,6 +6481,109 @@ func TestConfigHandlerDelete(t *testing.T) {
 	}
 	if mockQ.Items[0].Name != "wl1" {
 		t.Errorf("expected workload wl1 to be queued, got %s", mockQ.Items[0].Name)
+	}
+}
+
+func TestLocalJobHandlerUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
+	baseWl := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		OwnerReference(lwsGVK, "lws1", "lws1-uid")
+
+	cases := map[string]struct {
+		workloads         []kueue.Workload
+		oldGeneration     int64
+		expectedQueuedWLs []string
+	}{
+		"spec unchanged - no workloads queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Obj(),
+			},
+			oldGeneration: 2,
+		},
+		"spec changed - one workload queued per worker": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+				*baseWl.Clone().Name("wl3").ClusterName("worker2").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl1", "wl3"},
+		},
+		"spec changed - workloads not on a worker are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").Obj(),
+			},
+			oldGeneration: 1,
+		},
+		"spec changed - finished workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").Finished().Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - evicted workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").EvictedAt(now).Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - deleted workloads are not queued": {
+			workloads: []kueue.Workload{
+				*baseWl.Clone().Name("wl1").ClusterName("worker1").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					DeletionTimestamp(now).
+					Obj(),
+				*baseWl.Clone().Name("wl2").ClusterName("worker1").Obj(),
+			},
+			oldGeneration:     1,
+			expectedQueuedWLs: []string{"wl2"},
+		},
+		"spec changed - workloads of other jobs are not queued": {
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl1", TestNamespace).
+					OwnerReference(lwsGVK, "lws2", "lws2-uid").
+					ClusterName("worker1").
+					Obj(),
+			},
+			oldGeneration: 1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			clientBuilder := getClientBuilder(ctx)
+			if err := jobframework.SetupWorkloadOwnerIndex(ctx, utiltesting.AsIndexer(clientBuilder), lwsGVK); err != nil {
+				t.Fatalf("Setting up the workload owner index: %v", err)
+			}
+			for i := range tc.workloads {
+				clientBuilder = clientBuilder.WithObjects(&tc.workloads[i])
+			}
+
+			handler := &localJobHandler{client: clientBuilder.Build(), gvk: lwsGVK, eventsBatchPeriod: time.Second}
+			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
+
+			oldLWS := testingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).Obj()
+			oldLWS.Generation = tc.oldGeneration
+			newLWS := oldLWS.DeepCopy()
+			newLWS.Generation = 2
+
+			handler.Update(ctx, event.UpdateEvent{ObjectOld: oldLWS, ObjectNew: newLWS}, mockQ)
+
+			var actualQueuedWLs []string
+			for _, req := range mockQ.Items {
+				actualQueuedWLs = append(actualQueuedWLs, req.Name)
+			}
+
+			if diff := cmp.Diff(tc.expectedQueuedWLs, actualQueuedWLs, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("unexpected queued workloads (-want/+got):\n%s", diff)
+			}
+		})
 	}
 }
 

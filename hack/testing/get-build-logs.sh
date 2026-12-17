@@ -37,10 +37,15 @@ transform_url() {
         local transformed_url="${url/$prefix/$replacement}"
         echo "$transformed_url"
     else
-        echo "Error: URL does not start with the expected prefix: $prefix"
+        echo "Error: URL does not start with the expected prefix: $prefix" >&2
         return 1
     fi
 }
+
+if [[ "$#" -lt 1 ]]; then
+    echo "Usage: $0 <prow-url> [output-dir]" >&2
+    exit 1
+fi
 
 if ! command -v gcloud &> /dev/null; then
     echo "Can't find Google Cloud SDK (gcloud CLI) in PATH."
@@ -48,7 +53,7 @@ if ! command -v gcloud &> /dev/null; then
     exit 1
 fi
 
-if [[ "$1" != *"kubernetes-sigs_kueue"* ]]; then
+if [[ "$1" != *"kueue"* ]]; then
     echo "The URL does not point to Kueue build logs bucket."
 fi
 
