@@ -116,6 +116,8 @@ linters:
           msg: Please use slices package instead of sort for better performance and consistency
         - pattern: ^ptr\.To.*$
           msg: Please use `new` instead of `ptr.To` for consistency
+        - pattern: ^.*\.(Expect|Eventually|Consistently)?WithOffset$
+          msg: Please start the helper with `ginkgo.GinkgoHelper()` and assert without the offset
     usetesting:
       os-temp-dir: true
       os-setenv: true
