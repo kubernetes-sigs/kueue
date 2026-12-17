@@ -67,10 +67,5 @@ func (a *AfsUsageLedger) HasPendingPenalty(lqKey utilqueue.LocalQueueReference) 
 	if !found {
 		return false
 	}
-	for _, q := range entry.pendingPenalty {
-		if !q.IsZero() {
-			return true
-		}
-	}
-	return false
+	return !entry.pendingPenalty.IsZero()
 }

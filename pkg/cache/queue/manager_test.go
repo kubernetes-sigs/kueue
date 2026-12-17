@@ -47,6 +47,7 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -5120,5 +5121,161 @@ func TestAddOrUpdateWorkloadCarriesFlavorScanStateMultiInflight(t *testing.T) {
 	}
 	if diff := gocmp.Diff(recorded[workload.Key(wlB)], got.FlavorScanState); diff != "" {
 		t.Errorf("FlavorScanState after the update (-want,+got):\n%s", diff)
+	}
+}
+
+func TestSubLocalQueueAfsPenaltyRebuildsHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, log := utiltesting.ContextWithLog(t)
+	afsConfig := &configapi.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+
+	manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), nil,
+		WithAdmissionFairSharing(afsConfig),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	if err := manager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding ClusterQueue: %v", err)
+	}
+	lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq").Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+	if err := manager.AddLocalQueue(ctx, lqA); err != nil {
+		t.Fatalf("Adding lq-a: %v", err)
+	}
+	if err := manager.AddLocalQueue(ctx, lqB); err != nil {
+		t.Fatalf("Adding lq-b: %v", err)
+	}
+
+	lqAKey := queue.Key(lqA)
+	const wlKey queueafs.WorkloadReference = "ns/wl-assumed"
+
+	// Fast-path no-op when no penalty record exists.
+	if removed := manager.SubLocalQueueAfsPenalty(log, lqAKey, wlKey); removed != nil {
+		t.Fatalf("SubLocalQueueAfsPenalty() on missing record = %v, want nil", removed)
+	}
+
+	// Push a non-zero penalty on lq-a before adding pending workloads so wl-b sits at
+	// the root of the active heap.
+	penalty := queueafs.UsageFromResourceList(corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("4"),
+	})
+	manager.AfsUsageLedger.PushPenalty(lqAKey, wlKey, penalty, now)
+
+	wlA := utiltestingapi.MakeWorkload("wl-a", "ns").Queue("lq-a").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlB := utiltestingapi.MakeWorkload("wl-b", "ns").Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+	if err := manager.AddOrUpdateWorkload(ctx, log, wlB); err != nil {
+		t.Fatalf("Adding wl-b: %v", err)
+	}
+	if err := manager.AddOrUpdateWorkload(ctx, log, wlA); err != nil {
+		t.Fatalf("Adding wl-a: %v", err)
+	}
+
+	// Dropping the penalty must rebuild the active heap so higher-priority wl-a
+	// becomes the head even though HasPendingPenalty is now false.
+	removed := manager.SubLocalQueueAfsPenalty(log, lqAKey, wlKey)
+	if removed.IsZero() {
+		t.Fatalf("SubLocalQueueAfsPenalty() removed zero usage, want non-zero")
+	}
+	if manager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		t.Fatalf("expected no pending penalty after SubLocalQueueAfsPenalty")
+	}
+
+	heads := manager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlA); got != want {
+		t.Errorf("Heads() popped %q after SubLocalQueueAfsPenalty, want %q", got, want)
+	}
+}
+
+func TestAfsBurstPendingPenaltiesMaintainPopOrder(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, log := utiltesting.ContextWithLog(t)
+	afsConfig := &configapi.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+
+	wlA := utiltestingapi.MakeWorkload("wl-a", "ns").Queue("lq-a").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlB := utiltestingapi.MakeWorkload("wl-b", "ns").Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+
+	manager := NewManagerForUnitTests(utiltesting.NewFakeClient(wlA, wlB), nil,
+		WithAdmissionFairSharing(afsConfig),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	if err := manager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding ClusterQueue: %v", err)
+	}
+	lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq").Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+	if err := manager.AddLocalQueue(ctx, lqA); err != nil {
+		t.Fatalf("Adding lq-a: %v", err)
+	}
+	if err := manager.AddLocalQueue(ctx, lqB); err != nil {
+		t.Fatalf("Adding lq-b: %v", err)
+	}
+
+	lqAKey := queue.Key(lqA)
+	const (
+		wl1Key queueafs.WorkloadReference = "ns/wl-assumed-1"
+		wl2Key queueafs.WorkloadReference = "ns/wl-assumed-2"
+	)
+	twoCPU := queueafs.UsageFromResourceList(corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("2"),
+	})
+	manager.AfsUsageLedger.PushPenalty(lqAKey, wl1Key, twoCPU, now)
+	manager.AfsUsageLedger.PushPenalty(lqAKey, wl2Key, twoCPU, now)
+
+	// Enqueue pending workloads while lq-a has 4 CPU pending penalty so wl-b sits
+	// at the active heap root.
+	if err := manager.AddOrUpdateWorkload(ctx, log, wlB); err != nil {
+		t.Fatalf("Adding wl-b: %v", err)
+	}
+	if err := manager.AddOrUpdateWorkload(ctx, log, wlA); err != nil {
+		t.Fatalf("Adding wl-a: %v", err)
+	}
+
+	// Drop only wl1Key: wl2Key is still pending so lq-a still has non-zero usage
+	// (2 CPU > 0 CPU) and Heads() must still pop wl-b via hasPendingPenalties().
+	if removed := manager.SubLocalQueueAfsPenalty(log, lqAKey, wl1Key); removed.IsZero() {
+		t.Fatalf("SubLocalQueueAfsPenalty(wl1) removed zero usage, want non-zero")
+	}
+	if !manager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		t.Fatalf("expected wl2 penalty to remain pending")
+	}
+	// Re-enqueue wlB into the active heap (clearing inflight) so both candidates
+	// remain active while wl2Key is still pending, putting wlB back at the root.
+	heads := manager.Heads(ctx)
+	if len(heads) != 1 || workload.Key(heads[0].Obj) != workload.Key(wlB) {
+		t.Fatalf("Heads() with remaining penalty = %v, want %q", heads, workload.Key(wlB))
+	}
+	if !manager.RequeueWorkload(ctx, &heads[0].Info, RequeueReasonFailedAfterNomination, "") {
+		t.Fatalf("RequeueWorkload(wl-b) returned false, want true")
+	}
+	wantActive := map[kueue.ClusterQueueReference][]workload.Reference{
+		"cq": {workload.Key(wlA), workload.Key(wlB)},
+	}
+	if diff := gocmp.Diff(wantActive, manager.Dump(), cmpDump...); diff != "" {
+		t.Fatalf("Unexpected active workloads before dropping last penalty (-want,+got):\n%s", diff)
+	}
+
+	// Dropping the last penalty (wl2Key) clears HasPendingPenalty and must rebuild
+	// the active heap so higher-priority wl-a is popped next.
+	if removed := manager.SubLocalQueueAfsPenalty(log, lqAKey, wl2Key); removed.IsZero() {
+		t.Fatalf("SubLocalQueueAfsPenalty(wl2) removed zero usage, want non-zero")
+	}
+	if manager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		t.Fatalf("expected no pending penalty after dropping wl2")
+	}
+	heads = manager.Heads(ctx)
+	if len(heads) != 1 || workload.Key(heads[0].Obj) != workload.Key(wlA) {
+		t.Fatalf("Heads() after dropping last penalty = %v, want %q", heads, workload.Key(wlA))
 	}
 }

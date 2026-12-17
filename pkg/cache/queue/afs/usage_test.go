@@ -473,3 +473,23 @@ func TestUsageAddAndSub(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageIsZero(t *testing.T) {
+	cases := map[string]struct {
+		u    Usage
+		want bool
+	}{
+		"nil":                 {u: nil, want: true},
+		"empty":               {u: Usage{}, want: true},
+		"explicit zero":       {u: Usage{corev1.ResourceCPU: nanoAmountOf(0)}, want: true},
+		"non-zero":            {u: Usage{corev1.ResourceCPU: nanoAmountOf(1)}, want: false},
+		"mixed zero/non-zero": {u: Usage{corev1.ResourceCPU: nanoAmountOf(0), corev1.ResourceMemory: nanoAmountOf(5)}, want: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.u.IsZero(); got != tc.want {
+				t.Errorf("Usage.IsZero() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

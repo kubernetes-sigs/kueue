@@ -1583,6 +1583,152 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 	}
 }
 
+// TestAdmissionWriteFailureRebuildsActiveHeap covers rolling back the last pending
+// entry penalty on a failed admission write: once the penalty is subtracted and
+// HasPendingPenalty flips to false, the ClusterQueue active heap must be rebuilt
+// so higher-priority workloads from that LocalQueue are popped first.
+func TestAdmissionWriteFailureRebuildsActiveHeap(t *testing.T) {
+	afsConfig := &config.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+	now := time.Now().Truncate(time.Second)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	ns := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).Obj()
+	rf := utiltestingapi.MakeResourceFlavor("rf").Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(rf.Name).
+				Resource(corev1.ResourceCPU, "4").
+				Obj(),
+		).
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	lqA := utiltestingapi.MakeLocalQueue("lq-a", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	wlAssumed := utiltestingapi.MakeWorkload("wl-a-assumed", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lqA.Name)).
+		Priority(200).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Creation(now).
+		Obj()
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lqA.Name)).
+		Priority(100).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Creation(now.Add(time.Second)).
+		UID("uid-a-pending").
+		Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lqB.Name)).
+		Priority(0).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Creation(now.Add(2 * time.Second)).
+		UID("uid-b-pending").
+		Obj()
+	lqAKey := utilqueue.Key(lqA)
+
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(ns, rf, cq, lqA, lqB, wlAssumed).
+		WithStatusSubresource(&kueue.Workload{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				if subResourceName == "status" {
+					close(writeStarted)
+					<-releaseWrite
+					return apierrors.NewNotFound(kueue.Resource("workloads"), wlAssumed.Name)
+				}
+				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
+			},
+		}).
+		Build()
+
+	fakeClock := testingclock.NewFakeClock(now)
+	cqCache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithAdmissionFairSharing(afsConfig))
+	preemptExpectations := preemptexpectations.New()
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptExpectations))
+
+	cqCache.AddOrUpdateResourceFlavor(log, rf)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+	}
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lqA); err != nil {
+		t.Fatalf("Inserting queue %s/%s in manager: %v", lqA.Namespace, lqA.Name, err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lqB); err != nil {
+		t.Fatalf("Inserting queue %s/%s in manager: %v", lqB.Namespace, lqB.Name, err)
+	}
+
+	scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
+		WithAdmissionFairSharing(afsConfig),
+		WithClock(t, fakeClock),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	wg := sync.WaitGroup{}
+	scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
+		func() { wg.Add(1) },
+		func() { wg.Done() },
+	))
+
+	ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
+	defer cancel()
+	go qManager.CleanUpOnContext(ctx)
+
+	// Schedule wl-a-assumed so it pushes an entry penalty on lq-a and blocks in the
+	// admission status write.
+	scheduler.schedule(ctx)
+	<-writeStarted
+	if !qManager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		close(releaseWrite)
+		wg.Wait()
+		t.Fatal("expected pending entry penalty while admission write is in flight")
+	}
+
+	// Enqueue wl-a-pending and wl-b-pending while lq-a carries the pending penalty,
+	// putting wl-b-pending at the root of the active heap.
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending); err != nil {
+		close(releaseWrite)
+		wg.Wait()
+		t.Fatalf("Adding wl-b-pending: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending); err != nil {
+		close(releaseWrite)
+		wg.Wait()
+		t.Fatalf("Adding wl-a-pending: %v", err)
+	}
+
+	// Fail the admission write with NotFound so the penalty is rolled back and
+	// wl-a-assumed is not requeued.
+	close(releaseWrite)
+	wg.Wait()
+
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		t.Fatalf("entry penalty still pending after failed admission write: %v", qManager.AfsUsageLedger.PeekPenalty(lqAKey))
+	}
+
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlAPending); got != want {
+		t.Errorf("Heads() popped %q after rolled-back admission, want %q (higher priority lq-a)", got, want)
+	}
+}
+
 // TestRequeueHeadsAfterSnapshotError covers the heads popped by a cycle whose
 // snapshot failed: nothing else puts them back, so they are lost unless the
 // scheduler requeues them. Regular heads return to the ClusterQueue right away,
