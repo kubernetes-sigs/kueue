@@ -57,6 +57,11 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 		// wantRoundStartTimeCleared starts a nomination round for the Workload
 		// before Reconcile, and expects Reconcile to clear it.
 		wantRoundStartTimeCleared bool
+		// wantRoundStartTimeKept starts a nomination round for the Workload
+		// before Reconcile, and expects Reconcile to keep it.
+		wantRoundStartTimeKept bool
+
+		wantNominatedClusters []string
 	}{
 		"workload not found": {
 			workload:                  nil,
@@ -138,6 +143,70 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"other admission check still pending": {
+			workload: baseWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "prov",
+					State: kueue.CheckStatePending,
+				}).
+				Obj(),
+			mkAcState: &kueue.AdmissionCheckState{
+				Name:  "ac1",
+				State: kueue.CheckStatePending,
+			},
+			remoteClusters: []string{"cluster1"},
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("cluster1").
+					KubeConfig(kueue.SecretLocationType, "cluster1").
+					Generation(1).
+					Obj(),
+			},
+			wantRoundStartTimeCleared: true,
+		},
+		"other admission check still pending, no round in progress": {
+			workload: baseWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "prov",
+					State: kueue.CheckStatePending,
+				}).
+				Obj(),
+			mkAcState: &kueue.AdmissionCheckState{
+				Name:  "ac1",
+				State: kueue.CheckStatePending,
+			},
+			remoteClusters: []string{"cluster1"},
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("cluster1").
+					KubeConfig(kueue.SecretLocationType, "cluster1").
+					Generation(1).
+					Obj(),
+			},
+		},
+		"other admission check pending after a nomination": {
+			workload: baseWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "prov",
+					State: kueue.CheckStatePending,
+				}).
+				NominatedClusterNames("cluster1").
+				Obj(),
+			mkAcState: &kueue.AdmissionCheckState{
+				Name:  "ac1",
+				State: kueue.CheckStatePending,
+			},
+			remoteClusters: []string{"cluster1"},
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("cluster1").
+					KubeConfig(kueue.SecretLocationType, "cluster1").
+					Generation(1).
+					Obj(),
+			},
+			wantRoundStartTimeKept: true,
+			wantNominatedClusters:  []string{"cluster1"},
+		},
 		"workload has quota reserved": {
 			workload: baseWorkload.DeepCopy(),
 			mkAcState: &kueue.AdmissionCheckState{
@@ -158,7 +227,7 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			objs := []client.Object{}
 			if tc.mkAcState != nil {
-				tc.workload.Status.AdmissionChecks = []kueue.AdmissionCheckState{*tc.mkAcState}
+				tc.workload.Status.AdmissionChecks = append(tc.workload.Status.AdmissionChecks, *tc.mkAcState)
 				ac := utiltestingapi.MakeAdmissionCheck(string(tc.mkAcState.Name)).
 					ControllerName(kueue.MultiKueueControllerName).
 					Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", string(tc.mkAcState.Name)).
@@ -195,8 +264,9 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 			}
 
 			req := ctrl.Request{Namespace: metav1.NamespaceDefault, Name: workloadName}
-			if tc.wantRoundStartTimeCleared {
-				rec.setRoundStartTime(req.NamespacedName, now.Add(-time.Minute))
+			roundStart := now.Add(-time.Minute)
+			if tc.wantRoundStartTimeCleared || tc.wantRoundStartTimeKept {
+				rec.setRoundStartTime(req.NamespacedName, roundStart)
 			}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			gotResult, gotErr := rec.Reconcile(ctx, req)
@@ -208,8 +278,17 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 				if err := cl.Get(ctx, req.NamespacedName, got); err != nil {
 					t.Fatalf("Failed to get the Workload: %v", err)
 				}
-				if len(got.Status.NominatedClusterNames) > 0 {
-					t.Errorf("Unexpected nominated clusters: %v", got.Status.NominatedClusterNames)
+				if diff := cmp.Diff(tc.wantNominatedClusters, got.Status.NominatedClusterNames, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Unexpected nominated clusters (-want/+got)\n%s", diff)
+				}
+			}
+			if tc.wantRoundStartTimeKept {
+				if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
+					t.Errorf("Unexpected result (-want/+got)\n%s", diff)
+				}
+				gotRoundStart, _ := rec.getRoundStartTime(req.NamespacedName)
+				if diff := cmp.Diff(roundStart, gotRoundStart); diff != "" {
+					t.Errorf("Unexpected round start time (-want/+got)\n%s", diff)
 				}
 			}
 			if tc.wantRoundStartTimeCleared {

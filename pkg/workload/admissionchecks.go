@@ -136,6 +136,19 @@ func HasAllChecksReady(wl *kueue.Workload) bool {
 	return true
 }
 
+// NotReadyOtherChecks returns the checks of the workload, other than the
+// MultiKueue check mkACName, that are not ready.
+// The MultiKueue controller creates remote Workloads only once there are none.
+func NotReadyOtherChecks(wl *kueue.Workload, mkACName kueue.AdmissionCheckReference) []kueue.AdmissionCheckReference {
+	var notReady []kueue.AdmissionCheckReference
+	for _, ac := range wl.Status.AdmissionChecks {
+		if ac.Name != mkACName && ac.State != kueue.CheckStateReady {
+			notReady = append(notReady, ac.Name)
+		}
+	}
+	return notReady
+}
+
 // HasAllRequiredChecks returns true if all the relevant checks are present in the workload.
 // (They don't have to be in the Ready state; for that, see HasAllChecksReady).
 // The workload is expected to have an admission.

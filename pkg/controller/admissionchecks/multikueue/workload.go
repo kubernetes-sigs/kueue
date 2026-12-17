@@ -1406,8 +1406,8 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	}
 
 	// check nonMK AdmissionChecks are Ready before nominating clusters, to avoid nominating clusters for workloads that are not fully admitted yet.
-	if ready, ac := allNonMKAdmissionChecksReady(group.local, group.acName); !ready {
-		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", ac)
+	if notReady := workload.NotReadyOtherChecks(group.local, group.acName); len(notReady) > 0 {
+		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", notReady)
 		return nil
 	}
 
@@ -2049,17 +2049,4 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 	}
 
 	return remoteWl
-}
-
-func allNonMKAdmissionChecksReady(wl *kueue.Workload, mkACName kueue.AdmissionCheckReference) (bool, []kueue.AdmissionCheckReference) {
-	var notReady []kueue.AdmissionCheckReference
-	for _, ac := range wl.Status.AdmissionChecks {
-		if ac.Name == mkACName {
-			continue
-		}
-		if ac.State != kueue.CheckStateReady {
-			notReady = append(notReady, ac.Name)
-		}
-	}
-	return len(notReady) == 0, notReady
 }
