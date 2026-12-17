@@ -38,6 +38,7 @@ import (
 	kueuemetrics "sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
@@ -1611,10 +1612,9 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 				for _, key := range variantKeys {
 					variant := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, key, variant)).To(gomega.Succeed())
-					cond := apimeta.FindStatusCondition(variant.Status.Conditions, kueue.WorkloadQuotaReserved)
-					g.Expect(cond).ToNot(gomega.BeNil(), "Variant %s has no QuotaReserved condition", key)
-					g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
-					g.Expect(cond.Reason).ToNot(gomega.Equal(kueue.WorkloadQuotaReservedReasonPendingEvaluation))
+					// Neither Variant fits in the quota of its flavor, so the scheduler has evaluated it once it reports so.
+					g.Expect(variant.Status.Conditions).
+						To(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonExceedsMaxQuota), "Variant %s", key)
 				}
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -1625,20 +1625,19 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 			// The helpers above pass on the first matching value.
 			// Counting each Variant reads 1 for a moment before it reads 2, so check that the counts stay put.
 			gomega.Consistently(func(g gomega.Gomega) {
-				v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusActive, roletracker.RoleStandalone, "a"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "pending_workloads with status=active team=a")
-				v, err = testutil.GetGaugeMetricValue(kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusActive, roletracker.RoleStandalone, "a"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "local_queue_pending_workloads with status=active team=a")
-				v, err = testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "pending_workloads with status=inadmissible team=a")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "local_queue_pending_workloads with status=inadmissible team=a")
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/a": 1}), name)
+				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
@@ -1663,32 +1662,21 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 		ginkgo.By("Verifying the parent counts once under its own label only", func() {
 			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
-			// The variant label update was handled before the parent one, so the counts no longer change.
+			// Whichever of the two label updates the queue manager handles last, the parent counts once under its own label, so the counts no longer change.
 			gomega.Consistently(func(g gomega.Gomega) {
-				v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "pending_workloads with status=inadmissible team=a")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "local_queue_pending_workloads with status=inadmissible team=a")
-				v, err = testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "b"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "pending_workloads with status=inadmissible team=b")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "b"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "local_queue_pending_workloads with status=inadmissible team=b")
-				v, err = testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "c"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "pending_workloads with status=inadmissible team=c")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "c"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "local_queue_pending_workloads with status=inadmissible team=c")
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/c": 1}), name)
+				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
@@ -1716,7 +1704,7 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 				variant := getVariantByFlavor(list, parentWl.Name, flavorReservation.Name)
 				g.Expect(variant).ToNot(gomega.BeNil(), "Variant for %s not found", flavorReservation.Name)
 				g.Expect(workload.IsActive(variant)).To(gomega.BeTrue())
-				g.Expect(workload.HasQuotaReservation(variant)).To(gomega.BeFalse())
+				g.Expect(variant.Status.Conditions).To(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonExceedsMaxQuota))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "a")
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "a")
@@ -1736,22 +1724,19 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
 			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
 			gomega.Consistently(func(g gomega.Gomega) {
-				v, err := testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "pending_workloads with status=inadmissible team=a")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "a"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(0.0), "local_queue_pending_workloads with status=inadmissible team=a")
-				v, err = testutil.GetGaugeMetricValue(kueuemetrics.PendingWorkloads.WithLabelValues(cq.Name, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "c"))
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "pending_workloads with status=inadmissible team=c")
-				v, err = testutil.GetGaugeMetricValue(
-					kueuemetrics.LocalQueuePendingWorkloads.WithLabelValues(lq.Name, lq.Namespace, kueuemetrics.PendingStatusInadmissible, roletracker.RoleStandalone, "c"),
-				)
-				g.Expect(err).ToNot(gomega.HaveOccurred())
-				g.Expect(v).To(gomega.Equal(1.0), "local_queue_pending_workloads with status=inadmissible team=c")
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/c": 1}), name)
+				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
