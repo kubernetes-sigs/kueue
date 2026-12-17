@@ -70,20 +70,27 @@ func NewFlavorScanState(
 
 func (s *FlavorScanState) Clone() *FlavorScanState {
 	c := FlavorScanState{
-		TriedFlavors:                  make([]map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference], len(s.TriedFlavors)),
-		PlacementRejected:             make([]sets.Set[kueue.ResourceFlavorReference], len(s.PlacementRejected)),
 		AllocatableResourceGeneration: s.AllocatableResourceGeneration,
 		SchedulingCycle:               s.SchedulingCycle,
 		SchedulingHash:                s.SchedulingHash,
 	}
-	for ps, resFlavors := range s.TriedFlavors {
-		if resFlavors != nil {
-			c.TriedFlavors[ps] = utilmaps.DeepCopySets(resFlavors)
+	// Both slices are left nil when the source is nil: a state that recorded nothing has
+	// to compare equal to a zero-valued one, and cloning must not turn "no rejections"
+	// into an empty slice that a later comparison reads as a difference.
+	if s.TriedFlavors != nil {
+		c.TriedFlavors = make([]map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference], len(s.TriedFlavors))
+		for ps, resFlavors := range s.TriedFlavors {
+			if resFlavors != nil {
+				c.TriedFlavors[ps] = utilmaps.DeepCopySets(resFlavors)
+			}
 		}
 	}
-	for ps, rejected := range s.PlacementRejected {
-		if len(rejected) > 0 {
-			c.PlacementRejected[ps] = rejected.Clone()
+	if s.PlacementRejected != nil {
+		c.PlacementRejected = make([]sets.Set[kueue.ResourceFlavorReference], len(s.PlacementRejected))
+		for ps, rejected := range s.PlacementRejected {
+			if len(rejected) > 0 {
+				c.PlacementRejected[ps] = rejected.Clone()
+			}
 		}
 	}
 	return &c

@@ -514,7 +514,7 @@ func (s *Scheduler) retryPlacementRejectedFlavors(
 	// nothing to advance to, and rejecting it would only replace the placement message with
 	// "no TAS flavor assigned".
 	maxAttempts := len(snapshot.ResourceFlavors) - 1
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for range maxAttempts {
 		failure := e.assignment.PlacementFailure
 		if failure == nil {
 			return e.assignment.RepresentativeMode() != flavorassigner.NoFit
