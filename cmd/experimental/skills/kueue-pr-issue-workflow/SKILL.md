@@ -61,6 +61,9 @@ wording, the narrow prefix, and the `ACTION REQUIRED:` shape. Do not run
 Detailed, Concise, Balanced, or Rationale variants into the PR body. Use
 `ACTION REQUIRED:` when admission or validation can reject an existing
 object. Leave `NONE` for docs-only, test-only, and refactor-only diffs.
+Feature gate removals and stage or default changes are user-visible, even for
+Alpha: follow the feature gate section of
+[kueue-release-notes](../kueue-release-notes/SKILL.md).
 
 #### Test intent in Useful notes
 
