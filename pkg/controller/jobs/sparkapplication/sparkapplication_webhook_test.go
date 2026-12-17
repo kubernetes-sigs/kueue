@@ -401,11 +401,20 @@ func TestValidateUpdate(t *testing.T) {
 			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "2").Obj(),
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 		},
+		"unchanged negative partial preemption floor is accepted when suspended app gains a queue with PartialPreemption disabled": {
+			oldSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
+		},
 		"unqueued app with unchanged invalid partial preemption floor is accepted when gaining a queue with manageJobsWithoutQueueName enabled": {
 			manageJobsWithoutQueueName: true,
-			oldSparkApp:                testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
-			newSparkApp:                testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
-			featureGates:               map[featuregate.Feature]bool{features.PartialPreemption: true},
+			oldSparkApp: testSparkApp.Clone().Suspend(true).ExecutorInstances(4).
+				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			newSparkApp: testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).
+				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 		},
 		"removing queue-name while setting an invalid partial preemption floor is accepted when manageJobsWithoutQueueName is disabled": {
 			oldSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).Obj(),
