@@ -228,7 +228,7 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 // reconcileAfsUsage samples AFS consumed usage and returns when to requeue.
 func (r *LocalQueueReconciler) reconcileAfsUsage(ctx context.Context, lq *kueue.LocalQueue) (ctrl.Result, error) {
-	hadCache, entry := r.initializeAfsIfNeeded(lq)
+	hadCache, entry := r.initializeAfsIfNeeded(ctx, lq)
 	sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
 	// Enforce the sampling interval when the cache already existed
 	// before this reconcile. Without this, self-triggered status
@@ -370,7 +370,7 @@ func (r *LocalQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.LocalQueue
 	return true
 }
 
-func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadCache bool, entry queueafs.UsageLedgerEntry) {
+func (r *LocalQueueReconciler) initializeAfsIfNeeded(ctx context.Context, lq *kueue.LocalQueue) (hadCache bool, entry queueafs.UsageLedgerEntry) {
 	if lq.Status.FairSharing == nil {
 		lq.Status.FairSharing = &kueue.LocalQueueFairSharingStatus{}
 	}
@@ -386,6 +386,10 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 		}
 	}
 
+	if existing, found := r.queues.AfsUsageLedger.Get(lqKey); found && existing.StatusAccounted {
+		return true, existing
+	}
+
 	// Seed from persisted history only. Live usage can overlap with pending entry
 	// penalties during startup and double-count the same Workload (#12783).
 	// Start the decay clock at now so the first sample does not fold live usage
@@ -399,7 +403,7 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 	if hasStatus {
 		seeded = queueafs.UsageFromResourceList(lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources)
 	}
-	entry = r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
+	updateFn := func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		hadCache = found
 		switch {
 		case !found:
@@ -411,7 +415,17 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 		default:
 			return old
 		}
-	})
+	}
+	if !seeded.IsZero() {
+		log := ctrl.LoggerFrom(ctx)
+		var err error
+		entry, err = r.queues.UpdateLocalQueueAfsUsage(log, lqKey, updateFn)
+		if err != nil {
+			log.V(3).Info("Skipping heap rebuild after AFS status seed", "error", err)
+		}
+	} else {
+		entry = r.queues.AfsUsageLedger.Update(lqKey, updateFn)
+	}
 
 	return hadCache, entry
 }

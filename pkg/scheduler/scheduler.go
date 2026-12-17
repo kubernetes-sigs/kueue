@@ -1758,7 +1758,7 @@ func (s *Scheduler) updateEntryPenalty(log logr.Logger, e *entry, op usageOp) {
 		s.queues.AfsUsageLedger.PushPenalty(lqKey, wlKey, penalty, s.clock.Now())
 		log.V(5).Info("Entry penalty added to localQueue", "localQueue", lqObjRef, "penalty", penalty)
 	case subtract:
-		removed := s.queues.AfsUsageLedger.SubPenalty(lqKey, wlKey)
+		removed := s.queues.SubLocalQueueAfsPenalty(log, lqKey, wlKey)
 		log.V(5).Info("Entry penalty subtracted from localQueue", "localQueue", lqObjRef, "penalty", removed)
 	}
 }

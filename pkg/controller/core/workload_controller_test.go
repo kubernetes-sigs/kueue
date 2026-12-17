@@ -4613,6 +4613,143 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	}
 }
 
+// Settling or dropping the last pending AFS entry penalty via handleUpdate
+// clears HasPendingPenalty while changing the LocalQueue's effective usage.
+// The ClusterQueue's active heap must be rebuilt so the next Pop reflects the
+// updated fair-sharing order.
+func TestUpdateAfsLedgerRebuildsActiveHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	baseWl := utiltestingapi.MakeWorkload("wl", "ns").
+		Queue("lq").
+		Request(corev1.ResourceCPU, "4")
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+
+	cases := map[string]struct {
+		oldWl                   *kueue.Workload
+		newWl                   *kueue.Workload
+		pushPenaltyBeforeQueued bool
+		wantHead                workload.Reference
+	}{
+		"settlement folds penalty into consumed usage": {
+			oldWl:                   baseWl.Clone().Obj(),
+			newWl:                   baseWl.Clone().SimpleReserveQuota("cq", "rf", now).AdmittedAt(true, now).Obj(),
+			pushPenaltyBeforeQueued: false,
+			wantHead:                workload.Key(wlBPending),
+		},
+		"deactivate drops pending penalty": {
+			oldWl:                   baseWl.Clone().Active(true).Obj(),
+			newWl:                   baseWl.Clone().Active(false).Obj(),
+			pushPenaltyBeforeQueued: true,
+			wantHead:                workload.Key(wlAPending),
+		},
+		"finish drops pending penalty": {
+			oldWl:                   baseWl.Clone().SimpleReserveQuota("cq", "rf", now).Obj(),
+			newWl:                   baseWl.Clone().SimpleReserveQuota("cq", "rf", now).Finished().Obj(),
+			pushPenaltyBeforeQueued: true,
+			wantHead:                workload.Key(wlAPending),
+		},
+		"queue move drops pending penalty": {
+			oldWl:                   baseWl.Clone().Priority(-10).Creation(now.Add(2 * time.Second)).Obj(),
+			newWl:                   baseWl.Clone().Priority(-10).Creation(now.Add(2 * time.Second)).Queue("lq-b").Obj(),
+			pushPenaltyBeforeQueued: true,
+			wantHead:                workload.Key(wlAPending),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			qManager, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
+			lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+			setupLocalQueue(ctx, t, reconciler.client, qManager, lqB, false)
+			if err := reconciler.cache.AddLocalQueue(lqB); err != nil {
+				t.Fatalf("couldn't add lq-b to cache: %v", err)
+			}
+
+			const lqKey utilqueue.LocalQueueReference = "ns/lq"
+			penalty := queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
+			if tc.pushPenaltyBeforeQueued {
+				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(tc.oldWl)), penalty, now)
+			}
+
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-b-pending: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending.DeepCopy()); err != nil {
+				t.Fatalf("Adding wl-a-pending: %v", err)
+			}
+
+			if !tc.pushPenaltyBeforeQueued {
+				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(tc.oldWl)), penalty, now)
+			}
+
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+				ObjectOld: tc.oldWl.DeepCopy(),
+				ObjectNew: tc.newWl.DeepCopy(),
+			})
+
+			if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+				t.Fatalf("expected no pending penalty after %s", name)
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("got %d heads, want 1", len(heads))
+			}
+			if got := workload.Key(heads[0].Obj); got != tc.wantHead {
+				t.Errorf("Heads() popped %q after %s, want %q", got, name, tc.wantHead)
+			}
+		})
+	}
+}
+
+// Deleting a Workload with the last pending entry penalty must rebuild the
+// ClusterQueue's active heap so the next Pop reflects the reduced usage.
+func TestDeleteSubAfsPenaltyRebuildsActiveHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	qManager, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+	setupLocalQueue(ctx, t, reconciler.client, qManager, lqB, false)
+	if err := reconciler.cache.AddLocalQueue(lqB); err != nil {
+		t.Fatalf("couldn't add lq-b to cache: %v", err)
+	}
+
+	assumedWl := utiltestingapi.MakeWorkload("wl", "ns").
+		Queue("lq").
+		Request(corev1.ResourceCPU, "4").
+		SimpleReserveQuota("cq", "rf", now).
+		Obj()
+	lqKey := utilqueue.KeyFromWorkload(assumedWl)
+	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(assumedWl)),
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}), now)
+
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending); err != nil {
+		t.Fatalf("Adding wl-b-pending: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending); err != nil {
+		t.Fatalf("Adding wl-a-pending: %v", err)
+	}
+
+	reconciler.handleDelete(ctx, event.TypedDeleteEvent[*kueue.Workload]{Object: assumedWl})
+
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Fatalf("expected no pending penalty after delete")
+	}
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlAPending); got != want {
+		t.Errorf("Heads() popped %q after delete dropped penalty, want %q", got, want)
+	}
+}
+
 func TestReconcileScaleDown(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 	now := time.Now()

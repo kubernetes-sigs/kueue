@@ -504,8 +504,43 @@ func (m *Manager) UpdateLocalQueueAfsUsage(
 	if cq == nil {
 		return entry, ErrClusterQueueDoesNotExist
 	}
-	cq.RebuildHeap(log, string(lqKey))
+	// While this LocalQueue still has pending penalties, ClusterQueue.pop
+	// rebuilds the active heap before every Pop anyway, so skip the redundant
+	// O(n) rebuild during admission bursts.
+	if entry.PendingPenalty().IsZero() {
+		cq.RebuildHeap(log, string(lqKey))
+	}
 	return entry, nil
+}
+
+// SubLocalQueueAfsPenalty drops a Workload's pending entry penalty and, when a
+// non-zero penalty is removed and no pending penalty remains on the LocalQueue,
+// restores heap order for the registered LocalQueue's ClusterQueue before
+// scheduling can pop another Workload.
+func (m *Manager) SubLocalQueueAfsPenalty(
+	log logr.Logger,
+	lqKey queue.LocalQueueReference,
+	wlKey queueafs.WorkloadReference,
+) queueafs.Usage {
+	if entry, found := m.AfsUsageLedger.Get(lqKey); !found || !entry.HasPenaltyRecord(wlKey) {
+		return nil
+	}
+
+	m.Lock()
+	defer m.Unlock()
+
+	removed := m.AfsUsageLedger.SubPenalty(lqKey, wlKey)
+	if removed.IsZero() || m.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		return removed
+	}
+	lq := m.localQueues[lqKey]
+	if lq == nil {
+		return removed
+	}
+	if cq := m.hm.ClusterQueue(lq.ClusterQueue); cq != nil {
+		cq.RebuildHeap(log, string(lqKey))
+	}
+	return removed
 }
 
 func (m *Manager) DeleteClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) {
