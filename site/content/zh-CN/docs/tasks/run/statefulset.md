@@ -63,8 +63,18 @@ spec:
 
 ### c. 扩缩 {#c-scaling}
 
-目前，StatefulSet 的扩缩操作不受支持。
-这意味着你不能直接通过 Kueue 执行扩缩容操作。
+你可以将 StatefulSet 缩容到零，再从零扩容。扩容时可以恢复原来的副本数，也可以指定不同的副本数。
+Kueue 不支持在两个非零副本数之间直接扩缩容。
+
+{{% alert title="警告" color="warning" %}}
+缩容到零会停止所有副本，并释放 Workload 占用的配额。
+再次扩容时，Pod 需要等待 Kueue 重新准入该 Workload 后才能运行。
+{{% /alert %}}
+
+例如，要将运行中的 StatefulSet 从 3 个副本调整为 5 个，先将 `spec.replicas` 设为 `0`。
+等待所有 Pod 终止，并确认 StatefulSet 的 `status.replicas` 已变为 `0`。
+如果存在对应的 Workload，还需等待其 `QuotaReserved` 状况变为 `False`，且原因为 `OnHold`。
+然后将 `spec.replicas` 设为 `5`。
 
 ## 示例 {#examples}
 以下是一个 StatefulSet 的示例：
