@@ -380,6 +380,23 @@ discovered capacity from this provider. It defaults to 1.</p>
    <p>subtreeRootQuotaRef identifies the root of the quota subtree.</p>
 </td>
 </tr>
+<tr><td><code>excludedSubtreeRootQuotaRefs</code><br/>
+<a href="#kueue-x-k8s-io-v1alpha1-CapacityDistributionSubtreeRootRef"><code>[]CapacityDistributionSubtreeRootRef</code></a>
+</td>
+<td>
+   <p>excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
+subtree that keep the quota from spec.resourceGroups. An entry for a
+Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+DQO does not write status.effectiveQuotas of an excluded object, and
+removes the status.effectiveQuotas that it wrote before. For each flavor
+and resource, DQO subtracts the nominal quota of the excluded objects
+from the effective capacity, and distributes the rest to the other
+objects in the subtree. The other objects get zero when the excluded
+quota is higher than the effective capacity.
+An entry that matches no ClusterQueue or Cohort in the subtree has no
+effect. The list must not contain subtreeRootQuotaRef.</p>
+</td>
+</tr>
 <tr><td><code>effectiveQuotasTTLSeconds</code><br/>
 <code>int32</code>
 </td>

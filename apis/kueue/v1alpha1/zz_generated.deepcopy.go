@@ -185,6 +185,11 @@ func (in *CapacityDiscoveryProviderContribution) DeepCopy() *CapacityDiscoveryPr
 func (in *CapacityDistribution) DeepCopyInto(out *CapacityDistribution) {
 	*out = *in
 	out.SubtreeRootQuotaRef = in.SubtreeRootQuotaRef
+	if in.ExcludedSubtreeRootQuotaRefs != nil {
+		in, out := &in.ExcludedSubtreeRootQuotaRefs, &out.ExcludedSubtreeRootQuotaRefs
+		*out = make([]CapacityDistributionSubtreeRootRef, len(*in))
+		copy(*out, *in)
+	}
 	if in.EffectiveQuotasTTLSeconds != nil {
 		in, out := &in.EffectiveQuotasTTLSeconds, &out.EffectiveQuotasTTLSeconds
 		*out = new(int32)

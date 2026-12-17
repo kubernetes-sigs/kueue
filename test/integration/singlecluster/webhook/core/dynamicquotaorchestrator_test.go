@@ -205,4 +205,61 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 			gomega.Expect(fetched.Spec.CapacityDistribution.EffectiveQuotasTTLSeconds).To(gomega.BeNil())
 		})
 	})
+
+	ginkgo.When("Setting excludedSubtreeRootQuotaRefs", func() {
+		ginkgo.It("Should allow excluding ClusterQueues and Cohorts", func() {
+			dqo := utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-excluded-valid").
+				DiscoveryProvider("cp-1", nil).
+				SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "critical").
+				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "critical").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "root").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, dqo)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqo, true)
+		})
+
+		ginkgo.It("Should reject excluding the subtree root", func() {
+			dqo := utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-excluded-root").
+				DiscoveryProvider("cp-1", nil).
+				SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").
+				ExcludedSubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").
+				Obj()
+			err := k8sClient.Create(ctx, dqo)
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("excludedSubtreeRootQuotaRefs must not contain subtreeRootQuotaRef"))
+		})
+
+		ginkgo.It("Should reject duplicate entries", func() {
+			dqo := utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-excluded-duplicate").
+				DiscoveryProvider("cp-1", nil).
+				SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "critical").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "critical").
+				Obj()
+			err := k8sClient.Create(ctx, dqo)
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("Duplicate value"))
+		})
+
+		ginkgo.DescribeTable("Validate the number of entries in spec.capacityDistribution.excludedSubtreeRootQuotaRefs",
+			func(count int, isValid bool) {
+				wrapper := utiltestingalpha.MakeDynamicQuotaOrchestrator(fmt.Sprintf("dqo-excluded-%d", count)).
+					DiscoveryProvider("cp-1", nil).
+					SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root")
+				for i := range count {
+					wrapper.ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, fmt.Sprintf("cq-%d", i))
+				}
+				dqo := wrapper.Obj()
+
+				err := k8sClient.Create(ctx, dqo)
+				if isValid {
+					gomega.Expect(err).To(gomega.Succeed())
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqo, true)
+				} else {
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.capacityDistribution.excludedSubtreeRootQuotaRefs"))
+				}
+			},
+			ginkgo.Entry("Allow the maximum of 64 entries", 64, true),
+			ginkgo.Entry("Disallow 65 entries", 65, false),
+		)
+	})
 })

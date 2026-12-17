@@ -205,6 +205,30 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaExpiration(t *testing.T) {
 			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{"cq": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj()},
 			wantCohorts:       map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(10*time.Second + ttl)).Obj()},
 		},
+		"an excluded ClusterQueue loses its effective quotas instead of getting a new expirationTime": {
+			clock: now,
+			dqo: dqo.Clone().
+				SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").
+				ExcludedSubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "cq-excluded").
+				Obj(),
+			provider: makeSynchronizedProvider("cp", "gpu", 1),
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()).Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				cq.Clone().Cohort("root").EffectiveQuotaStatus(oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("cq-excluded").
+					Cohort("root").
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(time.Minute)).Obj()).
+					Obj(),
+			},
+			wantRequeueAfter: ttl / 2,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq":          oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+				"cq-excluded": nil,
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
 		"renewal already due after the status updates requeues immediately": {
 			clock:                now,
 			dqo:                  dqo.Obj(),

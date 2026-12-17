@@ -62,11 +62,31 @@ type CapacityDiscoveryProviderContribution struct {
 	EffectiveCapacityMultiplier *resource.Quantity `json:"effectiveCapacityMultiplier,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.excludedSubtreeRootQuotaRefs) || !self.excludedSubtreeRootQuotaRefs.exists(e, e.kind == self.subtreeRootQuotaRef.kind && e.name == self.subtreeRootQuotaRef.name)",message="excludedSubtreeRootQuotaRefs must not contain subtreeRootQuotaRef"
 type CapacityDistribution struct {
 	// subtreeRootQuotaRef identifies the root of the quota subtree.
 	//
 	// +required
 	SubtreeRootQuotaRef CapacityDistributionSubtreeRootRef `json:"subtreeRootQuotaRef,omitzero"`
+
+	// excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
+	// subtree that keep the quota from spec.resourceGroups. An entry for a
+	// Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+	// DQO does not write status.effectiveQuotas of an excluded object, and
+	// removes the status.effectiveQuotas that it wrote before. For each flavor
+	// and resource, DQO subtracts the nominal quota of the excluded objects
+	// from the effective capacity, and distributes the rest to the other
+	// objects in the subtree. The other objects get zero when the excluded
+	// quota is higher than the effective capacity.
+	// An entry that matches no ClusterQueue or Cohort in the subtree has no
+	// effect. The list must not contain subtreeRootQuotaRef.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=kind
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	ExcludedSubtreeRootQuotaRefs []CapacityDistributionSubtreeRootRef `json:"excludedSubtreeRootQuotaRefs,omitempty"`
 
 	// effectiveQuotasTTLSeconds is how long, in seconds, the effective quota
 	// written by this DQO stays valid without renewal. When set, DQO sets

@@ -225,6 +225,36 @@ kueue_cluster_queue_nominal_quota{cluster_queue="team-b",cohort="org",flavor="de
 kueue_cohort_subtree_quota{cohort="org",flavor="default-flavor",replica_role="leader",resource="cpu"} 48
 ```
 
+## Exclude a ClusterQueue from the distribution
+
+You can keep the quotas from `spec.resourceGroups` for some ClusterQueues or
+Cohorts in the subtree. This is available since Kueue v0.22. See
+[Exclude ClusterQueues and Cohorts](/docs/concepts/dynamic_quota_orchestration/#exclude-clusterqueues-and-cohorts).
+
+Exclude `team-a`:
+
+```shell
+kubectl patch dynamicquotaorchestrator org-dqo --type=merge -p '{
+  "spec": {"capacityDistribution": {"excludedSubtreeRootQuotaRefs": [{"kind": "ClusterQueue", "name": "team-a"}]}}
+}'
+```
+
+Kueue removes `status.effectiveQuotas` from `team-a`, so `team-a` uses its
+nominal quota of 10 CPUs and 40Gi of memory again. `team-b` gets the rest of
+the effective capacity: 38 CPUs and 200Gi of memory.
+
+Check that `team-a` has no effective quotas. The command prints nothing:
+
+```shell
+kubectl get clusterqueue team-a -o jsonpath='{.status.effectiveQuotas}'
+```
+
+To let Kueue distribute quota to `team-a` again, remove the entry:
+
+```shell
+kubectl patch dynamicquotaorchestrator org-dqo --type=json -p '[{"op":"remove","path":"/spec/capacityDistribution/excludedSubtreeRootQuotaRefs"}]'
+```
+
 ## Derive capacity from Nodes
 
 Instead of writing the CapacityProvider status yourself, you can let Kueue
