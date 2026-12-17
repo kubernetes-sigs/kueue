@@ -17,7 +17,6 @@ limitations under the License.
 package queue
 
 import (
-	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -27,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/component-base/featuregate"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -255,37 +252,6 @@ func TestPendingWorkloadsMetricsOnClusterQueueStopResume(t *testing.T) {
 	}
 }
 
-// newParentMetricsManager returns a manager whose team custom label, of sourceKind and tracking "a", "b" and "c", is not configured when sourceKind is empty.
-// The client holds the namespace "ns", lqs and objs, and the manager holds cqs and lqs.
-func newParentMetricsManager(t *testing.T, sourceKind config.SourceKind, cqs []*kueue.ClusterQueue, lqs []*kueue.LocalQueue, objs ...client.Object) (context.Context, logr.Logger, *Manager) {
-	t.Helper()
-	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-	ctx, log := utiltesting.ContextWithLog(t)
-	var customLabels *metrics.CustomLabels
-	if sourceKind != "" {
-		customLabels = metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-			utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(sourceKind).TrackedValues("a", "b", "c").Obj(),
-		})
-	}
-	builder := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns")).WithObjects(objs...).
-		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType)
-	for _, lq := range lqs {
-		builder = builder.WithObjects(lq)
-	}
-	m := NewManagerForUnitTests(builder.Build(), nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
-	for _, cq := range cqs {
-		if err := m.AddClusterQueue(ctx, cq); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, lq := range lqs {
-		if err := m.AddLocalQueue(ctx, lq); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return ctx, log, m
-}
-
 // pendingSeries returns the values of the pending workload series of gauge that match filter, keyed by status and team label.
 func pendingSeries(gauge prometheus.Collector, filter map[string]string) map[string]float64 {
 	got := make(map[string]float64)
@@ -313,10 +279,20 @@ func TestPendingWorkloadsMetricsCountEachParentOnce(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
-			ctx, log, m := newParentMetricsManager(t, "", []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq})
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), lq).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				Build()
+			m := NewManagerForUnitTests(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
+			if err := m.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatal(err)
+			}
 			// Recording the labels of the Parent does nothing without Workload custom labels.
 			m.UpdateConcurrentAdmissionParentLabels(utiltestingapi.MakeWorkload("parent", "ns").
 				Queue("lq").
@@ -593,15 +569,32 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 	for name, steps := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-			features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 			cqX := utiltestingapi.MakeClusterQueue("cq-x").Obj()
-			ctx, log, m := newParentMetricsManager(t, config.SourceKindWorkload, []*kueue.ClusterQueue{cq, cqX}, []*kueue.LocalQueue{
-				lq,
-				utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue(cq.Name).Obj(),
-				utiltestingapi.MakeLocalQueue("lq-x", "ns").ClusterQueue(cqX.Name).Obj(),
+			lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue(cq.Name).Obj()
+			lqX := utiltestingapi.MakeLocalQueue("lq-x", "ns").ClusterQueue(cqX.Name).Obj()
+			// The custom labels replace the global metric vectors, so the next test gets the default ones back.
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), lq, lqB, lqX).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				Build()
+			customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
 			})
+			m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+			for _, q := range []*kueue.ClusterQueue{cq, cqX} {
+				if err := m.AddClusterQueue(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, q := range []*kueue.LocalQueue{lq, lqB, lqX} {
+				if err := m.AddLocalQueue(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
 			apply := func(wl *kueue.Workload) {
 				if concurrentadmission.IsParent(wl) {
 					m.UpdateConcurrentAdmissionParentLabels(wl)
@@ -788,11 +781,28 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 			orphanLQ := utiltestingapi.MakeLocalQueue("orphan-lq", "ns").ClusterQueue("missing-cq").Obj()
-			ctx, log, m := newParentMetricsManager(t, tc.labelSourceKind, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{lq, orphanLQ})
+			// The custom labels replace the global metric vectors, so the next test gets the default ones back.
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), lq, orphanLQ).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				Build()
+			customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(tc.labelSourceKind).TrackedValues("a", "b", "c").Obj(),
+			})
+			m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+			if err := m.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []*kueue.LocalQueue{lq, orphanLQ} {
+				if err := m.AddLocalQueue(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
 			regular := utiltestingapi.MakeWorkload("", "ns").Label("team", "a").Request(corev1.ResourceCPU, "1")
 			if err := m.AddOrUpdateWorkload(ctx, log, regular.Clone().Name("orphan").Queue("orphan-lq").Obj()); !errors.Is(err, ErrClusterQueueDoesNotExist) {
 				t.Fatalf("Adding a Workload to a LocalQueue without its ClusterQueue: got %v, want %v", err, ErrClusterQueueDoesNotExist)
@@ -891,10 +901,27 @@ func TestManagerIndexesVariantsUnderTheirParent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
-			ctx, log, m := newParentMetricsManager(t, tc.labelSourceKind, []*kueue.ClusterQueue{cq}, []*kueue.LocalQueue{
-				utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj(),
-				utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue(cq.Name).Obj(),
+			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+			lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue(cq.Name).Obj()
+			// The custom labels replace the global metric vectors, so the next test gets the default ones back.
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), lq, lqB).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				Build()
+			customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(tc.labelSourceKind).TrackedValues("a", "b", "c").Obj(),
 			})
+			m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+			if err := m.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []*kueue.LocalQueue{lq, lqB} {
+				if err := m.AddLocalQueue(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for _, wl := range append([]*kueue.Workload{
 				variant.Clone().Name("parent-0").Queue("lq").Label("team", "a").Obj(),
 				variant.Clone().Name("parent-1").Queue("lq-b").Label("team", "a").Obj(),
