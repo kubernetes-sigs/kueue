@@ -1685,9 +1685,6 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	if err := indexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
 		t.Fatalf("Failed to setup indexes: %v", err)
 	}
-	if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName); err != nil {
-		t.Fatalf("Could not setup WorkloadSliceNameKey index: %v", err)
-	}
 	cl := clientBuilder.Build()
 	r := newNodeReconciler(cl, &utiltesting.EventRecorder{}, schdcache.New(cl), nil)
 
