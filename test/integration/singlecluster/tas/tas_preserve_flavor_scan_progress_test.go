@@ -254,7 +254,15 @@ var _ = ginkgo.Describe("Topology Aware Scheduling preserving flavor scan progre
 			behavioral.MustCreate(ctx, k8sClient, pending)
 		})
 
-		ginkgo.By("verifying the scheduler attempted flavor 2 and recorded TAS placement failure", func() {
+		ginkgo.By("verifying the scheduler rejected flavor 2 and fell back to preemption on flavor 1", func() {
+			// Flavor 2 has quota but its only node is cordoned, so TAS finds no
+			// kubernetes.io/hostname domain for it and the assignment pass rejects it.
+			// That rejection is consumed inside the same scheduling cycle, by the retry
+			// that recomputes the assignment, so the Workload never carries a
+			// TopologyPlacementFailed warning of its own. What it does carry is the
+			// preemption pending on the first flavor, which is the outcome this spec is
+			// about: without the rejection the scan would wait behind the flavor it
+			// cannot place on instead of preempting.
 			gomega.Eventually(func(g gomega.Gomega) {
 				var events []eventsv1.Event
 				var err error
@@ -262,10 +270,13 @@ var _ = ginkgo.Describe("Topology Aware Scheduling preserving flavor scan progre
 				g.Expect(err).ShouldNot(gomega.HaveOccurred())
 				g.Expect(events).Should(gomega.ContainElement(gomega.And(
 					gomega.HaveField("Type", corev1.EventTypeWarning),
-					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed),
-					gomega.HaveField("Note", gomega.ContainSubstring("no topology domains at level: kubernetes.io/hostname")),
+					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads),
+					gomega.HaveField("Note", gomega.ContainSubstring("Pending the preemption")),
 				)))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)).To(gomega.Succeed())
+			gomega.Expect(pending.Status.Admission).To(gomega.BeNil(),
+				"the workload must not be admitted on flavor 2, whose only node is cordoned")
 		})
 
 		ginkgo.By("verifying the filler is preempted and the pending workload is admitted on the first flavor", func() {
