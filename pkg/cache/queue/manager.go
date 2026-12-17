@@ -859,7 +859,7 @@ func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
 }
 
 // reportParentQueues recounts the Parent key after its label values changed, and reports the pending workloads, in the LocalQueues of its Variants and their ClusterQueues.
-// A queue that counts no Variant of the Parent is skipped, so the first sight of a Parent only recounts the Variants seen before it, as after a restart.
+// A deleted LocalQueue, and a ClusterQueue that counts no pending Variant of the Parent, are skipped, so the first sight of a Parent only recounts the Variants seen before it, as after a restart.
 // Must be called with the lock held.
 func (m *Manager) reportParentQueues(key workload.Reference) {
 	queues := sets.New[queue.LocalQueueReference]()
@@ -880,7 +880,7 @@ func (m *Manager) reportParentQueues(key workload.Reference) {
 			}
 			continue
 		}
-		// The ClusterQueue counts the inflight Variants too, which have already left the LocalQueue items.
+		// The ClusterQueue counts the inflight Variants too, which may have left the LocalQueue items.
 		if !cq.hasPendingVariantsOf(key) {
 			continue
 		}
@@ -1040,7 +1040,8 @@ func (m *Manager) DeleteAndForgetWorkload(log logr.Logger, wlKey workload.Refere
 	defer m.Unlock()
 	m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
 	// Only a deleted Parent forgets its label values, not one that moved to another LocalQueue.
-	// A Parent is not queued, so the deletion above does not report the queues that count its Variants.
+	// A Parent is not queued, so the deletion above reports at most the queue it is assigned to, and before its label values are forgotten.
+	// The queues that count its Variants are reported here.
 	if m.parentLabels.delete(wlKey) {
 		m.reportParentQueues(wlKey)
 	}

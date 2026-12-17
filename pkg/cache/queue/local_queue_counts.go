@@ -229,14 +229,14 @@ func (c *localQueueCounts) pendingInLocalQueue(lqRef utilqueue.LocalQueueReferen
 }
 
 // pendingBreakdownInLocalQueue returns copies of the active and inadmissible
-// trackers of the LocalQueue, counting each Parent once.
+// trackers of the LocalQueue, counting each Parent once with Workload custom labels.
 // Active includes inflight workloads.
 func (c *localQueueCounts) pendingBreakdownInLocalQueue(lqRef utilqueue.LocalQueueReference) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
 	counts := c.parentCounts[lqRef]
 	if counts == nil {
-		// Without Variants there is nothing to replace, so one copy is enough.
+		// Without Workload custom labels or without Variants there is nothing to replace, so one copy is enough.
 		return copyNonZero(c.active[lqRef]), copyNonZero(c.inadmissible[lqRef])
 	}
 	active, inadmissible := metrics.Copy(c.active[lqRef]), metrics.Copy(c.inadmissible[lqRef])

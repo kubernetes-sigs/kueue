@@ -36,7 +36,7 @@ import (
 )
 
 // The create and update events count a ConcurrentAdmission Parent under the label values of the Parent Workload, which differ from those of its Variants.
-// On startup no later update of the Parent follows its create event, so the create event alone must record its label values, also for a finished Parent whose Variant status update is still missing.
+// On startup the create event may be the only event of the Parent, so it alone must record its label values, also for a finished Parent whose Variant status update is still missing.
 // An update that turns a queued Workload into a Parent in another LocalQueue must keep them too.
 func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T) {
 	variant := utiltestingapi.MakeWorkload("", "ns").

@@ -34,7 +34,8 @@ import (
 // their Parents back once.
 //
 // Like schedulingHashCounts, the struct carries its own lock.
-// Workload mutations are additionally serialized by their callers holding ClusterQueue.rwm for writing; refreshParent relies on its own lock only.
+// Workload mutations are additionally serialized by their callers holding ClusterQueue.rwm for writing.
+// refreshParent does not take ClusterQueue.rwm, so it relies on this lock and on the lock of parentLabels.
 type variantParentCounts struct {
 	rwm sync.RWMutex
 	// active counts the Variants in the heap, per Parent.
@@ -208,6 +209,7 @@ func (s *variantParentCounts) excess() (int, int) {
 }
 
 // replaceVariants counts each Parent once in the active and inadmissible trackers, keyed by Workload custom label values, like excess does for the totals.
+// Without Workload custom labels it counts no Variant, so it leaves the trackers as they are.
 // parentCounts keeps a zero count for every label set a Parent has counted under, so the series of a label set no Parent counts under any more are cleared.
 func (s *variantParentCounts) replaceVariants(active, inadmissible *metrics.LabelValsTracker) {
 	s.rwm.RLock()
@@ -256,8 +258,8 @@ type parentCounts struct {
 	// parentLabels holds the label values of the Parent Workloads, and may be nil.
 	parentLabels *parentLabels
 	// noLabelVals are the label values of a Workload that carries none of the custom labels.
-	// A Parent counts under them until its Parent Workload is known, which is only briefly after a restart or a deletion.
-	// Picking among the label values of its Variants instead would need their label counts per Parent, which cost more than the brief vagueness.
+	// A Parent counts under them while its Parent Workload is unknown, as after a restart until the queue manager sees the Parent, or after the Parent is deleted until its Variants are.
+	// Picking among the label values of its Variants instead would need their label counts per Parent, which cost more than this vagueness.
 	noLabelVals []string
 	// parents holds an entry for every Parent with pending Variants.
 	parents map[workload.Reference]parentEntry
