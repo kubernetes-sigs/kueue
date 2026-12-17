@@ -843,8 +843,22 @@ func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.L
 
 // UpdateConcurrentAdmissionParentLabels records the Workload custom label values of the Parent wl, under which the pending metrics count its Variants.
 // When they change, it reports the pending workloads of the queues that hold a Variant of wl.
+// A Workload that is no longer a Parent loses its recorded values, as on deletion.
 func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
-	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsParent(wl) || !m.customLabels.KindConfigured(config.SourceKindWorkload) {
+	if !features.Enabled(features.ConcurrentAdmission) || !m.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	if !concurrentadmission.IsParent(wl) {
+		// Disabling ConcurrentAdmission for a ClusterQueue removes the Parent marker before it deletes the Variants.
+		// Until then the Variants count like those of a deleted Parent, so a later label change of the former Parent does not apply to them.
+		// The read-locked lookup keeps the updates of every other Workload off the write lock.
+		key := workload.Key(wl)
+		if _, known := m.parentLabels.get(key); !known || !m.parentLabels.delete(key) {
+			return
+		}
+		m.Lock()
+		defer m.Unlock()
+		m.reportParentQueues(key)
 		return
 	}
 	// parentLabels has its own lock, so an update that leaves the label values unchanged, such as a status update, does not take the manager lock.

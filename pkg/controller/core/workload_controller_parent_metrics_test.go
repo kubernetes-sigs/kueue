@@ -49,6 +49,7 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 		Queue("lq").
 		Label("team", "c").
 		Request(corev1.ResourceCPU, "1")
+	demoted := utiltestingapi.MakeWorkload("parent", "ns").UID("parent-uid").Queue("lq").Label("team", "c").Request(corev1.ResourceCPU, "1")
 	queued := utiltestingapi.MakeWorkload("parent", "ns").UID("parent-uid").Queue("other-lq").Label("team", "c").Request(corev1.ResourceCPU, "1").Obj()
 	// wlEvent is a create event of wl, an update event from old to wl when old is set, or a delete event of wl when deleted is set.
 	type wlEvent struct {
@@ -86,6 +87,33 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
 			},
 			want: countedUnderParent,
+		},
+		// Disabling ConcurrentAdmission for the ClusterQueue removes the Parent marker before it deletes the Variants.
+		// The former Parent then counts as a regular Workload, and its Variants count as those of a deleted Parent.
+		"Parent that lost its marker while its Variants are pending": {
+			events: []wlEvent{
+				{wl: parent.Clone().Obj()},
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+				{old: parent.Clone().Obj(), wl: demoted.Clone().Obj()},
+			},
+			want: map[string]float64{
+				metrics.PendingStatusInadmissible + "/c":                                   1,
+				metrics.PendingStatusInadmissible + "/" + config.UntrackedCustomLabelValue: 1,
+			},
+		},
+		"former Parent relabeled while its Variants are pending": {
+			events: []wlEvent{
+				{wl: parent.Clone().Obj()},
+				{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+				{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+				{old: parent.Clone().Obj(), wl: demoted.Clone().Obj()},
+				{old: demoted.Clone().Obj(), wl: demoted.Clone().Label("team", "b").Obj()},
+			},
+			want: map[string]float64{
+				metrics.PendingStatusInadmissible + "/b":                                   1,
+				metrics.PendingStatusInadmissible + "/" + config.UntrackedCustomLabelValue: 1,
+			},
 		},
 		// The delete event forgets the label values of the Parent, so its remaining Variants count under those of a Workload without the custom labels.
 		"pending Parent deleted before its Variants": {
