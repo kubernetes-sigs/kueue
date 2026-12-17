@@ -4792,31 +4792,52 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 		}
 	})
 
-	t.Run("queue moved while inflight", func(t *testing.T) {
-		ctx, cl, manager, popped := setup(t)
-		var w kueue.Workload
-		if err := cl.Get(ctx, client.ObjectKeyFromObject(popped.Obj), &w); err != nil {
-			t.Fatalf("Failed getting workload: %v", err)
-		}
-		w.Spec.QueueName = "bar"
-		if err := cl.Update(ctx, &w); err != nil {
-			t.Fatalf("Failed updating workload: %v", err)
-		}
-		if !manager.RequeueWorkload(ctx, &popped.Info, RequeueReasonGeneric, "") {
-			t.Error("RequeueWorkload did not requeue the workload into its new queue")
-		}
-		if got := len(manager.getClusterQueue("cq").workloads.inflight); got != 0 {
-			t.Errorf("inflight entries left in the old ClusterQueue: %d", got)
-		}
-		// A generic requeue is non-immediate, so the workload lands in the new
-		// ClusterQueue's inadmissible set until a cluster event revives it.
-		if !manager.getClusterQueue("cq2").workloads.inadmissible.hasKey("earth/a") {
-			t.Error("workload not present in the new ClusterQueue")
-		}
-		if got := manager.workloadAssignedQueues["earth/a"]; got != "earth/bar" {
-			t.Errorf("queue assignment = %q, want %q", got, "earth/bar")
-		}
-	})
+	queueMovedCases := map[string]struct {
+		requeueReason       RequeueReason
+		quotaReservedReason QuotaReservedReason
+	}{
+		"queue moved while inflight": {
+			requeueReason: RequeueReasonGeneric,
+		},
+		"queue moved while inflight after namespace mismatch": {
+			requeueReason:       RequeueReasonNamespaceMismatch,
+			quotaReservedReason: QuotaReservedReason(kueue.WorkloadQuotaReservedReasonMisconfigured),
+		},
+	}
+	for name, tc := range queueMovedCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cl, manager, popped := setup(t)
+			var w kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(popped.Obj), &w); err != nil {
+				t.Fatalf("Failed getting workload: %v", err)
+			}
+			w.Spec.QueueName = "bar"
+			if err := cl.Update(ctx, &w); err != nil {
+				t.Fatalf("Failed updating workload: %v", err)
+			}
+			if !manager.RequeueWorkload(ctx, &popped.Info, tc.requeueReason, tc.quotaReservedReason) {
+				t.Error("RequeueWorkload did not requeue the workload into its new queue")
+			}
+			if got := len(manager.getClusterQueue("cq").workloads.inflight); got != 0 {
+				t.Errorf("inflight entries left in the old ClusterQueue: %d", got)
+			}
+			// Moving to a different ClusterQueue while inflight makes the old
+			// ClusterQueue's requeue reason stale, so the workload lands in the
+			// new ClusterQueue's active heap for immediate evaluation.
+			cq2 := manager.getClusterQueue("cq2")
+			if got := cq2.workloads.GetActive("earth/a"); got == nil {
+				t.Error("workload not present in the new ClusterQueue active heap")
+			} else if diff := gocmp.Diff(&w, got.Obj, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("active workload mismatch (-want,+got):\n%s", diff)
+			}
+			if cq2.workloads.inadmissible.hasKey("earth/a") {
+				t.Error("workload moved to a new ClusterQueue was placed in inadmissible")
+			}
+			if got := manager.workloadAssignedQueues["earth/a"]; got != "earth/bar" {
+				t.Errorf("queue assignment = %q, want %q", got, "earth/bar")
+			}
+		})
+	}
 
 	preemptionGateCases := map[string]struct {
 		openGate            bool

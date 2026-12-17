@@ -924,6 +924,12 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// Capture the ClusterQueue the workload was popped from before info.Update
+	// clears it. If the workload moved to a different ClusterQueue while
+	// inflight, the previous cycle's requeue reason (including
+	// RequeueReasonNamespaceMismatch) applies only to the old ClusterQueue, so
+	// the new ClusterQueue should evaluate it immediately.
+	clusterQueueChanged := info.ClusterQueue != "" && info.ClusterQueue != q.ClusterQueue
 	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
 	// and requeue serializes this with AddOrUpdateWorkload so a gate opening
 	// right after Get is still handled by PushOrUpdate.
@@ -939,7 +945,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if (draRequestsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch {
+	if clusterQueueChanged || ((draRequestsRefreshed || preemptionGateOpened) && reason != RequeueReasonNamespaceMismatch) {
 		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
