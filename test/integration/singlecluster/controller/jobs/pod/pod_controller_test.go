@@ -167,6 +167,8 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(defaultLq), defaultLq)).Should(gomega.Succeed())
 						g.Expect(defaultLq.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.LocalQueueActive, "Stopped"))
+						// Stopped can be written before the create handler registers the LocalQueue in the cache.
+						g.Expect(queueManager.DefaultLocalQueueExist(ns.Name)).Should(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 

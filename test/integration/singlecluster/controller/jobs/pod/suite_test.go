@@ -57,6 +57,8 @@ var (
 	// managerClient reads the manager's cache, which is what effective-resource
 	// resolution reads.
 	managerClient client.Client
+	// queueManager is the manager the Pod webhook uses to find the default LocalQueue.
+	queueManager *qcache.Manager
 )
 
 func TestAPIs(t *testing.T) {
@@ -140,6 +142,7 @@ func managerSetup(
 		integrationManager.EnableIntegration(job.FrameworkName)
 
 		queues := integration.NewManager(ctx, mgr.GetClient(), cCache, queueOptions...)
+		queueManager = queues
 		opts = append(opts, jobframework.WithQueues(queues), jobframework.WithCache(cCache))
 
 		mgr.GetScheme().Default(configuration)
