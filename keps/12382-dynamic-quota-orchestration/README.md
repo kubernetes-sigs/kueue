@@ -315,10 +315,12 @@ An excluded ClusterQueue or Cohort keeps its quota from `spec.resourceGroups`.
 The sum of the quotas in the subtree can be above the capacity in two cases:
 
 - The aggregated capacity is lower than the sum of the excluded quotas.
-- An administrator raises the quota of an excluded object while DQO cannot
-  distribute.
-  The excluded object uses the new quota at once, and the other objects keep
-  their last effective quota until DQO distributes again or the quota expires.
+- An administrator raises the quota of an excluded object.
+  The excluded object uses the new quota at once.
+  The other objects keep their last effective quota until the next
+  reconciliation of the DQO.
+  While DQO cannot distribute, they keep it until DQO distributes again or the
+  quota expires.
 
 Kueue can then admit workloads of the excluded ClusterQueues, or of other
 ClusterQueues that borrow from the excluded objects, above the capacity.
@@ -329,6 +331,11 @@ ClusterQueues that borrow from the excluded objects, above the capacity.
   an outage.
 - raise the quota of an excluded object only while the DQO reports
   `Distributed=True`.
+  This condition can be stale, see
+  [Condition `Distributed`](#condition-distributed-phase-2-quota-distribution).
+  After the change, check that DQO has lowered the effective quota of the
+  other objects.
+  If DQO does not lower it, lower the quota of the excluded object again.
 
 #### An entry that matches no object has no effect
 
@@ -368,10 +375,12 @@ DQO distributes quota to the excluded objects again.
 **Mitigation tactics**:
 
 - clear expired `status.effectiveQuotas` before downgrading.
-- if the excluded objects must keep the quota from `spec.resourceGroups`, move
-  them out of the subtree or remove `capacityDistribution` before downgrading.
-  Both leave existing `status.effectiveQuotas` in place, so also remove the
-  `status.effectiveQuotas` that an excluded object still has.
+- if the excluded objects must keep the quota from `spec.resourceGroups`, make
+  sure before downgrading that no distributing DQO has them in its subtree.
+  To do this, move the objects, or remove `capacityDistribution` from each
+  such DQO.
+  Both leave existing `status.effectiveQuotas` in place, so afterwards remove
+  the `status.effectiveQuotas` that an excluded object still has.
 
 ## Design Details
 
