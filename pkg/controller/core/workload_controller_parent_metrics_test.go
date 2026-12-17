@@ -27,7 +27,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
-	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
@@ -45,11 +44,12 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
 		Request(corev1.ResourceCPU, "1")
 	parent := utiltestingapi.MakeWorkload("parent", "ns").
+		UID("parent-uid").
+		ParentVariant().
 		Queue("lq").
 		Label("team", "c").
-		Label(controllerconstants.ConcurrentAdmissionParentLabelKey, "true").
 		Request(corev1.ResourceCPU, "1")
-	queued := utiltestingapi.MakeWorkload("parent", "ns").Queue("other-lq").Label("team", "c").Request(corev1.ResourceCPU, "1").Obj()
+	queued := utiltestingapi.MakeWorkload("parent", "ns").UID("parent-uid").Queue("other-lq").Label("team", "c").Request(corev1.ResourceCPU, "1").Obj()
 	// wlEvent is a create event of wl, or an update event from old to wl when old is set.
 	type wlEvent struct{ old, wl *kueue.Workload }
 	cases := map[string][]wlEvent{

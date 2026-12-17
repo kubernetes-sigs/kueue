@@ -131,8 +131,8 @@ func TestVariantParentCountsExcess(t *testing.T) {
 			}
 
 			gotActive, gotInadmissible := counts.excess()
-			if gotActive != tc.wantActive || gotInadmissible != tc.wantInadmissible {
-				t.Errorf("excess() = (%d, %d), want (%d, %d)", gotActive, gotInadmissible, tc.wantActive, tc.wantInadmissible)
+			if diff := cmp.Diff([]int{tc.wantActive, tc.wantInadmissible}, []int{gotActive, gotInadmissible}); diff != "" {
+				t.Errorf("excess() active and inadmissible (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -250,22 +250,23 @@ func TestPendingResourcesCountEachParentOnce(t *testing.T) {
 // Without Workload custom labels, the pending counts count each Parent once while ConcurrentAdmission is enabled, and no Parent entries are kept.
 func TestPendingCountsEachParentOnce(t *testing.T) {
 	tests := map[string]struct {
-		disableConcurrentAdmission bool
+		featureGates map[featuregate.Feature]bool
 		// customLabels has no Workload custom label.
 		customLabels     []config.ControllerMetricsCustomLabel
 		wantActive       int
 		wantInadmissible int
 	}{
 		"gate enabled": {
+			featureGates:     map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			wantActive:       2,
 			wantInadmissible: 0,
 		},
 		"gate disabled": {
-			disableConcurrentAdmission: true,
-			wantActive:                 3,
-			wantInadmissible:           1,
+			wantActive:       3,
+			wantInadmissible: 1,
 		},
 		"gate enabled with a ClusterQueue custom label only": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			customLabels: []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 			},
@@ -275,7 +276,7 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			ctx, log := utiltesting.ContextWithLog(t)
 			now := time.Now()
@@ -311,16 +312,16 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 			}
 
 			active, inadmissible := cq.Pending()
-			if active != tc.wantActive || inadmissible != tc.wantInadmissible {
-				t.Errorf("Pending() = (%d, %d), want (%d, %d)", active, inadmissible, tc.wantActive, tc.wantInadmissible)
+			if diff := cmp.Diff([]int{tc.wantActive, tc.wantInadmissible}, []int{active, inadmissible}); diff != "" {
+				t.Errorf("Pending() active and inadmissible (-want,+got):\n%s", diff)
 			}
-			if got, want := cq.PendingTotal(), tc.wantActive+tc.wantInadmissible; got != want {
-				t.Errorf("PendingTotal() = %d, want %d", got, want)
+			if diff := cmp.Diff(tc.wantActive+tc.wantInadmissible, cq.PendingTotal()); diff != "" {
+				t.Errorf("PendingTotal() (-want,+got):\n%s", diff)
 			}
 			// The LocalQueue counts include the inflight Variant in active.
 			lqActive, lqInadmissible := cq.PendingInLocalQueue(lqRef)
-			if lqActive != tc.wantActive || lqInadmissible != tc.wantInadmissible {
-				t.Errorf("PendingInLocalQueue() = (%d, %d), want (%d, %d)", lqActive, lqInadmissible, tc.wantActive, tc.wantInadmissible)
+			if diff := cmp.Diff([]int{tc.wantActive, tc.wantInadmissible}, []int{lqActive, lqInadmissible}); diff != "" {
+				t.Errorf("PendingInLocalQueue() active and inadmissible (-want,+got):\n%s", diff)
 			}
 			// Without Workload custom labels the metrics report Pending(), and the breakdown stays a plain count of the pending workloads.
 			// The active count includes the inflight Variant.
@@ -646,7 +647,6 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
 			requeueReason := RequeueReasonGeneric
 			if tc.noFit {
-				features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 				cq.queueingStrategy = kueue.BestEffortFIFO
 				requeueReason = RequeueReasonNoFit
 			}
@@ -668,8 +668,9 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			}
 			if tc.requeueInadmissible {
 				cq.namespaceSelector = labels.Everything()
-				if moved := queueInadmissibleWorkloads(ctx, cq, utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace))); moved != tc.inadmissible {
-					t.Fatalf("queueInadmissibleWorkloads() moved %d workloads, want %d", moved, tc.inadmissible)
+				moved := queueInadmissibleWorkloads(ctx, cq, utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace)))
+				if diff := cmp.Diff(tc.inadmissible, moved); diff != "" {
+					t.Fatalf("queueInadmissibleWorkloads() moved workloads (-want,+got):\n%s", diff)
 				}
 			}
 			for _, name := range tc.deleted {
@@ -739,7 +740,7 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
 		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
 	})
-	parent := utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq")
+	parent := utiltestingapi.MakeWorkload("parent", defaultNamespace).UID("uid-parent").ParentVariant().Queue("lq")
 	parents := newParentLabels()
 	parents.store(cl, parent.Clone().Label("team", "a").Obj())
 	cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
@@ -870,7 +871,7 @@ waitLoop:
 // The label set of an unknown Parent is the untracked value, because "" is not a tracked value.
 func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 	cases := map[string]struct {
-		// steps track or untrack the Variant as active or inadmissible, or refresh its Parent.
+		// steps are "track active", "untrack active" and "untrack inadmissible" of the Variant, and "refresh" of its Parent.
 		steps      []string
 		wantActive map[string]int
 	}{
@@ -883,7 +884,6 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			_, log := utiltesting.ContextWithLog(t)
 			counts := newParentCounts(metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
@@ -899,10 +899,14 @@ func TestParentCountsLeaveNoEntryWithoutPendingVariants(t *testing.T) {
 				switch s {
 				case "refresh":
 					counts.refresh(parentKey)
-				case "track active", "track inadmissible":
-					counts.track(parentKey, s == "track active", variant)
+				case "track active":
+					counts.track(parentKey, true, variant)
+				case "untrack active":
+					counts.untrack(parentKey, true, variant)
+				case "untrack inadmissible":
+					counts.untrack(parentKey, false, variant)
 				default:
-					counts.untrack(parentKey, s == "untrack active", variant)
+					t.Fatalf("Unknown step %q", s)
 				}
 			}
 			if diff := cmp.Diff(0, len(counts.parents)); diff != "" {
