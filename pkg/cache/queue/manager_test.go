@@ -4819,6 +4819,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 	})
 
 	statusUpdateCases := map[string]struct {
+		initialOpenGate     bool
 		mutateStatus        func(w *kueue.Workload, now time.Time)
 		requeueReason       RequeueReason
 		quotaReservedReason QuotaReservedReason
@@ -4831,6 +4832,15 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			requeueReason:       RequeueReasonPreemptionGated,
 			quotaReservedReason: QuotaReservedReason(kueue.PreemptionGated),
 			wantActive:          true,
+		},
+		"preemption gate closed while inflight stays inadmissible": {
+			initialOpenGate: true,
+			mutateStatus: func(w *kueue.Workload, now time.Time) {
+				workload.SetPreemptionGatePosition(w, "gate", kueue.PreemptionGatePositionClosed, metav1.NewTime(now))
+			},
+			requeueReason:       RequeueReasonNoFit,
+			quotaReservedReason: QuotaReservedReason(kueue.WorkloadQuotaReservedReasonWaitingForQuota),
+			wantActive:          false,
 		},
 		"reclaimable pods changed while inflight": {
 			mutateStatus: func(w *kueue.Workload, _ time.Time) {
@@ -4891,14 +4901,17 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 	}
 	for name, tc := range statusUpdateCases {
 		t.Run(name, func(t *testing.T) {
+			clk := testingclock.NewFakeClock(time.Now())
 			wl := utiltestingapi.MakeWorkload("a", "earth").
 				Queue("foo").
 				PreemptionGates(kueue.PreemptionGate{Name: "gate"}).
 				Obj()
+			if tc.initialOpenGate {
+				workload.OpenPreemptionGate(wl, "gate", metav1.NewTime(clk.Now()))
+			}
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("cq").Obj()
 			cl := utiltesting.NewFakeClient(wl, lq, cq)
-			clk := testingclock.NewFakeClock(time.Now())
 			manager := NewManagerForUnitTests(cl, nil, WithClock(clk), WithPreemptionExpectations(preemptexpectations.New()))
 			ctx, log := utiltesting.ContextWithLog(t)
 			if err := manager.AddLocalQueue(ctx, lq); err != nil {
