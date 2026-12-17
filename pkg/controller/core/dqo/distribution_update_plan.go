@@ -29,8 +29,7 @@ import (
 
 // updatePlan is the planned update of status.effectiveQuotas of one
 // ClusterQueue or Cohort. It compares the distributed quotas with the quotas
-// that the scheduler uses now for the object as a whole, not for each flavor
-// and resource.
+// that the scheduler uses now.
 type updatePlan struct {
 	obj  client.Object
 	kind kueuealpha.SubtreeRootRefKind
@@ -67,11 +66,12 @@ func (p *updatePlan) setEffectiveQuotas(quotas *kueue.EffectiveQuotaStatus) {
 	}
 }
 
-// renewableQuotas returns a copy of status.effectiveQuotas of p.obj. DQO renews
-// its expirationTime while a planned decrease waits for a retry. renewableQuotas
-// returns nil if DQO must not renew these quotas: the scheduler does not use
-// them (they are not set or they are expired), another orchestrator wrote them,
-// or they hold a quota that spec.resourceGroups no longer lists.
+// renewableQuotas returns a copy of status.effectiveQuotas of p.obj. After a
+// failed update with an increase, DQO only renews its expirationTime.
+// renewableQuotas returns nil if DQO must not renew these quotas: the scheduler
+// does not use them (they are not set or they are expired), another
+// orchestrator wrote them, or they hold a quota that spec.resourceGroups no
+// longer lists.
 func (p *updatePlan) renewableQuotas() *kueue.EffectiveQuotaStatus {
 	var old *kueue.EffectiveQuotaStatus
 	var conditions []metav1.Condition

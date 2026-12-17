@@ -297,23 +297,19 @@ func calculateAllocations(
 // and returns when the earliest expirationTime among them needs renewal. With a ttl of 0 it writes no expirationTime
 // and returns the zero time.
 //
-// The scheduler can run between two status updates. If DQO decreases a nominal quota before it writes the
-// increase that compensates for it, the total quota can drop below the usage. The scheduler then preempts more
-// workloads than necessary. So DQO writes each target at most once, in this order:
-//  1. Targets that only increase nominal quotas.
-//  2. Targets with mixed changes: at least one increase and at least one decrease.
-//  3. Targets that only decrease nominal quotas, and unchanged targets, which only renew expirationTime.
+// The scheduler may preempt more workloads than necessary if it observes
+// a quota decrease before the corresponding increase. To reduce this risk,
+// DQO updates each object at most once per reconcile, in the following order.
 //
-// DQO compares the quotas of a target as a whole, not for each flavor and resource. Between the updates, and
-// until a failed update succeeds in a later reconcile, the total quota can be above the distributed capacity.
-// If an update with an increase fails, the targets with a decrease keep their current quotas until a retry.
-// For these targets, DQO only renews expirationTime, so that the current quotas do not expire in the meantime.
+//  1. Increases only.
+//  2. Mixed increases and decreases.
+//  3. Decreases only and renewals.
 //
-// The order does not protect three cases. Two or more targets with mixed changes are written in list order,
-// so the total quota can drop for a short time between their updates. An expired effective quota is used
-// again only after the ClusterQueue or Cohort controller observes the new expirationTime, which can happen
-// in any order. And the scheduler cache gets ClusterQueue and Cohort updates from two separate watches, so
-// it can apply the decrease of one kind before the increase of the other kind.
+// If an update containing an increase fails, DQO defers all remaining
+// quota changes until the next reconcile, but continues eligible renewals.
+//
+// This ordering can temporarily allow overcommit and does not guarantee
+// atomic redistribution. See KEP-12382 for details.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -360,18 +356,17 @@ func (r *Reconciler) applyEffectiveQuotas(
 		}
 	}
 
-	// renewOnly is true after an update with an increase fails. The decreases
-	// then wait for a retry, so that the total quota does not drop.
 	renewOnly := false
 	for _, p := range slices.Concat(increases, mixed, rest) {
-		quotas := p.final
-		if renewOnly && p.hasDecrease {
-			// Keep the current quotas, and only renew their expirationTime.
-			if quotas = p.renewableQuotas(); quotas == nil {
-				continue
+		if renewOnly {
+			if current := p.renewableQuotas(); current != nil {
+				update(p, current)
 			}
+			continue
 		}
-		if !update(p, quotas) && p.hasIncrease {
+
+		if !update(p, p.final) && p.hasIncrease {
+			// Defer all remaining quota changes until the next reconcile.
 			renewOnly = true
 		}
 	}
