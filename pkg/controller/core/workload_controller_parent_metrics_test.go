@@ -40,14 +40,10 @@ import (
 // On startup no later update of the Parent follows its create event, so the create event alone must record its label values, also for a finished Parent whose Variant status update is still missing.
 // An update that turns a queued Workload into a Parent in another LocalQueue must keep them too.
 func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T) {
-	variant := func(name, team string) *kueue.Workload {
-		return utiltestingapi.MakeWorkload(name, "ns").
-			Queue("lq").
-			Label("team", team).
-			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
-			Request(corev1.ResourceCPU, "1").
-			Obj()
-	}
+	variant := utiltestingapi.MakeWorkload("", "ns").
+		Queue("lq").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
+		Request(corev1.ResourceCPU, "1")
 	parent := utiltestingapi.MakeWorkload("parent", "ns").
 		Queue("lq").
 		Label("team", "c").
@@ -57,10 +53,21 @@ func TestWorkloadEventsCountConcurrentAdmissionParentUnderItsLabels(t *testing.T
 	// wlEvent is a create event of wl, or an update event from old to wl when old is set.
 	type wlEvent struct{ old, wl *kueue.Workload }
 	cases := map[string][]wlEvent{
-		"pending Parent created after its Variants":  {{wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")}, {wl: parent.Clone().Obj()}},
-		"finished Parent created after its Variants": {{wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")}, {wl: parent.Clone().Finished().Obj()}},
+		"pending Parent created after its Variants": {
+			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+			{wl: parent.Clone().Obj()},
+		},
+		"finished Parent created after its Variants": {
+			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
+			{wl: parent.Clone().Finished().Obj()},
+		},
 		"queued Workload updated into a Parent in another LocalQueue": {
-			{wl: queued}, {old: queued, wl: parent.Clone().Obj()}, {wl: variant("parent-0", "a")}, {wl: variant("parent-1", "b")},
+			{wl: queued},
+			{old: queued, wl: parent.Clone().Obj()},
+			{wl: variant.Clone().Name("parent-0").Label("team", "a").Obj()},
+			{wl: variant.Clone().Name("parent-1").Label("team", "b").Obj()},
 		},
 	}
 	for name, events := range cases {
