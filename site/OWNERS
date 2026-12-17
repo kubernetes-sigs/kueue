@@ -6,6 +6,7 @@ filters:
     approvers:
       - moficodes
       - kannon92
+      - kueue-code-approvers
 
 
   "^content/(en|zh-CN)/v.*$":
