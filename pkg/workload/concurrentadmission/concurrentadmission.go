@@ -25,6 +25,7 @@ import (
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/csv"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 )
 
 // SetParentVariantLabel sets the label indicating the workload is a parent variant.
@@ -48,13 +49,48 @@ func IsVariant(wl *kueue.Workload) bool {
 	return GetParentWorkloadName(wl) != ""
 }
 
-// GetVariantFlavor returns the allowed flavor for a variant from annotations.
+// GetVariantFlavor returns the first allowed flavor of a variant from annotations.
+// The first allowed flavor identifies the variant.
 func GetVariantFlavor(wl *kueue.Workload) kueue.ResourceFlavorReference {
 	flavors := csv.Parse(wl.GetAnnotations()[controllerconstants.WorkloadAllowedResourceFlavorAnnotation])
 	if len(flavors) == 0 {
 		return ""
 	}
 	return kueue.ResourceFlavorReference(flavors[0])
+}
+
+// HasExplicitVariants reports whether the policy sets explicitVariants.
+func HasExplicitVariants(policy *kueue.ConcurrentAdmissionPolicy) bool {
+	return policy != nil && len(policy.ExplicitVariants) > 0
+}
+
+// Variants returns the Variants that Kueue creates for each Parent in a ClusterQueue,
+// from the most to the least preferred. flavors are the flavors of the first
+// ResourceGroup of the ClusterQueue. Without explicitVariants, each flavor makes
+// one Variant, named after the flavor, that can use only this flavor.
+func Variants(policy *kueue.ConcurrentAdmissionPolicy, flavors []kueue.ResourceFlavorReference) []kueue.ConcurrentAdmissionExplicitVariant {
+	if HasExplicitVariants(policy) {
+		return policy.ExplicitVariants
+	}
+	variants := make([]kueue.ConcurrentAdmissionExplicitVariant, len(flavors))
+	for i, flavor := range flavors {
+		variants[i] = kueue.ConcurrentAdmissionExplicitVariant{
+			Name:                   string(flavor),
+			AllowedResourceFlavors: []kueue.ResourceFlavorReference{flavor},
+		}
+	}
+	return variants
+}
+
+// VariantFlavors returns the flavor that identifies each Variant of Variants, from
+// the most to the least preferred (see GetVariantFlavor).
+func VariantFlavors(policy *kueue.ConcurrentAdmissionPolicy, flavors []kueue.ResourceFlavorReference) []kueue.ResourceFlavorReference {
+	if !HasExplicitVariants(policy) {
+		return flavors
+	}
+	return utilslices.Map(policy.ExplicitVariants, func(v *kueue.ConcurrentAdmissionExplicitVariant) kueue.ResourceFlavorReference {
+		return v.AllowedResourceFlavors[0]
+	})
 }
 
 // GetParentWorkloadName returns the name of the parent workload from owner references.

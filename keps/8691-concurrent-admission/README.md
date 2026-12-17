@@ -288,6 +288,7 @@ As an admin I have two resource flavors in my cluster:
 I want to attempt scheduling on "reservation" exclusively for the first 2 hours before allowing the "on-demand" variant to activate.
 
 To achieve this, I use explicitVariants and set createDelaySeconds for the on-demand variant.
+`createDelaySeconds` is planned for Beta.
 
 ```yaml
 kind: ClusterQueue
@@ -298,13 +299,12 @@ spec:
   concurrentAdmissionPolicy:
     migration:
       mode: TryPreferredFlavors
-      constraints:
-        explicitVariants:
-          - name: "reservation"
-            allowedResourceFlavors: ["reservation"]
-          - name: "on-demand"
-            allowedResourceFlavors: ["on-demand"]
-            createDelaySeconds: 7200
+    explicitVariants:
+      - name: "reservation"
+        allowedResourceFlavors: ["reservation"]
+      - name: "on-demand"
+        allowedResourceFlavors: ["on-demand"]
+        createDelaySeconds: 7200
 ```
 
 #### Story 6: Limit when migration can happen
@@ -315,6 +315,7 @@ As an admin I have two resource flavors in my CQ:
 I want to avoid migrating a long-running workload if it is nearing completion. I want to constrain the migration window to the first 24 hours (86,400 seconds) of the workload's lifecycle.
 
 To achieve this, I set maxDeleteDelaySeconds on the more preferred variant. After this time passes, the "reservation" variant is deactivated, preventing any further upgrades.
+`maxDeleteDelaySeconds` is planned for Beta.
 
 ```yaml
 kind: ClusterQueue
@@ -325,13 +326,12 @@ spec:
   concurrentAdmissionPolicy:
     migration:
       mode: TryPreferredFlavors
-      constraints:
-        explicitVariants:
-          - name: "reservation"
-            allowedResourceFlavors: ["reservation"]
-            maxDeleteDelaySeconds: 86400
-          - name: "on-demand"
-            allowedResourceFlavors: ["on-demand"]
+    explicitVariants:
+      - name: "reservation"
+        allowedResourceFlavors: ["reservation"]
+        maxDeleteDelaySeconds: 86400
+      - name: "on-demand"
+        allowedResourceFlavors: ["on-demand"]
 ```
 
 #### Story 7: Workload with multiple PodSets
@@ -354,13 +354,17 @@ spec:
   concurrentAdmissionPolicy:
     migration:
       mode: TryPreferredFlavors
-      constraints:
-        explicitVariants:
-          - name: "reservation-flavor"
-            allowedResourceFlavors: ["reservation", "default-cpu"]
-          - name: "on-demand-flavor"
-            allowedResourceFlavors: ["on-demand", "default-cpu"]
+    explicitVariants:
+      - name: "reservation-flavor"
+        allowedResourceFlavors: ["reservation", "default-cpu"]
+      - name: "on-demand-flavor"
+        allowedResourceFlavors: ["on-demand", "default-cpu"]
 ```
+
+The Variants race for the GPU flavor and share `default-cpu`. In each Variant, the CPU PodSet uses
+`default-cpu`, and the GPU PodSet uses `reservation` or `on-demand`. The GPU flavors have a taint that
+only the GPU PodSet tolerates, so the CPU PodSet cannot use them. A RayJob with a CPU head and GPU
+workers is an example ([#17203](https://github.com/kubernetes-sigs/kueue/issues/17203)).
 
 <!--
 What are the risks of this proposal, and how do we mitigate? Think broadly.
@@ -376,8 +380,9 @@ Consider including folks who also work outside the SIG or subproject.
 
 ## Design Details
 
-In this section, we often refer to `ExplicitVariants`. This concept is explained in more detail in [the
-Explicit Variants API section](#explicitvariants-api).
+In this section, we often refer to `ExplicitVariants`. The Alpha API is in [the ClusterQueue API
+section](#clusterqueue-api). The fields planned for Beta are in [the Explicit Variants API
+section](#explicitvariants-api).
 
 
 ### ClusterQueue API
@@ -397,6 +402,34 @@ type ConcurrentAdmissionPolicy struct {
     //
     // +required
     Migration ConcurrentAdmissionMigration `json:"migration"`
+
+    // ExplicitVariants defines the Variants that Kueue creates for each Workload.
+    // If not set, Kueue creates one Variant for each flavor of the ResourceGroup.
+    // If set, Kueue creates only the listed Variants. The order of the list is the
+    // order of preference for the migration.
+    // It cannot be set together with migration.constraints.lastAcceptableFlavorName.
+    //
+    // +optional
+    // +listType=map
+    // +listMapKey=name
+    // +kubebuilder:validation:MaxItems=16
+    ExplicitVariants []ConcurrentAdmissionExplicitVariant `json:"explicitVariants,omitempty"`
+}
+
+type ConcurrentAdmissionExplicitVariant struct {
+    // Name identifies the Variant. It must be unique in the ClusterQueue.
+    //
+    // +required
+    Name string `json:"name"`
+
+    // AllowedResourceFlavors lists the flavors that the PodSets of the Variant can use.
+    // Each flavor must be in the ResourceGroup. The first flavor identifies the Variant,
+    // and it must be different from the first flavor of each other Variant.
+    //
+    // +required
+    // +listType=atomic
+    // +kubebuilder:validation:MaxItems=32
+    AllowedResourceFlavors []ResourceFlavorReference `json:"allowedResourceFlavors"`
 }
 
 type ConcurrentAdmissionMigration struct {
@@ -436,6 +469,15 @@ const (
 
 In Alpha this API will only be supported in ClusterQueues that have 1 `ResourceGroup`. We will validate against greater number.
 This will be reconsidered when graduating the feature to Beta.
+
+`explicitVariants` is directly under `concurrentAdmissionPolicy`, not under `migration.constraints`,
+because it defines which Variants exist, not how they migrate.
+
+The FlavorAssigner assigns a flavor to each PodSet of a Variant separately, in the order of the flavors
+in the ResourceGroup, as for other Workloads. Thus the PodSets of one Variant can use different flavors
+(see [Story 7](#story-7-workload-with-multiple-podsets)). The usual flavor checks decide which PodSet
+can use which flavor: taints and tolerations, and node labels and node selectors. For example, a taint on
+the GPU flavors keeps a CPU-only PodSet on the CPU flavor.
 
 ### Workload API
 
@@ -549,6 +591,17 @@ With making as little changes to scheduling logic as possible in mind, we still 
 
 Migrating to a more preferred flavor could lead to booking quota for the same Workload twice — once for the running instance and once for the "upgrade" attempt.
 A more preferred Variant must evict the less preferable one immediately before admission to ensure resource utilization remains accurate, and fair sharing is not negatively impacted.
+
+Explicit Variants can share a flavor, for example `default-cpu` in Story 7. Then the more preferred Variant
+needs the quota of the shared PodSets a second time while the admitted Variant still holds it. To prevent this,
+the scheduler counts the quota of the admitted sibling Variant as free when it calculates the assignment of the
+more preferred Variant. The sibling is never a preemption target: if the more preferred Variant also needs to
+preempt other Workloads, the scheduler preempts only those Workloads. When the more preferred Variant fits, the
+scheduler evicts the sibling as a migration. Before Kueue admits any Variant, each Variant that races charges
+the quota of the shared flavors.
+
+If the more preferred Variant gets the same flavors as the admitted sibling, for example for a CPU-only job,
+the scheduler does not migrate, because the migration changes nothing.
 
 ### Multiple Preemptions
 
@@ -687,6 +740,8 @@ In the first iteration of the feature integration tests will be added to cover f
 - Variants are created/deleted upon the changes in CQ's config
 - Workload can migrate to a target flavor if the quota is released
 - Workload cannot migrate to a different flavor if the flavor is below min target
+- PodSets of one explicit Variant get different flavors, for example a RayJob with a CPU head and GPU workers
+- A migration between explicit Variants that share a flavor does not charge the shared quota twice
 
 <!--
 Describe what tests will be added to ensure proper quality of the enhancement.
@@ -701,12 +756,13 @@ After the implementation PR is merged, add the names of the tests here.
 - Support for `migration.constraints.mode=TryPreferredFlavors` and `migration.constraints.lastAcceptableFlavorName`.
 - Integration with `BestEffortFIFO` queueing strategy.
 - Support for `kueue.x-k8s.io/workload-allowed-resource-flavors` annotations.
+- Support for `explicitVariants` with the fields `name` and `allowedResourceFlavors`.
 
 #### Beta
 
 - Support for `migration.constraints.mode=RetainFirstAdmission` and `migration.constraints.MinTargetExplicitVariant`.
 - Introduction of `AdmissionConstraints` field.
-- Introduction of `ExplicitVariants` functionality.
+- Extend `ExplicitVariants` with `createDelaySeconds` and `maxDeleteDelaySeconds`.
 - Revisit extending `ExplicitVariants` API with some additional fields.
 - Migrate `AllowedResourceFlavors` API from annotation to Workload's Spec API.
 - Minimizing number of Variants issuing preemptions to only one per Parent.
@@ -757,6 +813,7 @@ Major milestones might include:
 - 2026-05-19: API field `minPreferredFlavorName` renamed to `lastAcceptableFlavorName`.
 - 2026-05-22: `RetainFirstAdmission` migration mode added to pin a Workload to its first admitted flavor.
 - 2026-06-01: Serialized preemptions across sibling Variants implemented by reusing the `preemptionGates` mechanism from [KEP 8303](/keps/8303-multikueue-orchestrated-preemption/README.md). Each Variant is created with a closed `kueue.x-k8s.io/concurrent-admission` gate, which the Variant Controller opens for at most one Variant at a time.
+- 2026-12-16: `explicitVariants` with `name` and `allowedResourceFlavors` moved to Alpha, directly under `concurrentAdmissionPolicy`, to support Workloads whose PodSets need different flavors ([#17203](https://github.com/kubernetes-sigs/kueue/issues/17203)).
 
 ## Drawbacks
 
@@ -810,17 +867,12 @@ type AdmissionConstraints struct {
 
 ##### ExplicitVariants API
 
+The Alpha API has `explicitVariants` with the fields `name` and `allowedResourceFlavors`
+(see [ClusterQueue API](#clusterqueue-api)). Beta extends it with the fields below.
+
 ```go
 type ConcurrentAdmissionConstraints struct {
     ...
-
-    // ExplicitVariants allows for fine-grained control over which variants are created.
-    // If not specified, Kueue creates a variant for each RF mentioned in the CQ.
-    //
-    // +optional
-    // +kubebuilder:validation:MaxItems=16
-    ExplicitVariants []ConcurrentAdmissionExplicitVariant `json:"explicitVariants,omitempty"`
-
 
     // MinTargetExplicitVariant defines the minimal Variant a Workload can migrate to.
     // The order is based on the order of variant in `ExplicitVariants`.
@@ -833,10 +885,8 @@ type ConcurrentAdmissionConstraints struct {
 }
 
 type ConcurrentAdmissionExplicitVariant struct {
-    // Name of the variant, must be unique within the ClusterQueue.
-    //
-    // +required
-    Name string `json:"name"`
+    // Name and AllowedResourceFlavors are in the Alpha API.
+    ...
 
     // CreateDelaySeconds defines how long after Workload creation this Variant is activated.
     // Allows prioritizing a preferred RF before falling back to others.
@@ -850,11 +900,6 @@ type ConcurrentAdmissionExplicitVariant struct {
     //
     // +optional
     MaxDeleteDelaySeconds *int32 `json:"maxDeleteDelaySeconds,omitempty"`
-
-    // AllowedResourceFlavors limits which flavors can be assigned to PodSets for this variant.
-    //
-    // +required
-    AllowedResourceFlavors []ResourceFlavorReference `json:"allowedResourceFlavors"`
 }
 ```
 

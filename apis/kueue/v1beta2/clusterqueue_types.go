@@ -185,8 +185,9 @@ type ClusterQueueSpec struct {
 	//
 	// When set, resourceGroups must contain exactly one group with at most
 	// 32 flavors, and queueingStrategy must be BestEffortFIFO. Kueue creates
-	// a Variant Workload for each flavor, even if unsuitable, multiplying the
-	// number of Workloads that the scheduler and controllers process.
+	// a Variant Workload for each flavor (or for each entry of
+	// explicitVariants), even if unsuitable, multiplying the number of
+	// Workloads that the scheduler and controllers process.
 	// This field is immutable.
 	//
 	// +optional
@@ -239,10 +240,57 @@ type ConcurrentAdmissionPolicy struct {
 	// Once one of the Variants is admitted, the Parent Workload gets also admitted. The Variants that pursue more
 	// favorable flavors keep trying to get admitted and if they succeed, the Workload migrates to the new flavor.
 	// The Variants that pursue less favorable flavors are deactivated.
-	// Flavor preferences are expressed through the order of flavors in the ClusterQueue.
+	// Flavor preferences are expressed through the order of flavors in the ClusterQueue,
+	// or through the order of explicitVariants when it is set.
 	//
 	// +required
 	Migration ConcurrentAdmissionMigration `json:"migration"`
+
+	// explicitVariants defines the Variants that Kueue creates for each Workload.
+	// Use it when PodSets need different flavors, for example a CPU head and GPU workers.
+	// If not set, Kueue creates one Variant for each flavor of the ResourceGroup, and
+	// that Variant can use only its flavor.
+	// If set, Kueue creates only the listed Variants. The list order sets the
+	// preference: the first Variant is the most preferred.
+	// It cannot be set together with migration.constraints.lastAcceptableFlavorName.
+	// The policy is immutable, so the ResourceGroup must keep each flavor that
+	// explicitVariants uses. To remove such a flavor, re-create the ClusterQueue.
+	// Shared quota counts as free only after Kueue admits a Variant: a more preferred
+	// Variant then counts the quota of the admitted Variant as free, because the
+	// migration evicts it. Before that, each Variant charges the shared quota.
+	//
+	// This field is alpha and requires the ConcurrentAdmission feature gate.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	ExplicitVariants []ConcurrentAdmissionExplicitVariant `json:"explicitVariants,omitempty"`
+}
+
+// ConcurrentAdmissionExplicitVariant defines one Variant of a Workload.
+type ConcurrentAdmissionExplicitVariant struct {
+	// name identifies the Variant and must be unique in the ClusterQueue.
+	// Kueue uses it in the name of the Variant Workload.
+	//
+	// +required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name,omitempty"`
+
+	// allowedResourceFlavors lists the flavors of the ResourceGroup that the PodSets
+	// of the Variant can use. Kueue tries them for each PodSet in the ResourceGroup
+	// order, as for other Workloads.
+	// The first flavor identifies the Variant and must be unique among the Variants.
+	// Put the flavor that the Variants race for first, then the shared flavors.
+	// allowedResourceFlavors can be up to 32.
+	//
+	// +required
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	AllowedResourceFlavors []ResourceFlavorReference `json:"allowedResourceFlavors,omitempty"`
 }
 
 type ConcurrentAdmissionMigration struct {
@@ -267,6 +315,7 @@ type ConcurrentAdmissionConstraints struct {
 	// It can only be used if the Mode is `TryPreferredFlavors`.
 	// If the Mode is `TryPreferredFlavors` and LastAcceptableFlavorName is not specified, then
 	// Workload can migrate to any flavor that is more preferable than the one it was admitted to.
+	// It cannot be set together with explicitVariants.
 	//
 	// +optional
 	LastAcceptableFlavorName *ResourceFlavorReference `json:"lastAcceptableFlavorName,omitempty"`

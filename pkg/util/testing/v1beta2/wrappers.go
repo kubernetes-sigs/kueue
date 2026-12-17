@@ -1115,6 +1115,16 @@ func (c *ClusterQueueWrapper) LastAcceptableFlavorName(name string) *ClusterQueu
 	return c
 }
 
+// ExplicitVariant appends an explicit Variant to the ConcurrentAdmissionPolicy.
+func (c *ClusterQueueWrapper) ExplicitVariant(name string, flavors ...kueue.ResourceFlavorReference) *ClusterQueueWrapper {
+	if c.Spec.ConcurrentAdmissionPolicy == nil {
+		c = c.ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors)
+	}
+	c.Spec.ConcurrentAdmissionPolicy.ExplicitVariants = append(c.Spec.ConcurrentAdmissionPolicy.ExplicitVariants,
+		kueue.ConcurrentAdmissionExplicitVariant{Name: name, AllowedResourceFlavors: flavors})
+	return c
+}
+
 func (c *ClusterQueueWrapper) AdmissionCheckStrategy(acs ...kueue.AdmissionCheckStrategyRule) *ClusterQueueWrapper {
 	if c.Spec.AdmissionChecksStrategy == nil {
 		c.Spec.AdmissionChecksStrategy = &kueue.AdmissionChecksStrategy{}
