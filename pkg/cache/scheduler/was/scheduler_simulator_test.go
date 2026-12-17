@@ -459,18 +459,23 @@ func TestProfileSelection(t *testing.T) {
 		Request(corev1.ResourceCPU, "2").
 		Obj()
 	fittingPod.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new("pg")}
+	secondPod := fittingPod.DeepCopy()
+	secondPod.Name = "second"
 	fittingPod.Spec.SchedulerName = "other-scheduler"
-	before := fittingPod.DeepCopy()
-	res = schedulerSimulator.ScheduleWorkload(ctx, []*corev1.Pod{fittingPod})
-	if diff := cmp.Diff(before, fittingPod); diff != "" {
-		t.Errorf("ScheduleWorkload modified the input pod (-before,+after):\n%s", diff)
+	pods := []*corev1.Pod{fittingPod, secondPod}
+	before := []*corev1.Pod{fittingPod.DeepCopy(), secondPod.DeepCopy()}
+	res = schedulerSimulator.ScheduleWorkload(ctx, pods)
+	if diff := cmp.Diff(before, pods); diff != "" {
+		t.Errorf("ScheduleWorkload modified the input pods (-before,+after):\n%s", diff)
 	}
 	if res.Error != nil {
 		t.Fatalf("ScheduleWorkload(fitting) unexpected error: %v", res.Error)
 	}
-	placement = res.PodPlacements[client.ObjectKeyFromObject(fittingPod)]
-	if placement == nil || placement.Node != "node1" {
-		t.Errorf("ScheduleWorkload(fitting) expected placement on node1, got %+v", placement)
+	for _, pod := range before {
+		placement := res.PodPlacements[client.ObjectKeyFromObject(pod)]
+		if placement == nil || placement.Node != "node1" {
+			t.Errorf("ScheduleWorkload(%s) expected placement on node1, got %+v", pod.Name, placement)
+		}
 	}
 }
 
@@ -1266,25 +1271,6 @@ func (f *fakePreemptionFilter) UnpreemptWorkload(wlKey workload.Reference) {
 
 func (f *fakePreemptionFilter) MayFit() bool {
 	return f.fitFunc(f.preempted)
-}
-
-func TestCopyWithPlacementScheduler(t *testing.T) {
-	first := testingpod.MakePod("first", "default").Obj()
-	first.Spec.SchedulerName = "other-scheduler"
-	second := testingpod.MakePod("second", "default").Obj()
-	pods := []*corev1.Pod{first, second}
-	want := []*corev1.Pod{first.DeepCopy(), second.DeepCopy()}
-	for _, pod := range want {
-		pod.Spec.SchedulerName = placementProfileScheduler
-	}
-
-	got := copyWithPlacementScheduler(pods...)
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("copyWithPlacementScheduler() mismatch (-want,+got):\n%s", diff)
-	}
-	if first.Spec.SchedulerName != "other-scheduler" || second.Spec.SchedulerName != "" {
-		t.Error("copyWithPlacementScheduler modified the original scheduler names")
-	}
 }
 
 func TestScheduleWorkload(t *testing.T) {
