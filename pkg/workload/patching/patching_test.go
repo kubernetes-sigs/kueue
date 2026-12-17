@@ -244,6 +244,18 @@ func TestPatchStatus(t *testing.T) {
 		Message:            "By test",
 	}
 
+	clearCheck := kueue.AdmissionCheckState{
+		Name:          "clear",
+		State:         kueue.CheckStateReady,
+		PodSetUpdates: []kueue.PodSetUpdate{{Name: "main", Labels: map[string]string{"clear": "me"}}},
+	}
+	keepCheck := kueue.AdmissionCheckState{
+		Name:          "keep",
+		State:         kueue.CheckStateReady,
+		PodSetUpdates: []kueue.PodSetUpdate{{Name: "main", Labels: map[string]string{"keep": "me"}}},
+	}
+	clearedCheck := kueue.AdmissionCheckState{Name: "clear", State: kueue.CheckStateRetry}
+
 	type args struct {
 		wl     *kueue.Workload
 		update func(wl *kueue.Workload) (bool, error)
@@ -262,6 +274,20 @@ func TestPatchStatus(t *testing.T) {
 		args           args
 		want           want
 	}{
+
+		"clears updates only on the named admission check": {
+			args: args{
+				wl: baseWl.Clone().AdmissionChecks(clearCheck, keepCheck).Obj(),
+				update: func(wl *kueue.Workload) (bool, error) {
+					wl.Status.AdmissionChecks = []kueue.AdmissionCheckState{clearedCheck, keepCheck}
+					return true, nil
+				},
+				opts: []PatchStatusOption{WithClearPodSetUpdatesOnApply(clearCheck.Name)},
+			},
+			want: want{
+				wl: baseWl.Clone().ResourceVersion("3").AdmissionChecks(clearedCheck, keepCheck).Obj(),
+			},
+		},
 		"update returns true": {
 			args: args{
 				wl: baseWl.DeepCopy(),
