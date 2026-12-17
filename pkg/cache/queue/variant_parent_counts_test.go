@@ -656,16 +656,21 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 
 	const iterations = 200
 	otherTeam := map[string]string{"a": "b", "b": "a"}
-	// relabeled signals each finished relabel, so the queue operations can wait for relabels between two of them.
+	// relabeled holds at most one signal of a finished relabel, so it tells that a relabel ended since the last receive, not how many did.
 	relabeled := make(chan struct{}, 1)
 	opsDone := make(chan struct{})
+	// stop ends the goroutines between two of their operations once the test returns, also when it fails at the timeout.
+	stop := make(chan struct{})
+	defer close(stop)
 	// The counters report progress while the test waits for the goroutines below.
-	var relabels, ops atomic.Int64
+	var relabels, ops, midpointSignals, reads atomic.Int64
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		team := "a"
 		for {
 			select {
+			case <-stop:
+				return
 			case <-opsDone:
 				// A queue operation recounts the Parent under its current label, so it can repair a missed refresh.
 				// The last relabel therefore comes after them, to "c", which no earlier relabel used.
@@ -687,6 +692,11 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	wg.Go(func() {
 		defer close(opsDone)
 		for i := range iterations {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			if i == iterations/2 {
 				// A signal can come from a relabel that ended before this point, so drop it and wait for two more.
 				// The second of them comes from a relabel that ran entirely between two queue operations.
@@ -694,9 +704,14 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 				case <-relabeled:
 				default:
 				}
-				// The wait for the goroutines below reports a relabel that never comes.
-				<-relabeled
-				<-relabeled
+				for range 2 {
+					select {
+					case <-relabeled:
+						midpointSignals.Add(1)
+					case <-stop:
+						return
+					}
+				}
 			}
 			name := fmt.Sprintf("variant-%d", i+1)
 			cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().Name(name).Creation(now.Add(time.Duration(i+1)*time.Second)).Obj()))
@@ -706,8 +721,14 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	})
 	wg.Go(func() {
 		for range iterations {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			cq.PendingBreakdown()
 			cq.PendingBreakdownInLocalQueue(lqRef)
+			reads.Add(1)
 		}
 	})
 	allDone := make(chan struct{})
@@ -725,9 +746,11 @@ waitLoop:
 		case <-allDone:
 			break waitLoop
 		case <-progress.C:
-			t.Logf("Waiting for the goroutines, with %d of %d queue operations and %d relabels done", ops.Load(), iterations, relabels.Load())
+			t.Logf("Waiting for the goroutines, with %d of %d queue operations, %d of 2 midpoint relabel signals, %d relabels and %d of %d reads done",
+				ops.Load(), iterations, midpointSignals.Load(), relabels.Load(), reads.Load(), iterations)
 		case <-timeout:
-			t.Fatalf("Goroutines still running after %v, with %d of %d queue operations and %d relabels done", wait.ForeverTestTimeout, ops.Load(), iterations, relabels.Load())
+			t.Fatalf("Goroutines still running after %v, with %d of %d queue operations, %d of 2 midpoint relabel signals, %d relabels and %d of %d reads done",
+				wait.ForeverTestTimeout, ops.Load(), iterations, midpointSignals.Load(), relabels.Load(), reads.Load(), iterations)
 		}
 	}
 

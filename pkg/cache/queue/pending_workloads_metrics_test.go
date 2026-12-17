@@ -17,6 +17,7 @@ limitations under the License.
 package queue
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -611,11 +612,18 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 				}
 				var wg sync.WaitGroup
 				var applied atomic.Int32
+				// stop ends the updates between two of them when the step fails at the timeout.
+				stop := make(chan struct{})
 				total := 0
 				for _, wls := range s.applyConcurrently {
 					total += len(wls)
 					wg.Go(func() {
 						for _, wl := range wls {
+							select {
+							case <-stop:
+								return
+							default:
+							}
 							apply(wl)
 							applied.Add(1)
 						}
@@ -638,6 +646,8 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 					case <-progress.C:
 						t.Logf("%s: waiting for the concurrent updates, with %d of %d applied", s.name, applied.Load(), total)
 					case <-timeout:
+						progress.Stop()
+						close(stop)
 						t.Fatalf("%s: concurrent updates still running after %v, with %d of %d applied", s.name, wait.ForeverTestTimeout, applied.Load(), total)
 					}
 				}
@@ -649,9 +659,17 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 					m.DeleteAndForgetWorkload(log, workload.NewReference("ns", "parent"))
 				}
 				if s.popHead != "" {
-					heads := m.Heads(ctx)
-					if len(heads) != 1 || heads[0].Obj.Name != s.popHead {
-						t.Fatalf("%s: got %d heads, want only %s", s.name, len(heads), s.popHead)
+					// Heads waits for a pending workload, so the deadline turns a ClusterQueue without one into a failure of this step instead of a hang.
+					headsCtx, cancel := context.WithTimeout(ctx, wait.ForeverTestTimeout)
+					go m.CleanUpOnContext(headsCtx)
+					heads := m.Heads(headsCtx)
+					cancel()
+					var gotHeads []string
+					for _, h := range heads {
+						gotHeads = append(gotHeads, h.Obj.Name)
+					}
+					if diff := cmp.Diff([]string{s.popHead}, gotHeads); diff != "" {
+						t.Fatalf("%s: heads (-want,+got):\n%s", s.name, diff)
 					}
 				}
 				if s.requeueInadmissible > 0 {
