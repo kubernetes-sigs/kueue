@@ -76,7 +76,7 @@ const (
 
 	podTerminatedByKueueConditionType    = "TerminatedByKueue"
 	podTerminatedByKueueConditionReason  = "UnschedulableOnAssignedNode"
-	podTerminatedByKueueConditionMessage = "Pod terminated by Kueue NodeController due to node taint"
+	podTerminatedByKueueConditionMessage = "Pod terminated by Kueue NodeController because it cannot be scheduled on its assigned node"
 	podTerminatedByKueueEventReason      = "PodTerminatedByKueue"
 )
 

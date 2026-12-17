@@ -220,6 +220,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		wantEvictedLQLabels []string
 		wantEventReason     string
 		wantPatchedPods     []string
+		wantUnpatchedPods   []string
 		// wantTASNodeReplacements is a map of (cluster_queue, result) -> expected
 		// counter value for the tas_node_replacements_total metric.
 		wantTASNodeReplacements map[string]map[string]int
@@ -449,6 +450,34 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 			wantPatchedPods:    []string{"pending-pod-selector"},
+		},
+		"Two Nodes Deleted, pending pod ungated onto the second one -> workload evicted, pod not patched": {
+			initObjs: []client.Object{
+				workloadWithTwoNodes.DeepCopy(),
+				testingpod.MakePod("pending-pod-selector", nsName).
+					Annotation(kueue.WorkloadAnnotation, wlName).
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+					NodeSelector(corev1.LabelHostname, nodeName2).
+					StatusPhase(corev1.PodPending).
+					Obj(),
+			},
+			reconcileRequests: []reconcile.Request{
+				{Name: nodeName},
+				{Name: nodeName2},
+			},
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
+			},
+			wantTASNodeReplacements: map[string]map[string]int{
+				"cq": {
+					string(metrics.TASNodeReplacementResultMultipleNodeFailures): 1,
+				},
+			},
+			ignoreUnhealthyNodes: true,
+			wantUnpatchedPods:    []string{"pending-pod-selector"},
 		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
@@ -1347,8 +1376,31 @@ func TestNodeFailureReconciler(t *testing.T) {
 						break
 					}
 				}
-				if targetCond == nil || targetCond.Status != corev1.ConditionTrue || targetCond.Reason != podTerminatedByKueueConditionReason {
-					t.Errorf("Expected %s condition to be True with Reason %s, got %v", podTerminatedByKueueConditionType, podTerminatedByKueueConditionReason, targetCond)
+				if targetCond == nil || targetCond.Status != corev1.ConditionTrue || targetCond.Reason != podTerminatedByKueueConditionReason ||
+					targetCond.Message != podTerminatedByKueueConditionMessage {
+					t.Errorf(
+						"Expected %s condition to be True with Reason %s and Message %q, got %v",
+						podTerminatedByKueueConditionType,
+						podTerminatedByKueueConditionReason,
+						podTerminatedByKueueConditionMessage,
+						targetCond,
+					)
+				}
+			}
+
+			for _, podName := range tc.wantUnpatchedPods {
+				pod := &corev1.Pod{}
+				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
+					t.Errorf("Expected pod %s to exist, but it was deleted or missing: %v", podName, err)
+					continue
+				}
+				if pod.Status.Phase == corev1.PodFailed {
+					t.Errorf("Expected pod %s not to be Failed", podName)
+				}
+				for _, cond := range pod.Status.Conditions {
+					if cond.Type == podTerminatedByKueueConditionType {
+						t.Errorf("Expected pod %s not to have the %s condition", podName, podTerminatedByKueueConditionType)
+					}
 				}
 			}
 		})
