@@ -1056,6 +1056,17 @@ const (
 	// preemptions they issue. Requires the ConfigurablePreemptions feature gate.
 	ConfigurablePreemptionLimits featuregate.Feature = "ConfigurablePreemptionLimits"
 
+	// owner: @olekzabl
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions
+	//
+	// Extends the Configurable Preemptions Fail-Fast Check
+	// (https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-candidates-that-cannot-help)
+	// to all preemptors using Topology-Aware Scheduling,
+	// even if their topology fit does not behave monotonically in free capacity.
+	// A non-monotonic preemptor may then miss an opportunity to preempt.
+	// Requires the ConfigurablePreemptions and TopologyAwareScheduling feature gates.
+	ConfigurablePreemptionsGeneralFastFail featuregate.Feature = "ConfigurablePreemptionsGeneralFastFail"
+
 	// owner: @henry3260
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/17899
 	//
@@ -1170,6 +1181,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	DQOMultiKueueCapacityProvider:                       {DynamicQuotaOrchestration, MultiKueue},
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
+	ConfigurablePreemptionsGeneralFastFail:              {ConfigurablePreemptions, TopologyAwareScheduling},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
 }
 
@@ -1692,6 +1704,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	ConfigurablePreemptionLimits: {
 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	ConfigurablePreemptionsGeneralFastFail: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	WorkloadValidateUniquePodSetUpdates: {

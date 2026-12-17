@@ -97,6 +97,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: ConfigurablePreemptionsGeneralFastFail
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: CustomMetricLabels
   versionedSpecs:
   - default: false

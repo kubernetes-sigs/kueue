@@ -485,6 +485,42 @@ func TestFeatureGateDependencies(t *testing.T) {
 			},
 			wantErr: cmpopts.AnyError,
 		},
+
+		"ConfigurablePreemptionsGeneralFastFail: disabled by default": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
+			wantEnabled: map[featuregate.Feature]bool{
+				ConfigurablePreemptionsGeneralFastFail: false,
+			},
+		},
+		"ConfigurablePreemptionsGeneralFastFail: enabled with its dependencies": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
+			set: map[string]bool{
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                true,
+				string(TopologyAwareScheduling):                true,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				ConfigurablePreemptionsGeneralFastFail: true,
+			},
+		},
+		"ConfigurablePreemptionsGeneralFastFail: requires ConfigurablePreemptions": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
+			set: map[string]bool{
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                false,
+				string(TopologyAwareScheduling):                true,
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		"ConfigurablePreemptionsGeneralFastFail: requires TopologyAwareScheduling": {
+			feature: ConfigurablePreemptionsGeneralFastFail,
+			set: map[string]bool{
+				string(ConfigurablePreemptionsGeneralFastFail): true,
+				string(ConfigurablePreemptions):                true,
+				string(TopologyAwareScheduling):                false,
+			},
+			wantErr: cmpopts.AnyError,
+		},
 	}
 
 	for name, tc := range testCases {

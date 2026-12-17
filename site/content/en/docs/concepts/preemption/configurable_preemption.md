@@ -196,6 +196,16 @@ During preemption evaluation in the scheduler, candidates from `ClusterQueue.spe
    - To use **only** `PreemptionConfig` rules and disable classical or Fair Sharing preemption candidates, set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never` on the `ClusterQueue`.
    - To use **only** classical or Fair Sharing preemption, omit the `kueue.x-k8s.io/preemption-config-name` annotation.
 
+### Skipping candidates that cannot help
+
+For a preemptor using Topology-Aware Scheduling, evaluating the candidates one by one can require a topology placement search per candidate. Kueue first checks whether the preemptor fits with the candidates of all the triggers preempted at once. If it does not, Kueue skips all the candidates. If it does, the check adds one topology placement search to the one-by-one evaluation that follows.
+
+By default, Kueue takes the shortcut only when it evidently does not change which workloads are preempted. This is when the Topology-Aware Scheduling fit of the preemptor is evidently monotonic in free capacity: a preemptor that fits with some of the candidates preempted also fits with all of them preempted. This is the case for a preemptor with a single PodSet using Topology-Aware Scheduling, made of whole slices in a single slice layer, as long as no other placement rule applies to it (such as topology spreading, balanced placement or node replacement). See [KEP-13396](https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-candidates-that-cannot-help) for the exact conditions.
+
+The check ignores the conditions of the triggers and `PreemptionLimit` resources: it considers the state with the candidates of all the triggers preempted, even if those conditions or the limits do not allow reaching that state. Thus, when the Topology-Aware Scheduling fit is monotonic, a negative answer means that no subset of the candidates makes the preemptor fit, with or without the limits. In that case, Kueue does not report a limit as blocking the preemptor.
+
+To take the shortcut for every preemptor using Topology-Aware Scheduling, enable the `ConfigurablePreemptionsGeneralFastFail` feature gate (Alpha, disabled by default). The placement search is greedy, so for other preemptors (for example with several PodSets) it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
+
 {{% alert title="Note on Beta Evolution" color="info" %}}
 In Beta+, `PreemptionConfig` will achieve full feature parity with classical and Fair Sharing preemption. The strategies will become mutually exclusive via a formal API field on `ClusterQueueSpec`, and the Alpha annotation will be retired.
 {{% /alert %}}

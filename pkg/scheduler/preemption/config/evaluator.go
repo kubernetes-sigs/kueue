@@ -45,6 +45,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+// triggers lists the triggers in the order in which FindCandidates applies them.
+var triggers = []kueuealpha.PreemptionConfigActivationTrigger{
+	kueuealpha.Always,
+	kueuealpha.InsufficientQuota,
+	kueuealpha.QuotaFeasibleAndInsufficientTopology,
+}
+
 // PreemptionEvaluator selects the preemption candidates according to the configuration.
 //
 // FindCandidates is its entry point, yielding the candidates selected by the rules
@@ -137,8 +144,7 @@ func NewEvaluatorForPreemptionConfig(
 // inspects the configuration, without evaluating any candidate, so callers can
 // cheaply tell whether FindCandidates may yield any candidate before running it.
 func (p *PreemptionEvaluator) HasRules() bool {
-	return p != nil &&
-		p.hasRulesFor(kueuealpha.Always, kueuealpha.InsufficientQuota, kueuealpha.QuotaFeasibleAndInsufficientTopology)
+	return p != nil && p.hasRulesFor(triggers...)
 }
 
 // RetryAt returns the earliest time a candidate skipped so far may become eligible,
@@ -180,20 +186,33 @@ func (p *PreemptionEvaluator) BlockingLimit() *policy.BlockingPreemptionLimit {
 //
 // Candidates exceeding the budget of a PreemptionLimit are skipped. The budget is
 // shared by all the triggers of a call, and starts afresh at each call.
+//
+// With the WithFastFail option, no candidate is yielded if the candidates of all
+// the triggers together cannot help, see allCandidatesLeadToNoFit.
 func (p *PreemptionEvaluator) FindCandidates(
 	snapshot *schdcache.Snapshot,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	workloadQuotaFits func() bool,
 	yield func(*policy.Target) bool,
+	opts ...FindCandidatesOption,
 ) (interrupted bool) {
+	var options findCandidatesOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	yield = policy.YieldFromSnapshot(snapshot, yield)
 
 	if !p.HasRules() {
 		return
 	}
 
+	allCandidates := &allCandidatesCache{evaluator: p, snapshot: snapshot, frsNeedPreemption: frsNeedPreemption}
+	if options.workloadFits != nil && p.allCandidatesLeadToNoFit(snapshot, allCandidates, options.workloadFits) {
+		return
+	}
+
 	budget := p.preemptionLimiter.NewBudget()
-	candidates, err := p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.Always)
+	candidates, err := p.orderedCandidates(snapshot, kueuealpha.Always, allCandidates)
 	if err != nil {
 		return
 	}
@@ -208,7 +227,7 @@ func (p *PreemptionEvaluator) FindCandidates(
 	}
 
 	if !workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.InsufficientQuota)
+		candidates, err = p.orderedCandidates(snapshot, kueuealpha.InsufficientQuota, allCandidates)
 		if err != nil {
 			return
 		}
@@ -221,7 +240,7 @@ func (p *PreemptionEvaluator) FindCandidates(
 	// the quota fits while the workload still doesn't fit (meaning topology is
 	// what keeps the workload out).
 	if workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.QuotaFeasibleAndInsufficientTopology)
+		candidates, err = p.orderedCandidates(snapshot, kueuealpha.QuotaFeasibleAndInsufficientTopology, allCandidates)
 		if err != nil {
 			return
 		}
@@ -231,6 +250,102 @@ func (p *PreemptionEvaluator) FindCandidates(
 	}
 
 	return
+}
+
+// FindCandidatesOption configures a single FindCandidates call.
+type FindCandidatesOption func(*findCandidatesOptions)
+
+type findCandidatesOptions struct {
+	workloadFits func() bool
+}
+
+// WithFastFail makes FindCandidates yield no candidate when workloadFits reports
+// that the preemptor does not fit even with the candidates of all the triggers
+// removed from the snapshot.
+//
+// Callers must only pass this option when the fit of the preemptor is evidently
+// monotonic, or when missing a preemption is acceptable. See
+// https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-candidates-that-cannot-help
+func WithFastFail(workloadFits func() bool) FindCandidatesOption {
+	return func(o *findCandidatesOptions) {
+		o.workloadFits = workloadFits
+	}
+}
+
+// allCandidatesCache holds all candidates for all triggers (ignoring limits and trigger conditions).
+// This is a lazy cache (computed on demand), so that:
+// - a single entity is responsible for determining the candidates
+// - no extra work happens when the fail-fast check is skipped and some triggers are never reached
+type allCandidatesCache struct {
+	evaluator         *PreemptionEvaluator
+	snapshot          *schdcache.Snapshot
+	frsNeedPreemption sets.Set[resources.FlavorResource]
+	byTrigger         map[kueuealpha.PreemptionConfigActivationTrigger]*triggerCandidates
+}
+
+func (c *allCandidatesCache) getFor(trigger kueuealpha.PreemptionConfigActivationTrigger) *triggerCandidates {
+	selected, ok := c.byTrigger[trigger]
+	if !ok {
+		candidates, retryAt, err := c.evaluator.candidatesFor(c.snapshot, c.frsNeedPreemption, trigger)
+		// Keeping the error rather than reporting it here: the one-by-one
+		// evaluation reports it if it reaches the failing trigger, and may
+		// still succeed if it doesn't.
+		selected = &triggerCandidates{candidates: candidates, retryAt: retryAt, err: err}
+		if c.byTrigger == nil {
+			c.byTrigger = map[kueuealpha.PreemptionConfigActivationTrigger]*triggerCandidates{}
+		}
+		c.byTrigger[trigger] = selected
+	}
+	return selected
+}
+
+// allCandidatesLeadToNoFit returns true only if workloadFits reports that the
+// preemptor does not fit once _all candidates of all the triggers_ are removed
+// from the snapshot.
+// PreemptionLimits and conditions of the triggers are ignored.
+// (As long as fitting is monotonic, "not fit with all removed" implies "no fit for any subset").
+// The snapshot is restored before returning.
+//
+// The check is skipped (returning "fit") in the following cases:
+// - when the candidates of some trigger could not be selected
+// - when there's just 1 candidate (so pre-checking would save no time).
+//
+// A "no fit" answer only holds until a workload excluded by a time constraint
+// becomes a candidate, so the earliest such time is recorded in that case.
+func (p *PreemptionEvaluator) allCandidatesLeadToNoFit(
+	snapshot *schdcache.Snapshot,
+	allCandidates *allCandidatesCache,
+	workloadFits func() bool,
+) bool {
+	union := sets.New[*workload.Info]()
+	for _, trigger := range triggers {
+		selected := allCandidates.getFor(trigger)
+		if selected.err != nil {
+			return false
+		}
+		for _, candidate := range selected.candidates {
+			union.Insert(candidate.WlInfo)
+		}
+	}
+	if union.Len() < 2 {
+		return false
+	}
+	for wlInfo := range union {
+		snapshot.RemoveWorkload(wlInfo)
+	}
+	fits := workloadFits()
+	for wlInfo := range union {
+		snapshot.AddWorkload(wlInfo)
+	}
+	if fits {
+		return false
+	}
+	p.log.V(5).Info("Skipping the candidates of the PreemptionConfig, as the preemptor does not fit even without all of them",
+		"candidatesCount", union.Len())
+	for _, selected := range allCandidates.byTrigger {
+		p.retryAt = cmputil.EarliestTime(p.retryAt, selected.retryAt)
+	}
+	return true
 }
 
 func (p *PreemptionEvaluator) iterateOverCandidates(
@@ -292,6 +407,12 @@ type configurableCandidate struct {
 	RuleNameToSelectorIndexes map[policy.PreemptionConfigRuleReference][]int
 }
 
+type triggerCandidates struct {
+	candidates []*configurableCandidate
+	retryAt    *time.Time
+	err        error
+}
+
 // orderedCandidates returns the candidates selected by the rules of the
 // PreemptionConfig activated by the given trigger, ordered from the most to the least
 // preferred one.
@@ -300,13 +421,25 @@ type configurableCandidate struct {
 // Returns an error if a matching rule cannot be evaluated.
 func (p *PreemptionEvaluator) orderedCandidates(
 	snapshot *schdcache.Snapshot,
-	frsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
+	allCandidates *allCandidatesCache,
 ) ([]*configurableCandidate, error) {
-	candidates, err := p.candidatesFor(snapshot, frsNeedPreemption, trigger)
-	if err != nil {
-		p.log.Error(err, "Failed to get candidates for preemption", "trigger", trigger)
-		return nil, err
+	selected := allCandidates.getFor(trigger)
+	if selected.err != nil {
+		p.log.Error(selected.err, "Failed to get candidates for preemption", "trigger", trigger)
+		return nil, selected.err
+	}
+	p.retryAt = cmputil.EarliestTime(p.retryAt, selected.retryAt)
+	// The cache can hold candidates selected before the earlier triggers were
+	// evaluated. Leave out the ones preempted since, and take the others as
+	// they are in the snapshot now, as partial preemption can shrink them.
+	candidates := make([]*configurableCandidate, 0, len(selected.candidates))
+	for _, candidate := range selected.candidates {
+		cq := snapshot.ClusterQueue(candidate.WlInfo.ClusterQueue)
+		if wlInfo, admitted := cq.Workloads[workload.Key(candidate.WlInfo.Obj)]; admitted {
+			candidate.WlInfo = wlInfo
+			candidates = append(candidates, candidate)
+		}
 	}
 	slices.SortFunc(candidates, func(a, b *configurableCandidate) int {
 		return p.candidatesOrdering(a.WlInfo, b.WlInfo)
@@ -317,11 +450,13 @@ func (p *PreemptionEvaluator) orderedCandidates(
 // candidatesFor returns the workloads selected as preemption candidates by the rules of the
 // PreemptionConfig activated by the given trigger, deduplicated across the rules and
 // selectors of the trigger.
+// It also returns the earliest time at which a workload it skipped may become a
+// candidate, or nil if waiting alone would not make any eligible.
 func (p *PreemptionEvaluator) candidatesFor(
 	snapshot *schdcache.Snapshot,
 	flavorsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
-) ([]*configurableCandidate, error) {
+) ([]*configurableCandidate, *time.Time, error) {
 	now := p.clock.Now()
 	var (
 		candidates []*configurableCandidate
@@ -372,11 +507,10 @@ func (p *PreemptionEvaluator) candidatesFor(
 	}
 
 	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+		return nil, nil, errors.Join(errs...)
 	}
 
-	p.retryAt = cmputil.EarliestTime(p.retryAt, retryAt)
-	return candidates, nil
+	return candidates, retryAt, nil
 }
 
 func (p *PreemptionEvaluator) addMatchingCandidates(

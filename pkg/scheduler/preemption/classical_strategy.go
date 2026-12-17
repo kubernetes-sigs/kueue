@@ -96,6 +96,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 						preemptionCtx.frsNeedPreemption,
 						func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
 						yieldCandidate,
+						fastFail(ctx, preemptionCtx, allowBorrowing)...,
 					)
 				}
 			}
