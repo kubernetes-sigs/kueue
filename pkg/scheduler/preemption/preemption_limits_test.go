@@ -161,10 +161,11 @@ func TestGetTargetsWithStrategyPreemptionLimitsRetryAt(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			cl := utiltesting.NewClientBuilder().
-				WithObjects(preemptConfig, perCQLimit).
+				WithObjects(perCQLimit).
 				WithLists(&kueue.WorkloadList{Items: admitted}).
 				Build()
 			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdatePreemptionConfig(preemptConfig.DeepCopy())
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("on-demand").Obj())
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("spot").Obj())
 			for _, cq := range clusterQueues {
