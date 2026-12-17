@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -404,6 +406,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 .PHONY: verify-retry-test
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
+
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
 
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
