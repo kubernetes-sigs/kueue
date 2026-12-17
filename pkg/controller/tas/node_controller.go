@@ -185,30 +185,10 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, err
 	}
 
-	if !nodeExists || readyCondition == nil {
-		if !nodeExists {
-			log.V(3).Info("Node not found. Marking as failed immediately")
-		} else {
-			log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
-		}
-		evictedWorkloads, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// The pending pods pinned to the node can never be scheduled there.
-		latePodWorkloads, err := r.getWorkloadsFromPodsOnNode(ctx, req.Name, affectedWorkloads, nodeSelectorPodsByWorkload)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		for wlKey := range affectedWorkloads.Union(latePodWorkloads) {
-			if evictedWorkloads.Has(wlKey) {
-				continue
-			}
-			if err := r.markPodsFailed(ctx, getPodsToTerminate(nodeSelectorPodsByWorkload[wlKey])); err != nil {
-				return ctrl.Result{}, fmt.Errorf("marking pods as failed: %w", err)
-			}
-		}
-		return ctrl.Result{}, nil
+	if !nodeExists {
+		log.V(3).Info("Node not found. Marking as failed immediately")
+	} else if readyCondition == nil {
+		log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
 	}
 
 	latePodWorkloads, err := r.getWorkloadsFromPodsOnNode(ctx, req.Name, affectedWorkloads, nodeSelectorPodsByWorkload)
@@ -396,7 +376,6 @@ func (r *nodeReconciler) getWorkloadStatus(
 		return workloadHealthCheck{status: workloadHealthUnknown}, err
 	}
 
-	ready := utiltas.IsNodeStatusConditionTrue(node.Status.Conditions, corev1.NodeReady)
 	hasTASAssignment := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, nodeName)
 
 	switch {
@@ -404,7 +383,10 @@ func (r *nodeReconciler) getWorkloadStatus(
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
 		// of the topology assignment, catch and fail the stray pod.
 		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
-	case !ready:
+	case node == nil || utiltas.GetNodeCondition(node, corev1.NodeReady) == nil:
+		// node is nil when the Node was deleted. A deleted Node, or one without NodeReady, is failed immediately.
+		return workloadHealthCheck{status: workloadUnhealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
+	case !utiltas.IsNodeStatusConditionTrue(node.Status.Conditions, corev1.NodeReady):
 		if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
@@ -536,7 +518,6 @@ func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Log
 
 // handleUnhealthyNode finds workloads with pods on the specified node
 // and patches their status to indicate the node is to replace.
-// It also terminates any late pods assigned to the node via nodeSelector.
 // It returns a set of workloads that were evicted during this process.
 func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName string, affectedWorkloads sets.Set[types.NamespacedName]) (sets.Set[types.NamespacedName], error) {
 	log := ctrl.LoggerFrom(ctx)

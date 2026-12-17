@@ -5375,6 +5375,72 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 
+				ginkgo.It("should fail a Pending Pod pinned to a deleted node", framework.SlowSpec, func() {
+					var wl1 *kueue.Workload
+					var nodeName string
+
+					ginkgo.By("creating a workload", func() {
+						wl1 = utiltestingapi.MakeWorkload("wl1", ns.Name).
+							PodSets(*utiltestingapi.MakePodSet("worker", 2).
+								PreferredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
+								Obj()).
+							Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "1").Obj()
+						behavioral.MustCreate(ctx, k8sClient, wl1)
+					})
+
+					ginkgo.By("verify the workload is admitted", func() {
+						behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
+						gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
+						ta := utiltas.InternalFrom(wl1.Status.Admission.PodSetAssignments[0].TopologyAssignment)
+						gomega.Expect(ta.Domains).To(gomega.HaveLen(2))
+						nodeName = ta.Domains[0].Values[0]
+					})
+
+					createPodsForWorkload(wl1, ns.Name, true, false)
+
+					var pinnedPod, otherPod *corev1.Pod
+					ginkgo.By("finding the Pod pinned to the node", func() {
+						pinnedPod = &corev1.Pod{}
+						gomega.Expect(k8sClient.Get(ctx, apitypes.NamespacedName{Name: fmt.Sprintf("%s-0", wl1.Name), Namespace: ns.Name}, pinnedPod)).To(gomega.Succeed())
+						gomega.Expect(pinnedPod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(corev1.LabelHostname, nodeName))
+						otherPod = &corev1.Pod{}
+						gomega.Expect(k8sClient.Get(ctx, apitypes.NamespacedName{Name: fmt.Sprintf("%s-1", wl1.Name), Namespace: ns.Name}, otherPod)).To(gomega.Succeed())
+					})
+
+					ginkgo.By("deleting the node", func() {
+						nodeToDelete := &corev1.Node{Name: nodeName}
+						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nodeToDelete, true)
+					})
+
+					ginkgo.By("verify the workload is moved off the deleted node", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
+							ta := utiltas.InternalFrom(wl1.Status.Admission.PodSetAssignments[0].TopologyAssignment)
+							g.Expect(ta.Domains).To(gomega.HaveLen(2))
+							g.Expect([]string{ta.Domains[0].Values[0], ta.Domains[1].Values[0]}).NotTo(gomega.ContainElement(nodeName))
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					})
+
+					ginkgo.By("verify the Pod pinned to the deleted node is failed by Kueue", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pinnedPod), pinnedPod)).To(gomega.Succeed())
+							g.Expect(pinnedPod.Status.Phase).To(gomega.Equal(corev1.PodFailed))
+							g.Expect(pinnedPod.Status.Conditions).To(gomega.ContainElement(gomega.BeComparableTo(corev1.PodCondition{
+								Type:   "TerminatedByKueue",
+								Status: corev1.ConditionTrue,
+								Reason: "UnschedulableOnAssignedNode",
+							}, cmpopts.IgnoreFields(corev1.PodCondition{}, "LastTransitionTime", "Message", "LastProbeTime"))))
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					})
+
+					ginkgo.By("verify the Pod on the other node stays Pending", func() {
+						gomega.Consistently(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(otherPod), otherPod)).To(gomega.Succeed())
+							g.Expect(otherPod.Status.Phase).To(gomega.Equal(corev1.PodPending))
+						}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+					})
+				})
+
 				ginkgo.It("should evict the Workload if no replacement is possible after NoExecute taint", framework.SlowSpec, func() {
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name // x3
