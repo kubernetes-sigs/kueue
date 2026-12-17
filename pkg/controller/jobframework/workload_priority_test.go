@@ -48,8 +48,8 @@ type priorityStats struct {
 // anyError matches any non-nil error when used as the wantErr in a step.
 type anyError struct{}
 
-func (anyError) Error() string        { return "any error" }
-func (anyError) Is(error) bool        { return true }
+func (anyError) Error() string { return "any error" }
+func (anyError) Is(error) bool { return true }
 
 // TestUpdateWorkloadPriority checks batch resolution, partial-failure recovery,
 // and priority legality without changing workload queues.
