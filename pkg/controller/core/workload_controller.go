@@ -2705,6 +2705,7 @@ func (h *resourceSliceHandler) Update(ctx context.Context, e event.UpdateEvent, 
 	}
 }
 
+// Delete does not requeue, because removing devices cannot make a held-back Workload admissible.
 func (h *resourceSliceHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
@@ -2714,7 +2715,7 @@ func (h *resourceSliceHandler) Generic(_ context.Context, _ event.GenericEvent, 
 func (h *resourceSliceHandler) requeueDRAInadmissibleWorkloads(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], slice client.Object) {
 	log := h.r.logger().WithValues("resourceSlice", klog.KObj(slice))
 	lst := kueue.WorkloadList{}
-	if err := h.r.client.List(ctx, &lst, client.MatchingFields{indexer.WorkloadQuotaReservedKey: string(metav1.ConditionFalse)}); err != nil {
+	if err := h.r.client.List(ctx, &lst, client.MatchingFields{indexer.WorkloadQuotaReservedKey: string(metav1.ConditionFalse)}, client.UnsafeDisableDeepCopy); err != nil {
 		log.Error(err, "Could not list pending workloads")
 		return
 	}
