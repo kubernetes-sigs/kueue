@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -358,7 +359,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 	variant := regular.Clone().ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent")
 
 	tests := map[string]struct {
-		disableConcurrentAdmission bool
+		featureGates map[featuregate.Feature]bool
 		// parentTeam is the team label of the Parent Workload "parent", "a" when empty.
 		// The Parents "parent-a" and "parent-b" carry the team labels "a" and "b".
 		parentTeam string
@@ -383,6 +384,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		wantInadmissible map[string]int
 	}{
 		"active, inflight and inadmissible Variants of one Parent and a regular Workload": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -394,6 +396,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantActive:   map[string]int{"a": 1, "b": 1},
 		},
 		"all Variants of one Parent inadmissible": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -404,7 +407,8 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		},
 		// The Variants carry another label than their Parent, so a Variant moved without its Parent would show up under its own label.
 		"inadmissible Variants requeued to active": {
-			parentTeam: "b",
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			parentTeam:   "b",
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -415,7 +419,8 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantActive:          map[string]int{"b": 1},
 		},
 		"active Variants bulk-moved to inadmissible with an equivalent one that does not fit": {
-			parentTeam: "b",
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			parentTeam:   "b",
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -426,6 +431,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantInadmissible: map[string]int{"b": 1},
 		},
 		"label update on an inadmissible Variant": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -436,7 +442,8 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantInadmissible: map[string]int{"a": 1},
 		},
 		"Parent counts under its own label that no Variant carries": {
-			parentTeam: "b",
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			parentTeam:   "b",
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -445,6 +452,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantActive:   map[string]int{"b": 1},
 		},
 		"Variants of two Parents with different labels": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				regular.Clone().
 					Name("variant-a-0").
@@ -470,6 +478,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		},
 		// The team label is not set on a Workload without it, so an unknown Parent counts under the untracked value.
 		"unknown Parent with inadmissible Variants": {
+			featureGates:   map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			unknownParents: true,
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
@@ -479,6 +488,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantInadmissible: map[string]int{config.UntrackedCustomLabelValue: 1},
 		},
 		"deleting an active Variant while a regular Workload has its label": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -488,6 +498,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantActive: map[string]int{"a": 2},
 		},
 		"deleting the last Variant": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -497,6 +508,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			deleted:      []string{"variant-0", "variant-1", "variant-2"},
 		},
 		"adding Variants of another Parent after deleting the last Variant": {
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -521,7 +533,6 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantActive: map[string]int{"b": 2},
 		},
 		"gate disabled": {
-			disableConcurrentAdmission: true,
 			workloads: []*kueue.Workload{
 				variant.Clone().Name("variant-0").Label("team", "a").Creation(now).Obj(),
 				variant.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).Obj(),
@@ -536,7 +547,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			ctx, log := utiltesting.ContextWithLog(t)
 			cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{

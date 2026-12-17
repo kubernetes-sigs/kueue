@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -301,15 +304,15 @@ func TestPendingWorkloadsMetricsCountEachParentOnce(t *testing.T) {
 		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid").
 		Request(corev1.ResourceCPU, "1")
 	cases := map[string]struct {
-		disableConcurrentAdmission bool
-		want                       float64
+		featureGates map[featuregate.Feature]bool
+		want         float64
 	}{
-		"gate enabled":  {want: 1},
-		"gate disabled": {disableConcurrentAdmission: true, want: 3},
+		"gate enabled":  {featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true}, want: 1},
+		"gate disabled": {want: 3},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
@@ -614,14 +617,38 @@ func TestPendingWorkloadsMetricsParentSeries(t *testing.T) {
 					apply(wl)
 				}
 				var wg sync.WaitGroup
+				var applied atomic.Int32
+				total := 0
 				for _, wls := range s.applyConcurrently {
+					total += len(wls)
 					wg.Go(func() {
 						for _, wl := range wls {
 							apply(wl)
+							applied.Add(1)
 						}
 					})
 				}
-				wg.Wait()
+				allDone := make(chan struct{})
+				go func() {
+					wg.Wait()
+					close(allDone)
+				}()
+				// A lock that is never released would otherwise hang the package until its timeout without naming the step.
+				// The ticker logs progress while the updates run longer than usual, so a stall shows where before the timeout.
+				progress := time.NewTicker(5 * time.Second)
+				timeout := time.After(wait.ForeverTestTimeout)
+			waitLoop:
+				for {
+					select {
+					case <-allDone:
+						break waitLoop
+					case <-progress.C:
+						t.Logf("%s: waiting for the concurrent updates, with %d of %d applied", s.name, applied.Load(), total)
+					case <-timeout:
+						t.Fatalf("%s: concurrent updates still running after %v, with %d of %d applied", s.name, wait.ForeverTestTimeout, applied.Load(), total)
+					}
+				}
+				progress.Stop()
 				for _, name := range s.deleteVariants {
 					m.DeleteWorkload(log, workload.NewReference("ns", name))
 				}
@@ -705,8 +732,8 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
 		Obj()
 	cases := map[string]struct {
-		disableConcurrentAdmission bool
-		labelSourceKind            config.SourceKind
+		featureGates    map[featuregate.Feature]bool
+		labelSourceKind config.SourceKind
 		// recordedParent is the Parent whose label values are recorded before the Variant is added.
 		recordedParent *kueue.Workload
 		// leftVariants are added and then deleted without being forgotten, as after their admission, so they stay assigned to their LocalQueue.
@@ -719,34 +746,39 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 		wantParents []workload.Reference
 	}{
 		"ConcurrentAdmission disabled": {
-			disableConcurrentAdmission: true,
-			labelSourceKind:            config.SourceKindWorkload,
-			update:                     parent.Clone().Queue("lq").Label("team", "b").Obj(),
+			labelSourceKind: config.SourceKindWorkload,
+			update:          parent.Clone().Queue("lq").Label("team", "b").Obj(),
 		},
 		"not a Parent": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindWorkload,
 			update:          variant.Clone().Name("parent-0").Queue("lq").Label("team", "b").Obj(),
 		},
 		"no Workload custom labels": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindLocalQueue,
 			update:          parent.Clone().Queue("lq").Label("team", "b").Obj(),
 		},
 		"unchanged labels": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindWorkload,
 			recordedParent:  parent.Clone().Queue("lq").Label("team", "c").Obj(),
 			update:          parent.Clone().Queue("lq").Label("team", "c").Obj(),
 			wantParents:     []workload.Reference{parentKey},
 		},
 		"Parent without pending Variants": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindWorkload,
 			update:          otherParent,
 			wantParents:     []workload.Reference{workload.Key(otherParent)},
 		},
 		"unknown Parent deleted": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindWorkload,
 			deleteParent:    true,
 		},
 		"Parent whose Variants left LocalQueues with and without their ClusterQueue": {
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			labelSourceKind: config.SourceKindWorkload,
 			leftVariants:    []*kueue.Workload{variant.Clone().Name("parent-0").Queue("lq").Label("team", "a").Obj(), variant.Clone().Name("parent-1").Queue("orphan-lq").Label("team", "a").Obj()},
 			update:          parent.Clone().Queue("lq").Label("team", "b").Obj(),
@@ -755,7 +787,7 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
