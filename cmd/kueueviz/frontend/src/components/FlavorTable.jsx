@@ -26,7 +26,7 @@ import {
   Typography,
   Paper,
 } from "@mui/material";
-import "./App.css";
+import "../App.css";
 
 const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) => (
   <>

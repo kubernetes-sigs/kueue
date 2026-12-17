@@ -18,7 +18,7 @@ import { useState } from "react";
 import { Typography, Button, Collapse, Box, Paper } from "@mui/material";
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
-import "./App.css";
+import "../App.css";
 
 /**
  * Converts an error of any type to a displayable string.

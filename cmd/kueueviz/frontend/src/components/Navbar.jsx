@@ -18,8 +18,8 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { AppBar, Toolbar, Button, Box, IconButton, Menu, MenuItem } from "@mui/material";
 import MenuIcon from "@mui/icons-material/Menu";
-import { useAuth } from "./AuthContext";
-import "./App.css";
+import { useAuth } from "../context/AuthContext";
+import "../App.css";
 
 const Navbar = () => {
   const { token, logout, authMode } = useAuth();

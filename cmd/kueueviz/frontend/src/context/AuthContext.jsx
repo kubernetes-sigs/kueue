@@ -16,7 +16,7 @@ limitations under the License.
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
-import { getBackendHttpUrl } from "./utils/urlHelper";
+import { getBackendHttpUrl } from "../utils/urlHelper";
 
 const AuthContext = createContext(null);
 

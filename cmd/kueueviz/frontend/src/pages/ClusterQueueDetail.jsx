@@ -31,10 +31,14 @@ import {
 } from "@mui/material";
 import React, { useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import UsageBar, { toNumber, formatResourceValue, computeEffectiveQuota } from "./UsageBar";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import UsageBar, {
+  toNumber,
+  formatResourceValue,
+  computeEffectiveQuota,
+} from "../components/UsageBar";
 
 const ClusterQueueDetail = () => {
   const { clusterQueueName } = useParams();

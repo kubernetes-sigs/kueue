@@ -29,8 +29,8 @@ import ReactAce from "react-ace";
 
 // CJS default interop under Vite: ensure we pass the component, not a module object.
 const AceEditor = typeof ReactAce === "function" ? ReactAce : (ReactAce?.default ?? ReactAce);
-import { buildResourceUrl } from "./utils/urlHelper";
-import { useAuthFetch } from "./AuthContext";
+import { buildResourceUrl } from "../utils/urlHelper";
+import { useAuthFetch } from "../context/AuthContext";
 
 // Import Ace Editor modes and themes
 import "ace-builds/src-noconflict/mode-yaml";

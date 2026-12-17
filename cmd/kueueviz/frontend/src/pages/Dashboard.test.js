@@ -16,7 +16,7 @@ limitations under the License.
 
 import { describe, it, expect, vi } from "vitest";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 

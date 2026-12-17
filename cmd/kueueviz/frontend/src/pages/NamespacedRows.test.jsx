@@ -21,13 +21,13 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { MemoryRouter } from "react-router-dom";
 import Workloads from "./Workloads";
 import LocalQueues from "./LocalQueues";
-import useWebSocket from "./useWebSocket";
+import useWebSocket from "../hooks/useWebSocket";
 
-vi.mock("./useWebSocket", () => ({
+vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 
-vi.mock("./YamlViewer", () => ({
+vi.mock("../components/YamlViewer", () => ({
   default: ({ open, namespace, resourceName }) =>
     open ? (
       <div role="dialog">

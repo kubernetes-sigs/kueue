@@ -18,15 +18,15 @@ import { describe, it, expect, vi } from "vitest";
 
 // Mock modules that depend on browser globals so the pure parsing
 // function can be imported in the "node" test environment.
-vi.mock("./utils/urlHelper", () => ({
+vi.mock("../utils/urlHelper", () => ({
   buildWebSocketUrl: vi.fn((path) => `ws://localhost${path}`),
 }));
 
-vi.mock("./AuthContext", () => ({
+vi.mock("../context/AuthContext", () => ({
   useAuth: () => ({ token: null }),
 }));
 
-vi.mock("./env", () => ({
+vi.mock("../env", () => ({
   env: {},
 }));
 
