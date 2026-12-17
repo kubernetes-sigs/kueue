@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -629,8 +631,9 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
 		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
 	})
+	parent := utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq")
 	parents := newParentLabels()
-	parents.store(cl, utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq").Label("team", "a").Obj())
+	parents.store(cl, parent.Clone().Label("team", "a").Obj())
 	cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now), withParentLabels(parents))
 	lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
 	parentKey := workload.NewReference(defaultNamespace, "parent")
@@ -640,15 +643,13 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent")
 	cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().Name("variant-0").Creation(now).Obj()))
 
-	// relabel stores the Parent under team and refreshes it, as the Manager does on a Parent label change.
-	relabel := func(team string) {
-		parents.store(cl, utiltestingapi.MakeWorkload("parent", defaultNamespace).Queue("lq").Label("team", team).Obj())
-		cq.refreshParent(parentKey, lqRef)
-	}
-
 	const iterations = 200
 	otherTeam := map[string]string{"a": "b", "b": "a"}
+	// relabeled signals each finished relabel, so the queue operations can wait for relabels between two of them.
+	relabeled := make(chan struct{}, 1)
 	opsDone := make(chan struct{})
+	// The counters report progress when the bounded wait below times out.
+	var relabels, ops atomic.Int64
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		team := "a"
@@ -657,20 +658,39 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 			case <-opsDone:
 				// A queue operation recounts the Parent under its current label, so it can repair a missed refresh.
 				// The last relabel therefore comes after them, to "c", which no earlier relabel used.
-				relabel("c")
+				parents.store(cl, parent.Clone().Label("team", "c").Obj())
+				cq.refreshParent(parentKey, lqRef)
 				return
 			default:
 				team = otherTeam[team]
-				relabel(team)
+				parents.store(cl, parent.Clone().Label("team", team).Obj())
+				cq.refreshParent(parentKey, lqRef)
+				relabels.Add(1)
+				select {
+				case relabeled <- struct{}{}:
+				default:
+				}
 			}
 		}
 	})
 	wg.Go(func() {
 		defer close(opsDone)
 		for i := range iterations {
+			if i == iterations/2 {
+				// A signal can come from a relabel that ended before this point, so drop it and wait for two more.
+				// The second of them comes from a relabel that ran entirely between two queue operations.
+				select {
+				case <-relabeled:
+				default:
+				}
+				// The bounded wait below reports a relabel that never comes.
+				<-relabeled
+				<-relabeled
+			}
 			name := fmt.Sprintf("variant-%d", i+1)
 			cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().Name(name).Creation(now.Add(time.Duration(i+1)*time.Second)).Obj()))
 			cq.Delete(log, workload.NewReference(defaultNamespace, name))
+			ops.Add(1)
 		}
 	})
 	wg.Go(func() {
@@ -679,7 +699,16 @@ func TestRefreshParentConcurrentWithQueueOperations(t *testing.T) {
 			cq.PendingBreakdownInLocalQueue(lqRef)
 		}
 	})
-	wg.Wait()
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+	select {
+	case <-allDone:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatalf("Goroutines still running after %v, with %d of %d queue operations and %d relabels done", wait.ForeverTestTimeout, ops.Load(), iterations, relabels.Load())
+	}
 
 	cqActive, cqInadmissible := cq.PendingBreakdown()
 	lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
