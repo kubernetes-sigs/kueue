@@ -168,8 +168,11 @@ integrationWebhooks:
   # those for Pods). Empty means no selector.
   objectSelector: {}
   # -- matchConditions for the mutating and validating webhooks for Pods.
-  # Empty means no conditions. Note that on update `object` is the new Pod, so
-  # a check on `object` should be repeated on `oldObject` (null on create).
+  # Empty list `[]` means no conditions (and clears saved conditions on
+  # upgrade). On update `object` is the new Pod, so repeat checks on
+  # `oldObject` guarded by `oldObject != null`; unguarded `oldObject` or
+  # missing-map access fails CEL evaluation on create and rejects Pods when
+  # failurePolicy is Fail.
   podMatchConditions: []
 networkPolicy:
   # -- Enable ingress NetworkPolicies for the Kueue components. Requires NetworkPolicy
