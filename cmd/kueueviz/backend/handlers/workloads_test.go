@@ -34,6 +34,8 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -439,6 +441,50 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 	if diff := cmp.Diff(wantCalls, authCalls); diff != "" {
 		t.Errorf("unexpected authorization requests (-want,+got):\n%s", diff)
 	}
+}
+
+func TestWorkloadEventsDuringWorkloadChurn(t *testing.T) {
+	events, workloads := newMockInformer(), newMockInformer()
+	client := newMockClient(map[schema.GroupVersionKind]*mockInformer{
+		EventsGVK():    events,
+		WorkloadsGVK(): workloads,
+	})
+	conn := dialWebSocketRoute(t, New(client, nil, nil), "/ws/workload/ns-1/wl-1/events")
+	readTextMessage(t, conn)
+	waitUntil(t, testTimeout, testPollInterval, func() bool {
+		return events.AddEventHandlerCallCount() == 1 && workloads.AddEventHandlerCallCount() == 1
+	}, "expected Event and Workload handlers")
+
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "original"
+	updated := wl.DeepCopy()
+	updated.ResourceVersion = "2"
+	other := makeWorkloadObj("ns-2", "wl-1", "lq-1")
+	handler := workloads.handlers[0]
+
+	// Neither notification should reset the pending refresh timer.
+	go func() {
+		ticker := time.NewTicker(debounceDelay / 4)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-t.Context().Done():
+				return
+			case <-ticker.C:
+				handler.OnAdd(other, false)
+				handler.OnUpdate(wl, updated)
+			}
+		}
+	}()
+
+	events.triggerAdd(&corev1.Event{InvolvedObject: corev1.ObjectReference{UID: wl.UID}})
+	readTextMessage(t, conn)
+	replacement := wl.DeepCopy()
+	replacement.UID = "replacement"
+	handler.OnUpdate(wl, replacement)
+	readTextMessage(t, conn)
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"})
+	readTextMessage(t, conn)
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {

@@ -26,6 +26,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -145,9 +146,25 @@ func (h *Handlers) WorkloadEventsWebSocketHandler() gin.HandlerFunc {
 			secondaryWatch{gvk: WorkloadsGVK(), gvr: WorkloadsGVR()},
 		)
 
-		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
+		h.webSocketHandler(func(ctx context.Context) (any, error) {
 			return h.fetchWorkloadEvents(ctx, namespace, workloadName)
-		}, gvks...)(c)
+		}, gvks, workloadEventFilter(namespace, workloadName))(c)
+	}
+}
+
+func workloadEventFilter(namespace, name string) informerFilter {
+	target := cache.NewObjectName(namespace, name)
+	return func(gvk schema.GroupVersionKind, oldObj, obj any) bool {
+		if gvk != WorkloadsGVK() {
+			return true
+		}
+		// Only a change of identity can affect the Event lookup. An informer
+		// can report a delete followed by a create as a single update.
+		if oldObj != nil && oldObj.(*kueue.Workload).UID == obj.(*kueue.Workload).UID {
+			return false
+		}
+		key, err := cache.DeletionHandlingObjectToName(obj)
+		return err == nil && key == target
 	}
 }
 

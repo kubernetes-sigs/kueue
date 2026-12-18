@@ -101,6 +101,13 @@ func (h *Handlers) gvksWithAuthorizedSecondaryWatches(c *gin.Context, identity m
 // GenericWebSocketHandler creates a WebSocket endpoint with informer-based real-time updates
 // Accepts one or more GroupVersionKinds to watch for changes
 func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) gin.HandlerFunc {
+	return h.webSocketHandler(dataFetcher, gvks, nil)
+}
+
+// informerFilter runs before debouncing. oldObj is set only for updates.
+type informerFilter func(gvk schema.GroupVersionKind, oldObj, obj any) bool
+
+func (h *Handlers) webSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks []schema.GroupVersionKind, filter informerFilter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		startTime := time.Now()
 		slog.Debug("WebSocket handler started")
@@ -153,7 +160,7 @@ func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context)
 		}
 
 		// Use informer-based updates for real-time streaming
-		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks...)
+		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks, filter)
 
 		slog.Debug("WebSocket handler completed", "duration", time.Since(startTime))
 	}
@@ -191,13 +198,23 @@ func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetch
 
 // handleInformerUpdates uses Kubernetes informers to stream real-time changes
 // Supports watching multiple resource types by registering handlers for all provided GVKs
-func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Conn, token string, dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) {
+func (h *Handlers) handleInformerUpdates(
+	ctx context.Context,
+	conn *websocket.Conn,
+	token string,
+	dataFetcher func(ctx context.Context) (any, error),
+	gvks []schema.GroupVersionKind,
+	filter informerFilter,
+) {
 	// Channel to signal when debounced update should be sent
 	updateChan := make(chan struct{}, 1)
 
 	// Debounce rapid informer events (e.g. pod churn) into a single update
 	debounced := debounce.New(debounceDelay)
-	triggerUpdate := func() {
+	triggerUpdate := func(gvk schema.GroupVersionKind, oldObj, obj any) {
+		if filter != nil && !filter(gvk, oldObj, obj) {
+			return
+		}
 		debounced(func() {
 			select {
 			case updateChan <- struct{}{}:
@@ -237,15 +254,15 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 		registration, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
 				slog.Debug("Informer: object added", "gvk", gvk)
-				triggerUpdate()
+				triggerUpdate(gvk, nil, obj)
 			},
 			UpdateFunc: func(oldObj, newObj any) {
 				slog.Debug("Informer: object updated", "gvk", gvk)
-				triggerUpdate()
+				triggerUpdate(gvk, oldObj, newObj)
 			},
 			DeleteFunc: func(obj any) {
 				slog.Debug("Informer: object deleted", "gvk", gvk)
-				triggerUpdate()
+				triggerUpdate(gvk, nil, obj)
 			},
 		})
 		if err != nil {
