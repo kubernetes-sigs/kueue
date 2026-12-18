@@ -54,6 +54,7 @@ func (r *WorkloadReconciler) reconcileNodeFailureRecovery(ctx context.Context, w
 	}
 
 	now := r.clock.Now()
+	deadline := now.Add(remaining)
 	podsReady := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
 	grace := r.waitForPodsReady.nodeFailureRecoveryGracePeriod
 	if wait := podsReady.LastTransitionTime.Add(grace).Sub(now); wait > 0 {
@@ -61,32 +62,36 @@ func (r *WorkloadReconciler) reconcileNodeFailureRecovery(ctx context.Context, w
 	}
 
 	obs := r.cache.LocalCapacityObservation(wl.Status.Admission.ClusterQueue)
-	retry := min(nodeFailureRecoveryRetryInterval, remaining)
-	if obs == nil {
-		return true, retry, nil
+	retryAfter := func() time.Duration {
+		return max(time.Nanosecond, min(nodeFailureRecoveryRetryInterval, deadline.Sub(r.clock.Now())))
 	}
-	node, err := r.failedJobNode(ctx, wl.Namespace, owner)
+	if obs == nil {
+		return true, retryAfter(), nil
+	}
+	// Bound both discovery reads by the same remaining recovery window.
+	discoveryCtx, cancel := context.WithTimeout(ctx, min(2*time.Second, deadline.Sub(r.clock.Now())))
+	node, err := r.failedJobNode(discoveryCtx, wl.Namespace, owner)
+	cancel()
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(3).Info("Unable to observe failed Job node", "error", err)
-		return true, retry, nil
+		return true, retryAfter(), nil
 	}
-	if node == nil {
-		return true, retry, nil
+	if node == nil || !r.clock.Now().Before(deadline) {
+		return true, retryAfter(), nil
 	}
 	ready := utiltas.GetNodeCondition(node, corev1.NodeReady)
 	recovery := &kueue.NodeFailureRecoveryStatus{
 		NodeName:         node.Name,
 		NodeUID:          string(node.UID),
 		FailedSince:      ready.LastTransitionTime,
-		RecoveryDeadline: metav1.NewTime(now.Add(remaining)),
+		RecoveryDeadline: metav1.NewTime(deadline),
 	}
 	confirmed, err := nodefailurerecovery.Confirmed(ctx, r.apiReader, obs, recovery, recovery.RecoveryDeadline.Sub(r.clock.Now()))
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(3).Info("Unable to confirm effective quota after node failure", "error", err)
 	}
-	remaining = recovery.RecoveryDeadline.Sub(r.clock.Now())
-	if !confirmed || remaining <= 0 {
-		return true, max(time.Nanosecond, min(retry, remaining)), nil
+	if !confirmed || !r.clock.Now().Before(deadline) {
+		return true, retryAfter(), nil
 	}
 
 	return true, 0, workload.Evict(ctx, r.client, r.recorder, wl,
