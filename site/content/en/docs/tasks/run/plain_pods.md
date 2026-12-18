@@ -46,6 +46,39 @@ This guide is for [batch users](/docs/tasks#batch-user) that have a basic unders
    Make sure that namespaceSelector never matches the kueue namespace, otherwise the 
    Kueue deployment won't be able to create Pods.
 
+   If non-Kueue Pods share namespaces with Kueue Pods in a Helm installation, you can also set
+   `integrationWebhooks.podMatchConditions` so that Pods without Kueue metadata do not depend on the
+   availability of the Kueue webhook server:
+   ```yaml
+   integrationWebhooks:
+     podMatchConditions:
+       - name: uses-kueue
+         expression: >-
+           (has(object.metadata.labels) && (
+             'kueue.x-k8s.io/queue-name' in object.metadata.labels
+             || 'kueue.x-k8s.io/managed' in object.metadata.labels
+             || 'kueue.x-k8s.io/pod-group-name' in object.metadata.labels
+           ))
+           || (has(object.metadata.annotations) && (
+             'kueue.x-k8s.io/pod-suspending-parent' in object.metadata.annotations
+             || 'kueue.x-k8s.io/pod-group-name' in object.metadata.annotations
+           ))
+           || (oldObject != null && (
+             (has(oldObject.metadata.labels) && (
+               'kueue.x-k8s.io/queue-name' in oldObject.metadata.labels
+               || 'kueue.x-k8s.io/managed' in oldObject.metadata.labels
+               || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.labels
+             ))
+             || (has(oldObject.metadata.annotations) && (
+               'kueue.x-k8s.io/pod-suspending-parent' in oldObject.metadata.annotations
+               || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.annotations
+             ))
+           ))
+   ```
+   With this condition, plain Pods that carry no Kueue metadata (such as Pods relying on a
+   [default LocalQueue](/docs/tasks/manage/enforce_job_management/setup_default_local_queue/) or on
+   `manageJobsWithoutQueueName`) are not sent to the Pod webhooks.
+
 4. Pods that belong to other API resources managed by Kueue are excluded from being queued by `pod` integration.
    For example, pods managed by `batch/v1.Job` won't be managed by `pod` integration.
 
