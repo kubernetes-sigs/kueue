@@ -184,3 +184,44 @@ func TestSavedInputValidation(t *testing.T) {
 		},
 	})
 }
+
+func TestIntegrationWebhooks(t *testing.T) {
+	const podCond = `integrationWebhooks: {podMatchConditions: [{name: uses-kueue, expression: "true"}]}`
+	runCases(t, map[string]upgradeCase{
+		"empty list clears saved podMatchConditions with --reuse-values": {
+			steps: []step{
+				install(kueueChart, podCond),
+				reuseValues(kueueChart, `integrationWebhooks: {podMatchConditions: []}`),
+			},
+			webhookMatchConditions: map[string][]string{"mpod.kb.io": nil, "vpod.kb.io": nil},
+			saved:                  map[string]string{"integrationWebhooks.podMatchConditions": "[]"},
+		},
+		"null over saved podMatchConditions keeps the rendered value with --reuse-values": {
+			steps: []step{
+				install(kueueChart, podCond),
+				reuseValues(kueueChart, `integrationWebhooks: {podMatchConditions: null}`),
+			},
+			webhookMatchConditions: map[string][]string{"mpod.kb.io": {"uses-kueue"}, "vpod.kb.io": {"uses-kueue"}},
+			saved:                  map[string]string{"integrationWebhooks.podMatchConditions": absent},
+		},
+		"null over saved podMatchConditions restores the empty default with --reset-then-reuse-values": {
+			steps: []step{
+				install(kueueChart, podCond),
+				resetThenReuseValues(kueueChart, `integrationWebhooks: {podMatchConditions: null}`),
+			},
+			webhookMatchConditions: map[string][]string{"mpod.kb.io": nil, "vpod.kb.io": nil},
+		},
+		"unknown key under integrationWebhooks fails schema validation": {
+			steps:   []step{install(kueueChart, `integrationWebhooks: {podMatchCondition: []}`)},
+			wantErr: "additional properties 'podMatchCondition' not allowed",
+		},
+		"map podMatchConditions fails schema validation": {
+			steps:   []step{install(kueueChart, `integrationWebhooks: {podMatchConditions: {name: uses-kueue, expression: "true"}}`)},
+			wantErr: "podMatchConditions",
+		},
+		"podMatchConditions item missing expression fails schema validation": {
+			steps:   []step{install(kueueChart, `integrationWebhooks: {podMatchConditions: [{name: uses-kueue}]}`)},
+			wantErr: "missing property 'expression'",
+		},
+	})
+}
