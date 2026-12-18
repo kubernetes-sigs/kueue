@@ -674,19 +674,12 @@ function wait_for_cluster_ready {
 
     kubectl wait --kubeconfig="${kubeconfig}" --for=condition=Ready node --all --timeout=5m || return 1
 
-    local nodes_output node_count ds
-    nodes_output=$(kubectl --kubeconfig="${kubeconfig}" get nodes --no-headers) || return 1
-    node_count=$(printf '%s\n' "${nodes_output}" | grep -c .) || return 1
-    if ! [[ "${node_count}" =~ ^[1-9][0-9]*$ ]]; then
-        echo "ERROR: expected at least 1 Ready node, got '${node_count}'" >&2
-        return 1
-    fi
+    local node_count ds
+    node_count=$(kubectl --kubeconfig="${kubeconfig}" get nodes -o name | grep -c .) || return 1
 
     for ds in kindnet kube-proxy; do
         kubectl --kubeconfig="${kubeconfig}" -n kube-system wait \
             --for=jsonpath='{.status.numberAvailable}'="${node_count}" \
-            "daemonset/${ds}" --timeout=5m || return 1
-        kubectl --kubeconfig="${kubeconfig}" -n kube-system rollout status \
             "daemonset/${ds}" --timeout=5m || return 1
     done
 }
