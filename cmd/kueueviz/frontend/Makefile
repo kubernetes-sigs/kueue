@@ -49,6 +49,11 @@ format:
 format-check:
 	npm run format:check
 
+# Typecheck target: checks the TypeScript types
+.PHONY: typecheck
+typecheck:
+	npm run typecheck
+
 # Clean target: cleans the build directory
 .PHONY: clean
 clean:

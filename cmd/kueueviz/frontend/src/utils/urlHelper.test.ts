@@ -14,23 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { env } from "../env";
+import {
+  buildApiUrl,
+  buildResourceUrl,
+  buildWebSocketUrl,
+  convertWebSocketToHttp,
+  getBackendHttpUrl,
+  getBackendWebSocketUrl,
+  ResourceType,
+} from "./urlHelper";
 
 // env.js reads `window['env']` at module load time, which doesn't exist in
 // the "node" vitest environment this project uses. Mock the module with a
-// plain, mutable object instead of importing the real one, mirroring the
-// approach used in useWebSocket.test.js for the same reason.
+// plain, mutable object instead of importing the real one.
 vi.mock("../env", () => ({ env: {} }));
-
-import { env } from "../env";
-import {
-  getBackendWebSocketUrl,
-  convertWebSocketToHttp,
-  getBackendHttpUrl,
-  buildWebSocketUrl,
-  buildApiUrl,
-  buildResourceUrl,
-} from "./urlHelper";
 
 // Reset the mocked env object before every test so each test starts from a
 // clean slate regardless of what a previous test set.
@@ -40,7 +39,8 @@ const ENV_KEYS = ["REACT_APP_WEBSOCKET_URL", "VITE_WEBSOCKET_URL"];
 // "node" test environment has no window, so build a fake one with only the
 // fields urlHelper reads. Keep this file on "node": under jsdom this would
 // replace the real window.
-const stubLocation = (protocol, host) => vi.stubGlobal("window", { location: { protocol, host } });
+const stubLocation = (protocol: string, host: string) =>
+  vi.stubGlobal("window", { location: { protocol, host } });
 
 beforeEach(() => {
   ENV_KEYS.forEach((key) => delete env[key]);
@@ -210,25 +210,25 @@ describe("buildResourceUrl", () => {
   });
 
   it("builds a URL with just resource type and name", () => {
-    expect(buildResourceUrl("workload", "my-workload")).toBe(
+    expect(buildResourceUrl(ResourceType.Workload, "my-workload")).toBe(
       "http://backend:8080/api/workload/my-workload"
     );
   });
 
   it("includes namespace when provided", () => {
-    expect(buildResourceUrl("workload", "my-workload", { namespace: "team-a" })).toBe(
+    expect(buildResourceUrl(ResourceType.Workload, "my-workload", { namespace: "team-a" })).toBe(
       "http://backend:8080/api/workload/my-workload?namespace=team-a"
     );
   });
 
   it("includes output format when provided", () => {
-    expect(buildResourceUrl("clusterqueue", "my-cq", { output: "yaml" })).toBe(
+    expect(buildResourceUrl(ResourceType.ClusterQueue, "my-cq", { output: "yaml" })).toBe(
       "http://backend:8080/api/clusterqueue/my-cq?output=yaml"
     );
   });
 
   it("includes both namespace and output when both are provided", () => {
-    const url = buildResourceUrl("workload", "my-workload", {
+    const url = buildResourceUrl(ResourceType.Workload, "my-workload", {
       namespace: "team-a",
       output: "yaml",
     });
@@ -236,7 +236,7 @@ describe("buildResourceUrl", () => {
   });
 
   it("omits namespace for cluster-scoped resources when not provided", () => {
-    expect(buildResourceUrl("clusterqueue", "my-cq")).toBe(
+    expect(buildResourceUrl(ResourceType.ClusterQueue, "my-cq")).toBe(
       "http://backend:8080/api/clusterqueue/my-cq"
     );
   });

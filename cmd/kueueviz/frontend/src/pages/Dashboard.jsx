@@ -46,7 +46,7 @@ import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage, { errorToString } from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
 import { podCount } from "../utils/workloadStatus";
-import { WorkloadConditionType } from "../constants/workloadConditions";
+import { ConditionType } from "../types";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
 // writes as "(UID: <workload-uid>, JobUID: <job-uid>)".
@@ -135,8 +135,7 @@ const DashboardView = () => {
     kueueData?.workloads?.finishedCount ??
     workloads.filter((workload) =>
       workload.status?.conditions?.some(
-        (condition) =>
-          condition.type === WorkloadConditionType.Finished && condition.status === "True"
+        (condition) => condition.type === ConditionType.Finished && condition.status === "True"
       )
     ).length;
 
@@ -160,7 +159,7 @@ const DashboardView = () => {
           name: workload.metadata?.name,
           reason: workload.preemption.reason,
           lastTransitionTime: workload.status?.conditions?.find(
-            (condition) => condition.type === WorkloadConditionType.Preempted
+            (condition) => condition.type === ConditionType.Preempted
           )?.lastTransitionTime,
         }));
     preemptions.forEach((preemption) => {
@@ -425,7 +424,7 @@ const DashboardView = () => {
                 );
                 // Determine Finished status
                 const finishedCondition = workload.status?.conditions?.find(
-                  (cond) => cond.type === WorkloadConditionType.Finished && cond.status === "True"
+                  (cond) => cond.type === ConditionType.Finished && cond.status === "True"
                 );
                 const statusIcon = finishedCondition ? (
                   <CheckCircle style={{ color: "green" }} />
@@ -460,7 +459,7 @@ const DashboardView = () => {
                       <TableCell className="admission-status-column">
                         {(() => {
                           const admittedCondition = workload.status?.conditions?.find(
-                            (cond) => cond.type === WorkloadConditionType.Admitted
+                            (cond) => cond.type === ConditionType.Admitted
                           );
                           const admissionStatus =
                             admittedCondition && admittedCondition.status === "True"
