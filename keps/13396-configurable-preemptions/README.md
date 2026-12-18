@@ -1487,8 +1487,8 @@ The passes always run in the listed order (see [Known Differences](#known-differ
 
 A `PreemptionConfig` built from the BuiltIn rules and passes in [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) runs the same algorithm as `spec.preemption`, with one difference:
 
-- **Order of the classical attempts:** Classical preemption decides at the start of the search which attempts run, and in which order.
-  Passes always run `borrowing`, then `non-borrowing`.
+- **Order of the classical attempts:** Classical preemption decides at the start of the search which attempts run, and in which order, whereas passes run in the order the config lists them, whatever that state is.
+  The mapping example above lists `borrowing` first, then `non-borrowing`.
   With `borrowWithinCohort.policy: LowerPriority`, classical preemption uses that order too.
   With `borrowWithinCohort.policy: Never` (the default), this gives:
 
