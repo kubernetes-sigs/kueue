@@ -1311,9 +1311,10 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 		return err
 	}
 
+	prunedRetries := len(cacheWl.Status.AdmissionChecks) < len(e.Obj.Status.AdmissionChecks)
 	newWorkload := e.Obj.DeepCopy()
 	s.admissionRoutineWrapper.Run(func() {
-		err := s.patchWorkloadAdmission(ctx, log, newWorkload, cacheWl, required)
+		err := s.patchWorkloadAdmission(ctx, log, newWorkload, admission, required, prunedRetries)
 		if err == nil {
 			// Make sure the preemption expectation for an assumed workload is satisfied.
 			// See: https://github.com/kubernetes-sigs/kueue/issues/11480
@@ -1370,41 +1371,33 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 func (s *Scheduler) patchWorkloadAdmission(
 	ctx context.Context,
 	log logr.Logger,
-	wl, assumed *kueue.Workload,
+	wl *kueue.Workload,
+	admission *kueue.Admission,
 	required sets.Set[kueue.AdmissionCheckReference],
+	prunedRetries bool,
 ) error {
 	replacedNodeName := workload.FirstUnhealthyNodeName(wl)
 	// Count a replacement only when this admission moves the workload off the
 	// unhealthy node it was assigned to. A successful write that still places
 	// pods on that node is not a replacement.
 	replacingAssignedNode := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, replacedNodeName)
-	admission := assumed.Status.Admission
-	var err error
-	if len(assumed.Status.AdmissionChecks) < len(wl.Status.AdmissionChecks) {
+	var patchOptions []workloadpatching.PatchStatusOption
+	switch {
+	case prunedRetries:
 		// SSA can retain checks owned by another manager. Remove stale retries
 		// atomically with the reservation, failing on any concurrent update.
-		patch := client.MergeFromWithOptions(wl.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		assumed.Status.DeepCopyInto(&wl.Status)
-		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
-		err = s.client.Status().Patch(ctx, wl, patch)
-	} else {
-		patchOptions := []workloadpatching.PatchStatusOption{
-			workloadpatching.WithRetryOnConflict(),
-			workloadpatching.WithLooseOnApply(),
-		}
-		if workload.NeedsSecondPass(wl) {
-			// Send the workload's resourceVersion, without retry, so a write based on an outdated copy fails with Conflict instead of overwriting newer state.
-			patchOptions = []workloadpatching.PatchStatusOption{
-				workloadpatching.WithStrictPatch(),
-				workloadpatching.WithStrictApply(),
-			}
-		}
-		err = workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
-			s.prepareWorkload(wl, required, admission)
-			updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
-			return true, nil
-		}, patchOptions...)
+		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithForceMergePatch(), workloadpatching.WithStrictPatch()}
+	case workload.NeedsSecondPass(wl):
+		// Fail on a concurrent update instead of retrying an outdated schedule.
+		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithStrictPatch(), workloadpatching.WithStrictApply()}
+	default:
+		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithRetryOnConflict(), workloadpatching.WithLooseOnApply()}
 	}
+	err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
+		s.prepareWorkload(wl, required, admission)
+		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
+		return true, nil
+	}, patchOptions...)
 	if err == nil && admission != nil && replacingAssignedNode && !utiltas.HasTASAssignmentOnNode(admission, replacedNodeName) {
 		metrics.ReportTASNodeReplacement(admission.ClusterQueue, metrics.TASNodeReplacementResultReplaced, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
 	}

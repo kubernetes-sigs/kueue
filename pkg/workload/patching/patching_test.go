@@ -440,6 +440,9 @@ func TestPatchAdmissionStatus(t *testing.T) {
 		Message:            "By test",
 	}
 
+	unmanagedCond := baseCond
+	unmanagedCond.Type = "TestCondition"
+
 	tests := map[string]struct {
 		skipApplyPatch bool
 		skipMergePatch bool
@@ -457,6 +460,15 @@ func TestPatchAdmissionStatus(t *testing.T) {
 				return true, nil
 			},
 			wantWl: baseWl.Clone().ResourceVersion("3").Condition(baseCond).Obj(),
+		},
+		"forced merge patch writes an unmanaged condition": {
+			wl:   baseWl.DeepCopy(),
+			opts: []PatchStatusOption{WithForceMergePatch()},
+			update: func(wl *kueue.Workload) (bool, error) {
+				apimeta.SetStatusCondition(&wl.Status.Conditions, unmanagedCond)
+				return true, nil
+			},
+			wantWl: baseWl.Clone().ResourceVersion("3").Condition(unmanagedCond).Obj(),
 		},
 		"update returns true with unmanaged condition": {
 			skipMergePatch: true,

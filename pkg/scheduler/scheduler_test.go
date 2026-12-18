@@ -539,7 +539,8 @@ func TestReservationRetryChecks(t *testing.T) {
 				required := workload.AdmissionChecksForAdmission(log, checks, *admission)
 				assumed := wl.DeepCopy()
 				s.prepareWorkload(assumed, required, admission)
-				if err := s.patchWorkloadAdmission(ctx, log, wl, assumed, required); err != nil {
+				prunedRetries := len(assumed.Status.AdmissionChecks) < len(wl.Status.AdmissionChecks)
+				if err := s.patchWorkloadAdmission(ctx, log, wl, admission, required, prunedRetries); err != nil {
 					t.Fatal(err)
 				}
 				var stored kueue.Workload
