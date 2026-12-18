@@ -1683,18 +1683,22 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 		return admissionChecksForAdmission(log, allChecks, *wl.Status.Admission)
 	}
 
-	// If no admission is present yet we can only list
-	// the checks which apply to all flavors supported by the ClusterQueue
+	// Before flavor assignment, add only checks that apply to all flavors.
 	allFlavors := queue.AllFlavors(resourcegroups.EffectiveResourceGroups(cq))
-	checksForAllFlavors := filterChecks(allChecks, func(acFlavors flavorSet) bool {
+	checks := filterChecks(allChecks, func(acFlavors flavorSet) bool {
 		return acFlavors.IsSuperset(allFlavors)
 	})
-	log.V(3).Info(
-		"Workload has no Admission: assigning only checks that apply to all workloads in the Cluster Queue regardless of flavor",
-		"admissionChecks",
-		checksForAllFlavors,
-	)
-	return checksForAllFlavors
+	// Eviction resets retrying checks to Pending. Keep their retry counts until
+	// the next reservation tells us which flavor-specific checks still apply.
+	for _, check := range wl.Status.AdmissionChecks {
+		if check.State == kueue.CheckStatePending && ptr.Deref(check.RetryCount, 0) > 0 {
+			if _, configured := allChecks[check.Name]; configured {
+				checks.Insert(check.Name)
+			}
+		}
+	}
+	log.V(3).Info("Selected admission checks while waiting for quota", "admissionChecks", checks)
+	return checks
 }
 
 func admissionChecksForAdmission(_ logr.Logger, acs AdmissionChecks, admission kueue.Admission) sets.Set[kueue.AdmissionCheckReference] {
