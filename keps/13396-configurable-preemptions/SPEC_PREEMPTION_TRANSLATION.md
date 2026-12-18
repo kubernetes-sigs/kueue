@@ -12,7 +12,7 @@ A `PreemptionConfig` made of BuiltIn rules runs the same classical or Fair Shari
 This file gives the rules and passes for every `spec.preemption` setting.
 [Expressing `spec.preemption` in a `PreemptionConfig`](README.md#expressing-specpreemption-in-a-preemptionconfig-since-v022) explains how an admin moves a ClusterQueue.
 
-- Kueue does not generate these configs: the admin creates the `PreemptionConfig` and references it from the ClusterQueue, where it replaces `spec.preemption`.
+- Kueue does not generate these configs: the admin creates the `PreemptionConfig`, references it from the ClusterQueue, and sets the `spec.preemption` policies to `Never`.
 - Global Fair Sharing decides which section applies: [Fair Sharing](#fair-sharing-preemption) when it is enabled, [classical](#classical-preemption) otherwise.
 - All rules use `algorithm: BuiltIn` and the `Always` trigger.
 - A rule is needed only when its setting asks for it, and a pass without rules is left out.
