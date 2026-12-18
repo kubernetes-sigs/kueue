@@ -87,8 +87,8 @@ type Preemptor struct {
 	// selection across exhausted strategy iterations (keeping the limit expected to
 	// unlock candidates at the earliest possible time) until TakeBlockingLimit clears it.
 	blockingLimit *policy.BlockingPreemptionLimit
-	// candidateSearchError is the first error encountered while searching for preemption candidates.
-	candidateSearchError error
+	// candidateSearchFailed records whether any candidate search failed since the last reset.
+	candidateSearchFailed bool
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -423,12 +423,12 @@ func (p *Preemptor) TakeBlockingLimit() *policy.BlockingPreemptionLimit {
 	return blockingLimit
 }
 
-// TakeCandidateSearchError returns and clears the first error encountered while
-// searching for preemption candidates since the last call, or nil if none.
-func (p *Preemptor) TakeCandidateSearchError() error {
-	err := p.candidateSearchError
-	p.candidateSearchError = nil
-	return err
+// TakeCandidateSearchFailed reports whether any candidate search failed since
+// the last call and clears the flag.
+func (p *Preemptor) TakeCandidateSearchFailed() bool {
+	failed := p.candidateSearchFailed
+	p.candidateSearchFailed = false
+	return failed
 }
 
 // quotaToAdd returns the usage that admitting wl adds to the snapshot. A preemptor
@@ -456,19 +456,16 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 	if !features.Enabled(features.ConfigurablePreemptions) || cq == nil || cq.PreemptionConfigName == nil {
 		return nil
 	}
-	var evaluator *configurable.PreemptionEvaluator
-	var err error
 	if cq.PreemptionConfig == nil {
-		err = fmt.Errorf("PreemptionConfig %q not found", *cq.PreemptionConfigName)
-	} else {
-		evaluator, err = configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
-			preemptor, p.candidatesOrdering(log, cq.Name))
+		log.Error(nil, "PreemptionConfig not found, skipping configurable preemptions", "preemptionConfigName", *cq.PreemptionConfigName)
+		p.candidateSearchFailed = true
+		return nil
 	}
+	evaluator, err := configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
+		preemptor, p.candidatesOrdering(log, cq.Name))
 	if err != nil {
 		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
-		if p.candidateSearchError == nil {
-			p.candidateSearchError = err
-		}
+		p.candidateSearchFailed = true
 	}
 	return evaluator
 }

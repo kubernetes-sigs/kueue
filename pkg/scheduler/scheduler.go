@@ -337,12 +337,12 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.preemptionTargets = r.targets
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
-	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.preemptionError)
+	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.candidateSearchFailed)
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
 
-func appendCandidateSearchMessage(msg string, searchErr error) string {
-	if searchErr == nil {
+func appendCandidateSearchMessage(msg string, searchFailed bool) string {
+	if !searchFailed {
 		return msg
 	}
 	// Workload readers may not have access to the PreemptionConfig. Log details in the preemptor.
@@ -1100,7 +1100,7 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		}
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
-		e.inadmissibleMsg = appendCandidateSearchMessage(err.Error(), result.preemptionError)
+		e.inadmissibleMsg = appendCandidateSearchMessage(err.Error(), result.candidateSearchFailed)
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
@@ -1175,7 +1175,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	e.NominationMapping = nil
 
 	if err != nil {
-		e.markSkipped(appendCandidateSearchMessage(err.Error(), result.preemptionError))
+		e.markSkipped(appendCandidateSearchMessage(err.Error(), result.candidateSearchFailed))
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		return false, err
 	}
@@ -1892,8 +1892,8 @@ type assignmentResult struct {
 	// blockingLimit is the PreemptionLimit which blocked preemption candidates
 	// during the computation. It is set only when the workload cannot fit.
 	blockingLimit *policy.BlockingPreemptionLimit
-	// preemptionError is reported only when no assignment plan can fit.
-	preemptionError error
+	// candidateSearchFailed is reported only when no assignment plan can fit.
+	candidateSearchFailed bool
 }
 
 // getAssignments computes the assignment of the workload, and adds what the
@@ -1907,9 +1907,9 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// during TAS overlap re-evaluation.
 	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
 	blockingLimit := s.preemptor.TakeBlockingLimit()
-	preemptionError := s.preemptor.TakeCandidateSearchError()
+	candidateSearchFailed := s.preemptor.TakeCandidateSearchFailed()
 	if err != nil {
-		result.preemptionError = preemptionError
+		result.candidateSearchFailed = candidateSearchFailed
 		return result, err
 	}
 	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
@@ -1917,7 +1917,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// explains nothing, so report it only when the workload cannot fit.
 	if !plan.CanFit() {
 		result.blockingLimit = blockingLimit
-		result.preemptionError = preemptionError
+		result.candidateSearchFailed = candidateSearchFailed
 	}
 	return result, nil
 }

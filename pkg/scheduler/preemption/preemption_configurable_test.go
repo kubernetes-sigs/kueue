@@ -1311,28 +1311,22 @@ func TestTakeRetryAt(t *testing.T) {
 	}
 }
 
-func TestTakeCandidateSearchError(t *testing.T) {
+func TestTakeCandidateSearchFailed(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	cl := utiltesting.NewClientBuilder().Build()
 	preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
-	firstCQ := &schdcache.ClusterQueueSnapshot{Name: "first", PreemptionConfigName: new("first")}
-	secondCQ := &schdcache.ClusterQueueSnapshot{Name: "second", PreemptionConfigName: new("second")}
+	cq := &schdcache.ClusterQueueSnapshot{Name: "cq", PreemptionConfigName: new("missing")}
 	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").Obj())
 
-	if diff := cmp.Diff(nil, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
-		t.Fatalf("initial error (-want,+got):\n%s", diff)
+	if preemptor.TakeCandidateSearchFailed() {
+		t.Fatal("unexpected candidate search failure before the first search")
 	}
-	preemptor.newConfigurableEvaluator(ctx, log, firstCQ, wl)
-	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
-	if got := preemptor.TakeCandidateSearchError(); got == nil || got.Error() != `PreemptionConfig "first" not found` {
-		t.Fatalf("expected missing first config error, got %v", got)
+	preemptor.newConfigurableEvaluator(ctx, log, cq, wl)
+	if !preemptor.TakeCandidateSearchFailed() {
+		t.Fatal("expected a candidate search failure for a missing PreemptionConfig")
 	}
-	if diff := cmp.Diff(nil, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
-		t.Fatalf("error should be cleared after taking it (-want,+got):\n%s", diff)
-	}
-	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
-	if got := preemptor.TakeCandidateSearchError(); got == nil || got.Error() != `PreemptionConfig "second" not found` {
-		t.Fatalf("expected missing second config error, got %v", got)
+	if preemptor.TakeCandidateSearchFailed() {
+		t.Fatal("candidate search failure was not cleared after being read")
 	}
 }
