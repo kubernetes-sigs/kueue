@@ -35,6 +35,12 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 )
 
+var (
+	errNodeWithoutName = errors.New("node without name found")
+	errPodWithoutName  = errors.New("pod without name found")
+	errPodWithoutUID   = errors.New("pod without UID found")
+)
+
 var _ simulator.ClusterState = (*clusterStateAdapter)(nil)
 
 // clusterStateAdapter manages up to three instances of the scheduler-library cluster state:
@@ -76,7 +82,7 @@ func NewWASClusterStateAdapter(
 	restConfig *rest.Config,
 ) (simulator.ClusterState, error) {
 	if adapter, err := newWASClusterStateAdapter(ctx, restConfig); err != nil {
-		// Return interface-typed CLusterState to enable nil-safe operations.
+		// Return interface-typed ClusterState to enable nil-safe operations.
 		return nil, err
 	} else {
 		return adapter, nil
@@ -128,6 +134,7 @@ func (cs *clusterStateAdapter) NewSimulators(ctx context.Context, options ...sim
 
 // SyncNodes adds/updates the state of the Nodes in all cluster state instances.
 // Nodes are identified by their Name.
+// Callers must pass non-nil Nodes and must not mutate them after syncing.
 func (cs *clusterStateAdapter) SyncNodes(ctx context.Context, nodes ...*corev1.Node) error {
 	cs.mx.Lock()
 	defer cs.mx.Unlock()
@@ -161,7 +168,10 @@ func (cs *clusterStateAdapter) DeleteNodes(ctx context.Context, nodes ...string)
 	return errors.Join(errs...)
 }
 
-func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *corev1.Node, newNode *corev1.Node) error {
+func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode, newNode *corev1.Node) error {
+	if newNode != nil && newNode.Name == "" {
+		return errNodeWithoutName
+	}
 	return errors.Join(
 		cs.deepState.syncNode(ctx, oldNode, newNode),
 		cs.shallowState.syncNode(ctx, oldNode, newNode),
@@ -172,6 +182,7 @@ func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *corev
 // SyncPods adds/updates the state of the Pods in all cluster state instances.
 // The "empty" state only tracks Pods that are not managed by Kueue.
 // It remains clean of Kueue-managed Pods.
+// Callers must pass non-nil Pods and must not mutate them after syncing.
 func (cs *clusterStateAdapter) SyncPods(ctx context.Context, pods ...*corev1.Pod) error {
 	cs.mx.Lock()
 	defer cs.mx.Unlock()
@@ -207,12 +218,27 @@ func (cs *clusterStateAdapter) DeletePods(ctx context.Context, pods ...client.Ob
 	return errors.Join(errs...)
 }
 
-func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod *corev1.Pod, newPod *corev1.Pod) error {
+func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod, newPod *corev1.Pod) error {
+	if newPod != nil {
+		if err := validatePod(newPod); err != nil {
+			return err
+		}
+	}
 	return errors.Join(
 		cs.deepState.syncPod(ctx, oldPod, newPod),
 		cs.shallowState.syncPod(ctx, oldPod, newPod),
 		cs.emptyState.syncPod(ctx, oldPod, newPod),
 	)
+}
+
+func validatePod(pod *corev1.Pod) error {
+	if pod.Name == "" {
+		return errPodWithoutName
+	}
+	if pod.UID == "" {
+		return errPodWithoutUID
+	}
+	return nil
 }
 
 func (ms *managedState) syncNode(ctx context.Context, old, new *corev1.Node) (err error) {

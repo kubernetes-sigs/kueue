@@ -129,11 +129,14 @@ func TestClusterStateAdapter_SyncNodes(t *testing.T) {
 	node1 := makeTestNode("node-1", "zone-a", "4", "10")
 	node1Updated := makeTestNode("node-1", "zone-c", "16", "20")
 	node2 := makeTestNode("node-2", "zone-b", "8", "10")
+	unnamedNode := makeTestNode("", "zone-a", "4", "10")
 
 	cases := map[string]struct {
 		initialNodes []*corev1.Node
 		syncNodes    []*corev1.Node
-		wantNodes    []*corev1.Node
+
+		wantNodes []*corev1.Node
+		wantErr   error
 	}{
 		"add batch of nodes": {
 			syncNodes: []*corev1.Node{node1, node2},
@@ -143,6 +146,15 @@ func TestClusterStateAdapter_SyncNodes(t *testing.T) {
 			initialNodes: []*corev1.Node{node1, node2},
 			syncNodes:    []*corev1.Node{node1Updated},
 			wantNodes:    []*corev1.Node{node1Updated, node2},
+		},
+		"node without name fails without mutating state": {
+			syncNodes: []*corev1.Node{unnamedNode},
+			wantErr:   errNodeWithoutName,
+		},
+		"batch with valid and unnamed node commits valid nodes and returns error": {
+			syncNodes: []*corev1.Node{node1, unnamedNode, node2},
+			wantNodes: []*corev1.Node{node1, node2},
+			wantErr:   errNodeWithoutName,
 		},
 	}
 
@@ -156,7 +168,12 @@ func TestClusterStateAdapter_SyncNodes(t *testing.T) {
 					t.Fatalf("SyncNodes(initial) unexpected error: %v", err)
 				}
 			}
-			if err := cs.SyncNodes(ctx, tc.syncNodes...); err != nil {
+			err := cs.SyncNodes(ctx, tc.syncNodes...)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SyncNodes() error = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil {
 				t.Fatalf("SyncNodes() unexpected error: %v", err)
 			}
 
@@ -268,9 +285,10 @@ func TestClusterStateAdapter_SyncPods(t *testing.T) {
 		Obj()
 
 	cases := map[string]struct {
-		initialPods      []*corev1.Pod
-		syncPods         []*corev1.Pod
-		wantErr          bool
+		initialPods []*corev1.Pod
+		syncPods    []*corev1.Pod
+
+		wantErr          error
 		wantExternalPods []*corev1.Pod
 		wantManagedPods  []*corev1.Pod
 		wantRemovedPods  []*corev1.Pod
@@ -322,13 +340,13 @@ func TestClusterStateAdapter_SyncPods(t *testing.T) {
 		},
 		"add pod with empty UID fails without mutating state": {
 			syncPods:         []*corev1.Pod{invalidPod},
-			wantErr:          true,
+			wantErr:          errPodWithoutUID,
 			wantMainNodeCPU:  map[string]int64{"node-1": 0},
 			wantEmptyNodeCPU: map[string]int64{"node-1": 0},
 		},
 		"batch with valid and invalid pod commits valid pod and returns error": {
 			syncPods:         []*corev1.Pod{unmanagedPod, invalidPod},
-			wantErr:          true,
+			wantErr:          errPodWithoutUID,
 			wantExternalPods: []*corev1.Pod{unmanagedPod},
 			wantMainNodeCPU:  map[string]int64{"node-1": 1000},
 			wantEmptyNodeCPU: map[string]int64{"node-1": 1000},
@@ -349,10 +367,11 @@ func TestClusterStateAdapter_SyncPods(t *testing.T) {
 				}
 			}
 			err := cs.SyncPods(ctx, tc.syncPods...)
-			if tc.wantErr && err == nil {
-				t.Fatal("SyncPods() expected error, got nil")
-			}
-			if !tc.wantErr && err != nil {
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SyncPods() error = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil {
 				t.Fatalf("SyncPods() unexpected error: %v", err)
 			}
 
@@ -581,12 +600,19 @@ func TestClusterStateAdapter_SyncPodsRollbackOnFailedReplacement(t *testing.T) {
 		NodeName("node-1").
 		Request(corev1.ResourceCPU, "2").
 		Obj()
-	if err := cs.SyncPods(ctx, origPod); err != nil {
-		t.Fatalf("SyncPods(origPod) unexpected error: %v", err)
+	otherPod := testingpod.MakePod("pod-b", "default").
+		UID("uid-b").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+	if err := cs.SyncPods(ctx, origPod, otherPod); err != nil {
+		t.Fatalf("SyncPods(initial) unexpected error: %v", err)
 	}
 
-	// Same ObjectKey with empty UID forces RemovePod(origPod) followed by a failing AddPod(badReplacement).
+	// Same ObjectKey with a UID colliding with another unmanaged pod forces
+	// RemovePod(origPod) followed by a failing AddPod(badReplacement) and rollback to origPod.
 	badReplacement := testingpod.MakePod("pod-a", "default").
+		UID("uid-b").
 		NodeName("node-1").
 		Request(corev1.ResourceCPU, "4").
 		Obj()
@@ -595,16 +621,152 @@ func TestClusterStateAdapter_SyncPodsRollbackOnFailedReplacement(t *testing.T) {
 	}
 
 	// origPod must be restored across all three states and remain tracked in cs.pods.
-	assertAdapterState(t, cs, nodes, []*corev1.Pod{origPod}, nil)
-	assertNodeRequestedCPU(t, "deepState", cs.deepState, map[string]int64{"node-1": 2000})
-	assertNodeRequestedCPU(t, "shallowState", cs.shallowState, map[string]int64{"node-1": 2000})
-	assertNodeRequestedCPU(t, "emptyState", cs.emptyState, map[string]int64{"node-1": 2000})
+	assertAdapterState(t, cs, nodes, []*corev1.Pod{origPod, otherPod}, nil)
+	assertNodeRequestedCPU(t, "deepState", cs.deepState, map[string]int64{"node-1": 3000})
+	assertNodeRequestedCPU(t, "shallowState", cs.shallowState, map[string]int64{"node-1": 3000})
+	assertNodeRequestedCPU(t, "emptyState", cs.emptyState, map[string]int64{"node-1": 3000})
 
-	// Deleting origPod must succeed cleanly, proving cs.pods did not drift from caches.
-	if err := cs.DeletePods(ctx, client.ObjectKeyFromObject(origPod)); err != nil {
+	// Deleting both pods must succeed cleanly, proving cs.pods did not drift from caches.
+	if err := cs.DeletePods(ctx, client.ObjectKeyFromObject(origPod), client.ObjectKeyFromObject(otherPod)); err != nil {
 		t.Fatalf("DeletePods() after rollback unexpected error: %v", err)
 	}
 	assertAdapterState(t, cs, nodes, nil, nil)
+}
+
+func TestClusterStateAdapter_SyncPodsValidation(t *testing.T) {
+	node1 := makeTestNode("node-1", "zone-a", "8", "10")
+	nodes := []*corev1.Node{node1}
+
+	unmanagedPod := testingpod.MakePod("pod-a", "default").
+		UID("uid-a").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "2").
+		Obj()
+
+	managedPod := testingpod.MakePod("pod-managed", "default").
+		UID("uid-managed").
+		Annotation(kueue.WorkloadAnnotation, "wl-1").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+
+	unnamedPod := testingpod.MakePod("", "default").
+		UID("uid-unnamed").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+
+	badManagedEmptyUID := testingpod.MakePod("pod-a", "default").
+		Annotation(kueue.WorkloadAnnotation, "wl-1").
+		NodeName("node-1").
+		Request(corev1.ResourceCPU, "4").
+		Obj()
+
+	cases := map[string]struct {
+		deepEnabled bool
+		initialPods []*corev1.Pod
+		syncPods    []*corev1.Pod
+
+		wantErrs         []error
+		wantExternalPods []*corev1.Pod
+		wantManagedPods  []*corev1.Pod
+		wantMainNodeCPU  map[string]int64
+		wantEmptyNodeCPU map[string]int64
+	}{
+		"pod without name fails without mutating state for that pod while committing valid pods": {
+			deepEnabled:      true,
+			initialPods:      []*corev1.Pod{unmanagedPod},
+			syncPods:         []*corev1.Pod{managedPod, unnamedPod},
+			wantErrs:         []error{errPodWithoutName},
+			wantExternalPods: []*corev1.Pod{unmanagedPod},
+			wantManagedPods:  []*corev1.Pod{managedPod},
+			wantMainNodeCPU:  map[string]int64{"node-1": 3000},
+			wantEmptyNodeCPU: map[string]int64{"node-1": 2000},
+		},
+		"unmanaged to managed with empty UID preserves emptyState": {
+			deepEnabled:      true,
+			initialPods:      []*corev1.Pod{unmanagedPod},
+			syncPods:         []*corev1.Pod{badManagedEmptyUID},
+			wantErrs:         []error{errPodWithoutUID},
+			wantExternalPods: []*corev1.Pod{unmanagedPod},
+			wantMainNodeCPU:  map[string]int64{"node-1": 2000},
+			wantEmptyNodeCPU: map[string]int64{"node-1": 2000},
+		},
+		"unmanaged to managed with empty UID when deep integration disabled preserves emptyState": {
+			deepEnabled:      false,
+			initialPods:      []*corev1.Pod{unmanagedPod},
+			syncPods:         []*corev1.Pod{badManagedEmptyUID},
+			wantErrs:         []error{errPodWithoutUID},
+			wantExternalPods: []*corev1.Pod{unmanagedPod},
+			wantMainNodeCPU:  map[string]int64{"node-1": 2000},
+			wantEmptyNodeCPU: map[string]int64{"node-1": 2000},
+		},
+		"batch with multiple invalid pods joins all validation errors and commits valid pods": {
+			deepEnabled:      true,
+			initialPods:      []*corev1.Pod{unmanagedPod},
+			syncPods:         []*corev1.Pod{unnamedPod, managedPod, badManagedEmptyUID},
+			wantErrs:         []error{errPodWithoutName, errPodWithoutUID},
+			wantExternalPods: []*corev1.Pod{unmanagedPod},
+			wantManagedPods:  []*corev1.Pod{managedPod},
+			wantMainNodeCPU:  map[string]int64{"node-1": 3000},
+			wantEmptyNodeCPU: map[string]int64{"node-1": 2000},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepEnabled)
+			cs, err := newWASClusterStateAdapter(ctx, nil)
+			if err != nil {
+				t.Fatalf("newWASClusterStateAdapter() unexpected error: %v", err)
+			}
+
+			if err := cs.SyncNodes(ctx, nodes...); err != nil {
+				t.Fatalf("SyncNodes() unexpected error: %v", err)
+			}
+			if len(tc.initialPods) > 0 {
+				if err := cs.SyncPods(ctx, tc.initialPods...); err != nil {
+					t.Fatalf("SyncPods(initial) unexpected error: %v", err)
+				}
+			}
+
+			err = cs.SyncPods(ctx, tc.syncPods...)
+			for _, wantErr := range tc.wantErrs {
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("SyncPods() error = %v, want %v", err, wantErr)
+				}
+			}
+
+			wantAllPods := slices.Concat(tc.wantExternalPods, tc.wantManagedPods)
+			if len(cs.pods) != len(wantAllPods) {
+				t.Errorf("cs.pods len = %d, want %d", len(cs.pods), len(wantAllPods))
+			}
+			if tc.deepEnabled {
+				assertStateContents(t, "deepState", cs.deepState, nodes, wantAllPods)
+				assertNodeRequestedCPU(t, "deepState", cs.deepState, tc.wantMainNodeCPU)
+			}
+			assertStateContents(t, "shallowState", cs.shallowState, nodes, wantAllPods)
+			assertNodeRequestedCPU(t, "shallowState", cs.shallowState, tc.wantMainNodeCPU)
+			assertStateContents(t, "emptyState", cs.emptyState, nodes, tc.wantExternalPods)
+			assertNodeRequestedCPU(t, "emptyState", cs.emptyState, tc.wantEmptyNodeCPU)
+
+			// Deleting every tracked pod must succeed cleanly, proving no state drifted.
+			keys := make([]client.ObjectKey, 0, len(wantAllPods))
+			for _, p := range wantAllPods {
+				keys = append(keys, client.ObjectKeyFromObject(p))
+			}
+			if err := cs.DeletePods(ctx, keys...); err != nil {
+				t.Fatalf("DeletePods() after rejected SyncPods unexpected error: %v", err)
+			}
+			if tc.deepEnabled {
+				assertStateContents(t, "deepState", cs.deepState, nodes, nil)
+			}
+			assertStateContents(t, "shallowState", cs.shallowState, nodes, nil)
+			assertStateContents(t, "emptyState", cs.emptyState, nodes, nil)
+		})
+	}
 }
 
 func TestClusterStateAdapter_ConcurrentAccess(t *testing.T) {
