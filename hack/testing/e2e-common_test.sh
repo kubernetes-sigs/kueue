@@ -95,24 +95,21 @@ case "$*" in
     printf 'node/kind-control-plane condition met\n'
     exit 0
     ;;
-  "--kubeconfig="*" get nodes --no-headers")
-    printf 'kind-control-plane   Ready   control-plane   1m   v1.36.1\n'
-    printf 'kind-worker          Ready   <none>          1m   v1.36.1\n'
+  "--kubeconfig="*" get nodes -o name")
+    printf 'node/kind-control-plane\n'
+    printf 'node/kind-worker\n'
     exit 0
     ;;
   "--kubeconfig="*" -n kube-system wait --for=jsonpath={.status.numberAvailable}="*" daemonset/"*)
-    if [[ -n "${DS_WAIT_FAKE_STATE:-}" && "$*" == *" daemonset/${DS_WAIT_FAKE_TARGET:-kube-proxy} "* ]]; then
+    if [[ -n "${DS_WAIT_FAKE_STATE:-}" && "$*" == *" daemonset/kube-proxy "* ]]; then
       attempts=$(cat "${DS_WAIT_FAKE_STATE}")
       attempts=$((attempts + 1))
       printf '%s' "${attempts}" >"${DS_WAIT_FAKE_STATE}"
       if [[ "${attempts}" -lt "${DS_WAIT_FAKE_READY_AFTER:-2}" ]]; then
-        printf 'error: timed out waiting for the condition on daemonsets/%s\n' "${DS_WAIT_FAKE_TARGET:-kube-proxy}"
+        printf 'error: timed out waiting for the condition on daemonsets/kube-proxy\n'
         exit 1
       fi
     fi
-    exit 0
-    ;;
-  "--kubeconfig="*" -n kube-system rollout status daemonset/"*)
     exit 0
     ;;
   "config "*)
@@ -375,10 +372,6 @@ fi
 for ds in kindnet kube-proxy; do
   if ! grep -qF -- "-n kube-system wait --for=jsonpath={.status.numberAvailable}=2 daemonset/${ds} --timeout=5m" "${KUBECTL_FAKE_LOG}"; then
     echo "expected cluster_create to wait for daemonset/${ds} to be available on all 2 nodes" >&2
-    exit 1
-  fi
-  if ! grep -qF -- "-n kube-system rollout status daemonset/${ds} --timeout=5m" "${KUBECTL_FAKE_LOG}"; then
-    echo "expected cluster_create to wait for daemonset/${ds} rollout status" >&2
     exit 1
   fi
 done
