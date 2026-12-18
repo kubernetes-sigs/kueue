@@ -817,6 +817,7 @@ type PreemptionConfigPreemptionRule struct {
   //   preemption when global Fair Sharing is enabled. The candidate selectors narrow the
   //   workloads that the algorithm may preempt. The algorithm keeps its own candidate order,
   //   its Fair Sharing checks, and its preemption reasons.
+  //   A BuiltIn rule must use the Always trigger.
   //
   // +optional
   // +kubebuilder:default=Configurable
@@ -886,7 +887,7 @@ Rules extend the pool of preemption candidates incrementally in tiers based on t
 After evaluating each tier, the scheduler simulates whether the preemptor workload can be scheduled with the accumulated candidate pool. If scheduling succeeds, evaluation stops and preemption proceeds using the minimal candidate set. Otherwise, the pool is expanded with candidates from the next trigger tier.
 
 For an attempt that rolls back instead of accumulating victims across tiers, group rules into [isolated passes](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022).
-BuiltIn rules follow the same tiers, and no tier mixes BuiltIn and Configurable rules (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
+BuiltIn rules must use the `Always` trigger: their candidates take the place of the classical/fair sharing candidates in the baseline (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
 
 > [!NOTE]
 > **Relationship with Dynamic Resource Allocation (DRA)**:
@@ -1562,7 +1563,7 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
 - BuiltIn rules:
   - A selector cannot use `scope: AnyClusterQueue`, because the built-in algorithms only preempt within the preemptor's cohort tree.
   - A selector that reaches other ClusterQueues must set `quota`.
-  - BuiltIn rules use earlier trigger tiers than Configurable rules, and no tier has both.
+  - A BuiltIn rule must use the `Always` trigger.
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
 - When global Fair Sharing is on:
@@ -1672,7 +1673,7 @@ to implement this enhancement.
    - Victims of BuiltIn rules keep today's preemption reasons, and partial preemption still applies to them.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
-   - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with Configurable rules.
+   - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or with a trigger other than `Always`.
    - With global Fair Sharing on, reject `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
