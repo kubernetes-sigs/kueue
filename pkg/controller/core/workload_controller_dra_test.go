@@ -2566,7 +2566,7 @@ func TestResourceSliceHandler_Update(t *testing.T) {
 	}
 }
 
-func TestResourceSliceHandler_DeleteAndGeneric(t *testing.T) {
+func TestResourceSliceHandler_Delete(t *testing.T) {
 	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
 		Queue("lq").
 		Condition(metav1.Condition{
@@ -2593,9 +2593,8 @@ func TestResourceSliceHandler_DeleteAndGeneric(t *testing.T) {
 	q := &utiltesting.MockTypedRateLimitingInterface{}
 
 	h.Delete(ctx, event.DeleteEvent{Object: slice}, q)
-	h.Generic(ctx, event.GenericEvent{Object: slice}, q)
 
-	if diff := cmp.Diff([]reconcile.Request(nil), q.Items); diff != "" {
+	if diff := cmp.Diff([]reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}}, q.Items); diff != "" {
 		t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
 	}
 }
