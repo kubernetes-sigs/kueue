@@ -31,28 +31,47 @@ const WS_CLOSE_FORBIDDEN = 4003;
 const WS_BASE_PROTOCOL = "kueueviz.v1";
 const WS_TOKEN_PROTOCOL_PREFIX = "kueueviz.auth.";
 
+export const MALFORMED_MESSAGE_ERROR = "Received malformed data from the server.";
+
 // WebSocket subprotocol values must be valid RFC 6455 tokens.
-const encodeTokenForProtocol = (token) =>
+const encodeTokenForProtocol = (token: string): string =>
   btoa(token).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 
+type ParseResult<T> =
+  | {
+      data: T;
+      error: null;
+    }
+  | {
+      data: null;
+      error: string;
+    };
+
 /**
- * Parses a raw WebSocket message string as JSON.
+ * Parses a raw WebSocket message as JSON.
+ * The result is cast to T without runtime validation; T only types the
+ * caller's field access.
  * Returns { data, error } so callers can handle failures gracefully.
  */
-export const parseWebSocketMessage = (raw) => {
+export const parseWebSocketMessage = <T = unknown>(raw: unknown): ParseResult<T> => {
+  if (typeof raw !== "string") {
+    return { data: null, error: MALFORMED_MESSAGE_ERROR };
+  }
   try {
-    if (typeof raw !== "string") {
-      throw new TypeError("expected string");
-    }
-    return { data: JSON.parse(raw), error: null };
+    return { data: JSON.parse(raw) as T, error: null };
   } catch {
-    return { data: null, error: "Received malformed data from the server." };
+    return { data: null, error: MALFORMED_MESSAGE_ERROR };
   }
 };
 
-const useWebSocket = (url) => {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(null);
+type WebSocketResult<T> = {
+  data: T | null;
+  error: string | null;
+};
+
+const useWebSocket = <T = unknown>(url: string): WebSocketResult<T> => {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const { token } = useAuth();
   const fullUrl = buildWebSocketUrl(url);
 
@@ -70,8 +89,8 @@ const useWebSocket = (url) => {
     };
 
     ws.onmessage = (event) => {
-      const result = parseWebSocketMessage(event.data);
-      if (result.error) {
+      const result = parseWebSocketMessage<T>(event.data);
+      if (result.error !== null) {
         setError(result.error);
       } else {
         setData(result.data);
