@@ -499,6 +499,23 @@ func (s *Scheduler) finishEntry(ctx context.Context, log logr.Logger, e *entry) 
 	return false
 }
 
+// retryPlacementRejectedFlavorsOnNoFit runs the retry when the assignment that was just
+// computed is a NoFit that stopped on a flavor the topology pass rejected. The scan progress
+// is otherwise kept, but a flavor the topology pass rejected is a flavor the scan stopped on
+// (MayStopSearch), so resuming from the record alone would retry it first and never reach the
+// flavors behind it.
+func (s *Scheduler) retryPlacementRejectedFlavorsOnNoFit(
+	ctx context.Context,
+	log logr.Logger,
+	e *entry,
+	snapshot *schdcache.Snapshot,
+) {
+	if e.assignment.RepresentativeMode() != flavorassigner.NoFit || e.assignment.PlacementFailure == nil {
+		return
+	}
+	s.retryPlacementRejectedFlavors(ctx, log, e, snapshot)
+}
+
 // retryPlacementRejectedFlavors records the flavor whose topology placement failed as
 // unusable for its PodSet and recomputes the assignment, so the flavor scan moves past it
 // instead of starting on it again. The retry is bounded by the number of flavors in the
@@ -646,23 +663,6 @@ func (s *Scheduler) processEntry(
 		}
 		s.handleFailedTASReplacement(ctx, log, e)
 		return
-	}
-
-	// The scan progress is kept: a NoFit that leaves a PodSet without a flavor is a scan
-	// that ran out of quota, and the next attempt has to resume from it or a Workload that
-	// only fits by spreading its PodSets over several flavors restarts from the same first
-	// flavor every cycle and never reaches the fit.
-	//
-	// When the NoFit came from the topology pass rejecting a flavor the scan had accepted,
-	// the record names that flavor and the scan stopped on it (MayStopSearch), so resuming
-	// from the record alone would retry it first and never reach the flavors behind it.
-	// Record the rejection and retry within this cycle instead, bounded by the number of
-	// flavors so it cannot loop.
-	if mode == flavorassigner.NoFit && e.assignment.PlacementFailure != nil {
-		if s.retryPlacementRejectedFlavors(ctx, log, e, snapshot) {
-			mode = e.assignment.RepresentativeMode()
-			fits = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads) == schdcache.FitsCheckOk
-		}
 	}
 
 	if mode == flavorassigner.NoFit {
@@ -1217,6 +1217,12 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
 		e.recordAssignment(result)
+		// A flavor the topology pass rejected has to be recorded and retried here, before the
+		// assignment is used for ordering: entries are ranked by the flavors they borrow on,
+		// so an entry the retry moves onto a borrowing flavor would otherwise be ordered as if
+		// it had stayed on its nominal one, and would take the lendable quota ahead of a
+		// higher-priority Workload that borrows.
+		s.retryPlacementRejectedFlavorsOnNoFit(ctx, log, &e, snap)
 		return e, true
 	}
 	return e, false
@@ -1294,6 +1300,9 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	if !needsLimitsRecompute {
 		e.assignment.FlavorScanState.RestoreAfterRecompute(nominationScanState)
 	}
+	// The recompute can stop on a flavor whose topology placement fails just like the
+	// nomination can, and the decisions below have to see the flavors the retry moves past.
+	s.retryPlacementRejectedFlavorsOnNoFit(ctx, log, e, snapshot)
 	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
 		e.waitingForOverlappingPreemptions = true
