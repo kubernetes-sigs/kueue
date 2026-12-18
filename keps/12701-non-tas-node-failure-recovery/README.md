@@ -323,8 +323,14 @@ The local provider writes the capacity and Node LIST version together. DQO
 propagates the observation when it computes all quota for a standalone
 ClusterQueue from a single local source. During early eviction Kueue records
 the recovery state and reports the `NodeFailures` reason. The scheduler
-rechecks that evidence before admission. Disabling the feature gate stops
-early eviction and lets ordinary admission handle already queued Workloads.
+rechecks that evidence before admission. To disable
+`NonTASNodeFailureRecovery`, remove
+`waitForPodsReady.nodeFailureRecoveryGracePeriod` from the controller
+configuration before disabling the feature gate. If the field remains set
+while the gate is disabled, configuration validation returns a `Forbidden`
+error and the controller fails to start. With the field removed and the gate
+disabled, early eviction stops and ordinary admission handles already queued
+Workloads.
 
 ### Interactions
 
