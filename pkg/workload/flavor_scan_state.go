@@ -244,6 +244,28 @@ func (s *FlavorScanState) RecordPlacementRejection(psID int, flavor kueue.Resour
 	return true
 }
 
+// InheritPlacementRejections copies the placement failures recorded in previous
+// into this state. A recompute builds a fresh state, so without this the flavors
+// rejected earlier in the same cycle are considered again, and a scan that needs
+// two rejections to reach a usable flavor goes back to the first one instead.
+func (s *FlavorScanState) InheritPlacementRejections(previous *FlavorScanState) {
+	if s == nil || previous == nil {
+		return
+	}
+	for psID, rejected := range previous.PlacementRejected {
+		if len(rejected) == 0 {
+			continue
+		}
+		if missing := psID + 1 - len(s.PlacementRejected); missing > 0 {
+			s.PlacementRejected = append(s.PlacementRejected, make([]sets.Set[kueue.ResourceFlavorReference], missing)...)
+		}
+		if s.PlacementRejected[psID] == nil {
+			s.PlacementRejected[psID] = sets.New[kueue.ResourceFlavorReference]()
+		}
+		s.PlacementRejected[psID] = s.PlacementRejected[psID].Union(rejected)
+	}
+}
+
 // ClearPlacementRejections forgets the placement failures recorded for the
 // PodSet, so the next attempt considers every flavor again. It is used once the
 // scan has rejected every flavor it can: keeping the record would skip them all

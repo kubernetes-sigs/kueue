@@ -433,8 +433,11 @@ func TestScheduleKeepsTopologyFailureWhenNoAlternativeFits(t *testing.T) {
 // the PodSet. The two-flavor case needs a single recompute, so it cannot tell whether the
 // rejection history survives one retry into the next.
 //
-// With FlavorFungibility disabled the scan never leaves the first flavor, so the Workload stays
-// pending and the report names the placement failure.
+// The third flavor has to be reached with FlavorFungibility on and off: the retry that moves
+// past a rejected placement is not the quota scan's fallback, so the rejection record has to
+// survive each recompute in both configurations. Without that, the recompute starts from a
+// fresh scan state, returns to the first rejected flavor, and the retry budget runs out before
+// the usable flavor is ever considered.
 func TestScheduleRetriesPastTwoRejectedFlavors(t *testing.T) {
 	for _, fungibility := range []bool{true, false} {
 		t.Run(fmt.Sprintf("flavorFungibility=%v", fungibility), func(t *testing.T) {
@@ -442,11 +445,7 @@ func TestScheduleRetriesPastTwoRejectedFlavors(t *testing.T) {
 				features.FlavorFungibility, fungibility)
 			h := newThreeFlavorHarness(t)
 			h.runCycles(1)
-			if fungibility {
-				h.expectAdmittedOnThirdFlavor(t)
-				return
-			}
-			h.expectPendingOnPlacementFailure(t)
+			h.expectAdmittedOnThirdFlavor(t)
 		})
 	}
 }
@@ -520,23 +519,5 @@ func (h *threeFlavorHarness) expectAdmittedOnThirdFlavor(t *testing.T) {
 		_ = h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl)
 		t.Errorf("pending admitted on flavor %q, want tas-flavor-c: the first two flavors have quota but no node large enough; conditions: %v",
 			got, wl.Status.Conditions)
-	}
-}
-
-func (h *firstFlavorHarness) expectPendingOnPlacementFailure(t *testing.T) {
-	t.Helper()
-	var wl kueue.Workload
-	if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
-		t.Fatalf("Getting the pending Workload: %v", err)
-	}
-	if flavor := admittedFlavorForPodSet(h.ctx, t, h.cl, "pending"); flavor != "" {
-		t.Fatalf("pending admitted on flavor %q, want no admission without flavor fungibility", flavor)
-	}
-	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
-	if cond == nil {
-		t.Fatalf("the pending Workload has no %s condition: %v", kueue.WorkloadQuotaReserved, wl.Status.Conditions)
-	}
-	if cond.Reason != kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed {
-		t.Errorf("QuotaReserved reason = %q, want %q", cond.Reason, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
 	}
 }

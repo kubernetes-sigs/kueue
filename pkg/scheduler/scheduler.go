@@ -542,7 +542,19 @@ func (s *Scheduler) retryPlacementRejectedFlavorsOnce(
 	log logr.Logger,
 	e *entry,
 	snapshot *schdcache.Snapshot,
-) bool {
+) (retried bool) {
+	// A rejection only holds for the cycle that recorded it: once the retry gives up, the
+	// next attempt has to consider every flavor again, or a Workload whose flavor became
+	// usable would skip it forever.
+	var recorded []int
+	defer func() {
+		if retried {
+			return
+		}
+		for _, psIdx := range recorded {
+			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
+		}
+	}()
 	// One retry per flavor other than the one that failed: with a single flavor there is
 	// nothing to advance to, and rejecting it would only replace the placement message with
 	// "no TAS flavor assigned".
@@ -563,27 +575,24 @@ func (s *Scheduler) retryPlacementRejectedFlavorsOnce(
 		if !e.assignment.FlavorScanState.RecordPlacementRejection(psIdx, failure.Flavor) {
 			// The flavor is already recorded: the recompute below came back to the same
 			// rejection, so there is nothing left to advance past this cycle.
-			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
 			return false
 		}
+		recorded = append(recorded, psIdx)
 		log.V(3).Info("Re-computing the assignment as topology placement failed on a flavor",
 			"podSet", failure.PodSet, "flavor", failure.Flavor)
+		previous := e.assignment.FlavorScanState
 		result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
 		if err != nil {
 			log.Error(err, "Failed to re-compute the assignment after a placement failure")
 			return false
 		}
 		e.recordAssignment(result)
+		// The recompute builds a fresh scan state, so the flavors rejected earlier in this
+		// cycle are carried over: without them the scan returns to the first rejected
+		// flavor and never reaches the one behind it.
+		e.assignment.FlavorScanState.InheritPlacementRejections(&previous)
 		if e.assignment.RepresentativeMode() != flavorassigner.NoFit {
 			return true
-		}
-	}
-	if e.assignment.PlacementFailure != nil {
-		psIdx := slices.IndexFunc(e.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
-			return ps.Name == e.assignment.PlacementFailure.PodSet
-		})
-		if psIdx >= 0 {
-			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
 		}
 	}
 	return false
