@@ -24,6 +24,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -60,23 +61,33 @@ func (a *ACReconciler) clusterQueuesByAdmissionCheck(ctx context.Context) (map[k
 	if err := a.client.List(ctx, checks, client.MatchingFields{mkindexer.AdmissionCheckControllerNameKey: kueue.MultiKueueControllerName}); err != nil {
 		return nil, err
 	}
-	checksByName := make(map[kueue.AdmissionCheckReference]struct{}, len(checks.Items))
+	checksByName := sets.New[kueue.AdmissionCheckReference]()
 	for _, check := range checks.Items {
-		checksByName[kueue.AdmissionCheckReference(check.Name)] = struct{}{}
+		checksByName.Insert(kueue.AdmissionCheckReference(check.Name))
 	}
 	queuesByCheck := make(map[kueue.AdmissionCheckReference][]kueue.ClusterQueueReference)
-	for _, queue := range queues.Items {
-		if queue.Spec.AdmissionChecksStrategy == nil {
-			continue
-		}
-		for _, rule := range queue.Spec.AdmissionChecksStrategy.AdmissionChecks {
-			if _, found := checksByName[rule.Name]; found {
-				queuesByCheck[rule.Name] = append(queuesByCheck[rule.Name], kueue.ClusterQueueReference(queue.Name))
-				break
-			}
+	for i := range queues.Items {
+		queue := &queues.Items[i]
+		if name, found := firstMultiKueueCheck(queue.Spec.AdmissionChecksStrategy, checksByName); found {
+			queuesByCheck[name] = append(queuesByCheck[name], kueue.ClusterQueueReference(queue.Name))
 		}
 	}
 	return queuesByCheck, nil
+}
+
+func firstMultiKueueCheck(
+	strategy *kueue.AdmissionChecksStrategy,
+	checks sets.Set[kueue.AdmissionCheckReference],
+) (kueue.AdmissionCheckReference, bool) {
+	if strategy == nil {
+		return "", false
+	}
+	for _, rule := range strategy.AdmissionChecks {
+		if checks.Has(rule.Name) {
+			return rule.Name, true
+		}
+	}
+	return "", false
 }
 
 // workerClusterStatusSnapshot resolves each queue's workers and their current Active conditions.
@@ -96,32 +107,50 @@ func (a *ACReconciler) workerClusterStatusSnapshot(
 		if err != nil {
 			return nil, err
 		}
-		statuses := make(map[string]metav1.ConditionStatus, len(clusterNames))
-		for _, name := range clusterNames {
-			status, found := workers[name]
-			if !found {
-				cluster := &kueue.MultiKueueCluster{}
-				if err := a.client.Get(ctx, types.NamespacedName{Name: name}, cluster); err != nil {
-					if !apierrors.IsNotFound(err) {
-						return nil, err
-					}
-					workers[name] = nil
-					continue
-				}
-				value := metav1.ConditionUnknown
-				if condition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive); condition != nil {
-					value = condition.Status
-				}
-				status = &value
-				workers[name] = status
-			}
-			if status != nil {
-				statuses[name] = *status
-			}
+		statuses, err := a.workerStatusesForCheck(ctx, clusterNames, workers)
+		if err != nil {
+			return nil, err
 		}
 		for _, name := range queueNames {
 			snapshot[name] = statuses
 		}
 	}
 	return snapshot, nil
+}
+
+// workerStatusesForCheck collects the workers for one check, reusing reads across checks.
+func (a *ACReconciler) workerStatusesForCheck(
+	ctx context.Context,
+	names []string,
+	cache map[string]*metav1.ConditionStatus,
+) (map[string]metav1.ConditionStatus, error) {
+	statuses := make(map[string]metav1.ConditionStatus, len(names))
+	for _, name := range names {
+		status, found := cache[name]
+		if !found {
+			var err error
+			status, err = a.readWorkerStatus(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			cache[name] = status
+		}
+		if status != nil {
+			statuses[name] = *status
+		}
+	}
+	return statuses, nil
+}
+
+// readWorkerStatus returns nil for a missing worker and Unknown for a missing Active condition.
+func (a *ACReconciler) readWorkerStatus(ctx context.Context, name string) (*metav1.ConditionStatus, error) {
+	cluster := &kueue.MultiKueueCluster{}
+	if err := a.client.Get(ctx, types.NamespacedName{Name: name}, cluster); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	condition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
+	if condition == nil {
+		return new(metav1.ConditionUnknown), nil
+	}
+	return new(condition.Status), nil
 }

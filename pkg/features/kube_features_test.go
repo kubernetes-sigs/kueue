@@ -377,6 +377,31 @@ func TestFeatureGateDependencies(t *testing.T) {
 			wantErr: cmpopts.AnyError,
 		},
 
+		"MultiKueueMetricForClusterByStatus: enabled by default": {
+			feature: MultiKueueMetricForClusterByStatus,
+			wantEnabled: map[featuregate.Feature]bool{
+				MultiKueueMetricForClusterByStatus: true,
+			},
+		},
+		"MultiKueueMetricForClusterByStatus: requires MultiKueue": {
+			feature: MultiKueueMetricForClusterByStatus,
+			set: map[string]bool{
+				string(MultiKueue): false,
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		"MultiKueueMetricForClusterByStatus: both disabled together": {
+			feature: MultiKueueMetricForClusterByStatus,
+			set: map[string]bool{
+				string(MultiKueue):                         false,
+				string(MultiKueueMetricForClusterByStatus): false,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				MultiKueue:                         false,
+				MultiKueueMetricForClusterByStatus: false,
+			},
+		},
+
 		"DQOMultiKueueCapacityProvider: disabled by default": {
 			feature: DQOMultiKueueCapacityProvider,
 			wantEnabled: map[featuregate.Feature]bool{
