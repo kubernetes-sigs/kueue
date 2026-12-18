@@ -609,11 +609,11 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 	if assignment.RepresentativeMode() == Fit {
 		result := assignment.FindTopologyAssignments(ctx, a.cq, tasRequests, schdcache.WithWorkloadInfo(a.wl))
 		if failure := result.Failure(); failure != nil {
-			// There is at least one PodSet which does not fit
+			assignment.RecordPreemptionReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
 			assignment.ResolvePodSetFailure(
 				failure.PodSetName,
 				Preempt,
-				NewStatus(failure.Reason),
+				NewStatus(failure.Reason).WithNoFitReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed),
 			)
 		} else {
 			// All PodSets fit, we just update the TopologyAssignments

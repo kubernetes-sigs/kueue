@@ -624,7 +624,7 @@ func deferRefilledEntry(log logr.Logger, e *entry, mode flavorassigner.FlavorAss
 func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.quotaReservedReason = e.assignment.BlockedPreemptionReason(cq, e.Obj)
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}
