@@ -213,3 +213,64 @@ func TestFlavorScanStateOutdated(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchesSchedulingShape(t *testing.T) {
+	tests := map[string]struct {
+		recorded EquivalenceHash
+		current  EquivalenceHash
+		want     bool
+	}{
+		"same shape": {
+			recorded: "shape-a",
+			current:  "shape-a",
+			want:     true,
+		},
+		"different shape": {
+			recorded: "shape-a",
+			current:  "shape-b",
+			want:     false,
+		},
+		"unknown hash recorded is not a shape change": {
+			recorded: SchedulingHashUnknown,
+			current:  "shape-a",
+			want:     true,
+		},
+		"unknown current hash is not a shape change": {
+			recorded: "shape-a",
+			current:  SchedulingHashUnknown,
+			want:     true,
+		},
+		"both unknown": {
+			recorded: SchedulingHashUnknown,
+			current:  SchedulingHashUnknown,
+			want:     true,
+		},
+		// An empty hash is not the unknown sentinel. The requeue path blanks the hash
+		// only to force a recompute within the same update, so an empty value on
+		// either side means the two hashes describe different things and the recorded
+		// progress must not be reused.
+		"empty recorded hash does not match a real one": {
+			recorded: "",
+			current:  "shape-a",
+			want:     false,
+		},
+		"empty current hash does not match a real one": {
+			recorded: "shape-a",
+			current:  "",
+			want:     false,
+		},
+		"both empty": {
+			recorded: "",
+			current:  "",
+			want:     true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			state := FlavorScanState{SchedulingHash: tc.recorded}
+			if got := state.MatchesSchedulingShape(tc.current); got != tc.want {
+				t.Errorf("MatchesSchedulingShape(%q) = %v, want %v", tc.current, got, tc.want)
+			}
+		})
+	}
+}
