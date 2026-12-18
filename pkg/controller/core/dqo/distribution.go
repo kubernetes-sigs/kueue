@@ -184,7 +184,7 @@ func (r *Reconciler) checkManagedConflict(
 		return "", nil
 	}
 	ref := quotas.OrchestratorRef
-	if ref.Kind != dynamicQuotaOrchestratorKind || (ref.APIGroup != "" && ref.APIGroup != kueuealpha.SchemeGroupVersion.Group) {
+	if !isDynamicQuotaOrchestratorRef(ref) {
 		return fmt.Sprintf("%s %q already managed by %s/%s", kind, name, ref.Kind, ref.Name), nil
 	}
 	if ref.Name == orchestrator.Name {
@@ -227,6 +227,16 @@ func (r *Reconciler) checkManagedConflict(
 		return "", nil
 	}
 	return fmt.Sprintf("%s %q already managed by %s/%s", kind, name, ref.Kind, ref.Name), nil
+}
+
+func isDynamicQuotaOrchestratorRef(ref kueue.EffectiveQuotaStatusOrchestratorRef) bool {
+	return ref.Kind == dynamicQuotaOrchestratorKind &&
+		(ref.APIGroup == "" || ref.APIGroup == kueuealpha.SchemeGroupVersion.Group)
+}
+
+// ownsEffectiveQuotas reports whether the DynamicQuotaOrchestrator with the given name wrote the effective quotas.
+func ownsEffectiveQuotas(orchestratorName string, quotas *kueue.EffectiveQuotaStatus) bool {
+	return quotas != nil && isDynamicQuotaOrchestratorRef(quotas.OrchestratorRef) && quotas.OrchestratorRef.Name == orchestratorName
 }
 
 // subtreeCovers conservatively treats a missing root or target, or a cyclic
@@ -681,28 +691,49 @@ func (r *Reconciler) ancestry(
 		return ancestorUnknown, nil
 	}
 
+	found := false
+	missing, err := r.walkCohortAncestors(ctx, currentName, func(name string) bool {
+		found = name == candidate.Name
+		return !found
+	})
+	if found {
+		return ancestorPresent, nil
+	}
+	if errors.Is(err, errCohortCycle) ||
+		(target.Kind == kueuealpha.CohortSubtreeRootRefKind && missing != "" && missing == target.Name) {
+		return ancestorUnknown, nil
+	}
+	if err != nil {
+		return ancestorUnknown, err
+	}
+	return ancestorAbsent, nil
+}
+
+var errCohortCycle = errors.New("cycle in Cohort ancestry")
+
+// walkCohortAncestors visits each Cohort name starting at currentName, stopping
+// if yield returns false. A missing Cohort ends the walk as an implicit root,
+// and its name is returned so callers can distinguish a missing target.
+func (r *Reconciler) walkCohortAncestors(ctx context.Context, currentName string, yield func(string) bool) (string, error) {
 	visited := sets.New[string]()
 	for currentName != "" {
-		if currentName == candidate.Name {
-			return ancestorPresent, nil
-		}
 		if visited.Has(currentName) {
-			return ancestorUnknown, nil
+			return "", errCohortCycle
 		}
 		visited.Insert(currentName)
+		if !yield(currentName) {
+			return "", nil
+		}
 		var cohort kueue.Cohort
 		if err := r.client.Get(ctx, types.NamespacedName{Name: currentName}, &cohort); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return ancestorUnknown, err
+			if apierrors.IsNotFound(err) {
+				return currentName, nil
 			}
-			if target.Kind == kueuealpha.CohortSubtreeRootRefKind && currentName == target.Name {
-				return ancestorUnknown, nil
-			}
-			return ancestorAbsent, nil
+			return "", err
 		}
 		currentName = string(cohort.Spec.ParentName)
 	}
-	return ancestorAbsent, nil
+	return "", nil
 }
 
 // hasPrecedence returns true if a has precedence over b (i.e. created earlier, breaking ties with UID).
