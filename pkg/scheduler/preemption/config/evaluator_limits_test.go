@@ -91,7 +91,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 		// findCandidatesTwice checks the candidates of a second FindCandidates call
 		// of the same evaluator, rather than those of the first one.
 		findCandidatesTwice bool
-		wantOperation       preemptionConfigOperation
+		wantErr             error
 		want                map[string]policy.ConsumedLimits
 	}{
 		"matching limits are consumed": {
@@ -189,7 +189,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 		},
 		"no candidates are yielded without a snapshot of the PreemptionLimits": {
 			noSnapshot:       true,
-			wantOperation:    accessLimitsSnapshot,
+			wantErr:          errLimitsSnapshotUnavailable,
 			preemptionLimits: []kueuealpha.PreemptionLimit{*globalLimit.Clone().Limit(10).Obj()},
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
@@ -197,7 +197,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			want: map[string]policy.ConsumedLimits{},
 		},
 		"no candidates are yielded when a PreemptionLimit has an invalid selector": {
-			wantOperation: initializeLimiter,
+			wantErr: errInitializeLimiter,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).UID("invalid-uid").Limit(10).WindowSeconds(windowSeconds).
 					PreemptorClusterQueueSelector(&metav1.LabelSelector{
@@ -251,13 +251,8 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 				ctx, log, testingclock.NewFakeClock(now), preemptionConfig, preemptionLimits, preemptionExpectations,
 				preemptor, candidatesByName,
 			)
-			if tc.wantOperation != "" {
-				configErr, ok := errors.AsType[*preemptionConfigError](err)
-				if !ok || configErr.operation != tc.wantOperation || configErr.configName != preemptionConfig.Name {
-					t.Fatalf("expected %q error for config %q, got %v", tc.wantOperation, preemptionConfig.Name, err)
-				}
-			} else if err != nil {
-				t.Fatalf("unexpected constructor error: %v", err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("NewEvaluatorForPreemptionConfig() error = %v, want %v", err, tc.wantErr)
 			}
 
 			// When

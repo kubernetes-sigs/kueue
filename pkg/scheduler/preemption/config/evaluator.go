@@ -44,28 +44,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-var errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
-
-type preemptionConfigOperation string
-
-const (
-	accessLimitsSnapshot preemptionConfigOperation = "access limits snapshot"
-	initializeLimiter    preemptionConfigOperation = "initialize limiter"
+var (
+	errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
+	errInitializeLimiter         = errors.New("cannot initialize preemption limiter")
 )
-
-type preemptionConfigError struct {
-	operation  preemptionConfigOperation
-	configName string
-	err        error
-}
-
-func (e *preemptionConfigError) Error() string {
-	return fmt.Sprintf("configurable preemption initialization failed for PreemptionConfig %q: cannot %s: %v", e.configName, e.operation, e.err)
-}
-
-func (e *preemptionConfigError) Unwrap() error {
-	return e.err
-}
 
 // PreemptionEvaluator selects the preemption candidates according to the configuration.
 //
@@ -136,12 +118,12 @@ func NewEvaluatorForPreemptionConfig(
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil, &preemptionConfigError{operation: accessLimitsSnapshot, configName: preemptionConfig.Name, err: errLimitsSnapshotUnavailable}
+			return nil, errLimitsSnapshotUnavailable
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			return nil, &preemptionConfigError{operation: initializeLimiter, configName: preemptionConfig.Name, err: err}
+			return nil, fmt.Errorf("%w: %w", errInitializeLimiter, err)
 		}
 	}
 	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering), nil
