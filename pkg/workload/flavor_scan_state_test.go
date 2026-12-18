@@ -274,3 +274,139 @@ func TestMatchesSchedulingShape(t *testing.T) {
 		})
 	}
 }
+
+func TestFlavorScanStateRecordPodSet(t *testing.T) {
+	state := NewFlavorScanState(1, 3, 7, "shape-a")
+	first := map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("flavor-a"),
+	}
+	state.RecordPodSet(0, first)
+
+	// A PodSet index beyond the capacity the state was created with grows the slice
+	// instead of panicking, and leaves the untouched index empty.
+	third := map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("flavor-c"),
+	}
+	state.RecordPodSet(2, third)
+	if len(state.TriedFlavors) != 3 {
+		t.Fatalf("TriedFlavors has %d entries, want 3", len(state.TriedFlavors))
+	}
+	if state.TriedFlavors[1] != nil {
+		t.Errorf("PodSet 1 was never recorded, got %v", state.TriedFlavors[1])
+	}
+	if got := state.triedFlavorsForPodSetResource(2, corev1.ResourceCPU); !got.Equal(sets.New[kueue.ResourceFlavorReference]("flavor-c")) {
+		t.Errorf("PodSet 2 tried flavors = %v, want [flavor-c]", got)
+	}
+
+	// Recording the same PodSet again replaces its progress rather than merging.
+	state.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("flavor-b"),
+	})
+	if got := state.triedFlavorsForPodSetResource(0, corev1.ResourceCPU); !got.Equal(sets.New[kueue.ResourceFlavorReference]("flavor-b")) {
+		t.Errorf("PodSet 0 tried flavors = %v, want [flavor-b] after the second record", got)
+	}
+}
+
+func TestFlavorScanStateTriedFlavorsForGroup(t *testing.T) {
+	flavorA := kueue.ResourceFlavorReference("flavor-a")
+	flavorB := kueue.ResourceFlavorReference("flavor-b")
+	state := NewFlavorScanState(2, 0, 0, "shape-a")
+	state.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New(flavorA),
+	})
+
+	// The first PodSet with progress answers for the group, so a current flavor it
+	// has not tried yet comes back as the set to skip.
+	got := state.TriedFlavorsForGroup([]int{0, 1}, corev1.ResourceCPU, []kueue.ResourceFlavorReference{flavorA, flavorB})
+	if !got.Equal(sets.New(flavorA)) {
+		t.Errorf("TriedFlavorsForGroup = %v, want [flavor-a]", got)
+	}
+
+	// Once that progress already covers the current flavors there is nothing left to
+	// skip, so the group reports an empty set rather than a dead end.
+	got = state.TriedFlavorsForGroup([]int{0, 1}, corev1.ResourceCPU, []kueue.ResourceFlavorReference{flavorA})
+	if len(got) != 0 {
+		t.Errorf("TriedFlavorsForGroup = %v, want empty", got)
+	}
+
+	// A PodSet with no progress is skipped in favour of the next one in the group.
+	got = state.TriedFlavorsForGroup([]int{1, 0}, corev1.ResourceCPU, []kueue.ResourceFlavorReference{flavorB})
+	if !got.Equal(sets.New(flavorA)) {
+		t.Errorf("TriedFlavorsForGroup = %v, want [flavor-a] from the second PodSet", got)
+	}
+
+	// With no progress anywhere the group has nothing to skip.
+	if got := state.TriedFlavorsForGroup([]int{1, 2}, corev1.ResourceCPU, []kueue.ResourceFlavorReference{flavorA}); len(got) != 0 {
+		t.Errorf("TriedFlavorsForGroup = %v, want empty when no PodSet has progress", got)
+	}
+}
+
+func TestFlavorScanStateRestoreAfterRecompute(t *testing.T) {
+	flavorA := kueue.ResourceFlavorReference("flavor-a")
+	flavorB := kueue.ResourceFlavorReference("flavor-b")
+	flavorC := kueue.ResourceFlavorReference("flavor-c")
+
+	previous := NewFlavorScanState(2, 0, 1, "shape-a")
+	previous.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New(flavorA),
+	})
+	previous.RecordPodSet(1, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New(flavorB),
+	})
+
+	recomputed := NewFlavorScanState(2, 0, 1, "shape-a")
+	recomputed.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New(flavorC),
+	})
+	recomputed.RecordPodSet(1, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{})
+
+	recomputed.RestoreAfterRecompute(previous)
+
+	// A PodSet the recompute touched keeps the nomination's progress.
+	if got := recomputed.triedFlavorsForPodSetResource(0, corev1.ResourceCPU); !got.Equal(sets.New(flavorA)) {
+		t.Errorf("PodSet 0 tried flavors = %v, want the nomination's [flavor-a]", got)
+	}
+	// A PodSet the recompute left empty loses the earlier progress: the restore only
+	// fills entries the recompute recorded something for.
+	if got := recomputed.triedFlavorsForPodSetResource(1, corev1.ResourceCPU); len(got) != 0 {
+		t.Errorf("PodSet 1 tried flavors = %v, want empty after the recompute", got)
+	}
+}
+
+func TestFlavorScanStateClone(t *testing.T) {
+	flavorA := kueue.ResourceFlavorReference("flavor-a")
+	source := NewFlavorScanState(1, 4, 9, "shape-a")
+	source.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New(flavorA),
+	})
+
+	clone := source.Clone()
+	if clone == &source {
+		t.Fatal("Clone returned the same pointer")
+	}
+	if clone.SchedulingHash != source.SchedulingHash ||
+		clone.SchedulingCycle != source.SchedulingCycle ||
+		clone.AllocatableResourceGeneration != source.AllocatableResourceGeneration {
+		t.Errorf("Clone did not copy the scalar fields: %+v", clone)
+	}
+	if len(clone.TriedFlavors) != len(source.TriedFlavors) {
+		t.Fatalf("Clone has %d PodSet entries, want %d", len(clone.TriedFlavors), len(source.TriedFlavors))
+	}
+
+	// The inner sets are copied, so recording more progress on the source does not
+	// change the clone.
+	source.RecordPodSet(0, map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+		corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("flavor-b"),
+	})
+	source.TriedFlavors[0][corev1.ResourceCPU].Insert("flavor-c")
+	if got := clone.triedFlavorsForPodSetResource(0, corev1.ResourceCPU); !got.Equal(sets.New(flavorA)) {
+		t.Errorf("clone tried flavors = %v, want [flavor-a] unaffected by the source", got)
+	}
+
+	// A state that recorded nothing still clones to an empty slice; the length is what
+	// callers rely on, whether the copy is nil or empty.
+	empty := NewFlavorScanState(0, 0, 0, "shape-a")
+	if got := empty.Clone(); len(got.TriedFlavors) != 0 {
+		t.Errorf("cloning an empty state produced %d PodSet entries", len(got.TriedFlavors))
+	}
+}
