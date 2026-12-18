@@ -148,7 +148,7 @@ fake_gopherage() {
       cat "${@:1:$#-2}" >"${out}"
       ;;
     junit)
-      printf '<testsuite>\n<testcase name="OVERALL">\n<property name="coverage" value="50.0"/>\n</testcase>\n</testsuite>\n'
+      printf '<testsuite>\n<testcase class_name="go_coverage" name="OVERALL">\n<property name="coverage" value="50.0"/>\n</testcase>\n</testsuite>\n'
       ;;
     *) echo "unexpected gopherage $*" >&2; return 1 ;;
   esac
@@ -158,10 +158,10 @@ fake_gopherage() {
 # and filtered.cov. PREFIX ends with the job name; PULLS is "N:SHA ...".
 # TOTAL is the shard job's UNIT_TOTAL_SHARDS (default 2). "-" omits it.
 build() {
-  local prefix=$1 id=$2 state=$3 type=$4 base=$5 pulls="" n total=${7:-2} envjson=""
+  local prefix=$1 id=$2 state=$3 type=$4 base=$5 pulls="" n total=${7:-2} envjson="" envname=${8:-UNIT_TOTAL_SHARDS}
   for n in ${6:-}; do pulls+="${pulls:+,}{\"number\":${n%%:*},\"sha\":\"${n#*:}\"}"; done
   if [[ "${total}" != "-" ]]; then
-    envjson="{\"name\":\"UNIT_TOTAL_SHARDS\",\"value\":\"${total}\"}"
+    envjson="{\"name\":\"${envname}\",\"value\":\"${total}\"}"
   fi
   mkdir -p "${FX}/${prefix}/${id}/artifacts"
   printf '{"spec":{"job":"%s","type":"%s","pod_spec":{"containers":[{"env":[%s]}]},"refs":{"base_sha":"%s","pulls":[%s]}},"status":{"state":"%s"}}\n' \
@@ -463,6 +463,60 @@ name="postsubmit batch-only old shard count fails red"
 out=$(UNIT_COVERAGE_SHARDS=3 run "${name}" 1 "$(post "${M6}")" "${M6}")
 grep -q "UNIT_COVERAGE_SHARDS" "${tmp}/log" || fail "${name}: no UNIT_COVERAGE_SHARDS in the log"
 rm -rf "${FX}/${BATCH}/${SHARD0}/301" "${FX}/${BATCH}/${SHARD1}/301"
+
+# E2E uses the same exact-ref and tested-tree matching, but an explicit job
+# list and instrumentation check. These are fixture names, not Prow jobs.
+E2E_A=pull-kueue-coverage-fixture-a
+E2E_B=pull-kueue-coverage-fixture-b
+for job in "${E2E_A}" "${E2E_B}"; do
+  build "${PR_LOGS}/1/${job}" 500 success presubmit "${B0}" "1:${P1}" true E2E_COVERAGE
+done
+name="e2e presubmit writes a separate profile"
+out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+  APPEAR_SECONDS=0 SLEEP_HOOK='' run "${name}" 0 "$(presubmit 1 "${P1}" "${B0}")")
+check "${name}" "${out}/e2e" ".commit == \"${P1}\" and (.shards | length == 2)"
+[[ -s "${out}/e2e/filtered.cov" && ! -e "${out}/filtered.cov" ]] || fail "${name}: unit/e2e isolation"
+grep -q 'name="E2E OVERALL"' "${out}/e2e/junit_coverage.xml" || fail "${name}: TestGrid layer name"
+
+name="e2e postsubmit matches the tested tree"
+out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+  run "${name}" 0 "$(post "${M1}")" "${M1}")
+check "${name}" "${out}/e2e" ".commit == \"${M1}\" and (.shards | length == 2)"
+
+for value in false -; do
+  build "${PR_LOGS}/1/${E2E_B}" 500 success presubmit "${B0}" "1:${P1}" "${value}" E2E_COVERAGE
+  name="e2e rejects instrumentation ${value}"
+  out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+    run "${name}" 1 "$(post "${M1}")" "${M1}")
+  grep -q 'E2E_COVERAGE=true' "${tmp}/log" || fail "${name}: no instrumentation diagnostic"
+  [[ ! -e "${out}/e2e/filtered.cov" ]] || fail "${name}: incomplete profile written"
+done
+
+build "${PR_LOGS}/1/${E2E_B}" 500 success presubmit "${B0}" "1:${P1}" true E2E_COVERAGE
+rm "${FX}/${PR_LOGS}/1/${E2E_B}/500/artifacts/filtered.cov"
+name="e2e missing profile fails"
+out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+  run "${name}" 1 "$(post "${M1}")" "${M1}")
+[[ ! -e "${out}/e2e/filtered.cov" ]] || fail "${name}: incomplete profile written"
+
+build "${PR_LOGS}/1/${E2E_B}" 500 success presubmit "${M1}" "1:${P1}" true E2E_COVERAGE
+name="e2e does not combine different refs"
+out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+  APPEAR_SECONDS=0 SLEEP_HOOK='' run "${name}" 0 "$(presubmit 1 "${P1}" "${B0}")")
+check "${name}" "${out}/e2e" 'has("skipped")'
+[[ ! -e "${out}/e2e/filtered.cov" ]] || fail "${name}: mixed-ref profile written"
+
+build "${PR_LOGS}/1/${E2E_B}" 500 failure presubmit "${B0}" "1:${P1}" true E2E_COVERAGE
+name="e2e failed suite fails aggregate"
+out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${E2E_A} ${E2E_B}" \
+  APPEAR_SECONDS=0 SLEEP_HOOK='' run "${name}" 1 "$(presubmit 1 "${P1}" "${B0}")")
+[[ ! -e "${out}/e2e/filtered.cov" ]] || fail "${name}: failed suite profile written"
+
+for jobs in "" "${E2E_A} ${E2E_A}" "invalid/job"; do
+  name="e2e invalid job list ${jobs//\//-}"
+  out=$(COVERAGE_KIND=e2e E2E_COVERAGE_JOBS="${jobs}" \
+    run "${name}" 1 "$(presubmit 1 "${P1}" "${B0}")")
+done
 
 if [[ -s "${failures}" ]]; then
   echo "$(($(wc -l <"${failures}"))) failure(s)" >&2

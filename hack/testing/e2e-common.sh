@@ -41,6 +41,10 @@ if [[ "${E2E_MODE}" != "ci" && "${E2E_MODE}" != "dev" ]]; then
     exit 2
 fi
 
+# shellcheck source=hack/testing/e2e-coverage.sh
+source "${ROOT_DIR}/hack/testing/e2e-coverage.sh"
+e2e_coverage_init
+
 # When set (truthy), external operators are forcefully re-installed_version even in E2E_MODE=dev.
 export E2E_ENFORCE_OPERATOR_UPDATE="${E2E_ENFORCE_OPERATOR_UPDATE:-false}"
 
@@ -714,6 +718,9 @@ function cluster_create {
     kubectl config --kubeconfig="$kubeconfig" use-context "kind-$cluster"
     kubectl get nodes --kubeconfig="$kubeconfig" > "$ARTIFACTS/$cluster-nodes.log" || true
     kubectl describe pods --kubeconfig="$kubeconfig" -n kube-system > "$ARTIFACTS/$cluster-system-pods.log" || true
+    if [[ "${E2E_COVERAGE:-false}" == true ]]; then
+        e2e_coverage_prepare "$cluster"
+    fi
 }
 
 function prepare_kueue_image {
@@ -1045,6 +1052,9 @@ function cluster_kueue_deploy {
         build_and_apply_kueue_manifests "$1" "${ROOT_DIR}/config/networkpolicy"
     fi
 
+    if [[ "${E2E_COVERAGE:-false}" == true ]]; then
+        e2e_coverage_patch "$1"
+    fi
     e2e_timed "${1:+$(basename "$1")/}kueue_wait_ready" wait_for_kueue_controller_operator "$1"
 }
 
