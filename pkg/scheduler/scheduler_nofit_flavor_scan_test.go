@@ -19,12 +19,14 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -354,5 +356,37 @@ func (h *twoFlavorHarness) expectAdmittedOnSecondFlavor(t *testing.T) {
 		_ = h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl)
 		t.Errorf("pending admitted on flavor %q, want tas-flavor-b: the first flavor has quota but no node large enough; conditions: %v",
 			got, wl.Status.Conditions)
+	}
+}
+
+// TestScheduleKeepsTopologyFailureWhenNoAlternativeFits pins the reported reason when the
+// retry finds nothing: the first flavor has quota but cannot place the PodSet, and the second
+// flavor has no quota at all. The retry records the first flavor as rejected, lands on the
+// second flavor's NoFit, and without the original rejection the Workload condition and the
+// warning event would say the second flavor is out of quota, which is not why the Workload
+// cannot run.
+func TestScheduleKeepsTopologyFailureWhenNoAlternativeFits(t *testing.T) {
+	h := newFirstFlavorHarness(t, "1")
+	h.runCycles(1)
+
+	var wl kueue.Workload
+	if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
+		t.Fatalf("Getting the pending Workload: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if cond == nil {
+		t.Fatalf("the pending Workload has no %s condition: %v", kueue.WorkloadQuotaReserved, wl.Status.Conditions)
+	}
+	if cond.Reason != kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed {
+		t.Errorf("QuotaReserved reason = %q, want %q: the flavor with quota could not place the PodSet",
+			cond.Reason, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
+	}
+	if !strings.Contains(cond.Message, "doesn't allow to fit") {
+		t.Errorf("QuotaReserved message = %q, want it to explain the topology placement failure",
+			cond.Message)
+	}
+	if strings.Contains(cond.Message, "insufficient quota") {
+		t.Errorf("QuotaReserved message = %q, want the placement failure, not the next flavor's quota",
+			cond.Message)
 	}
 }

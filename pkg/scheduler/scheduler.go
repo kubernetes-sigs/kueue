@@ -510,6 +510,39 @@ func (s *Scheduler) retryPlacementRejectedFlavors(
 	e *entry,
 	snapshot *schdcache.Snapshot,
 ) bool {
+	// The retry replaces the assignment, so the rejection this cycle started from is kept
+	// here. When no alternative flavor fits, the retry's own NoFit describes a different
+	// flavor and a different reason, and reporting that instead would hide why the flavor
+	// that had quota could not place the PodSet: the Workload condition and the warning
+	// event would say the workload exceeds its quota, which is true of the flavor that was
+	// tried next but is not why the workload cannot run.
+	originalAssignment := e.assignment
+	originalMessage := e.inadmissibleMsg
+	if s.retryPlacementRejectedFlavorsOnce(ctx, log, e, snapshot) {
+		return true
+	}
+	if originalAssignment.PlacementFailure == nil {
+		return false
+	}
+	// Keep the scan progress the retry recorded, so the next cycle still starts past the
+	// flavor that could not place the PodSet, and report the rejection this cycle began
+	// with.
+	scanState := e.assignment.FlavorScanState
+	e.assignment = originalAssignment
+	e.assignment.FlavorScanState = scanState
+	e.FlavorScanState = &e.assignment.FlavorScanState
+	e.inadmissibleMsg = originalMessage
+	return false
+}
+
+// retryPlacementRejectedFlavorsOnce runs the bounded recompute behind
+// retryPlacementRejectedFlavors and reports whether an alternative flavor fits.
+func (s *Scheduler) retryPlacementRejectedFlavorsOnce(
+	ctx context.Context,
+	log logr.Logger,
+	e *entry,
+	snapshot *schdcache.Snapshot,
+) bool {
 	// One retry per flavor other than the one that failed: with a single flavor there is
 	// nothing to advance to, and rejecting it would only replace the placement message with
 	// "no TAS flavor assigned".
