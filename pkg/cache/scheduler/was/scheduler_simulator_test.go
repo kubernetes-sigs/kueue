@@ -537,17 +537,15 @@ func TestPreemptWorkload(t *testing.T) {
 	}
 
 	admittedVariant := &kueue.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "wl1-h100",
-			Namespace: existingPodNamespace,
-			UID:       "wl1-h100-uid",
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					APIVersion: kueue.SchemeGroupVersion.String(),
-					Kind:       "Workload",
-					Name:       existingPodWlName,
-					UID:        "wl1-uid",
-				},
+		Name:      "wl1-h100",
+		Namespace: existingPodNamespace,
+		UID:       "wl1-h100-uid",
+		OwnerReferences: []metav1.OwnerReference{
+			{
+				APIVersion: kueue.SchemeGroupVersion.String(),
+				Kind:       "Workload",
+				Name:       existingPodWlName,
+				UID:        "wl1-uid",
 			},
 		},
 		Status: kueue.WorkloadStatus{
