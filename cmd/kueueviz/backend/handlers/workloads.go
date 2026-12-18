@@ -19,6 +19,8 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -148,24 +150,51 @@ func (h *Handlers) WorkloadEventsWebSocketHandler() gin.HandlerFunc {
 
 		h.webSocketHandler(func(ctx context.Context) (any, error) {
 			return h.fetchWorkloadEvents(ctx, namespace, workloadName)
-		}, gvks, workloadEventFilter(namespace, workloadName))(c)
+		}, gvks, workloadEventTrigger(namespace, workloadName))(c)
 	}
 }
 
-func workloadEventFilter(namespace, name string) informerFilter {
+func workloadEventTrigger(namespace, name string) informerTrigger {
 	target := cache.NewObjectName(namespace, name)
-	return func(gvk schema.GroupVersionKind, oldObj, obj any) bool {
-		if gvk != WorkloadsGVK() {
-			return true
+	var pending atomic.Bool
+	return func(gvk schema.GroupVersionKind, oldObj, obj any, notify func()) {
+		if gvk == WorkloadsGVK() {
+			// An informer can report a delete and recreate as a single update.
+			if oldObj != nil && oldObj.(*kueue.Workload).UID == obj.(*kueue.Workload).UID {
+				return
+			}
+			if key, err := cache.DeletionHandlingObjectToName(obj); err != nil || key != target {
+				return
+			}
+		} else if !eventMayReferToWorkload(obj, target) && (oldObj == nil || !eventMayReferToWorkload(oldObj, target)) {
+			return
 		}
-		// Only a change of identity can affect the Event lookup. An informer
-		// can report a delete followed by a create as a single update.
-		if oldObj != nil && oldObj.(*kueue.Workload).UID == obj.(*kueue.Workload).UID {
-			return false
+
+		// Start the window at the first notification. Waiting for a quiet
+		// period can leave the previous Workload's events visible indefinitely.
+		if pending.CompareAndSwap(false, true) {
+			time.AfterFunc(debounceDelay, func() {
+				pending.Store(false)
+				notify()
+			})
 		}
-		key, err := cache.DeletionHandlingObjectToName(obj)
-		return err == nil && key == target
 	}
+}
+
+// The UID is resolved when fetching the snapshot, since the Workload may
+// have been recreated without the viewer having permission to watch it.
+func eventMayReferToWorkload(obj any, target cache.ObjectName) bool {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	event, ok := obj.(*corev1.Event)
+	if !ok {
+		// A tombstone without an object cannot rule out a relevant deletion.
+		return true
+	}
+	ref := event.InvolvedObject
+	return event.Namespace == target.Namespace && (ref.Name == "" || ref.Name == target.Name) &&
+		(ref.Kind == "" || ref.Kind == WorkloadsGVK().Kind)
 }
 
 func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadName string) ([]corev1.Event, error) {

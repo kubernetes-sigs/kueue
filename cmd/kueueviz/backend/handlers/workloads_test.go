@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -34,7 +35,6 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -444,47 +444,58 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 }
 
 func TestWorkloadEventsDuringWorkloadChurn(t *testing.T) {
-	events, workloads := newMockInformer(), newMockInformer()
-	client := newMockClient(map[schema.GroupVersionKind]*mockInformer{
-		EventsGVK():    events,
-		WorkloadsGVK(): workloads,
-	})
-	conn := dialWebSocketRoute(t, New(client, nil, nil), "/ws/workload/ns-1/wl-1/events")
-	readTextMessage(t, conn)
-	waitUntil(t, testTimeout, testPollInterval, func() bool {
-		return events.AddEventHandlerCallCount() == 1 && workloads.AddEventHandlerCallCount() == 1
-	}, "expected Event and Workload handlers")
+	synctest.Test(t, func(t *testing.T) {
+		wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+		wl.UID = "original"
+		updated := wl.DeepCopy()
+		updated.ResourceVersion = "2"
+		replacement := wl.DeepCopy()
+		replacement.UID = "replacement"
+		event := &corev1.Event{
+			Namespace:      wl.Namespace,
+			InvolvedObject: corev1.ObjectReference{Kind: "Workload", Name: wl.Name, UID: wl.UID},
+		}
+		jobEvent := event.DeepCopy()
+		jobEvent.InvolvedObject.Kind = "Job"
+		jobEvent.InvolvedObject.UID = "job"
 
-	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
-	wl.UID = "original"
-	updated := wl.DeepCopy()
-	updated.ResourceVersion = "2"
-	other := makeWorkloadObj("ns-2", "wl-1", "lq-1")
-	handler := workloads.handlers[0]
-
-	// Neither notification should reset the pending refresh timer.
-	go func() {
-		ticker := time.NewTicker(debounceDelay / 4)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-t.Context().Done():
-				return
-			case <-ticker.C:
-				handler.OnAdd(other, false)
-				handler.OnUpdate(wl, updated)
+		trigger := workloadEventTrigger(wl.Namespace, wl.Name)
+		var refreshes atomic.Int32
+		notify := func() { refreshes.Add(1) }
+		checkRefreshes := func(want int32) {
+			t.Helper()
+			synctest.Wait()
+			if got := refreshes.Load(); got != want {
+				t.Fatalf("got %d refreshes, want %d", got, want)
 			}
 		}
-	}()
 
-	events.triggerAdd(&corev1.Event{InvolvedObject: corev1.ObjectReference{UID: wl.UID}})
-	readTextMessage(t, conn)
-	replacement := wl.DeepCopy()
-	replacement.UID = "replacement"
-	handler.OnUpdate(wl, replacement)
-	readTextMessage(t, conn)
-	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"})
-	readTextMessage(t, conn)
+		trigger(WorkloadsGVK(), nil, makeWorkloadObj("ns-2", wl.Name, "lq-1"), notify)
+		trigger(WorkloadsGVK(), wl, updated, notify)
+		trigger(EventsGVK(), nil, jobEvent, notify)
+		time.Sleep(debounceDelay)
+		checkRefreshes(0)
+
+		// Events for the previous UID must not postpone the replacement's refresh.
+		trigger(WorkloadsGVK(), wl, replacement, notify)
+		for range 3 {
+			time.Sleep(debounceDelay / 4)
+			trigger(EventsGVK(), nil, event, notify)
+			checkRefreshes(0)
+		}
+		time.Sleep(debounceDelay / 4)
+		checkRefreshes(1)
+
+		trigger(EventsGVK(), nil, cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123", Obj: event}, notify)
+		time.Sleep(debounceDelay)
+		checkRefreshes(2)
+		trigger(WorkloadsGVK(), nil, cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"}, notify)
+		time.Sleep(debounceDelay)
+		checkRefreshes(3)
+		trigger(EventsGVK(), nil, &corev1.Event{Namespace: wl.Namespace, InvolvedObject: corev1.ObjectReference{UID: replacement.UID}}, notify)
+		time.Sleep(debounceDelay)
+		checkRefreshes(4)
+	})
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
