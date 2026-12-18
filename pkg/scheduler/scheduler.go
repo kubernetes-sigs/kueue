@@ -548,9 +548,9 @@ func (s *Scheduler) retryPlacementRejectedFlavorsOnce(
 	// usable would skip it forever.
 	var recorded []int
 	defer func() {
-		if retried {
-			return
-		}
+		// The record only serves this retry: once it returns, whether an alternative fit or
+		// not, the next nomination has to consider every flavor again. A rejection left on a
+		// requeued Workload would skip a flavor that may have become usable.
 		for _, psIdx := range recorded {
 			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
 		}

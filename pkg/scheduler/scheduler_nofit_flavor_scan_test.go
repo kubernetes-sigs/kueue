@@ -521,3 +521,104 @@ func (h *threeFlavorHarness) expectAdmittedOnThirdFlavor(t *testing.T) {
 			got, wl.Status.Conditions)
 	}
 }
+
+// TestScheduleRetriesTwoPodSetsRejectedOnOneFlavor covers a budget spent per PodSet and flavor
+// pair rather than per flavor: both PodSets fail placement on the first flavor, and only the
+// second flavor has a node large enough for them. A budget of one recompute per flavor stops
+// after the first PodSet and leaves the Workload NoFit with a usable flavor behind it.
+func TestScheduleRetriesTwoPodSetsRejectedOnOneFlavor(t *testing.T) {
+	h := newTwoPodSetHarness(t)
+	h.runCycles(1)
+
+	var wl kueue.Workload
+	if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
+		t.Fatalf("Getting the pending Workload: %v", err)
+	}
+	if !workload.HasQuotaReservation(&wl) {
+		t.Fatalf("pending has no quota reservation, want an admission on tas-flavor-b; conditions: %v", wl.Status.Conditions)
+	}
+	got := wl.Status.Admission.PodSetAssignments
+	if len(got) != 2 {
+		t.Fatalf("got %d PodSet assignments, want 2: %v", len(got), got)
+	}
+	for _, psa := range got {
+		if flavor := psa.Flavors[corev1.ResourceCPU]; flavor != "tas-flavor-b" {
+			t.Errorf("PodSet %q assigned to flavor %q, want tas-flavor-b: the first flavor has no node large enough for either PodSet",
+				psa.Name, flavor)
+		}
+	}
+}
+
+// newTwoPodSetHarness builds two flavors that both have quota for a two-PodSet Workload. The
+// node under the first flavor is too small for a single PodSet, the node under the second is
+// large enough for both.
+func newTwoPodSetHarness(t *testing.T) *firstFlavorHarness {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	topology := *utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	queues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("tas-lq", "default").ClusterQueue("tas-cq").Obj(),
+	}
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("node-a").
+			Label("tas-flavor", "a").
+			Label(corev1.LabelHostname, "node-a").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+		*testingnode.MakeNode("node-b").
+			Label("tas-flavor", "b").
+			Label(corev1.LabelHostname, "node-b").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("4"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+	resourceFlavors := []kueue.ResourceFlavor{
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-a").
+			NodeLabel("tas-flavor", "a").
+			TopologyName("tas-single-level").
+			Obj(),
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-b").
+			NodeLabel("tas-flavor", "b").
+			TopologyName("tas-single-level").
+			Obj(),
+	}
+	clusterQueue := *utiltestingapi.MakeClusterQueue("tas-cq").
+		Cohort("tas-cohort").
+		QueueingStrategy(kueue.StrictFIFO).
+		Preemption(kueue.ClusterQueuePreemption{
+			WithinClusterQueue:  kueue.PreemptionPolicyNever,
+			ReclaimWithinCohort: kueue.PreemptionPolicyNever,
+		}).
+		FlavorFungibility(kueue.FlavorFungibility{
+			WhenCanBorrow:  kueue.MayStopSearch,
+			WhenCanPreempt: kueue.TryNextFlavor,
+		}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-flavor-a").Resource(corev1.ResourceCPU, "2040m").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("tas-flavor-b").Resource(corev1.ResourceCPU, "2040m").Obj(),
+		).
+		Obj()
+	pending := utiltestingapi.MakeWorkload("pending", "default").
+		Queue("tas-lq").
+		Creation(now).
+		Priority(equalTestPriority).
+		PodSets(
+			*utiltestingapi.MakePodSet("one", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj(),
+			*utiltestingapi.MakePodSet("two", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj(),
+		).
+		Obj()
+	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
+}
