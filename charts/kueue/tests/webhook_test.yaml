@@ -192,8 +192,17 @@ tests:
               || (has(object.metadata.annotations) && ('kueue.x-k8s.io/pod-suspending-parent' in object.metadata.annotations || 'kueue.x-k8s.io/pod-group-name' in object.metadata.annotations))
               || (oldObject != null && ((has(oldObject.metadata.labels) && ('kueue.x-k8s.io/queue-name' in oldObject.metadata.labels || 'kueue.x-k8s.io/managed' in oldObject.metadata.labels || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.labels)) || (has(oldObject.metadata.annotations) && ('kueue.x-k8s.io/pod-suspending-parent' in oldObject.metadata.annotations || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.annotations))))
     asserts:
+      - exists:
+          path: webhooks[?(@.name == "mpod.kb.io")].matchConditions
+        documentIndex: 0
+      - exists:
+          path: webhooks[?(@.name == "mjob.kb.io")].objectSelector
+        documentIndex: 0
       - notExists:
           path: webhooks[?(@.name == "mjob.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "mdeployment.kb.io")].matchConditions
         documentIndex: 0
       - notExists:
           path: webhooks[?(@.name == "mstatefulset.kb.io")].matchConditions
@@ -202,13 +211,31 @@ tests:
           path: webhooks[?(@.name == "mclusterqueue.kb.io")].matchConditions
         documentIndex: 0
       - notExists:
+          path: webhooks[?(@.name == "mworkload.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
           path: webhooks[?(@.name == "mpod.kb.io")].objectSelector
         documentIndex: 0
+      - exists:
+          path: webhooks[?(@.name == "vpod.kb.io")].matchConditions
+        documentIndex: 1
+      - exists:
+          path: webhooks[?(@.name == "vjob.kb.io")].objectSelector
+        documentIndex: 1
       - notExists:
           path: webhooks[?(@.name == "vjob.kb.io")].matchConditions
         documentIndex: 1
       - notExists:
+          path: webhooks[?(@.name == "vdeployment.kb.io")].matchConditions
+        documentIndex: 1
+      - notExists:
+          path: webhooks[?(@.name == "vstatefulset.kb.io")].matchConditions
+        documentIndex: 1
+      - notExists:
           path: webhooks[?(@.name == "vclusterqueue.kb.io")].matchConditions
+        documentIndex: 1
+      - notExists:
+          path: webhooks[?(@.name == "vworkload.kb.io")].matchConditions
         documentIndex: 1
       - notExists:
           path: webhooks[?(@.name == "vpod.kb.io")].objectSelector
