@@ -237,58 +237,6 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 	})
 }
 
-func TestGenerateLegacyWorkloadNameWithExtra(t *testing.T) {
-	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
-
-	cases := map[string]struct {
-		featureGates map[featuregate.Feature]bool
-		ownerName    string
-		ownerUID     types.UID
-		extra        string
-		want         string
-	}{
-		"short name with extra": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ShortWorkloadNames: false,
-			},
-			ownerName: "name",
-			ownerUID:  "uid",
-			extra:     "1",
-			want:      "job-name-2514c",
-		},
-		"long owner name truncated with extra (ShortWorkloadNames=false)": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ShortWorkloadNames: false,
-			},
-			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
-			ownerUID:  "uid",
-			extra:     "1",
-			want:      "job-marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-l-3ce7e",
-		},
-		"long owner name truncated with extra (ShortWorkloadNames=true)": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ShortWorkloadNames: true,
-			},
-			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
-			ownerUID:  "uid",
-			extra:     "1",
-			want:      "job-marketing-campaign-autumn-2024-region-north-america-d-3ce7e",
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			for fg, enabled := range tc.featureGates {
-				features.SetFeatureGateDuringTest(t, fg, enabled)
-			}
-			got := GenerateLegacyWorkloadNameWithExtra(tc.ownerName, tc.ownerUID, gvk, tc.extra)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("Unexpected legacy workload name (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
 func TestGenerateWorkloadNameWithGeneration(t *testing.T) {
 	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
 
@@ -526,7 +474,7 @@ func TestGenerateWorkloadNamePrefix(t *testing.T) {
 			prefix := GenerateWorkloadNamePrefix(tc.ownerName, uid, gvk)
 			ordinaryName := GetWorkloadNameForOwnerWithGVK(tc.ownerName, uid, gvk)
 			sliceName := GenerateWorkloadNameWithExtra(tc.ownerName, uid, gvk, "1")
-			legacySliceName := GenerateLegacyWorkloadNameWithExtra(tc.ownerName, uid, gvk, "1")
+			legacySliceName := generateWorkloadNameWithHash(workloadNamePrefix(tc.ownerName, gvk), tc.ownerName, uid, gvk, "1", hashLength)
 
 			for kind, wlName := range map[string]string{
 				"ordinary":     ordinaryName,
@@ -549,66 +497,52 @@ func TestMatchesWorkloadSliceName(t *testing.T) {
 		shortWorkloadNames bool
 		ownerName          string
 		extra              string
-		observed           func(owner metav1.Object) string
+		observed           string
 		want               bool
 	}{
 		"matches current 10-char slice name": {
 			ownerName: "my-job",
 			extra:     "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "3")
-			},
-			want: true,
+			observed:  "job-my-job-c338cff1ab",
+			want:      true,
 		},
 		"matches legacy 5-char slice name": {
 			ownerName: "my-job",
 			extra:     "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateLegacyWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "3")
-			},
-			want: true,
+			observed:  "job-my-job-c338c",
+			want:      true,
 		},
 		"matches current 10-char slice name for long owner name (ShortWorkloadNames=true)": {
 			shortWorkloadNames: true,
 			ownerName:          longName,
 			extra:              "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "3")
-			},
-			want: true,
+			observed:           "job-marketing-campaign-autumn-2024-region-north-amer-348dfb59cf",
+			want:               true,
 		},
 		"matches legacy 5-char slice name for long owner name (ShortWorkloadNames=true)": {
 			shortWorkloadNames: true,
 			ownerName:          longName,
 			extra:              "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateLegacyWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "3")
-			},
-			want: true,
+			observed:           "job-marketing-campaign-autumn-2024-region-north-america-d-348df",
+			want:               true,
 		},
 		"rejects stale generation current slice name": {
 			ownerName: "my-job",
 			extra:     "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "1")
-			},
-			want: false,
+			observed:  "job-my-job-da75ee7a4f",
+			want:      false,
 		},
 		"rejects stale generation legacy slice name": {
 			ownerName: "my-job",
 			extra:     "3",
-			observed: func(owner metav1.Object) string {
-				return GenerateLegacyWorkloadNameWithExtra(owner.GetName(), owner.GetUID(), gvk, "1")
-			},
-			want: false,
+			observed:  "job-my-job-da75e",
+			want:      false,
 		},
 		"empty extra matches 5-char name": {
 			ownerName: "my-job",
 			extra:     "",
-			observed: func(owner metav1.Object) string {
-				return GetWorkloadNameForOwnerWithGVK(owner.GetName(), owner.GetUID(), gvk)
-			},
-			want: true,
+			observed:  "job-my-job-cd350",
+			want:      true,
 		},
 	}
 
@@ -617,8 +551,9 @@ func TestMatchesWorkloadSliceName(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ShortWorkloadNames, tc.shortWorkloadNames)
 
 			owner := &metav1.ObjectMeta{Name: tc.ownerName, UID: "uid-123"}
-			if got := MatchesWorkloadSliceName(tc.observed(owner), owner, gvk, tc.extra); got != tc.want {
-				t.Errorf("MatchesWorkloadSliceName() = %t, want %t", got, tc.want)
+			got := MatchesWorkloadSliceName(tc.observed, owner, gvk, tc.extra)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("MatchesWorkloadSliceName() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}

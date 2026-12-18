@@ -64,8 +64,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 	scaleUpManager := elasticBuilder.Clone().ScaleFirstWorkerGroup(3).Obj()
 	scaleUpWorkloadName := jobframework.GenerateWorkloadNameWithExtra(
 		scaleUpManager.Name, scaleUpManager.UID, gvk, GetWorkloadNameExtraPart(scaleUpManager))
-	legacyScaleUpWorkloadName := jobframework.GenerateLegacyWorkloadNameWithExtra(
-		scaleUpManager.Name, scaleUpManager.UID, gvk, GetWorkloadNameExtraPart(scaleUpManager))
 
 	// autoscaledManager and autoscaledWorker model an autoscaling elastic RayCluster
 	// whose worker-side scale-up to 3 replicas is already reflected on the manager.
@@ -353,7 +351,7 @@ func TestMultiKueueAdapter(t *testing.T) {
 					Obj(),
 			},
 			operation: func(ctx context.Context, adapter jobframework.MultiKueueAdapter, managerClient, workerClient client.Client) error {
-				_, err := adapter.SyncJob(ctx, managerClient, workerClient, types.NamespacedName{Name: "raycluster1", Namespace: TestNamespace}, legacyScaleUpWorkloadName, "origin1")
+				_, err := adapter.SyncJob(ctx, managerClient, workerClient, types.NamespacedName{Name: "raycluster1", Namespace: TestNamespace}, "raycluster-raycluster1-faedf", "origin1")
 				return err
 			},
 			wantManagersRayClusters: []rayv1.RayCluster{
@@ -361,7 +359,7 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 			wantWorkerRayClusters: []rayv1.RayCluster{
 				*elasticBuilder.Clone().
-					PrebuiltWorkloadLabel(legacyScaleUpWorkloadName).
+					PrebuiltWorkloadLabel("raycluster-raycluster1-faedf").
 					Label(kueue.MultiKueueOriginLabel, "origin1").
 					ScaleFirstWorkerGroup(3).
 					Obj(),
