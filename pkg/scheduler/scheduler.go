@@ -630,7 +630,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 
-	if mode == flavorassigner.Preempt && s.blockPreempt(log, e, snapshot, cq) {
+	if mode == flavorassigner.Preempt && s.blockPreempt(ctx, log, e, snapshot, cq) {
 		return
 	}
 
@@ -731,10 +731,17 @@ func deferRefilledEntry(log logr.Logger, e *entry, mode flavorassigner.FlavorAss
 // blockPreempt reports whether an entry in Preempt mode cannot issue
 // preemptions, because there are no preemption candidates or its
 // preemption gate is closed.
-func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
+func (s *Scheduler) blockPreempt(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.quotaReservedReason = e.assignment.BlockedPreemptionReason(cq, e.Obj)
+		// Preserve the existing reason when only the device check blocks fit.
+		// Planner causes still apply when the topology capacity itself is full.
+		if e.quotaReservedReason == kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed &&
+			features.Enabled(features.KueueDRADeviceFeasibility) && snapshot.UsesDevices(e.Obj) &&
+			cq.Fits(e.assignmentUsage(log)) == schdcache.FitsCheckOk && !e.devicesFit(ctx, log, snapshot, cq, nil) {
+			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		}
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}
@@ -1629,7 +1636,7 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 	if s.queues.QueueSecondPassIfNeeded(ctx, e.Obj, e.SecondPassIteration) {
 		log.V(3).
 			Info("Workload re-queued for second pass", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "localQueue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "status", e.status)
-		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "SecondPassFailed", "SecondPassFailed", api.TruncateEventMessage(e.inadmissibleMsg))
+		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "SecondPassFailed", "SecondPassFailed", "%s", api.TruncateEventMessage(e.inadmissibleMsg))
 		return
 	}
 
@@ -1664,7 +1671,7 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 			}
 			log.Error(err, "Could not update Workload status")
 		}
-		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, api.TruncateEventMessage(e.inadmissibleMsg))
+		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, "%s", api.TruncateEventMessage(e.inadmissibleMsg))
 	}
 }
 
