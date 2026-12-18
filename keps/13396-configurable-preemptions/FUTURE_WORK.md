@@ -6,7 +6,12 @@
   - [Examples with Custom Ordering](#examples-with-custom-ordering)
     - [Story 1 - Defragmentation with Explicit Priority Ordering](#story-1---defragmentation-with-explicit-priority-ordering)
     - [Story 2 - Hero Workload with Explicit Priority Ordering](#story-2---hero-workload-with-explicit-priority-ordering)
-- [Post-Backfill Fair Sharing Re-Verification](#post-backfill-fair-sharing-re-verification)
+- [Fair Sharing Checks on Configurable Rules](#fair-sharing-checks-on-configurable-rules)
+  - [Proposed API for Fair Sharing Selectors](#proposed-api-for-fair-sharing-selectors)
+  - [Fair Sharing DRS Ordering](#fair-sharing-drs-ordering)
+  - [Dynamically Adjusted Candidate Generation (DACG)](#dynamically-adjusted-candidate-generation-dacg)
+  - [Post-Backfill Fair Sharing Re-Verification](#post-backfill-fair-sharing-re-verification)
+  - [Alternatives Considered for Fair Sharing Selectors](#alternatives-considered-for-fair-sharing-selectors)
 - [Minimum Trigger Duration (MinTriggerRequiredDuration)](#minimum-trigger-duration-mintriggerrequiredduration)
   - [Proposed API for Minimum Trigger Duration](#proposed-api-for-minimum-trigger-duration)
   - [Examples with Minimum Trigger Duration](#examples-with-minimum-trigger-duration)
@@ -17,7 +22,7 @@
 
 ## Configurable Candidate Ordering
 
-As of v0.22, candidates use the [default candidate ordering](README.md#default-candidate-ordering): the standard ordering, preceded by the Fair Sharing DRS path for tiers that have a `fairSharing` selector.
+As of v0.22, candidates of Configurable rules use the [default candidate ordering](README.md#default-candidate-ordering).
 
 In future iterations, we plan to reintroduce the `Ordering` field in `PreemptionConfigSpec` to allow cluster administrators to configure custom multi-key ordering comparator chains (including `QueueOrderTimestamp`, so equal-priority preemption with Fair Sharing and defragmentation can tie-break by newest queue-order timestamp).
 Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](README.md#proposed-api-preemptionconfig).
@@ -166,7 +171,7 @@ the order is currently based on:
 
 Therefore, the proposed custom ordering fields were designed to cover and generalize this well.
 
-Because DRS values depend on the dynamic state of the cluster, workloads selected for preemption directly affect the relative ordering of remaining candidates when DRS-based ordering fields (such as `ClusterQueueDRS`, `LocalQueueDRS`, or share-based criteria) are used. Custom DRS-based ordering therefore builds on the Dynamically Adjusted Candidate Generation (DACG) design added in v0.22 (see [README.md](README.md#dynamically-adjusted-candidate-generation-dacg-since-v022)).
+Because DRS values depend on the dynamic state of the cluster, workloads selected for preemption directly affect the relative ordering of remaining candidates when DRS-based ordering fields (such as `ClusterQueueDRS`, `LocalQueueDRS`, or share-based criteria) are used. Custom DRS-based ordering therefore builds on [Dynamically Adjusted Candidate Generation (DACG)](#dynamically-adjusted-candidate-generation-dacg).
 Every custom ordering key must be defined for every candidate so all queue heads compare consistently.
 
 ### Examples with Custom Ordering
@@ -213,11 +218,139 @@ spec:
       direction: "Ascending"
 ```
 
-## Post-Backfill Fair Sharing Re-Verification
+## Fair Sharing Checks on Configurable Rules
 
-In v0.22, the verification after backfilling covers victims picked only through `fairSharing` selectors ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
+In v0.22, Fair Sharing preemption is available in a `PreemptionConfig` through [BuiltIn rules](README.md#built-in-algorithm-rules-algorithm-builtin-since-v022), and the candidates of Configurable rules are not share-checked.
+A future iteration can add a `fairSharing` selector, so that a Configurable rule (for example a defragmentation rule) only selects workloads that pass a Fair Sharing share check with its own strategy.
+The design below was proposed for v0.22 before BuiltIn rules (see [Reusing the Built-in Algorithms](README.md#reusing-the-built-in-algorithms)).
+Global `fairSharing.preemptionStrategies` would not apply to `fairSharing` selectors: each selector sets its own `strategy`.
+
+### Proposed API for Fair Sharing Selectors
+
+```go
+type PreemptionConfigPreemptionCandidateSelector struct {
+  // ... other candidate selector fields ...
+
+  // fairSharing filters candidates using Fair Sharing Dominant Resource Share (DRS) checks.
+  // Requires quota to be set in this candidate selector and global Fair Sharing to be enabled
+  // in Kueue's configuration.
+  // Compares shares at the branches just below the Lowest Common Ancestor (AlmostLCA) of the
+  // preemptor and candidate, re-checked after each simulated eviction.
+  // If not specified, no Fair Sharing constraints are enforced.
+  //
+  // +optional
+  FairSharing *PreemptionConfigFairSharingConstraint `json:"fairSharing,omitempty"`
+}
+
+// PreemptionConfigFairSharingStrategy chooses how Dominant Resource Shares (DRS) are compared
+// to decide whether preempting a candidate is fair.
+// For every value, shares are re-read before each candidate, so several workloads from one
+// ClusterQueue can be selected while the check holds.
+// Values match Kueue's global fairSharing.preemptionStrategies (see KEP-1714):
+// - "LessThanOrEqualToFinalShare": fair if the preemptor's branch share (after admission) is
+//   less than or equal to the candidate's branch share (after eviction).
+// - "LessThanInitialShare": fair if the preemptor's branch share (after admission) is strictly
+//   less than the candidate's branch share (before eviction).
+//
+// +enum
+// +kubebuilder:validation:Enum=LessThanOrEqualToFinalShare;LessThanInitialShare
+type PreemptionConfigFairSharingStrategy string
+
+const (
+  // PreemptionConfigFairSharingLessThanOrEqualToFinalShare allows preemption when the preemptor's
+  // post-admission share is less than or equal to the candidate's post-eviction share.
+  PreemptionConfigFairSharingLessThanOrEqualToFinalShare PreemptionConfigFairSharingStrategy = "LessThanOrEqualToFinalShare"
+
+  // PreemptionConfigFairSharingLessThanInitialShare allows preemption when the preemptor's
+  // post-admission share is strictly less than the candidate's pre-eviction share.
+  PreemptionConfigFairSharingLessThanInitialShare PreemptionConfigFairSharingStrategy = "LessThanInitialShare"
+)
+
+// PreemptionConfigFairSharingConstraint defines Fair Sharing (DRS) filtering for candidates.
+type PreemptionConfigFairSharingConstraint struct {
+  // strategy selects the DRS comparison strategy at AlmostLCA(preemptor, candidate).
+  //
+  // +required
+  Strategy PreemptionConfigFairSharingStrategy `json:"strategy,omitempty"`
+}
+```
+
+### Fair Sharing DRS Ordering
+
+**Fair Sharing DRS ordering** is added in front of the [default candidate ordering](README.md#default-candidate-ordering) for any trigger tier where global Fair Sharing is enabled and a matching rule has a `fairSharing` selector.
+In that tier, every candidate is ranked by its **DRS path (highest first)** before the standard rules:
+
+- **One order for every candidate:** All candidates in the tier use this same key, including workloads in the preemptor's own ClusterQueue and workloads matched by non-`fairSharing` selectors.
+  Workloads from the most over-share part of the Cohort tree go first; Fair Sharing candidates are not grouped ahead of or behind other candidates.
+  Using one ordering keeps candidate selection deterministic.
+- **What the DRS path is:** The list of Dominant Resource Shares (DRS) along the path from just below the root Cohort down to the candidate's ClusterQueue.
+  These values include the incoming workload's usage in the preemptor's ClusterQueue and update after each simulated eviction.
+- **How two paths are compared:** Walk both paths from the top (below the root Cohort); the first level with a higher DRS wins.
+  If one path ends at a ClusterQueue while the other goes into a sub-Cohort with the same DRS, the sub-Cohort comes first.
+  Equal paths (such as two workloads in the same ClusterQueue) fall through to the standard rules.
+- **Outside the Cohort tree:** Candidates from another Cohort tree rank last on the DRS key.
+
+Tiers with no `fairSharing` selector use only the standard rules.
+
+### Dynamically Adjusted Candidate Generation (DACG)
+
+This section describes the algorithm that implements the `fairSharing` selector and the DRS ordering above.
+It is not part of the API: another implementation that selects the same victims would be equally valid.
+
+Because `quota` checks, `fairSharing` checks, and DRS paths change after every simulated eviction, the evaluator cannot sort a flat list once.
+Instead, it picks candidates one by one from **Per-Selector, Per-ClusterQueue Priority Queues** (min-heaps).
+Building the heaps takes `O(n)` and each pick takes `O(log(n/c) + c)` (up to the number of selectors and Cohort tree depth), where `n` is candidate workloads and `c` is ClusterQueues. This avoids a full `O(n log n)` sort when only a few victims are needed.
+
+1. **Build a min-heap per queue:** Group workloads by `(CandidateSelector, ClusterQueue)` using only static selector fields.
+   Every workload in a queue shares the same DRS path, so its internal order is fixed (the standard ordering).
+   Build a min-heap for each queue once when the tier starts; workloads are popped lazily as needed.
+2. **Pick the best head:** Read current DRS values from the simulated state and pick in two steps, using the tier's [DRS ordering](#fair-sharing-drs-ordering).
+   First pick the best front workload among the active queues of each ClusterQueue, then pick the top one among those per-ClusterQueue winners.
+   With AdmissionFairSharing, LocalQueue usage is compared only between workloads of one ClusterQueue, so comparing all heads at once could depend on the comparison order.
+3. **Run dynamic checks:** Before accepting the picked workload, check its queue's dynamic rules:
+
+   | Queue selector | Dynamic check on the picked workload | If the check fails |
+   | -------------- | ------------------------------------ | ------------------ |
+   | No `quota` | None. | — |
+   | `quota: Borrowing` | The workload uses a resource needed by the preemptor that its ClusterQueue, and every Cohort below the LCA with the preemptor, is still borrowing. | Drop the queue if its ClusterQueue, or any of its ancestor Cohorts below the LCA with the preemptor, no longer borrows any needed resource; otherwise skip this workload. Both are permanent because borrowing only goes down during a search. |
+   | `fairSharing: LessThanOrEqualToFinalShare` | The selector's `quota` check, then the share check with this workload removed. | Park the whole queue if the preemptor's branch share is above the candidate's branch share before eviction, because no workload in the queue can pass; otherwise park this workload. |
+   | `fairSharing: LessThanInitialShare` | The selector's `quota` check, then the share check on current shares. | Park the whole queue. |
+
+   Validation already forbids `quota` and `fairSharing` on the preemptor's own ClusterQueue, so own-queue workloads are never gated.
+   If a check fails, pick again.
+4. **Wake parked candidates:** Parked workloads and queues are kept, not discarded.
+   Whenever a victim is picked from the preemptor's own ClusterQueue or from a ClusterQueue sharing a Cohort with it below the root, the preemptor's share (and the usage of its ancestor Cohorts) can drop, so parked items return to their original spot and can be tried again ([issue #14122](https://github.com/kubernetes-sigs/kueue/issues/14122)).
+5. **Keep selectors separate and avoid duplicates:** Dropping or parking one queue never affects other queues for the same ClusterQueue, so a workload can still be picked through another selector.
+   The evaluator tracks already-picked workloads and skips them in other queues.
+   The eviction message records every rule and selector whose checks the workload passed when picked.
+6. **Backfill and verify:** Once the preemptor fits, reverse-order backfilling puts back every victim the preemptor does not need.
+   Then each remaining victim that was picked only through `fairSharing` selectors is checked again in the final state (incoming workload admitted, remaining victims evicted).
+   It must pass the share check of at least one of those selectors.
+   If a victim fails, none of the selected victims is preempted (including victims from earlier tiers), as in `spec.preemption` Fair Sharing ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
+   This holds even if the victim set before backfilling passed every check.
+   The preemptor then stays pending, unless the `FairSharingPreemptWithinClusterQueueFallback` retry finds victims.
+   Victims that also passed a selector without `fairSharing` are not checked; see [Post-Backfill Fair Sharing Re-Verification](#post-backfill-fair-sharing-re-verification).
+   `FairSharingVerifyFinalTargets` controls this step, and `FairSharingPreemptWithinClusterQueueFallback` the retry.
+
+The dynamic checks reuse the same share math, strategies, and per-resource borrowing logic as `spec.preemption` Fair Sharing; only the candidate loop is new.
+
+### Post-Backfill Fair Sharing Re-Verification
+
+The verification after backfilling (DACG step 6) covers victims picked only through `fairSharing` selectors ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
 A victim that also passed a selector without `fairSharing` is not verified.
 In the future, we should look into whether such victims need a share check too, weighing stricter fairness against cluster utilization.
+
+### Alternatives Considered for Fair Sharing Selectors
+
+**Splitting `quota` and `fairSharing`.**
+We considered one combined `quota` enum holding both borrowing values and DRS strategies (such as `DRSLessThanOrEqualToFinalShare` and `DRSLessThanInitialShare`):
+- _Drawbacks_: Mixes borrowing state with Fair Sharing strategies, breaks consistency with Kueue's existing `PreemptionStrategy` names, and creates an enum explosion if new borrowing modes are added later.
+- _Advantages_: One field in YAML instead of two.
+
+**Global Fair Sharing interaction.**
+We considered **implicit inheritance**: automatically appending rules from global `fairSharing.preemptionStrategies` when a `PreemptionConfig` has no `fairSharing` selectors in a Fair Sharing cluster:
+- _Drawbacks_: Adds hidden behavior, makes it impossible to opt a ClusterQueue out of Fair Sharing preemption, and conflicts with `PreemptionConfig` being the single source of truth in Beta.
+- _Advantages_: Less risk of turning off Fair Sharing preemption by mistake during migration (addressed instead by the webhook warning).
 
 ## Minimum Trigger Duration (MinTriggerRequiredDuration)
 
