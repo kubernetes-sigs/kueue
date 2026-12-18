@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -54,6 +55,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -1697,6 +1699,139 @@ func TestSnapshotTreeMembershipOfInactiveClusterQueues(t *testing.T) {
 	}
 }
 
+func TestSnapshotPreemptionConfig(t *testing.T) {
+	type cqPreemptionConfig struct {
+		Name   *string
+		Config *kueuealpha.PreemptionConfig
+	}
+	configV1 := utiltestingalpha.MakePreemptionConfig("config").Obj()
+	configV2 := utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj()
+	testCases := map[string]struct {
+		disableGate bool
+		// configs are added to the cache in order, so a later one updates an
+		// earlier one with the same name.
+		configs []*kueuealpha.PreemptionConfig
+		// deleted are deleted from the cache after configs are added.
+		deleted []string
+		want    map[kueue.ClusterQueueReference]cqPreemptionConfig
+	}{
+		"PreemptionConfig in the cache": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV1},
+				"cq-none": {},
+			},
+		},
+		"updated PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1, configV2},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV2},
+				"cq-none": {},
+			},
+		},
+		"deleted PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			deleted: []string{"config"},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"PreemptionConfig not in the cache": {
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"ConfigurablePreemptions disabled": {
+			disableGate: true,
+			configs:     []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {},
+				"cq-none": {},
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, !tc.disableGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, cq := range []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj(),
+				utiltestingapi.MakeClusterQueue("cq-none").Obj(),
+			} {
+				if err := cache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Failed adding ClusterQueue: %v", err)
+				}
+			}
+			for _, pc := range tc.configs {
+				cache.AddOrUpdatePreemptionConfig(pc)
+			}
+			for _, name := range tc.deleted {
+				cache.DeletePreemptionConfig(name)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			got := make(map[kueue.ClusterQueueReference]cqPreemptionConfig, len(tc.want))
+			for cqName := range tc.want {
+				cq := snapshot.ClusterQueue(cqName)
+				got[cqName] = cqPreemptionConfig{Name: cq.PreemptionConfigName, Config: cq.PreemptionConfig}
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected PreemptionConfigs in the snapshot (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSnapshotKeepsPreemptionConfig checks that each snapshot has its own copy
+// of the PreemptionConfig: a change to one snapshot's copy does not reach the
+// cache, and a snapshot keeps the version it was taken with when the cache later
+// replaces or deletes it, so one scheduling cycle uses one version of the rules.
+func TestSnapshotKeepsPreemptionConfig(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+	cq := utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed adding ClusterQueue: %v", err)
+	}
+	takeSnapshot := func() *Snapshot {
+		t.Helper()
+		snapshot, err := cache.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("unexpected error while building snapshot: %v", err)
+		}
+		return snapshot
+	}
+
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj())
+	takeSnapshot().ClusterQueue("cq").PreemptionConfig.Labels["version"] = "changed in a snapshot"
+	snapshotV1 := takeSnapshot()
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj())
+	snapshotV2 := takeSnapshot()
+	cache.DeletePreemptionConfig("config")
+	snapshotDeleted := takeSnapshot()
+
+	want := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj(),
+		"taken with version 2": utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj(),
+		"taken after delete":   nil,
+	}
+	got := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": snapshotV1.ClusterQueue("cq").PreemptionConfig,
+		"taken with version 2": snapshotV2.ClusterQueue("cq").PreemptionConfig,
+		"taken after delete":   snapshotDeleted.ClusterQueue("cq").PreemptionConfig,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected PreemptionConfigs in the snapshots (-want,+got):\n%s", diff)
+	}
+}
+
 func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
 	testCases := map[string]struct {
@@ -1945,86 +2080,151 @@ func TestSnapshotUsesTASNodesOf(t *testing.T) {
 		utiltestingapi.MakeResourceFlavor("tas-rack-zone-a").TopologyName("rack").NodeLabel("zone", "a").Obj(),
 		utiltestingapi.MakeResourceFlavor("non-tas-zone-a").NodeLabel("zone", "a").Obj(),
 	}
-	makeNode := func(name string, labels map[string]string) *corev1.Node {
-		n := node.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse("2"),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready()
-		for k, v := range labels {
-			n = n.Label(k, v)
-		}
-		return n.Obj()
-	}
+	readyNode := node.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
 	nodes := []*corev1.Node{
-		makeNode("node-zone-a-pool-p", map[string]string{"zone": "a", "pool": "p", "rack": "r1"}),
-		makeNode("node-zone-a", map[string]string{"zone": "a", "rack": "r1"}),
+		readyNode.Clone().Name("node-zone-a-pool-p").
+			Label(corev1.LabelHostname, "node-zone-a-pool-p").
+			Label("zone", "a").Label("pool", "p").Label("rack", "r1").Obj(),
+		readyNode.Clone().Name("node-zone-a").
+			Label(corev1.LabelHostname, "node-zone-a").
+			Label("zone", "a").Label("rack", "r1").Obj(),
 	}
-	// admittedWorkload returns a Workload admitted with the flavor and, unless
-	// the level is empty, assigned to the domain of that topology level.
-	admittedWorkload := func(flavor kueue.ResourceFlavorReference, level, domain string) *kueue.Workload {
-		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			Request(corev1.ResourceCPU, "1")
-		psa := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-			Assignment(corev1.ResourceCPU, flavor, "1")
-		if level != "" {
-			ps = ps.RequiredTopologyRequest(level)
-			psa = psa.TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{level}).
-				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{domain}, 1).Obj()).
-				Obj())
-		}
-		return utiltestingapi.MakeWorkload("wl", "").
-			PodSets(*ps.Obj()).
-			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa.Obj()).Obj(), now).
-			Obj()
-	}
-
 	testCases := map[string]struct {
 		workload *kueue.Workload
 		flavors  []kueue.ResourceFlavorReference
 		want     bool
 	}{
 		"workload on the same flavor as the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    true,
 		},
 		"workload on another flavor, on a node shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-pool-p", corev1.LabelHostname, "node-zone-a-pool-p"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-pool-p", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a-pool-p"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    true,
 		},
 		"workload on another flavor, on a node not shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
+			want:    false,
 		},
 		"workload on a node of only one of the checked flavors": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
-			want:     true,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
+			want:    true,
 		},
 		// Only flavors with a hostname leaf level account for the usage of each
 		// other on the nodes they share.
 		"workload on a node shared with a checked flavor without a hostname leaf level": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
+			want:    false,
 		},
 		"workload on a flavor without a hostname leaf level, on a rack named like a node of the checked flavor": {
-			workload: admittedWorkload("tas-rack-zone-a", "rack", "node-zone-a"),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest("rack").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "tas-rack-zone-a", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    false,
 		},
 		// Workloads without TAS run pods on nodes too, but Kueue tracks those pods
 		// only as non-TAS usage of the nodes, not as TAS usage of the workload, so
 		// such workloads never count as using the nodes of the checked flavor.
 		"workload on a flavor without TAS, on nodes shared with the checked flavor": {
-			workload: admittedWorkload("non-tas-zone-a", "", ""),
-			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
-			want:     false,
+			workload: utiltestingapi.MakeWorkload("wl", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "non-tas-zone-a", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
+			flavors: []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:    false,
 		},
 	}
 	for name, tc := range testCases {

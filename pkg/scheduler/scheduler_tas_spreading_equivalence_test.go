@@ -81,7 +81,7 @@ func TestScheduleTASSpreadingAcrossJobUIDs(t *testing.T) {
 							"cq": {"default/a-2"},
 						},
 						wantEvents: []utiltesting.EventRecord{
-							utiltesting.MakeEventRecord("default", "a-2", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+							utiltesting.MakeEventRecord("default", "a-2", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 							utiltesting.MakeEventRecord("default", "b-1", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 							utiltesting.MakeEventRecord("default", "b-1", "Admitted", corev1.EventTypeNormal).Obj(),
 						},

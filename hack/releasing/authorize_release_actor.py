@@ -21,16 +21,16 @@ from typing import Any
 import yaml
 
 
-def is_authorized(
-    actor: str, owners_aliases: str, authorized_aliases: list[str]
-) -> bool:
-    """Return whether the actor belongs to an alias allowed to run release operations."""
+def get_authorized_actors(
+    owners_aliases: str, authorized_aliases: list[str]
+) -> set[str]:
+    """Return the members of aliases allowed to run release operations."""
     document: Any = yaml.safe_load(owners_aliases)
     if not isinstance(document, dict) or not isinstance(document.get("aliases"), dict):
         raise ValueError("OWNERS_ALIASES must contain an aliases mapping.")
 
     aliases = document["aliases"]
-    authorized = False
+    actors: set[str] = set()
     for alias in authorized_aliases:
         if alias not in aliases:
             raise ValueError(f"Alias {alias!r} not listed in OWNERS_ALIASES.")
@@ -41,9 +41,15 @@ def is_authorized(
             raise ValueError(
                 f"OWNERS_ALIASES alias {alias!r} must contain a list of names."
             )
-        if actor in members:
-            authorized = True
-    return authorized
+        actors.update(members)
+    return actors
+
+
+def is_authorized(
+    actor: str, owners_aliases: str, authorized_aliases: list[str]
+) -> bool:
+    """Return whether the actor belongs to an alias allowed to run release operations."""
+    return actor in get_authorized_actors(owners_aliases, authorized_aliases)
 
 
 def main() -> int:

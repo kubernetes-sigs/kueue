@@ -14,7 +14,7 @@ The following experimental controllers are developed alongside Kueue but are not
 
 ### Kueue Populator
 
-[Kueue Populator](https://github.com/kubernetes-sigs/kueue/tree/main/cmd/experimental/kueue-populator) automatically creates `LocalQueue` resources in namespaces that match a `ClusterQueue`'s `namespaceSelector`. This simplifies provisioning for multi-tenant clusters where `LocalQueue`s should follow namespace lifecycle.
+[Kueue Populator](https://github.com/kubernetes-sigs/kueue/tree/release-0.21/cmd/experimental/kueue-populator) automatically creates `LocalQueue` resources in namespaces that match a `ClusterQueue`'s `namespaceSelector`. This simplifies provisioning for multi-tenant clusters where `LocalQueue`s should follow namespace lifecycle.
 
 **Status:** Experimental  
 **Build & Deploy:** Independent binary and Helm chart

@@ -11171,12 +11171,9 @@ func TestReconciler_ExcessPodDeletedWhileClusterQueueIsDeleted(t *testing.T) {
 func TestPod_IsActive(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
-	type fields struct {
-		pod  corev1.Pod
-		list corev1.PodList
-	}
 	tests := map[string]struct {
-		fields                 fields
+		pod                    corev1.Pod
+		list                   corev1.PodList
 		enableFastQuotaRelease bool
 		want                   bool
 	}{
@@ -11184,69 +11181,63 @@ func TestPod_IsActive(t *testing.T) {
 			want: false,
 		},
 		"PodGroup_NotActive": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "deleted-with-expired-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
-							DeletionGracePeriodSeconds: new(int64(30)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "succeeded",
-							Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-						},
-						{
-							Name:   "failed",
-							Status: corev1.PodStatus{Phase: corev1.PodFailed},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "deleted-with-expired-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
+						DeletionGracePeriodSeconds: new(int64(30)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "succeeded",
+						Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+					},
+					{
+						Name:   "failed",
+						Status: corev1.PodStatus{Phase: corev1.PodFailed},
 					},
 				},
 			},
 		},
 		"PodGroup_GatedRunning_NotActive": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name: "gated-running",
-							Spec: corev1.PodSpec{
-								SchedulingGates: []corev1.PodSchedulingGate{
-									{Name: podconstants.SchedulingGateName},
-								},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name: "gated-running",
+						Spec: corev1.PodSpec{
+							SchedulingGates: []corev1.PodSchedulingGate{
+								{Name: podconstants.SchedulingGateName},
 							},
-							Status: corev1.PodStatus{Phase: corev1.PodRunning},
 						},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
 			want: false,
 		},
 		"PodGroup_Active": {
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "deleted-with-expired-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
-							DeletionGracePeriodSeconds: new(int64(30)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "succeeded",
-							Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-						},
-						{
-							Name:   "failed",
-							Status: corev1.PodStatus{Phase: corev1.PodFailed},
-						},
-						{
-							Name:                       "deleted-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "deleted-with-expired-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-time.Minute))),
+						DeletionGracePeriodSeconds: new(int64(30)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "succeeded",
+						Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+					},
+					{
+						Name:   "failed",
+						Status: corev1.PodStatus{Phase: corev1.PodFailed},
+					},
+					{
+						Name:                       "deleted-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11254,15 +11245,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_PodWithDeletionTimestamp_Inactive": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11270,15 +11259,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodWithDeletionTimestampWithinGrace_Active": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-within-grace",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-within-grace",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(30 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11286,15 +11273,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodPastDeletionTimestamp_Inactive": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-past-deadline",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-past-deadline",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11302,15 +11287,13 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_Disabled_PodAtDeletionTimestamp_Active": {
 			enableFastQuotaRelease: false,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-at-deadline",
-							DeletionTimestamp:          new(metav1.NewTime(now)),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-at-deadline",
+						DeletionTimestamp:          new(metav1.NewTime(now)),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11318,19 +11301,17 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_MixedGroup_SomeTerminating_SomeRunning": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-pod",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:   "running-pod",
-							Status: corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-pod",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:   "running-pod",
+						Status: corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11338,21 +11319,19 @@ func TestPod_IsActive(t *testing.T) {
 		},
 		"FastQuotaRelease_AllTerminating": {
 			enableFastQuotaRelease: true,
-			fields: fields{
-				list: corev1.PodList{
-					Items: []corev1.Pod{
-						{
-							Name:                       "terminating-pod-1",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(90)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
-						{
-							Name:                       "terminating-pod-2",
-							DeletionTimestamp:          new(metav1.NewTime(now.Add(-5 * time.Second))),
-							DeletionGracePeriodSeconds: new(int64(300)),
-							Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
-						},
+			list: corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						Name:                       "terminating-pod-1",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-10 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(90)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
+					},
+					{
+						Name:                       "terminating-pod-2",
+						DeletionTimestamp:          new(metav1.NewTime(now.Add(-5 * time.Second))),
+						DeletionGracePeriodSeconds: new(int64(300)),
+						Status:                     corev1.PodStatus{Phase: corev1.PodRunning},
 					},
 				},
 			},
@@ -11363,8 +11342,8 @@ func TestPod_IsActive(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.FastQuotaReleaseInPodIntegration, tt.enableFastQuotaRelease)
 			p := &Pod{
-				pod:   tt.fields.pod,
-				list:  tt.fields.list,
+				pod:   tt.pod,
+				list:  tt.list,
 				clock: testingclock.NewFakeClock(now),
 			}
 			if got := p.IsActive(); got != tt.want {

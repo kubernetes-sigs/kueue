@@ -1,6 +1,6 @@
 {
   "name": "kueueviz-frontend",
-  "version": "0.21.1",
+  "version": "0.21.2",
   "private": true,
   "description": "Frontend dashboard for visualizing Kueue status",
   "main": "src/index.jsx",
@@ -38,12 +38,12 @@
     "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "^5.1.1",
     "depcheck": "^1.4.7",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "globals": "^17.15.0",
-    "jsdom": "^31.2.0",
+    "jsdom": "^31.3.0",
     "prettier": "3.10.3",
     "serve": "^14.2.8",
-    "vite": "^8.4.2",
+    "vite": "^8.4.3",
     "vitest": "^5.1.2"
   },
   "browserslist": {

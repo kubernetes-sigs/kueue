@@ -15,9 +15,10 @@ limitations under the License.
 */
 
 // Package helm tests how configuration values and image tags carry across Helm
-// upgrades of charts/kueue and the experimental Kueue Populator and Priority
-// Booster charts. It runs Helm's install and upgrade actions with in-memory
-// release storage and a fake Kubernetes client, so no cluster is needed.
+// upgrades of charts/kueue, the experimental Kueue Priority Booster chart and
+// a wrapper chart that depends on charts/kueue. It runs Helm's install and
+// upgrade actions with in-memory release storage and a fake Kubernetes client,
+// so no cluster is needed.
 package helm
 
 import (
@@ -50,12 +51,11 @@ const (
 	absent      = "<absent>"
 	null        = "<nil>"
 
-	kueueConfigMap     = releaseName + "-manager-config"
-	populatorConfigMap = releaseName + "-kueue-populator-config"
+	kueueConfigMap = releaseName + "-manager-config"
 )
 
 // Staged copies of the charts, set by TestMain.
-var kueueDir, populatorDir, priorityBoosterDir string
+var kueueDir, priorityBoosterDir string
 
 // TestMain copies the charts to a temporary directory before the tests run.
 // `make verify` packages the charts in parallel, which rewrites their
@@ -72,11 +72,9 @@ func runWithStagedCharts(m *testing.M) int {
 	}
 	defer os.RemoveAll(dir)
 	kueueDir = filepath.Join(dir, "kueue")
-	populatorDir = filepath.Join(dir, "kueue-populator")
 	priorityBoosterDir = filepath.Join(dir, "kueue-priority-booster")
 	for src, dst := range map[string]string{
-		filepath.Join("..", "..", "charts", "kueue"):                                                                   kueueDir,
-		filepath.Join("..", "..", "cmd", "experimental", "kueue-populator", "charts", "kueue-populator"):               populatorDir,
+		filepath.Join("..", "..", "charts", "kueue"): kueueDir,
 		filepath.Join("..", "..", "cmd", "experimental", "kueue-priority-booster", "charts", "kueue-priority-booster"): priorityBoosterDir,
 	} {
 		if err := copyChart(src, dst); err != nil {
@@ -154,18 +152,6 @@ func newDefaultChart(t *testing.T) *chart.Chart {
 	return c
 }
 
-// populatorChart attaches the Kueue chart from this repository as the
-// Populator's dependency, so the test needs no `helm dependency build`.
-func populatorChart(t *testing.T) *chart.Chart {
-	t.Helper()
-	c, err := loader.Load(populatorDir)
-	if err != nil {
-		t.Fatalf("Loading the Populator chart: %v", err)
-	}
-	c.SetDependencies(kueueChart(t))
-	return c
-}
-
 // priorityBoosterChart attaches the Kueue chart from this repository as the
 // Priority Booster's dependency, so the test needs no `helm dependency build`.
 func priorityBoosterChart(t *testing.T) *chart.Chart {
@@ -186,26 +172,46 @@ func noSchemaChart(t *testing.T) *chart.Chart {
 	return c
 }
 
-// legacyPopulatorChart is the Populator chart with a Kueue dependency from
-// before structured overrides.
-func legacyPopulatorChart(t *testing.T) *chart.Chart {
-	c := populatorChart(t)
-	c.SetDependencies(legacyYAMLChart(t))
+// wrapperChart is a chart with the Kueue chart from this repository as an
+// optional dependency, like the charts that install Kueue with their own
+// components.
+func wrapperChart(t *testing.T) *chart.Chart {
+	return newWrapperChart(t, kueueChart(t))
+}
+
+// legacyWrapperChart is the wrapper chart with a Kueue dependency from before
+// structured overrides.
+func legacyWrapperChart(t *testing.T) *chart.Chart {
+	return newWrapperChart(t, legacyYAMLChart(t))
+}
+
+// wrapperDefaultChart is the wrapper chart with a structured override in its
+// own values, as a wrapper chart would ship.
+func wrapperDefaultChart(t *testing.T) *chart.Chart {
+	c := wrapperChart(t)
+	c.Values["kueue"].(map[string]any)["managerConfig"] = map[string]any{
+		"structuredOverrides": map[string]any{"clientConnection": map[string]any{"qps": 600}},
+	}
 	return c
 }
 
-// wrapperDefaultChart is the Populator chart with a structured override in
-// its own values, as a wrapper chart would ship.
-func wrapperDefaultChart(t *testing.T) *chart.Chart {
+func newWrapperChart(t *testing.T, kueue *chart.Chart) *chart.Chart {
 	t.Helper()
-	c := populatorChart(t)
-	kueueValues, ok := c.Values["kueue"].(map[string]any)
-	if !ok {
-		t.Fatalf("Populator values.kueue is %T, want a map", c.Values["kueue"])
+	c := &chart.Chart{
+		Metadata: &chart.Metadata{
+			APIVersion: chart.APIVersionV2,
+			Name:       "wrapper",
+			Version:    "0.1.0",
+			Type:       "application",
+			Dependencies: []*chart.Dependency{{
+				Name:      kueue.Metadata.Name,
+				Version:   kueue.Metadata.Version,
+				Condition: "kueue.enabled",
+			}},
+		},
+		Values: map[string]any{"kueue": map[string]any{"enabled": false}},
 	}
-	kueueValues["managerConfig"] = map[string]any{
-		"structuredOverrides": map[string]any{"clientConnection": map[string]any{"qps": 600}},
-	}
+	c.SetDependencies(kueue)
 	return c
 }
 
@@ -255,13 +261,13 @@ func resetThenReuseValues(c chartBuilder, values string) step {
 // containing it. With notes or unexpectedNotes, the release notes must or must
 // not contain that text.
 type upgradeCase struct {
-	steps                    []step
-	config, populator, saved map[string]string
-	images                   map[string]string
-	noKueueConfig            bool
-	wantErr                  string
-	notes                    string
-	unexpectedNotes          string
+	steps           []step
+	config, saved   map[string]string
+	images          map[string]string
+	noKueueConfig   bool
+	wantErr         string
+	notes           string
+	unexpectedNotes string
 }
 
 func runCases(t *testing.T, cases map[string]upgradeCase) {
@@ -299,7 +305,6 @@ func runCase(t *testing.T, tc upgradeCase) {
 		t.Errorf("Kueue manager ConfigMap %s rendered, want none", kueueConfigMap)
 	}
 	check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
-	check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
 	check(t, "container images", tc.images, containerImages(t, rel.Manifest))
 	check(t, "saved values", tc.saved, rel.Config)
 	if tc.notes != "" || tc.unexpectedNotes != "" {

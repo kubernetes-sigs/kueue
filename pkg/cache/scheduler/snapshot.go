@@ -628,6 +628,9 @@ func (c *Cache) snapshotClusterQueue(
 	if features.Enabled(features.ConfigurablePreemptions) {
 		cc.Labels = maps.Clone(cq.Labels)
 		cc.PreemptionConfigName = cq.PreemptionConfigName
+		if cq.PreemptionConfigName != nil {
+			cc.PreemptionConfig = c.preemptionConfigs[*cq.PreemptionConfigName].DeepCopy()
+		}
 	}
 	for i, rg := range cq.ResourceGroups {
 		cc.ResourceGroups[i] = rg.Clone()

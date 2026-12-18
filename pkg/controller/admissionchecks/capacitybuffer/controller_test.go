@@ -48,6 +48,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -257,8 +258,9 @@ func TestReconcile(t *testing.T) {
 		// wantReplacedTemplateUID expects the trainer PodTemplate with this UID to be replaced.
 		wantReplacedTemplateUID types.UID
 
-		wantCheck        kueue.AdmissionCheckState
-		wantTransitioned bool
+		wantCheck              kueue.AdmissionCheckState
+		wantCheckUseMergePatch *kueue.AdmissionCheckState
+		wantTransitioned       bool
 		// wantTransitionTime is the expected transition time of a check that does
 		// not transition, if it is not one hour ago.
 		wantTransitionTime metav1.Time
@@ -489,9 +491,11 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
-			wantTransitioned: true,
-			wantBuffers:      map[string]int32{trainerBufferName: 0},
+			// The controller clears the updates, but the fake client retains them when applying the patch.
+			wantCheck:              kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
+			wantCheckUseMergePatch: &kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
+			wantTransitioned:       true,
+			wantBuffers:            map[string]int32{trainerBufferName: 0},
 		},
 		"keeps the buffers while the workload is not admitted yet": {
 			workload: baseWorkload.Clone().
@@ -530,14 +534,19 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
+			// The controller clears the updates, but the fake client retains them when applying the patch.
 			wantCheck: kueue.AdmissionCheckState{
 				Name:                "check",
 				State:               kueue.CheckStateRetry,
 				Message:             "the topology was not assigned within 60s after the check became Ready",
 				RequeueAfterSeconds: new(int32(60)),
-				// The controller clears the updates, but the fake client merges the
-				// apply patch, so the updates of the Ready state stay.
-				PodSetUpdates: gatedTrainer,
+				PodSetUpdates:       gatedTrainer,
+			},
+			wantCheckUseMergePatch: &kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "the topology was not assigned within 60s after the check became Ready",
+				RequeueAfterSeconds: new(int32(60)),
 			},
 			wantTransitioned: true,
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
@@ -775,163 +784,176 @@ func TestReconcile(t *testing.T) {
 	}
 
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ctx, _ := utiltesting.ContextWithLog(t)
-			objs := append([]client.Object{tc.workload, check}, flavors...)
-			if tc.config != nil {
-				objs = append(objs, tc.config)
-			}
-			for _, cb := range tc.buffers {
-				cb.OwnerReferences[0].UID = tc.workload.UID
-				objs = append(objs, cb)
-			}
-			for _, pod := range tc.pods {
-				objs = append(objs, pod)
-			}
-			for _, cb := range tc.foreignBuffers {
-				cb.OwnerReferences[0].Name = "other"
-				cb.OwnerReferences[0].UID = "other-uid"
-				objs = append(objs, cb)
-			}
-			for _, pt := range tc.podTemplates {
-				for i := range pt.OwnerReferences {
-					pt.OwnerReferences[i].UID = tc.workload.UID
+		for _, useMergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s WorkloadRequestUseMergePatch enabled: %t", name, useMergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+				ctx, _ := utiltesting.ContextWithLog(t)
+				workload := tc.workload.DeepCopy()
+				objs := []client.Object{workload, check.DeepCopy()}
+				for _, flavor := range flavors {
+					objs = append(objs, flavor.DeepCopyObject().(client.Object))
 				}
-				objs = append(objs, pt)
-			}
-			k8sClient := fake.NewClientBuilder().
-				WithScheme(newScheme()).
-				WithObjects(objs...).
-				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
-				WithStatusSubresource(tc.workload).
-				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
-				Build()
+				if tc.config != nil {
+					objs = append(objs, tc.config.DeepCopy())
+				}
+				for _, cb := range tc.buffers {
+					cb := cb.DeepCopy()
+					cb.OwnerReferences[0].UID = workload.UID
+					objs = append(objs, cb)
+				}
+				for _, pod := range tc.pods {
+					objs = append(objs, pod.DeepCopy())
+				}
+				for _, cb := range tc.foreignBuffers {
+					cb := cb.DeepCopy()
+					cb.OwnerReferences[0].Name = "other"
+					cb.OwnerReferences[0].UID = "other-uid"
+					objs = append(objs, cb)
+				}
+				for _, pt := range tc.podTemplates {
+					pt := pt.DeepCopy()
+					for i := range pt.OwnerReferences {
+						pt.OwnerReferences[i].UID = workload.UID
+					}
+					objs = append(objs, pt)
+				}
+				k8sClient := fake.NewClientBuilder().
+					WithScheme(newScheme()).
+					WithObjects(objs...).
+					WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+					WithStatusSubresource(workload).
+					WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+					Build()
 
-			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
-			if err != nil {
-				t.Fatalf("Setting up the capacity buffer controller: %v", err)
-			}
-			controller.clock = testingclock.NewFakeClock(now)
-
-			if tc.foreignOwnedTemplate {
-				pt, err := controller.buildPodTemplate(ctx, tc.workload, trainerBufferName, nil, &tc.workload.Spec.PodSets[0], &tc.workload.Status.Admission.PodSetAssignments[0])
+				controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 				if err != nil {
-					t.Fatalf("Building the PodTemplate: %v", err)
+					t.Fatalf("Setting up the capacity buffer controller: %v", err)
 				}
-				pt.OwnerReferences[0].Name = "other"
-				pt.OwnerReferences[0].UID = "other-uid"
-				if err := k8sClient.Create(ctx, pt); err != nil {
-					t.Fatalf("Creating the PodTemplate: %v", err)
-				}
-			}
+				controller.clock = testingclock.NewFakeClock(now)
 
-			res, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.workload)})
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Fatalf("Unexpected reconcile error: %v", err)
-			}
-			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
-				t.Errorf("Unexpected requeueAfter (-want/+got):\n%s", diff)
-			}
+				if tc.foreignOwnedTemplate {
+					pt, err := controller.buildPodTemplate(ctx, workload, trainerBufferName, nil, &workload.Spec.PodSets[0], &workload.Status.Admission.PodSetAssignments[0])
+					if err != nil {
+						t.Fatalf("Building the PodTemplate: %v", err)
+					}
+					pt.OwnerReferences[0].Name = "other"
+					pt.OwnerReferences[0].UID = "other-uid"
+					if err := k8sClient.Create(ctx, pt); err != nil {
+						t.Fatalf("Creating the PodTemplate: %v", err)
+					}
+				}
 
-			gotWl := &kueue.Workload{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(tc.workload), gotWl); err != nil {
-				t.Fatalf("Getting the workload: %v", err)
-			}
-			wantCheck := tc.wantCheck
-			wantCheck.LastTransitionTime = earlier
-			if !tc.wantTransitionTime.IsZero() {
-				wantCheck.LastTransitionTime = tc.wantTransitionTime
-			}
-			if tc.wantTransitioned {
-				wantCheck.LastTransitionTime = metav1.NewTime(now)
-			}
-			if diff := cmp.Diff([]kueue.AdmissionCheckState{wantCheck}, gotWl.Status.AdmissionChecks); diff != "" {
-				t.Errorf("Unexpected admission checks (-want/+got):\n%s", diff)
-			}
+				res, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workload)})
+				if gotErr := err != nil; gotErr != tc.wantErr {
+					t.Fatalf("Unexpected reconcile error: %v", err)
+				}
+				if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
+					t.Errorf("Unexpected requeueAfter (-want/+got):\n%s", diff)
+				}
 
-			for bufferName, wantReplicas := range tc.wantBuffers {
-				cb := &autoscaling.CapacityBuffer{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); err != nil {
-					t.Errorf("Getting CapacityBuffer %q: %v", bufferName, err)
-					continue
+				gotWl := &kueue.Workload{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(workload), gotWl); err != nil {
+					t.Fatalf("Getting the workload: %v", err)
 				}
-				// Pre-existing buffers in the test cases have no spec; only check created ones.
-				if wantReplicas == 0 {
-					continue
+				wantCheck := tc.wantCheck
+				if features.Enabled(features.WorkloadRequestUseMergePatch) && tc.wantCheckUseMergePatch != nil {
+					wantCheck = *tc.wantCheckUseMergePatch
 				}
-				wantSpec := autoscaling.CapacityBufferSpec{
-					ProvisioningStrategy: new(ProvisioningStrategy),
-					PodTemplateRef:       &autoscaling.LocalObjectRef{Name: bufferName},
-					Replicas:             new(wantReplicas),
+				wantCheck.LastTransitionTime = earlier
+				if !tc.wantTransitionTime.IsZero() {
+					wantCheck.LastTransitionTime = tc.wantTransitionTime
 				}
-				if diff := cmp.Diff(wantSpec, cb.Spec); diff != "" {
-					t.Errorf("Unexpected spec for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
+				if tc.wantTransitioned {
+					wantCheck.LastTransitionTime = metav1.NewTime(now)
 				}
-				gotTemplateRef := cb.Spec.PodTemplateRef.Name
-				pt := &corev1.PodTemplate{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: gotTemplateRef}, pt); err != nil {
-					t.Errorf("Getting PodTemplate %q: %v", gotTemplateRef, err)
-					continue
+				if diff := cmp.Diff([]kueue.AdmissionCheckState{wantCheck}, gotWl.Status.AdmissionChecks); diff != "" {
+					t.Errorf("Unexpected admission checks (-want/+got):\n%s", diff)
 				}
-				if diff := cmp.Diff(tc.wantNodeSelector[bufferName], pt.Template.Spec.NodeSelector); diff != "" {
-					t.Errorf("Unexpected nodeSelector for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
-				}
-				if diff := cmp.Diff(tc.wantTolerations[bufferName], pt.Template.Spec.Tolerations, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected tolerations for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
-				}
-				if !metav1.IsControlledBy(pt, gotWl) {
-					t.Errorf("PodTemplate %q is not controlled by the workload, owners: %v", gotTemplateRef, pt.OwnerReferences)
-				}
-			}
 
-			for _, bufferName := range tc.wantNoBuffers {
-				cb := &autoscaling.CapacityBuffer{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); !apierrors.IsNotFound(err) {
-					t.Errorf("CapacityBuffer %q should not exist, got err: %v", bufferName, err)
+				for bufferName, wantReplicas := range tc.wantBuffers {
+					cb := &autoscaling.CapacityBuffer{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); err != nil {
+						t.Errorf("Getting CapacityBuffer %q: %v", bufferName, err)
+						continue
+					}
+					// Pre-existing buffers in the test cases have no spec; only check created ones.
+					if wantReplicas == 0 {
+						continue
+					}
+					wantSpec := autoscaling.CapacityBufferSpec{
+						ProvisioningStrategy: new(ProvisioningStrategy),
+						PodTemplateRef:       &autoscaling.LocalObjectRef{Name: bufferName},
+						Replicas:             new(wantReplicas),
+					}
+					if diff := cmp.Diff(wantSpec, cb.Spec); diff != "" {
+						t.Errorf("Unexpected spec for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
+					}
+					gotTemplateRef := cb.Spec.PodTemplateRef.Name
+					pt := &corev1.PodTemplate{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: gotTemplateRef}, pt); err != nil {
+						t.Errorf("Getting PodTemplate %q: %v", gotTemplateRef, err)
+						continue
+					}
+					if diff := cmp.Diff(tc.wantNodeSelector[bufferName], pt.Template.Spec.NodeSelector); diff != "" {
+						t.Errorf("Unexpected nodeSelector for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
+					}
+					if diff := cmp.Diff(tc.wantTolerations[bufferName], pt.Template.Spec.Tolerations, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected tolerations for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
+					}
+					if !metav1.IsControlledBy(pt, gotWl) {
+						t.Errorf("PodTemplate %q is not controlled by the workload, owners: %v", gotTemplateRef, pt.OwnerReferences)
+					}
 				}
-			}
 
-			if tc.wantForeignTemplate {
-				pt := &corev1.PodTemplate{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
-					t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
-				} else if metav1.IsControlledBy(pt, gotWl) {
-					t.Errorf("PodTemplate %q was replaced by one controlled by the workload", trainerBufferName)
+				for _, bufferName := range tc.wantNoBuffers {
+					cb := &autoscaling.CapacityBuffer{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); !apierrors.IsNotFound(err) {
+						t.Errorf("CapacityBuffer %q should not exist, got err: %v", bufferName, err)
+					}
 				}
-			}
 
-			if tc.wantKeptTemplateUID != "" {
-				pt := &corev1.PodTemplate{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
-					t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
-				} else if pt.UID != tc.wantKeptTemplateUID {
-					t.Errorf("PodTemplate %q was replaced, got uid %q, want %q", trainerBufferName, pt.UID, tc.wantKeptTemplateUID)
+				if tc.wantForeignTemplate {
+					pt := &corev1.PodTemplate{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
+						t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
+					} else if metav1.IsControlledBy(pt, gotWl) {
+						t.Errorf("PodTemplate %q was replaced by one controlled by the workload", trainerBufferName)
+					}
 				}
-			}
 
-			if tc.wantReplacedTemplateUID != "" {
-				pt := &corev1.PodTemplate{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
-					t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
-				} else if pt.UID == tc.wantReplacedTemplateUID {
-					t.Errorf("PodTemplate %q was not replaced, kept uid %q", trainerBufferName, pt.UID)
+				if tc.wantKeptTemplateUID != "" {
+					pt := &corev1.PodTemplate{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
+						t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
+					} else if pt.UID != tc.wantKeptTemplateUID {
+						t.Errorf("PodTemplate %q was replaced, got uid %q, want %q", trainerBufferName, pt.UID, tc.wantKeptTemplateUID)
+					}
 				}
-			}
 
-			var gotGatedPods []string
-			for _, pod := range tc.pods {
-				got := &corev1.Pod{}
-				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got); err != nil {
-					t.Fatalf("Getting Pod %q: %v", pod.Name, err)
+				if tc.wantReplacedTemplateUID != "" {
+					pt := &corev1.PodTemplate{}
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
+						t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
+					} else if pt.UID == tc.wantReplacedTemplateUID {
+						t.Errorf("PodTemplate %q was not replaced, kept uid %q", trainerBufferName, pt.UID)
+					}
 				}
-				if utilpod.HasGate(got, kueuealpha.CapacityBufferSchedulingGate) {
-					gotGatedPods = append(gotGatedPods, got.Name)
+
+				var gotGatedPods []string
+				for _, pod := range tc.pods {
+					got := &corev1.Pod{}
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got); err != nil {
+						t.Fatalf("Getting Pod %q: %v", pod.Name, err)
+					}
+					if utilpod.HasGate(got, kueuealpha.CapacityBufferSchedulingGate) {
+						gotGatedPods = append(gotGatedPods, got.Name)
+					}
 				}
-			}
-			if diff := cmp.Diff(tc.wantGatedPods, gotGatedPods, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
-				t.Errorf("Unexpected gated Pods (-want/+got):\n%s", diff)
-			}
-		})
+				if diff := cmp.Diff(tc.wantGatedPods, gotGatedPods, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+					t.Errorf("Unexpected gated Pods (-want/+got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
@@ -966,96 +988,100 @@ func TestReconcileWithTwoChecks(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ctx, _ := utiltesting.ContextWithLog(t)
-			checks := []kueue.AdmissionCheckState{
-				{Name: "expired", State: kueue.CheckStatePending},
-				{Name: "failing", State: kueue.CheckStatePending},
-			}
-			if tc.failingFirst {
-				checks[0], checks[1] = checks[1], checks[0]
-			}
-			wl := reservedAt(utiltestingapi.MakeWorkload("wl", testNamespace).
-				PodSets(*utiltestingapi.MakePodSet("trainer", 1).Request(gpuResource, "1").Obj()).
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{
-					Name:    "trainer",
-					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{gpuResource: "gpu-flavor"},
-					Count:   new(int32(1)),
-				}).Obj(), now).
-				AdmissionChecks(checks...).
-				Obj(), now.Add(-time.Minute))
-			objs := []client.Object{
-				wl,
-				utiltestingapi.MakeAdmissionCheck("expired").
-					ControllerName(kueuealpha.CapacityBufferControllerName).
-					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "expired-config").
-					Obj(),
-				utiltestingapi.MakeAdmissionCheck("failing").
-					ControllerName(kueuealpha.CapacityBufferControllerName).
-					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "failing-config").
-					Obj(),
-				&kueuealpha.CapacityBufferConfig{
-					Name: "expired-config",
-					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}, TimeoutSeconds: new(int32(60))},
-				},
-				&kueuealpha.CapacityBufferConfig{
-					Name: "failing-config",
-					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}},
-				},
-				utiltestingapi.MakeResourceFlavor("gpu-flavor").Obj(),
-			}
-			for _, cb := range tc.foreignBuffers {
-				cb.OwnerReferences[0].Name = "other"
-				cb.OwnerReferences[0].UID = "other-uid"
-				objs = append(objs, cb)
-			}
-			funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
-			if tc.createErr != nil {
-				funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, isPodTemplate := obj.(*corev1.PodTemplate); isPodTemplate && obj.GetName() == failingBufferName {
-						return tc.createErr
+		for _, useMergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s WorkloadRequestUseMergePatch enabled: %t", name, useMergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+				ctx, _ := utiltesting.ContextWithLog(t)
+				checks := []kueue.AdmissionCheckState{
+					{Name: "expired", State: kueue.CheckStatePending},
+					{Name: "failing", State: kueue.CheckStatePending},
+				}
+				if tc.failingFirst {
+					checks[0], checks[1] = checks[1], checks[0]
+				}
+				wl := reservedAt(utiltestingapi.MakeWorkload("wl", testNamespace).
+					PodSets(*utiltestingapi.MakePodSet("trainer", 1).Request(gpuResource, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{
+						Name:    "trainer",
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{gpuResource: "gpu-flavor"},
+						Count:   new(int32(1)),
+					}).Obj(), now).
+					AdmissionChecks(checks...).
+					Obj(), now.Add(-time.Minute))
+				objs := []client.Object{
+					wl,
+					utiltestingapi.MakeAdmissionCheck("expired").
+						ControllerName(kueuealpha.CapacityBufferControllerName).
+						Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "expired-config").
+						Obj(),
+					utiltestingapi.MakeAdmissionCheck("failing").
+						ControllerName(kueuealpha.CapacityBufferControllerName).
+						Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "failing-config").
+						Obj(),
+					&kueuealpha.CapacityBufferConfig{
+						Name: "expired-config",
+						Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}, TimeoutSeconds: new(int32(60))},
+					},
+					&kueuealpha.CapacityBufferConfig{
+						Name: "failing-config",
+						Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}},
+					},
+					utiltestingapi.MakeResourceFlavor("gpu-flavor").Obj(),
+				}
+				for _, cb := range tc.foreignBuffers {
+					cb := cb.DeepCopy()
+					cb.OwnerReferences[0].Name = "other"
+					cb.OwnerReferences[0].UID = "other-uid"
+					objs = append(objs, cb)
+				}
+				funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
+				if tc.createErr != nil {
+					funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, isPodTemplate := obj.(*corev1.PodTemplate); isPodTemplate && obj.GetName() == failingBufferName {
+							return tc.createErr
+						}
+						return c.Create(ctx, obj, opts...)
 					}
-					return c.Create(ctx, obj, opts...)
 				}
-			}
-			k8sClient := fake.NewClientBuilder().
-				WithScheme(newScheme()).
-				WithObjects(objs...).
-				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
-				WithStatusSubresource(wl).
-				WithInterceptorFuncs(funcs).
-				Build()
-			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
-			if err != nil {
-				t.Fatalf("Setting up the capacity buffer controller: %v", err)
-			}
-			controller.clock = testingclock.NewFakeClock(now)
+				k8sClient := fake.NewClientBuilder().
+					WithScheme(newScheme()).
+					WithObjects(objs...).
+					WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+					WithStatusSubresource(wl).
+					WithInterceptorFuncs(funcs).
+					Build()
+				controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
+				if err != nil {
+					t.Fatalf("Setting up the capacity buffer controller: %v", err)
+				}
+				controller.clock = testingclock.NewFakeClock(now)
 
-			// The failure of one check must not hide the timeout of the other.
-			_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)})
-			if tc.createErr != nil && !errors.Is(err, tc.createErr) {
-				t.Errorf("Expected the injected create error, got: %v", err)
-			}
-			if tc.wantForeignErr != nil {
-				if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
-					t.Errorf("Expected %v, got: %v", tc.wantForeignErr, err)
+				// The failure of one check must not hide the timeout of the other.
+				_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)})
+				if tc.createErr != nil && !errors.Is(err, tc.createErr) {
+					t.Errorf("Expected the injected create error, got: %v", err)
 				}
-			}
+				if tc.wantForeignErr != nil {
+					if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
+						t.Errorf("Expected %v, got: %v", tc.wantForeignErr, err)
+					}
+				}
 
-			got := &kueue.Workload{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
-				t.Fatalf("Getting the workload: %v", err)
-			}
-			wantStates := map[kueue.AdmissionCheckReference]kueue.CheckState{
-				"expired": kueue.CheckStateRetry,
-				"failing": kueue.CheckStatePending,
-			}
-			for name, want := range wantStates {
-				if state := admissioncheck.FindAdmissionCheck(got.Status.AdmissionChecks, name); state == nil || state.State != want {
-					t.Errorf("Unexpected state of check %q, want %s, got %+v", name, want, state)
+				got := &kueue.Workload{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
+					t.Fatalf("Getting the workload: %v", err)
 				}
-			}
-		})
+				wantStates := map[kueue.AdmissionCheckReference]kueue.CheckState{
+					"expired": kueue.CheckStateRetry,
+					"failing": kueue.CheckStatePending,
+				}
+				for name, want := range wantStates {
+					if state := admissioncheck.FindAdmissionCheck(got.Status.AdmissionChecks, name); state == nil || state.State != want {
+						t.Errorf("Unexpected state of check %q, want %s, got %+v", name, want, state)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -38,7 +38,7 @@ NUM_IT=${3:-5}
 SUMMARY_DIR=${4:-$(mktemp -d)}
 
 STATS_FILE="${SUMMARY_DIR}/perf_stats.yaml"
-SUMMARY_FILE="${SUMMARY_DIR}/perf_stats.yaml}"
+SUMMARY_FILE="${SUMMARY_DIR}/perf_summary.yaml"
 
 if [ -f "${STATS_FILE}" ]; then
 	rm "${STATS_FILE}" 

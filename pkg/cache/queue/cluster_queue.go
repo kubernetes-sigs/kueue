@@ -65,6 +65,10 @@ const (
 	RequeueReasonNoFit                  RequeueReason = "NoFit"
 	RequeueReasonPreemptionNoCandidates RequeueReason = "PreemptionNoCandidates"
 	RequeueReasonSnapshotFailed         RequeueReason = "SnapshotFailed"
+	// RequeueReasonDeferredMidCycle marks a workload that was popped mid-cycle,
+	// currently by fair sharing refill, and deferred to the next cycle without
+	// acting on its assignment.
+	RequeueReasonDeferredMidCycle RequeueReason = "DeferredMidCycle"
 )
 
 // QuotaReservedReason represents the reason for the WorkloadQuotaReserved condition
@@ -413,13 +417,7 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		// unless Eviction/Requeued status changed which can affect queue order.
 		if !specChangedSinceEval &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
-			equality.Semantic.DeepEqual(oldInfo.Obj.Status.ReclaimablePods, wInfo.Obj.Status.ReclaimablePods) &&
-			equality.Semantic.DeepEqual(oldInfo.Obj.Status.RequeueState, wInfo.Obj.Status.RequeueState) &&
-			equality.Semantic.DeepEqual(apimeta.FindStatusCondition(oldInfo.Obj.Status.Conditions, kueue.WorkloadEvicted),
-				apimeta.FindStatusCondition(wInfo.Obj.Status.Conditions, kueue.WorkloadEvicted)) &&
-			equality.Semantic.DeepEqual(apimeta.FindStatusCondition(oldInfo.Obj.Status.Conditions, kueue.WorkloadRequeued),
-				apimeta.FindStatusCondition(wInfo.Obj.Status.Conditions, kueue.WorkloadRequeued)) &&
-			workload.HasClosedPreemptionGate(oldInfo.Obj) == workload.HasClosedPreemptionGate(wInfo.Obj) &&
+			!admissibilityStatusChanged(oldInfo.Obj, wInfo.Obj) &&
 			!draRequestsChanged(oldInfo, wInfo) {
 			c.workloads.UpdateInadmissible(key, oldInfo, wInfo)
 			return
@@ -440,6 +438,24 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		}
 	}
 	c.workloads.PushOrUpdateActive(wInfo)
+}
+
+// admissibilityStatusChanged reports whether any status field that can affect
+// admissibility or queue ordering changed between oldWl and newWl. Unlike spec
+// updates, status updates do not bump metadata.generation, so both
+// ClusterQueue.PushOrUpdate and Manager.requeueWorkloadLocked must check them.
+func admissibilityStatusChanged(oldWl, newWl *kueue.Workload) bool {
+	return !equality.Semantic.DeepEqual(oldWl.Status.ReclaimablePods, newWl.Status.ReclaimablePods) ||
+		!equality.Semantic.DeepEqual(oldWl.Status.RequeueState, newWl.Status.RequeueState) ||
+		!equality.Semantic.DeepEqual(
+			apimeta.FindStatusCondition(oldWl.Status.Conditions, kueue.WorkloadEvicted),
+			apimeta.FindStatusCondition(newWl.Status.Conditions, kueue.WorkloadEvicted),
+		) ||
+		!equality.Semantic.DeepEqual(
+			apimeta.FindStatusCondition(oldWl.Status.Conditions, kueue.WorkloadRequeued),
+			apimeta.FindStatusCondition(newWl.Status.Conditions, kueue.WorkloadRequeued),
+		) ||
+		(workload.HasClosedPreemptionGate(oldWl) && !workload.HasClosedPreemptionGate(newWl))
 }
 
 // draRequestsChanged returns true if DRA preprocessing changed TotalRequests.
@@ -571,8 +587,14 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 		}
 		c.pw.set(key, c.queueingStrategy == kueue.BestEffortFIFO, wInfo.LastEvaluatedGeneration)
 	} else if c.pw.matches(key, false, 0) {
-		log.V(3).Info("Clearing preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj), "reason", reason)
-		c.pw.clear()
+		if reason == RequeueReasonDeferredMidCycle {
+			// A mid-cycle deferral does not evaluate the workload, so a preemptor
+			// keeps its record until it is evaluated again in the next cycle.
+			log.V(4).Info("Keeping preemptor workload deferred mid-cycle", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj))
+		} else {
+			log.V(3).Info("Clearing preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj), "reason", reason)
+			c.pw.clear()
+		}
 	}
 	c.workloads.ForgetInflightByKey(key)
 
@@ -863,6 +885,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
 		immediate = reason != RequeueReasonNamespaceMismatch
 	} else {
 		immediate = reason == RequeueReasonFailedAfterNomination ||
+			reason == RequeueReasonDeferredMidCycle ||
 			reason == RequeueReasonSnapshotFailed ||
 			reason == RequeueReasonPendingPreemption ||
 			reason == RequeueReasonPendingMigration ||

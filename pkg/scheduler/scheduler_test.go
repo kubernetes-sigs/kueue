@@ -310,6 +310,11 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					for i := range tc.topologies {
 						cqCache.AddOrUpdateTopology(log, &tc.topologies[i])
 					}
+					for _, obj := range tc.objects {
+						if pc, ok := obj.(*kueuealpha.PreemptionConfig); ok {
+							cqCache.AddOrUpdatePreemptionConfig(pc.DeepCopy())
+						}
+					}
 					for i := range tc.nodes {
 						cqCache.TASCache().SyncNode(&tc.nodes[i])
 					}
@@ -11312,6 +11317,50 @@ func TestLastSchedulingContext(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func TestRequeueAndUpdateEventFormatting(t *testing.T) {
+	const message = "insufficient quota for %s"
+	now := time.Now()
+	cases := map[string]struct {
+		wl         *kueue.Workload
+		wantReason string
+	}{
+		"waiting for quota": {
+			wl:         utiltestingapi.MakeWorkload("incoming", "default").Obj(),
+			wantReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+		},
+		"second pass failed": {
+			wl: utiltestingapi.MakeWorkload("incoming", "default").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("main").DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				).Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady}).Obj(),
+			wantReason: "SecondPassFailed",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.wl).WithStatusSubresource(tc.wl).Build()
+			cqCache := schdcache.New(cl)
+			recorder := &utiltesting.EventRecorder{}
+			queues := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithClock(testingclock.NewFakeClock(now)))
+			sched := New(queues, cqCache, cl, recorder)
+			sched.requeueAndUpdate(ctx, entry{
+				Info:                *workload.NewInfo(log, tc.wl),
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				inadmissibleMsg:     message,
+			})
+			want := []utiltesting.EventRecord{{
+				Key: client.ObjectKeyFromObject(tc.wl), EventType: corev1.EventTypeWarning,
+				Reason: tc.wantReason, Message: message,
+			}}
+			if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+				t.Errorf("events (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 

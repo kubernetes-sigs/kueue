@@ -924,6 +924,12 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
+	// and requeue serializes this with AddOrUpdateWorkload so a status change
+	// right after Get is still handled by PushOrUpdate. Unlike spec updates,
+	// status updates do not bump metadata.generation, so PushOrUpdate cannot
+	// detect them via LastEvaluatedGeneration if the update arrived while inflight.
+	statusChanged := admissibilityStatusChanged(info.Obj, &w)
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -933,9 +939,13 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		return false, nil
 	}
 
+	var requeueImmediate bool
+	if reason != RequeueReasonNamespaceMismatch {
+		requeueImmediate = draRequestsRefreshed || statusChanged
+	}
 	var added bool
-	if draRequestsRefreshed && reason != RequeueReasonNamespaceMismatch {
-		added = cq.requeueIfNotPresent(log, info, true, reason, quotaReservedReason)
+	if requeueImmediate {
+		added = cq.requeueIfNotPresent(log, info, true /* immediate */, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
 	}

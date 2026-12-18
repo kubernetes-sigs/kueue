@@ -21,7 +21,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from mark_step_done import LOG_MARKER_END, LOG_MARKER_START, mark_step_done
+from select_release_command import COMMANDS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
@@ -38,9 +41,29 @@ def checked_lines(body: str) -> list[str]:
     return [line for line in body.splitlines() if "- [x]" in line]
 
 
+def workflow_job_commands() -> set[str]:
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+    job_commands: set[str] = set()
+    for job_name, job in workflow["jobs"].items():
+        if job_name == "authorize":
+            continue
+        job_commands.update(
+            re.findall(r"needs\.authorize\.outputs\.command == '([a-z-]+)'", str(job.get("if", "")))
+        )
+    return job_commands
+
+
 class MarkStepDoneTest(unittest.TestCase):
     def test_template_markers_match_workflow_or_manual_commands(self) -> None:
-        commands = set(re.findall(r'COMMAND="([a-z-]+)"', WORKFLOW_PATH.read_text()))
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        authorize_if = str(workflow["jobs"]["authorize"].get("if", ""))
+        job_commands = workflow_job_commands()
+        for command in COMMANDS:
+            with self.subTest(command=command):
+                self.assertIn(f"'/{command}'", authorize_if)
+                self.assertIn(command, job_commands)
+
+        commands = set(COMMANDS) & job_commands
         for script in (REPO_ROOT / "hack/releasing").glob("*.sh"):
             commands.update(re.findall(r'(?:mark_step_done\.py|\$\{MARK_STEP_DONE_PY\})" ([a-z-]+)',
                                        script.read_text()))
