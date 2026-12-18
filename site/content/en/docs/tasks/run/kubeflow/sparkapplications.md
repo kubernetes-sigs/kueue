@@ -202,9 +202,18 @@ To use partial preemption, run the SparkApplication as an elastic job, as descri
 Kueue evicts the newest executors first. The driver requests new executors, which stay `SchedulingGated` until
 quota is available again.
 
-An evicted executor loses the tasks that it is running. Consider enabling Spark decommissioning
-(`spark.decommission.enabled` and `spark.storage.decommission.enabled`), so that an executor can hand over its
-work before it stops.
+An evicted executor loses the tasks that are still running when it stops. To reduce the lost work, consider
+enabling Spark decommissioning in `spec.sparkConf`:
+
+- With `spark.decommission.enabled: "true"`, an evicted executor stops taking new tasks. It stops when its
+  running tasks finish, or when its termination grace period ends.
+- With `spark.storage.decommission.enabled: "true"`, the executor also migrates its shuffle and cached blocks
+  to other executors before it stops. Before Spark 3.4, also set
+  `spark.storage.decommission.shuffleBlocks.enabled` and `spark.storage.decommission.rddBlocks.enabled` to
+  `"true"`.
+
+Decommissioning requires Spark 3.1 or later and an executor image that contains the decommissioning script,
+by default `/opt/decom.sh`, as the Apache Spark images do.
 
 ## Sample SparkApplication
 

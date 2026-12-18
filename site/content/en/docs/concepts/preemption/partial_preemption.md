@@ -135,10 +135,15 @@ Pods than the Workload has admitted. When the shrink is complete, Kueue creates 
 [Workload slice](/docs/concepts/elastic_workload/#dynamic-scaling) for the larger
 size, as it does when you scale up an elastic job. By default, Kueue admits the
 slice when all the missing Pods fit in the quota, and then removes the scheduling
-gate from the waiting Pods. If the job sets the
-`kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"` annotation, Kueue admits
-the missing Pods as quota becomes available. See
-[elastic Workloads](/docs/concepts/elastic_workload).
+gate from the waiting Pods.
+
+Kueue can instead admit the missing Pods as quota becomes available. For this, enable
+the `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate, which is
+disabled by default, and set the
+`kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"` annotation on the job. A
+SparkApplication also needs
+[dynamic allocation](/docs/tasks/run/kubeflow/sparkapplications/#d-dynamic-allocation)
+for this. See [elastic Workloads](/docs/concepts/elastic_workload).
 
 The slice competes for quota like any pending Workload. Depending on the preemption
 policies of the ClusterQueue, it can preempt lower-priority Workloads.
