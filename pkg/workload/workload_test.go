@@ -2760,8 +2760,7 @@ func TestFilterChecksForAdmission(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, log := utiltesting.ContextWithLog(t)
-			gotAdmissionChecks := AdmissionChecksForAdmission(log, admissioncheck.NewAdmissionChecks(tc.cq), *tc.wl.Status.Admission)
+			gotAdmissionChecks := AdmissionChecksForAdmission(admissioncheck.NewAdmissionChecks(tc.cq), *tc.wl.Status.Admission)
 			if diff := cmp.Diff(tc.wantAdmissionChecks, gotAdmissionChecks); diff != "" {
 				t.Errorf("Unexpected AdmissionChecks, (want-/got+):\n%s", diff)
 			}

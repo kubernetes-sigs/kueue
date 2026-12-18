@@ -1680,7 +1680,7 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 		// These checks are considered valid by this logic, as intended,
 		// because checks with empty OnFlavor lists have their lists populated
 		// with all flavors in the CQ when initially processed by Kueue.
-		return AdmissionChecksForAdmission(log, allChecks, *wl.Status.Admission)
+		return AdmissionChecksForAdmission(allChecks, *wl.Status.Admission)
 	}
 
 	// Before flavor assignment, add only checks that apply to all flavors.
@@ -1702,7 +1702,7 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 }
 
 // AdmissionChecksForAdmission returns the checks required by the assigned flavors.
-func AdmissionChecksForAdmission(_ logr.Logger, acs AdmissionChecks, admission kueue.Admission) sets.Set[kueue.AdmissionCheckReference] {
+func AdmissionChecksForAdmission(acs AdmissionChecks, admission kueue.Admission) sets.Set[kueue.AdmissionCheckReference] {
 	admissionFlavors := findAdmissionFlavors(admission)
 	return filterChecks(acs, func(acFlavors flavorSet) bool {
 		return admissionFlavors.Intersection(acFlavors).Len() > 0

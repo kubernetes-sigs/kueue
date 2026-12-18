@@ -1305,7 +1305,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	}
 
 	consideredStr := flavorassigner.FormatFlavorAssignmentAttemptsForEvents(e.assignment)
-	required := workload.AdmissionChecksForAdmission(log, cq.AdmissionChecks, *admission)
+	required := workload.AdmissionChecksForAdmission(cq.AdmissionChecks, *admission)
 	cacheWl, err := s.assumeWorkload(ctx, log, e, required, admission)
 	if err != nil {
 		return err

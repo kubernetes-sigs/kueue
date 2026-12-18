@@ -516,14 +516,15 @@ func TestReservationRetryChecks(t *testing.T) {
 	retry := kueue.AdmissionCheckState{
 		Name: "scale", State: kueue.CheckStatePending, RetryCount: new(int32(1)), LastTransitionTime: metav1.NewTime(now),
 	}
-	checks := workload.AdmissionChecks{"scale": sets.New[kueue.ResourceFlavorReference]("burst")}
+	checks := workload.AdmissionChecks{"scale": sets.New[kueue.ResourceFlavorReference]("burst"), "other": sets.New[kueue.ResourceFlavorReference]("spot")}
 	cases := map[string]struct {
 		flavor       kueue.ResourceFlavorReference
 		wantChecks   []kueue.AdmissionCheckState
 		wantAdmitted bool
 	}{
-		"same flavor preserves the retry":  {flavor: "burst", wantChecks: []kueue.AdmissionCheckState{retry}},
-		"different flavor drops the retry": {flavor: "reserved", wantAdmitted: true},
+		"different flavor waits for a missing check": {flavor: "spot"},
+		"same flavor preserves the retry":            {flavor: "burst", wantChecks: []kueue.AdmissionCheckState{retry}},
+		"different flavor drops the retry":           {flavor: "reserved", wantAdmitted: true},
 	}
 	for name, tc := range cases {
 		for _, mergePatch := range []bool{false, true} {
@@ -536,7 +537,7 @@ func TestReservationRetryChecks(t *testing.T) {
 				admission := utiltestingapi.MakeAdmission("cq").PodSets(
 					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, tc.flavor, "1").Obj(),
 				).Obj()
-				required := workload.AdmissionChecksForAdmission(log, checks, *admission)
+				required := workload.AdmissionChecksForAdmission(checks, *admission)
 				assumed := wl.DeepCopy()
 				s.prepareWorkload(assumed, required, admission)
 				prunedRetries := len(assumed.Status.AdmissionChecks) < len(wl.Status.AdmissionChecks)
