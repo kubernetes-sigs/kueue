@@ -38,6 +38,7 @@ import (
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -535,10 +536,41 @@ func TestPreemptWorkload(t *testing.T) {
 		return len(results) > 0
 	}
 
+	admittedVariant := &kueue.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wl1-h100",
+			Namespace: existingPodNamespace,
+			UID:       "wl1-h100-uid",
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: kueue.SchemeGroupVersion.String(),
+					Kind:       "Workload",
+					Name:       existingPodWlName,
+					UID:        "wl1-uid",
+				},
+			},
+		},
+		Status: kueue.WorkloadStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   kueue.WorkloadAdmitted,
+					Status: metav1.ConditionTrue,
+					Reason: "Admitted",
+				},
+			},
+		},
+	}
+
+	nonAdmittedVariant := admittedVariant.DeepCopy()
+	nonAdmittedVariant.Name = "wl1-a100"
+	nonAdmittedVariant.UID = "wl1-a100-uid"
+	nonAdmittedVariant.Status.Conditions = nil
+
 	cases := map[string]struct {
-		setup        func(*podtracker.Tracker)
-		preemptKey   workload.Reference
-		wantFeasible bool
+		setup            func(*podtracker.Tracker)
+		preemptKey       workload.Reference
+		wantFeasible     bool
+		assumedWorkloads []*kueue.Workload
 	}{
 		"preempt existing workload": {
 			setup: func(podTracker *podtracker.Tracker) {
@@ -563,6 +595,28 @@ func TestPreemptWorkload(t *testing.T) {
 			preemptKey:   existingPodWlKey,
 			wantFeasible: true,
 		},
+		"preempt concurrent admission variant": {
+			setup: func(podTracker *podtracker.Tracker) {
+				podTracker.Track(existingPod)
+			},
+			preemptKey:   workload.Key(admittedVariant),
+			wantFeasible: true,
+			assumedWorkloads: []*kueue.Workload{
+				admittedVariant,
+				nonAdmittedVariant,
+			},
+		},
+		"preempt non-admitted sibling variant": {
+			setup: func(podTracker *podtracker.Tracker) {
+				podTracker.Track(existingPod)
+			},
+			preemptKey:   workload.Key(nonAdmittedVariant),
+			wantFeasible: false,
+			assumedWorkloads: []*kueue.Workload{
+				admittedVariant,
+				nonAdmittedVariant,
+			},
+		},
 	}
 
 	for name, tc := range cases {
@@ -574,7 +628,13 @@ func TestPreemptWorkload(t *testing.T) {
 			podTracker := &podtracker.Tracker{}
 			tc.setup(podTracker)
 
-			schedulerSimulator, err := simulatorFactory.NewSimulator(ctx, nodes, podTracker)
+			schedulerSimulator, err :=
+				simulatorFactory.NewSimulator(
+					ctx,
+					nodes,
+					podTracker,
+					simulator.WithAssumedWorkloads(tc.assumedWorkloads),
+				)
 			if err != nil {
 				t.Fatalf("Snapshot failed: %v", err)
 			}
@@ -1008,6 +1068,18 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 				Obj(),
 		).
 		Obj()
+	wl.Status.Conditions = append(
+		wl.Status.Conditions,
+		metav1.Condition{
+			Type:   kueue.WorkloadAdmitted,
+			Status: metav1.ConditionTrue,
+			Reason: "Admitted",
+		},
+	)
+
+	if !workload.IsAdmitted(wl) {
+		t.Fatal("expected Variant to be admitted")
+	}
 
 	simulatorFactory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
 	if err != nil {
@@ -1072,6 +1144,56 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 	if got := len(wasSim.pods.Pods()); got != 2 {
 		t.Errorf("Factory mutation changed earlier snapshot: got %d pods, want 2", got)
 	}
+	t.Run("non-admitted variant preserves parent pods", func(t *testing.T) {
+		// Initialize independent physical Pod state.
+		podTracker := &podtracker.Tracker{}
+		podTracker.Track(realPod)
+
+		pendingVariant := wl.DeepCopy()
+		pendingVariant.Status.Conditions = nil
+
+		if workload.IsAdmitted(pendingVariant) {
+			t.Fatal("pending Variant should not be admitted")
+		}
+
+		parentKey := workload.NewReference("default", "wl1")
+
+		if got := len(podTracker.PodsForWorkload(parentKey)); got != 1 {
+			t.Fatalf("Original tracker has %d parent pods, want 1", got)
+		}
+
+		schedulerSimulator, err := simulatorFactory.NewSimulator(
+			ctx,
+			nodes,
+			podTracker,
+			simulator.WithAssumedWorkloads(
+				[]*kueue.Workload{pendingVariant},
+			),
+		)
+		if err != nil {
+			t.Fatalf("Snapshot failed: %v", err)
+		}
+
+		wasSim := schedulerSimulator.(*wasSimulator)
+
+		parentPods := wasSim.pods.PodsForWorkload(
+			workload.NewReference("default", "wl1"),
+		)
+		if len(parentPods) != 1 {
+			t.Errorf("Expected 1 parent pod, got %d", len(parentPods))
+		}
+
+		variantPods := wasSim.pods.PodsForWorkload(
+			workload.Key(pendingVariant),
+		)
+		if len(variantPods) != 2 {
+			t.Errorf("Expected 2 virtual pods, got %d", len(variantPods))
+		}
+
+		if got := len(wasSim.pods.Pods()); got != 3 {
+			t.Errorf("Expected 3 simulated pods, got %d", got)
+		}
+	})
 }
 
 func TestPreemptVirtualPods(t *testing.T) {

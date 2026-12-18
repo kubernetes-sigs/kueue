@@ -146,10 +146,18 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 	tracker := pods.Clone()
 
 	assumedWls := simulator.AssumedWorkloads(options...)
+	variantParents := make(map[workload.Reference]workload.Reference)
 	activeUIDs := sets.New[types.UID]()
 
 	for _, wl := range assumedWls {
 		activeUIDs.Insert(wl.UID)
+
+		if workload.IsAdmitted(wl) {
+			if parentName := concurrentadmission.GetParentWorkloadName(wl); parentName != "" {
+				variantParents[workload.Key(wl)] =
+					workload.NewReference(wl.Namespace, parentName)
+			}
+		}
 
 		vPods := s.getVirtualPods(wl)
 		if len(vPods) == 0 {
@@ -157,10 +165,12 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 		}
 
 		wlKey := workload.Key(wl)
-		// Real Pods of a Variant are tracked under its Parent Workload.
-		if parentName := concurrentadmission.GetParentWorkloadName(wl); parentName != "" {
-			wlKey = workload.NewReference(wl.Namespace, parentName)
+
+		// Real Pods of an admitted Variant are tracked under its Parent Workload.
+		if parentKey, found := variantParents[wlKey]; found {
+			wlKey = parentKey
 		}
+
 		tracker.RemoveWorkload(wlKey)
 
 		for _, vPod := range vPods {
@@ -179,6 +189,7 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 	snapshot := &wasSimulator{
 		wasSnapshot:        clusterSnap,
 		pods:               tracker,
+		variantParents:     variantParents,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
