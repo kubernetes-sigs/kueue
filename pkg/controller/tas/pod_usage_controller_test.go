@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -631,15 +633,15 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 				if !errors.Is(err, tc.getErr) {
 					t.Fatalf("Reconcile() error = %v, want %v", err, tc.getErr)
 				}
-				if !r.pending.nodes.Equal(tc.wantPendingNodes) {
-					t.Errorf("pending nodes = %v, want %v", r.pending.nodes, tc.wantPendingNodes)
+				if diff := cmp.Diff(tc.wantPendingNodes, r.pending.nodes, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Unexpected pending nodes (-want,+got):\n%s", diff)
 				}
 				if tc.setupTASCluster {
-					if pods := simulatorFactory.pods.Pods(); len(pods) != 0 {
-						t.Errorf("simulator still tracks Pods: %v", pods)
+					if diff := cmp.Diff([]*corev1.Pod(nil), simulatorFactory.pods.Pods(), cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected simulator Pods (-want,+got):\n%s", diff)
 					}
-					if got := freeCapacity(); got != wantCapacity {
-						t.Errorf("physical capacity = %s, want %s", got, wantCapacity)
+					if diff := cmp.Diff(wantCapacity, freeCapacity()); diff != "" {
+						t.Errorf("Unexpected physical capacity (-want,+got):\n%s", diff)
 					}
 				}
 			})
