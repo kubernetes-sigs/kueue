@@ -547,30 +547,38 @@ func (h *threeFlavorHarness) expectAdmittedOnThirdFlavor(t *testing.T) {
 	}
 }
 
-// TestScheduleRetriesTwoPodSetsRejectedOnOneFlavor covers a budget spent per PodSet and flavor
-// pair rather than per flavor: both PodSets fail placement on the first flavor, and only the
-// second flavor has a node large enough for them. A budget of one recompute per flavor stops
-// after the first PodSet and leaves the Workload NoFit with a usable flavor behind it.
+// TestScheduleRetriesTwoPodSetsRejectedOnOneFlavor covers a retry that has to move each PodSet
+// past the same flavor: both PodSets fail placement on the first flavor, and only the second
+// flavor has a node large enough for them. The retry counts (PodSet, flavor) pairs, not flavors,
+// so it reaches the second flavor with FlavorFungibility on and off; a budget of one recompute
+// per flavor stops after the first PodSet and leaves the Workload NoFit with a usable flavor
+// behind it.
 func TestScheduleRetriesTwoPodSetsRejectedOnOneFlavor(t *testing.T) {
-	h := newTwoPodSetHarness(t)
-	h.runCycles(1)
+	for _, fungibility := range []bool{true, false} {
+		t.Run(fmt.Sprintf("flavorFungibility=%v", fungibility), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate,
+				features.FlavorFungibility, fungibility)
+			h := newTwoPodSetHarness(t)
+			h.runCycles(1)
 
-	var wl kueue.Workload
-	if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
-		t.Fatalf("Getting the pending Workload: %v", err)
-	}
-	if !workload.HasQuotaReservation(&wl) {
-		t.Fatalf("pending has no quota reservation, want an admission on tas-flavor-b; conditions: %v", wl.Status.Conditions)
-	}
-	got := wl.Status.Admission.PodSetAssignments
-	if len(got) != 2 {
-		t.Fatalf("got %d PodSet assignments, want 2: %v", len(got), got)
-	}
-	for _, psa := range got {
-		if flavor := psa.Flavors[corev1.ResourceCPU]; flavor != "tas-flavor-b" {
-			t.Errorf("PodSet %q assigned to flavor %q, want tas-flavor-b: the first flavor has no node large enough for either PodSet",
-				psa.Name, flavor)
-		}
+			var wl kueue.Workload
+			if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
+				t.Fatalf("Getting the pending Workload: %v", err)
+			}
+			if !workload.HasQuotaReservation(&wl) {
+				t.Fatalf("pending has no quota reservation, want an admission on tas-flavor-b; conditions: %v", wl.Status.Conditions)
+			}
+			got := wl.Status.Admission.PodSetAssignments
+			if len(got) != 2 {
+				t.Fatalf("got %d PodSet assignments, want 2: %v", len(got), got)
+			}
+			for _, psa := range got {
+				if flavor := psa.Flavors[corev1.ResourceCPU]; flavor != "tas-flavor-b" {
+					t.Errorf("PodSet %q assigned to flavor %q, want tas-flavor-b: the first flavor has no node large enough for either PodSet",
+						psa.Name, flavor)
+				}
+			}
+		})
 	}
 }
 

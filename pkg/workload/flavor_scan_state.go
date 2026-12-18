@@ -31,12 +31,6 @@ type FlavorScanState struct {
 	// the end (or has not started), so its next attempt considers all flavors.
 	TriedFlavors []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]
 
-	// PlacementRejected records, per PodSet, the flavors whose topology placement
-	// failed. The quota scan can stop on such a flavor before it tries the others
-	// (FlavorFungibility.MayStopSearch), so without this record the next attempt
-	// starts on the same flavor and never reaches the ones behind it.
-	PlacementRejected []sets.Set[kueue.ResourceFlavorReference]
-
 	// AllocatableResourceGeneration records the ClusterQueue's allocatable resource
 	// generation at the time of the scan, used to check whether the scan progress is stale.
 	AllocatableResourceGeneration int64
@@ -61,7 +55,6 @@ func NewFlavorScanState(
 ) FlavorScanState {
 	return FlavorScanState{
 		TriedFlavors:                  make([]map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference], 0, podSetsCount),
-		PlacementRejected:             make([]sets.Set[kueue.ResourceFlavorReference], podSetsCount),
 		AllocatableResourceGeneration: allocatableResourceGeneration,
 		SchedulingCycle:               schedulingCycle,
 		SchedulingHash:                schedulingHash,
@@ -82,14 +75,6 @@ func (s *FlavorScanState) Clone() *FlavorScanState {
 		for ps, resFlavors := range s.TriedFlavors {
 			if resFlavors != nil {
 				c.TriedFlavors[ps] = utilmaps.DeepCopySets(resFlavors)
-			}
-		}
-	}
-	if s.PlacementRejected != nil {
-		c.PlacementRejected = make([]sets.Set[kueue.ResourceFlavorReference], len(s.PlacementRejected))
-		for ps, rejected := range s.PlacementRejected {
-			if len(rejected) > 0 {
-				c.PlacementRejected[ps] = rejected.Clone()
 			}
 		}
 	}
@@ -202,77 +187,4 @@ func (s *FlavorScanState) RecordPodSet(
 		s.TriedFlavors = append(s.TriedFlavors, make([]map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference], missing)...)
 	}
 	s.TriedFlavors[psID] = progress
-}
-
-// PlacementRejectedForGroup returns the flavors whose topology placement failed
-// for any PodSet of the group. They are skipped the same way as the flavors the
-// quota scan already tried.
-func (s *FlavorScanState) PlacementRejectedForGroup(psIDs []int) sets.Set[kueue.ResourceFlavorReference] {
-	rejected := sets.New[kueue.ResourceFlavorReference]()
-	if s == nil {
-		return rejected
-	}
-	for _, psID := range psIDs {
-		if psID < 0 || psID >= len(s.PlacementRejected) {
-			continue
-		}
-		for fName := range s.PlacementRejected[psID] {
-			rejected.Insert(fName)
-		}
-	}
-	return rejected
-}
-
-// RecordPlacementRejection marks flavor as unusable for the PodSet because its
-// topology placement failed, and reports whether that is new information. A
-// flavor already recorded returns false, which is what stops the caller from
-// retrying the same rejection forever.
-func (s *FlavorScanState) RecordPlacementRejection(psID int, flavor kueue.ResourceFlavorReference) bool {
-	if s == nil || psID < 0 || flavor == "" {
-		return false
-	}
-	if missing := psID + 1 - len(s.PlacementRejected); missing > 0 {
-		s.PlacementRejected = append(s.PlacementRejected, make([]sets.Set[kueue.ResourceFlavorReference], missing)...)
-	}
-	if s.PlacementRejected[psID] == nil {
-		s.PlacementRejected[psID] = sets.New[kueue.ResourceFlavorReference]()
-	}
-	if s.PlacementRejected[psID].Has(flavor) {
-		return false
-	}
-	s.PlacementRejected[psID].Insert(flavor)
-	return true
-}
-
-// InheritPlacementRejections copies the placement failures recorded in previous
-// into this state. A recompute builds a fresh state, so without this the flavors
-// rejected earlier in the same cycle are considered again, and a scan that needs
-// two rejections to reach a usable flavor goes back to the first one instead.
-func (s *FlavorScanState) InheritPlacementRejections(previous *FlavorScanState) {
-	if s == nil || previous == nil {
-		return
-	}
-	for psID, rejected := range previous.PlacementRejected {
-		if len(rejected) == 0 {
-			continue
-		}
-		if missing := psID + 1 - len(s.PlacementRejected); missing > 0 {
-			s.PlacementRejected = append(s.PlacementRejected, make([]sets.Set[kueue.ResourceFlavorReference], missing)...)
-		}
-		if s.PlacementRejected[psID] == nil {
-			s.PlacementRejected[psID] = sets.New[kueue.ResourceFlavorReference]()
-		}
-		s.PlacementRejected[psID] = s.PlacementRejected[psID].Union(rejected)
-	}
-}
-
-// ClearPlacementRejections forgets the placement failures recorded for the
-// PodSet, so the next attempt considers every flavor again. It is used once the
-// scan has rejected every flavor it can: keeping the record would skip them all
-// and leave the Workload with no candidate.
-func (s *FlavorScanState) ClearPlacementRejections(psID int) {
-	if s == nil || psID < 0 || psID >= len(s.PlacementRejected) {
-		return
-	}
-	s.PlacementRejected[psID] = nil
 }

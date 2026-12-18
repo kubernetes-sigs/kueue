@@ -170,17 +170,6 @@ func (a *Assignment) resolvePodSetFailure(psAssignment *PodSetAssignment, target
 	psAssignment.demoteTo(targetMode)
 }
 
-// PodSetIndex returns the position of the named PodSet in the assignment, or -1
-// when the assignment has no such PodSet.
-func (a *Assignment) PodSetIndex(name kueue.PodSetReference) int {
-	for i := range a.PodSets {
-		if a.PodSets[i].Name == name {
-			return i
-		}
-	}
-	return -1
-}
-
 // SetRepresentativeMode updates the representative mode
 // and flavor assignment modes across all registered PodSets.
 func (a *Assignment) SetRepresentativeMode(mode FlavorAssignmentMode) {

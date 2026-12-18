@@ -499,120 +499,49 @@ func (s *Scheduler) finishEntry(ctx context.Context, log logr.Logger, e *entry) 
 	return false
 }
 
-// retryPlacementRejectedFlavorsOnNoFit runs the retry when the assignment that was just
-// computed is a NoFit that stopped on a flavor the topology pass rejected. The scan progress
-// is otherwise kept, but a flavor the topology pass rejected is a flavor the scan stopped on
-// (MayStopSearch), so resuming from the record alone would retry it first and never reach the
-// flavors behind it.
-func (s *Scheduler) retryPlacementRejectedFlavorsOnNoFit(
-	ctx context.Context,
-	log logr.Logger,
-	e *entry,
-	snapshot *schdcache.Snapshot,
-) {
+// retryPastRejectedFlavors moves the flavor scan past the flavors whose topology placement
+// failed, recomputing the assignment within the same scheduling cycle. A flavor the topology pass
+// rejected is a flavor the scan stopped on (FlavorFungibility.MayStopSearch), so resuming from
+// the scan progress alone would retry it first and never reach the flavors behind it.
+//
+// The retry records each rejected (PodSet, flavor) pair on the entry, where the flavor scan reads
+// it, and stops as soon as a pair repeats: that is the case where the scan has no flavor left to
+// reach, so the Workload keeps the assignment and the message the cycle started with rather than
+// reporting the last alternative's reason.
+func (s *Scheduler) retryPastRejectedFlavors(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot) {
 	if e.assignment.RepresentativeMode() != flavorassigner.NoFit || e.assignment.PlacementFailure == nil {
 		return
 	}
-	s.retryPlacementRejectedFlavors(ctx, log, e, snapshot)
-}
-
-// retryPlacementRejectedFlavors records the flavor whose topology placement failed as
-// unusable for its PodSet and recomputes the assignment, so the flavor scan moves past it
-// instead of starting on it again. The retry is bounded by the number of flavors in the
-// snapshot: once every flavor has been rejected the rejection record is dropped, so the next
-// cycle starts over rather than skipping all of them.
-func (s *Scheduler) retryPlacementRejectedFlavors(
-	ctx context.Context,
-	log logr.Logger,
-	e *entry,
-	snapshot *schdcache.Snapshot,
-) bool {
-	// The retry replaces the assignment, so the rejection this cycle started from is kept
-	// here. When no alternative flavor fits, the retry's own NoFit describes a different
-	// flavor and a different reason, and reporting that instead would hide why the flavor
-	// that had quota could not place the PodSet: the Workload condition and the warning
-	// event would say the workload exceeds its quota, which is true of the flavor that was
-	// tried next but is not why the workload cannot run.
-	originalAssignment := e.assignment
-	originalMessage := e.inadmissibleMsg
-	if s.retryPlacementRejectedFlavorsOnce(ctx, log, e, snapshot) {
-		return true
-	}
-	if originalAssignment.PlacementFailure == nil {
-		return false
-	}
-	// Keep the scan progress the retry recorded, so the next cycle still starts past the
-	// flavor that could not place the PodSet, and report the rejection this cycle began
-	// with.
-	scanState := e.assignment.FlavorScanState
-	e.assignment = originalAssignment
-	e.assignment.FlavorScanState = scanState
-	e.FlavorScanState = &e.assignment.FlavorScanState
-	e.inadmissibleMsg = originalMessage
-	return false
-}
-
-// retryPlacementRejectedFlavorsOnce runs the bounded recompute behind
-// retryPlacementRejectedFlavors and reports whether an alternative flavor fits.
-func (s *Scheduler) retryPlacementRejectedFlavorsOnce(
-	ctx context.Context,
-	log logr.Logger,
-	e *entry,
-	snapshot *schdcache.Snapshot,
-) (retried bool) {
-	// A rejection only holds for the cycle that recorded it: once the retry gives up, the
-	// next attempt has to consider every flavor again, or a Workload whose flavor became
-	// usable would skip it forever.
-	var recorded []int
-	defer func() {
-		// The record only serves this retry: once it returns, whether an alternative fit or
-		// not, the next nomination has to consider every flavor again. A rejection left on a
-		// requeued Workload would skip a flavor that may have become usable.
-		for _, psIdx := range recorded {
-			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
+	original, originalMessage := e.assignment, e.inadmissibleMsg
+	e.PlacementRejected = make(map[kueue.PodSetReference]sets.Set[kueue.ResourceFlavorReference])
+	defer func() { e.PlacementRejected = nil }()
+	for failure := e.assignment.PlacementFailure; failure != nil; failure = e.assignment.PlacementFailure {
+		if e.PlacementRejected[failure.PodSet].Has(failure.Flavor) {
+			break
 		}
-	}()
-	// One retry per flavor other than the one that failed: with a single flavor there is
-	// nothing to advance to, and rejecting it would only replace the placement message with
-	// "no TAS flavor assigned".
-	maxAttempts := len(snapshot.ResourceFlavors) - 1
-	for range maxAttempts {
-		failure := e.assignment.PlacementFailure
-		if failure == nil {
-			return e.assignment.RepresentativeMode() != flavorassigner.NoFit
+		if e.PlacementRejected[failure.PodSet] == nil {
+			e.PlacementRejected[failure.PodSet] = sets.New[kueue.ResourceFlavorReference]()
 		}
-		// PodSetIndex is the position in the assignment, which follows admission order;
-		// the flavor scan state is keyed by spec order, so look the PodSet up in the spec.
-		psIdx := slices.IndexFunc(e.Obj.Spec.PodSets, func(ps kueue.PodSet) bool {
-			return ps.Name == failure.PodSet
-		})
-		if psIdx < 0 {
-			return false
-		}
-		if !e.assignment.FlavorScanState.RecordPlacementRejection(psIdx, failure.Flavor) {
-			// The flavor is already recorded: the recompute below came back to the same
-			// rejection, so there is nothing left to advance past this cycle.
-			return false
-		}
-		recorded = append(recorded, psIdx)
+		e.PlacementRejected[failure.PodSet].Insert(failure.Flavor)
 		log.V(3).Info("Re-computing the assignment as topology placement failed on a flavor",
 			"podSet", failure.PodSet, "flavor", failure.Flavor)
-		previous := e.assignment.FlavorScanState
 		result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
 		if err != nil {
 			log.Error(err, "Failed to re-compute the assignment after a placement failure")
-			return false
+			break
 		}
 		e.recordAssignment(result)
-		// The recompute builds a fresh scan state, so the flavors rejected earlier in this
-		// cycle are carried over: without them the scan returns to the first rejected
-		// flavor and never reaches the one behind it.
-		e.assignment.FlavorScanState.InheritPlacementRejections(&previous)
 		if e.assignment.RepresentativeMode() != flavorassigner.NoFit {
-			return true
+			return
 		}
 	}
-	return false
+	// Keep the scan progress the retry recorded, so the next cycle still starts past the flavor
+	// that could not place the PodSet, and report the failure this cycle began with.
+	scanState := e.assignment.FlavorScanState
+	e.assignment = original
+	e.assignment.FlavorScanState = scanState
+	e.FlavorScanState = &e.assignment.FlavorScanState
+	e.inadmissibleMsg = originalMessage
 }
 
 // processEntry runs the admission pipeline for a single entry: TAS replacement,
@@ -1222,7 +1151,7 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		// so an entry the retry moves onto a borrowing flavor would otherwise be ordered as if
 		// it had stayed on its nominal one, and would take the lendable quota ahead of a
 		// higher-priority Workload that borrows.
-		s.retryPlacementRejectedFlavorsOnNoFit(ctx, log, &e, snap)
+		s.retryPastRejectedFlavors(ctx, log, &e, snap)
 		return e, true
 	}
 	return e, false
@@ -1300,9 +1229,6 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	if !needsLimitsRecompute {
 		e.assignment.FlavorScanState.RestoreAfterRecompute(nominationScanState)
 	}
-	// The recompute can stop on a flavor whose topology placement fails just like the
-	// nomination can, and the decisions below have to see the flavors the retry moves past.
-	s.retryPlacementRejectedFlavorsOnNoFit(ctx, log, e, snapshot)
 	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
 		e.waitingForOverlappingPreemptions = true
