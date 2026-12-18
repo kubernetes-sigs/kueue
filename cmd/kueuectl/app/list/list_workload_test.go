@@ -1274,6 +1274,33 @@ metadata: {}
 wl1    job.batch   job-test   lq1          cq1            PENDING                                   120m
 `,
 		},
+		"should fall back to owner references after all job uid pages are empty": {
+			args:        []string{"--for", "job.batch/job-test", "-l", "app=foo", "-o", "jsonpath={.items[*].metadata.name}"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{Name: "job-test", Namespace: metav1.NamespaceDefault, UID: "job-test-uid"},
+			},
+			listPages: []runtime.Object{
+				&kueue.WorkloadList{Continue: "page2"},
+				&kueue.WorkloadList{Continue: "page3"},
+				&kueue.WorkloadList{},
+			},
+			// Let the fake client apply the fallback selector to these Workloads.
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("owned", metav1.NamespaceDefault).
+					Label("app", "foo").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("other-app", metav1.NamespaceDefault).
+					Label("app", "bar").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("unrelated", metav1.NamespaceDefault).
+					Label("app", "foo").
+					Obj(),
+			},
+			wantOut: "owned",
+		},
 		"should list each workload once when the job uid search spans pages": {
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
