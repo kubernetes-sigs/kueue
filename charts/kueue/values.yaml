@@ -167,6 +167,10 @@ integrationWebhooks:
   # integrations (every webhook except those for Kueue's own API group and
   # those for Pods). Empty means no selector.
   objectSelector: {}
+  # -- matchConditions for the mutating and validating webhooks for Pods.
+  # Empty means no conditions. Note that on update `object` is the new Pod, so
+  # a check on `object` should be repeated on `oldObject` (null on create).
+  podMatchConditions: []
 networkPolicy:
   # -- Enable ingress NetworkPolicies for the Kueue components. Requires NetworkPolicy
   # enforcement. ControllerManager policies are skipped when controllerManager.hostNetwork
