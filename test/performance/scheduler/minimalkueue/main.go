@@ -47,6 +47,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/scheduler"
 	"sigs.k8s.io/kueue/test/performance/framework/controllers"
 )
 
@@ -60,6 +61,10 @@ var (
 	enableDRA = flag.Bool("enableDRA", false, "enable the DRA device feasibility check and map the generated DeviceClass to quota")
 
 	enableAdmissionFairSharing = flag.Bool("enableAdmissionFairSharing", false, "set the admissionFairSharing config so ClusterQueues with UsageBasedAdmissionFairSharing use it")
+
+	enableFairSharing       = flag.Bool("enableFairSharing", false, "set the fairSharing config")
+	enableFairSharingRefill = flag.Bool("enableFairSharingRefill", false, "enable the FairSharingRefill feature gate, requires --enableFairSharing")
+	refillBudget            = flag.Int("refillBudget", -1, "per-cycle refill budget (-1 uses the default; non-negative values require --enableFairSharingRefill)")
 
 	qps                 = flag.Float64("qps", 50, "Kubernetes client QPS")
 	burst               = flag.Int("burst", 100, "Kubernetes client burst")
@@ -102,6 +107,14 @@ func initFlags() {
 func run() int {
 	log := zap.New(zap.UseFlagOptions(&logOptions))
 	ctrl.SetLogger(log)
+	if *enableFairSharingRefill && !*enableFairSharing {
+		log.Error(nil, "--enableFairSharingRefill requires --enableFairSharing")
+		return 1
+	}
+	if *refillBudget < -1 || (*refillBudget >= 0 && !*enableFairSharingRefill) {
+		log.Error(nil, "--refillBudget must be -1, or non-negative with --enableFairSharingRefill")
+		return 1
+	}
 	if *enableTAS {
 		log.Info("Start minimalkueue with TAS support")
 	} else {
@@ -181,7 +194,6 @@ func run() int {
 
 	if *metricsPort > 0 {
 		options.Metrics.BindAddress = fmt.Sprintf(":%d", *metricsPort)
-		metrics.Register()
 	}
 
 	mgr, err := ctrl.NewManager(kubeConfig, options)
@@ -215,7 +227,31 @@ func run() int {
 		}
 	}
 
-	if err := controllers.Setup(ctx, mgr, cfg, *enableTAS); err != nil {
+	if *enableFairSharing {
+		cfg.FairSharing = &configapi.FairSharing{
+			PreemptionStrategies: []configapi.PreemptionStrategy{
+				configapi.LessThanOrEqualToFinalShare,
+				configapi.LessThanInitialShare,
+			},
+		}
+		// Keep the refill-off baseline independent of the gate default.
+		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(features.FairSharingRefill): *enableFairSharingRefill}); err != nil {
+			log.Error(err, "Unable to set the FairSharingRefill feature gate")
+			return 1
+		}
+	}
+
+	// Register reports the feature gates once, so it must come after they are set.
+	if *metricsPort > 0 {
+		metrics.Register()
+	}
+
+	var schedulerOpts []scheduler.Option
+	if *refillBudget >= 0 {
+		log.Info("Setting the refill budget", "budget", *refillBudget)
+		schedulerOpts = append(schedulerOpts, scheduler.WithRefillBudget(*refillBudget))
+	}
+	if err := controllers.Setup(ctx, mgr, cfg, *enableTAS, schedulerOpts...); err != nil {
 		log.Error(err, "Unable to set up controllers and scheduler")
 		return 1
 	}

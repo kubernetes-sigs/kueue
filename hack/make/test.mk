@@ -876,6 +876,18 @@ ifdef SCALABILITY_MEM_PROFILE
 override SCALABILITY_EXTRA_ARGS += --withMemProfile=true
 endif
 
+ifdef SCALABILITY_ENABLE_FAIR_SHARING
+override SCALABILITY_EXTRA_ARGS += --enableFairSharing=true
+endif
+
+ifdef SCALABILITY_ENABLE_FAIR_SHARING_REFILL
+override SCALABILITY_EXTRA_ARGS += --enableFairSharingRefill=true
+endif
+
+ifdef SCALABILITY_REFILL_BUDGET
+override SCALABILITY_EXTRA_ARGS += --refillBudget=$(SCALABILITY_REFILL_BUDGET)
+endif
+
 ifndef NO_SCALABILITY_KUEUE_LOGS
 override SCALABILITY_EXTRA_ARGS += --withLogs=true --logToFile=true
 endif
