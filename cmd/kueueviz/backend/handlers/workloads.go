@@ -25,7 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -127,26 +127,42 @@ func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workload
 	return res, nil
 }
 
+// EventInvolvedObjectUIDField indexes Events by the object they refer to.
+const EventInvolvedObjectUIDField = "involvedObject.uid"
+
+// IndexEventByInvolvedObjectUID returns the UID of the object referenced by the Event.
+func IndexEventByInvolvedObjectUID(obj ctrlclient.Object) []string {
+	return []string{string(obj.(*corev1.Event).InvolvedObject.UID)}
+}
+
 func (h *Handlers) WorkloadEventsWebSocketHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		namespace := c.Param("namespace")
 		workloadName := c.Param("workload_name")
+		identity, _ := middleware.IdentityFromContext(c)
+		// A Workload can be recreated under the same name before its first Event arrives.
+		gvks := h.gvksWithAuthorizedSecondaryWatches(c, identity, []schema.GroupVersionKind{EventsGVK()},
+			secondaryWatch{gvk: WorkloadsGVK(), gvr: WorkloadsGVR()},
+		)
 
 		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
 			return h.fetchWorkloadEvents(ctx, namespace, workloadName)
-		}, EventsGVK())(c)
+		}, gvks...)(c)
 	}
 }
 
-func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadName string) (any, error) {
-	el := &corev1.EventList{}
-	err := h.client.List(ctx, el, &ctrlclient.ListOptions{
-		Namespace:     namespace,
-		FieldSelector: fields.OneTermEqualSelector("involvedObject.name", workloadName),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
+func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadName string) ([]corev1.Event, error) {
+	wl := &kueue.Workload{}
+	if err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: workloadName}, wl); err != nil {
+		if apierrors.IsNotFound(err) {
+			return []corev1.Event{}, nil
+		}
+		return nil, fmt.Errorf("error fetching workload %s: %w", workloadName, err)
 	}
 
+	el := &corev1.EventList{}
+	if err := h.client.List(ctx, el, ctrlclient.InNamespace(namespace), ctrlclient.MatchingFields{EventInvolvedObjectUIDField: string(wl.UID)}); err != nil {
+		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
+	}
 	return el.Items, nil
 }

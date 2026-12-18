@@ -37,6 +37,25 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	endpoints := map[string]secondaryWatchEndpoint{
+		"workload events": {
+			path:    "/ws/workload/ns-1/wl-1/events",
+			primary: EventsGVK(),
+			secondary: []secondaryWatch{
+				{gvk: WorkloadsGVK(), gvr: WorkloadsGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
+				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
+				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+			},
+		},
 		"workloads dashboard": {
 			path:    "/ws/workloads/dashboard",
 			primary: WorkloadsGVK(),

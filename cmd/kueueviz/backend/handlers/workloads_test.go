@@ -442,59 +442,71 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
-	errList := errors.New("boom")
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "current"
 	event := corev1.Event{
-		Namespace: "ns-1", Name: "wl-1.123",
-		InvolvedObject: corev1.ObjectReference{Name: "wl-1"},
+		Namespace: wl.Namespace, Name: "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: wl.Namespace, Name: wl.Name, UID: wl.UID},
 		Reason:         "QuotaReserved",
 	}
+	previous := event.DeepCopy()
+	previous.Name = "wl-1.111"
+	previous.InvolvedObject.UID = "previous"
+	jobEvent := event.DeepCopy()
+	jobEvent.Name = "wl-1.222"
+	jobEvent.InvolvedObject.Kind = "Job"
+	jobEvent.InvolvedObject.UID = "job-uid"
 
+	errGet := errors.New("get workload")
+	errList := errors.New("list events")
 	tests := map[string]struct {
-		listErr error
+		objs    []ctrlclient.Object
+		funcs   *interceptor.Funcs
 		want    []corev1.Event
 		wantErr error
 	}{
-		"returns events for the workload": {
+		"only events for the current workload": {
+			objs: []ctrlclient.Object{wl, &event, previous, jobEvent},
 			want: []corev1.Event{event},
 		},
+		"recreated workload has no events yet": {
+			objs: []ctrlclient.Object{wl, previous},
+			want: []corev1.Event{},
+		},
+		"workload deleted while events remain": {
+			objs: []ctrlclient.Object{previous},
+			want: []corev1.Event{},
+		},
+		"workload lookup error is returned": {
+			funcs: &interceptor.Funcs{
+				Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+					return errGet
+				},
+			},
+			wantErr: errGet,
+		},
 		"list error is returned": {
-			listErr: errList,
+			objs: []ctrlclient.Object{wl},
+			funcs: &interceptor.Funcs{
+				List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
+					return errList
+				},
+			},
 			wantErr: errList,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			var gotOpts ctrlclient.ListOptions
-			funcs := &interceptor.Funcs{
-				List: func(_ context.Context, _ ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-					gotOpts.ApplyOptions(opts)
-					if tc.listErr != nil {
-						return tc.listErr
-					}
-					// The fake client needs an index for field selectors,
-					// so return the event directly and check the options.
-					list.(*corev1.EventList).Items = []corev1.Event{event}
-					return nil
-				},
-			}
-			h := New(newFakeClient(t, funcs), nil, nil)
-
-			got, err := h.fetchWorkloadEvents(t.Context(), "ns-1", "wl-1")
+			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
+			got, err := h.fetchWorkloadEvents(t.Context(), wl.Namespace, wl.Name)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("fetchWorkloadEvents() error (-want,+got):\n%s", diff)
-			}
-
-			if gotOpts.Namespace != "ns-1" {
-				t.Errorf("namespace = %q, want %q", gotOpts.Namespace, "ns-1")
-			}
-			if gotOpts.FieldSelector == nil || gotOpts.FieldSelector.String() != "involvedObject.name=wl-1" {
-				t.Errorf("field selector = %v, want %q", gotOpts.FieldSelector, "involvedObject.name=wl-1")
 			}
 			if err != nil {
 				return
 			}
-			if diff := cmp.Diff(tc.want, got.([]corev1.Event)); diff != "" {
+			if diff := cmp.Diff(tc.want, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 				t.Errorf("unexpected events (-want,+got):\n%s", diff)
 			}
 		})
