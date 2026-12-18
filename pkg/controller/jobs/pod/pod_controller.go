@@ -145,6 +145,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		WithRoleTracker(r.RoleTracker()),
 		WithCustomLabels(r.CustomLabels()),
 		WithSchedulerCache(r.Cache()),
+		WithServerVersion(r.KubeServerVersion()),
 	))
 }
 
@@ -193,6 +194,7 @@ type Pod struct {
 	roleTracker                *roletracker.RoleTracker
 	customLabels               *metrics.CustomLabels
 	schedulerCache             *schdcache.Cache
+	serverVersion              workload.ServerVersionFetcher
 }
 
 var (
@@ -259,6 +261,14 @@ func WithCustomLabels(cl *metrics.CustomLabels) PodOption {
 func WithSchedulerCache(c *schdcache.Cache) PodOption {
 	return func(pod *Pod) {
 		pod.schedulerCache = c
+	}
+}
+
+// WithServerVersion sets the fetcher of the API server version the effective
+// resource defaults follow.
+func WithServerVersion(f workload.ServerVersionFetcher) PodOption {
+	return func(pod *Pod) {
+		pod.serverVersion = f
 	}
 }
 
@@ -357,7 +367,7 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		utilpod.RecordPodSchedulingGateRemovalSeconds(p.clock, podconstants.SchedulingGateName, wl, p.isGroup, p.customLabels, p.roleTracker)
 	} else {
 		var err error
-		keepGated, err = validatePodsBeforeUngating(ctx, c, p.list.Items, wl, recorder)
+		keepGated, err = validatePodsBeforeUngating(ctx, c, p.serverVersion, p.list.Items, wl, recorder)
 		if err != nil {
 			return err
 		}
@@ -1042,8 +1052,15 @@ func firstExceededResource(pod *corev1.Pod, reserved resources.Requests) (corev1
 // RuntimeClass update may therefore keep a valid pod gated when the template
 // did not record the overhead used at admission; this errs on the safe side.
 // ResourceUsage can contain transformed resources, so it cannot be compared with
-// Pod requests.
-func validatePodsBeforeUngating(ctx context.Context, c client.Client, pods []corev1.Pod, wl *kueue.Workload, recorder events.EventRecorder) (sets.Set[string], error) {
+// Pod requests. The pod-level defaulting follows the server version.
+func validatePodsBeforeUngating(
+	ctx context.Context,
+	c client.Client,
+	serverVersion workload.ServerVersionFetcher,
+	pods []corev1.Pod,
+	wl *kueue.Workload,
+	recorder events.EventRecorder,
+) (sets.Set[string], error) {
 	if !features.Enabled(features.PodIntegrationVerifyRoleRequests) {
 		return nil, nil
 	}
@@ -1054,6 +1071,7 @@ func validatePodsBeforeUngating(ctx context.Context, c client.Client, pods []cor
 	for _, err := range errs {
 		ctrl.LoggerFrom(ctx).Error(err, "Could not resolve workload resource defaults", "workload", klog.KObj(wl))
 	}
+	in.LegacyPodLevelDefaulting = workload.LegacyPodLevelDefaulting(serverVersion)
 	effectiveSpecs := workload.EffectivePodSpecs(wl, in)
 	podSpecs := make(map[kueue.PodSetReference]*corev1.PodSpec, len(wl.Spec.PodSets))
 	for i := range wl.Spec.PodSets {

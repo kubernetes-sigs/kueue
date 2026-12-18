@@ -278,6 +278,8 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 			},
 		},
 		"raise pod-level limit of a resource that the container requests when managed": {
+			// The worker requests cpu, so the pod-level request defaults from the
+			// container aggregate and the limit does not move it.
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Request(corev1.ResourceCPU, "1").
@@ -289,8 +291,8 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 				PodLevelLimit(corev1.ResourceCPU, "6").
 				Obj(),
 			wantErr: map[effectiveRequestsGates]error{
-				bothGatesEnabled:      workerTemplateForbidden,
-				allowMutatingDisabled: workerTemplateForbidden,
+				bothGatesEnabled:      nil,
+				allowMutatingDisabled: nil,
 				validateDisabled:      nil,
 				bothGatesDisabled:     nil,
 			},
@@ -357,6 +359,8 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 			},
 		},
 		"change init container to a sidecar container under a pod-level limit when managed": {
+			// The sidecar is added to the regular containers, so the aggregate
+			// grows from 1 to 2 even though the pod-level limit is 4.
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Request(corev1.ResourceCPU, "1").
@@ -370,13 +374,15 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").AsSidecar().WithResourceReq(corev1.ResourceCPU, "1").Obj()).
 				Obj(),
 			wantErr: map[effectiveRequestsGates]error{
-				bothGatesEnabled:      nil,
-				allowMutatingDisabled: nil,
+				bothGatesEnabled:      workerTemplateForbidden,
+				allowMutatingDisabled: workerTemplateForbidden,
 				validateDisabled:      nil,
 				bothGatesDisabled:     nil,
 			},
 		},
 		"raise request of a resource under a higher pod-level limit when managed": {
+			// The pod-level request mirrors the container aggregate, so raising
+			// the container request is visible below the pod-level limit.
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Request(corev1.ResourceCPU, "1").
@@ -388,9 +394,9 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 				PodLevelLimit(corev1.ResourceCPU, "4").
 				Obj(),
 			wantErr: map[effectiveRequestsGates]error{
-				bothGatesEnabled:      nil,
+				bothGatesEnabled:      workerTemplateForbidden,
 				allowMutatingDisabled: workerRequestsImmutable,
-				validateDisabled:      nil,
+				validateDisabled:      workerTemplateForbidden,
 				bothGatesDisabled:     workerRequestsImmutable,
 			},
 		},

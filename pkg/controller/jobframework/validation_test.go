@@ -412,12 +412,26 @@ func TestValidateImmutablePodSpec(t *testing.T) {
 			},
 		},
 		"raise pod-level limit of a resource that the containers request": {
+			// The containers request cpu, so the pod-level request defaults
+			// from the container aggregate and the limit does not move it.
 			oldPodSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}}},
 				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
 			},
 			newPodSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}}},
+				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}},
+			},
+		},
+		"raise pod-level limit of a resource that no container requests": {
+			// Without container requests the pod-level request falls back to
+			// the pod-level limits, so the change is visible.
+			oldPodSpec: &corev1.PodSpec{
+				Containers: []corev1.Container{{}},
+				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
+			},
+			newPodSpec: &corev1.PodSpec{
+				Containers: []corev1.Container{{}},
 				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}},
 			},
 			wantErr: field.ErrorList{
@@ -428,6 +442,8 @@ func TestValidateImmutablePodSpec(t *testing.T) {
 			},
 		},
 		"raise limit without request on container under a higher pod-level limit": {
+			// The container limit defaults the container request, so raising it
+			// changes the aggregate that the pod-level request mirrors.
 			oldPodSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}}},
 				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
@@ -435,6 +451,12 @@ func TestValidateImmutablePodSpec(t *testing.T) {
 			newPodSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}}},
 				Resources:  &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: testPath.String(),
+				},
 			},
 		},
 		"add limit that equals the LimitRange default request on container": {
