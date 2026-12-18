@@ -321,6 +321,22 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		"warns about an invalid workload-level waitForPodsReady annotation when nothing else changes": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			ds: baseDS.Clone().
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				Obj(),
+			workloads:     []kueue.Workload{*baseWorkload.Clone().Obj()},
+			wantWorkloads: []kueue.Workload{*baseWorkload.Clone().Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       dsKey,
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonInvalidWaitForPodsReady,
+					Message:   "Ignored invalid WaitForPodsReady annotation: timeoutSeconds must be greater than 0",
+				},
+			},
+		},
 		"keeps a Workload whose PodSet counts no longer match the spec": {
 			ds: baseDS.Clone().
 				Roles(
