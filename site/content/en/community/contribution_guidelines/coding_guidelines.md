@@ -113,8 +113,8 @@ Controllers follow the controller-runtime reconciler pattern:
 - Define domain-specific error types with constructor, type, and predicate:
 
   ```go
-  func UnretryableError(msg string) error       { return &unretryableError{msg: msg} }
-  func IsUnretryableError(e error) bool          { var target *unretryableError; return errors.As(e, &target) }
+  func UnretryableError(format string, args ...any) error { return &unretryableError{msg: fmt.Sprintf(format, args...)} }
+  func IsUnretryableError(e error) bool                   { var target *unretryableError; return errors.As(e, &target) }
   ```
 
 - Expose errors that callers or tests need to distinguish as structured values,
