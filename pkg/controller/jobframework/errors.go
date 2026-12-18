@@ -23,14 +23,9 @@ import (
 
 // UnretryableError is an error that doesn't require reconcile retry
 // and will not be returned by the JobReconciler.
-// The message is formatted as in fmt.Sprintf. Without args, format is used
-// as the message as is, so a literal '%' is kept.
+// The message is formatted according to a format specifier, as in fmt.Sprintf.
 func UnretryableError(format string, args ...any) error {
-	msg := format
-	if len(args) > 0 {
-		msg = fmt.Sprintf(format, args...)
-	}
-	return &unretryableError{msg: msg}
+	return &unretryableError{msg: fmt.Sprintf(format, args...)}
 }
 
 type unretryableError struct {

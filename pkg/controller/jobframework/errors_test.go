@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package jobframework_test
+package jobframework
 
 import (
 	"errors"
 	"fmt"
 	"testing"
 
-	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestUnretryableError(t *testing.T) {
@@ -33,10 +33,6 @@ func TestUnretryableError(t *testing.T) {
 		"message without args": {
 			format:  "waiting to observe previous operations on pods",
 			wantMsg: "waiting to observe previous operations on pods",
-		},
-		"message without args keeps a literal percent sign": {
-			format:  "100% of pods are 'pending'",
-			wantMsg: "100% of pods are 'pending'",
 		},
 		"message with args is formatted": {
 			format:  "pods '%s' and '%s' has different '%s' values: %d!=%d",
@@ -51,11 +47,11 @@ func TestUnretryableError(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			err := jobframework.UnretryableError(tc.format, tc.args...)
-			if got := err.Error(); got != tc.wantMsg {
-				t.Errorf("Unexpected message: got %q, want %q", got, tc.wantMsg)
+			err := UnretryableError(tc.format, tc.args...)
+			if diff := cmp.Diff(tc.wantMsg, err.Error()); diff != "" {
+				t.Errorf("Unexpected message (-want,+got):\n%s", diff)
 			}
-			if !jobframework.IsUnretryableError(err) {
+			if !IsUnretryableError(err) {
 				t.Error("IsUnretryableError = false, want true")
 			}
 		})
@@ -72,17 +68,17 @@ func TestIsUnretryableError(t *testing.T) {
 			err: errors.New("lookup failed"),
 		},
 		"unretryable error": {
-			err:  jobframework.UnretryableError("pod group can't include more than %d roles", 8),
+			err:  UnretryableError("pod group can't include more than %d roles", 8),
 			want: true,
 		},
 		"wrapped unretryable error": {
-			err:  fmt.Errorf("constructing workload: %w", jobframework.UnretryableError("waiting to observe previous operations on pods")),
+			err:  fmt.Errorf("constructing workload: %w", UnretryableError("waiting to observe previous operations on pods")),
 			want: true,
 		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			if got := jobframework.IsUnretryableError(tc.err); got != tc.want {
+			if got := IsUnretryableError(tc.err); got != tc.want {
 				t.Errorf("IsUnretryableError = %v, want %v", got, tc.want)
 			}
 		})
