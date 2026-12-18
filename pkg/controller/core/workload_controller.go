@@ -2705,8 +2705,9 @@ func (h *resourceSliceHandler) Update(ctx context.Context, e event.UpdateEvent, 
 	}
 }
 
-// Delete does not requeue, because removing devices cannot make a held-back Workload admissible.
-func (h *resourceSliceHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+// Delete requeues because removing a device can clear a CEL selector error that the device caused.
+func (h *resourceSliceHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeueDRAInadmissibleWorkloads(ctx, q, e.Object)
 }
 
 func (h *resourceSliceHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {

@@ -638,7 +638,7 @@ This story is for `KueueDRADeviceFeasibility`.
   diverges from actual device availability at scheduling time.
   When a request falls short, the check tries other device choices for the claim. Kueue
   retries a Workload that still falls short with backoff, and processes it again when a
-  ResourceSlice is created or its spec changes. If the search reaches its limit,
+  ResourceSlice is created, deleted, or its spec changes. If the search reaches its limit,
   Kueue lets the claim through, because kube-scheduler still decides per node.
   For MultiKueue manager behavior, see [MultiKueue Integration](#multikueue-integration).
 
@@ -1869,7 +1869,7 @@ borrowing only operates within the same resource.
    this window, when too few matching devices remain in the other complete pools, are marked
    inadmissible with the `DRAResourcesUnresolved` reason, or
    `Inadmissible` when `UnadmittedWorkloadsObservability` is disabled.
-   When a ResourceSlice is created or its spec changes, kueue-controller-manager
+   When a ResourceSlice is created, deleted, or its spec changes, kueue-controller-manager
    processes those Workloads again, so they can be scheduled once the devices are published.
    Admission still depends on the other checks, such as quota and an active ClusterQueue.
    The ResourceSlice controller also requeues inadmissible workloads in the ClusterQueues
@@ -1896,7 +1896,7 @@ borrowing only operates within the same resource.
 - At runtime: for each source, at least the requested count of devices in the ResourceSlices
   must match its driver and selector together with the DeviceClass and request selectors.
   Otherwise the Workload is not admitted; Kueue retries it with backoff, and processes it
-  again when a ResourceSlice is created or its spec changes.
+  again when a ResourceSlice is created, deleted, or its spec changes.
 - `KueueDRAIntegrationPartitionableDevices` requires `KueueDRAIntegration` to be enabled. Validated
   at startup in `pkg/config/validation.go`.
 - Tightened driver name max length from 253 to 63 to match resourcev1.DriverNameMaxLength since Kueue v0.19.0
@@ -2160,7 +2160,7 @@ Scenarios for ResourceSlice changes after admission and driver restart are the s
 controller is reused: capacity source drivers are added to the watched driver set at
 startup, so create/update/delete events on those ResourceSlices trigger the same
 inadmissible workload requeuing. The workload controller also processes pending Workloads
-that DRA holds back again when a ResourceSlice is created or its spec changes.
+that DRA holds back again when a ResourceSlice is created, deleted, or its spec changes.
 
 #### Validation
 
@@ -2178,8 +2178,8 @@ that DRA holds back again when a ResourceSlice is created or its spec changes.
   existence at config load time.
 - At runtime: each capacity source must match at least the requested count of devices in the
   ResourceSlices, as for counter sources. Otherwise the Workload is not admitted; Kueue
-  retries it with backoff, and processes it again when a ResourceSlice is created or its spec
-  changes.
+  retries it with backoff, and processes it again when a ResourceSlice is created, deleted,
+  or its spec changes.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 
@@ -2544,7 +2544,7 @@ rejected field. A direct ResourceClaim reference gets `QuotaReserved` reason `Mi
 reason is `Inadmissible`.
 The Workload is pushed into neither the active nor the inadmissible queue.
 Kueue retries a Workload that the CEL device check rejects with backoff, and processes it again
-when a ResourceSlice is created or its spec changes. It does not retry the
+when a ResourceSlice is created, deleted, or its spec changes. It does not retry the
 rejections in the table above on a timer.
 Once the cause is resolved, the Workload gets
 `{type: "Requeued", status: "True", reason: "DRAResourcesResolved"}` and moves to the scheduling
