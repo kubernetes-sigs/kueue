@@ -119,6 +119,13 @@ func TestWlReconcile(t *testing.T) {
 		Annotation(dispatchAttemptAnnotation, firstAttempt).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 		AdmittedAt(true, now)
+	pendingManagerWorkload := baseWorkloadBuilder.Clone().
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier)
+	pendingWorkerWorkload := baseWorkloadBuilder.Clone().
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Annotation(dispatchAttemptAnnotation, firstAttempt)
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -576,7 +583,7 @@ func TestWlReconcile(t *testing.T) {
 				*workerDeactivatedWorkloadBuilder.DeepCopy(),
 			},
 		},
-		"elastic wl is rejected when the worker cluster it runs on deactivated the remote workload": {
+		"elastic wl is rejected when its assigned worker deactivated it despite another worker's admission": {
 			featureGates: map[featuregate.Feature]bool{
 				features.WorkloadIdentifierAnnotations: false,
 				features.ElasticJobsViaWorkloadSlices:  true,
@@ -594,6 +601,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 			worker1Workloads: []kueue.Workload{*workerDeactivatedWorkloadBuilder.DeepCopy()},
 			useSecondWorker:  true,
+			worker2Workloads: []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			wantManagersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -609,6 +617,7 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 			wantWorker1Workloads: []kueue.Workload{*workerDeactivatedWorkloadBuilder.DeepCopy()},
+			wantWorker2Workloads: []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
 		},
 		"wl with reservation is not rejected while a worker cluster that did not deactivate the remote workload is unreachable": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -1104,6 +1113,100 @@ func TestWlReconcile(t *testing.T) {
 				},
 			},
 			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout, Priority: new(handler.LowPriority)},
+		},
+		"pending wl waits for another worker instead of selecting a deactivated admission": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			useSecondWorker:  true,
+			worker2Workloads: []kueue.Workload{*pendingWorkerWorkload.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			wantWorker2Workloads: []kueue.Workload{*pendingWorkerWorkload.DeepCopy()},
+		},
+		"pending wl ignores a stale inactive admission retained by a priority update": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().QuotaReleaseCount(1).NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*deactivatedAdmittedWorkerWorkload.Clone().WorkloadPriorityClassRef("old").Priority(100).Obj(),
+			},
+			useSecondWorker: true,
+			worker2Workloads: []kueue.Workload{
+				*pendingWorkerWorkload.Clone().Annotation(dispatchAttemptAnnotation, secondAttempt).Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().QuotaReleaseCount(1).NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			wantWorker2Workloads: []kueue.Workload{
+				*pendingWorkerWorkload.Clone().Annotation(dispatchAttemptAnnotation, secondAttempt).Obj(),
+			},
+		},
+		"pending elastic wl ignores another admission when the assigned worker is unreachable": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ClusterName("worker1").
+					Obj(),
+			},
+			managersJobs:             []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Reconnecting:      true,
+			worker1DisconnectedSince: new(now),
+			useSecondWorker:          true,
+			worker2Workloads:         []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ClusterName("worker1").
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantError:        admissioncheck.ErrNoRemoteClientForNominatedCluster,
+		},
+		"pending wl waits for an unreachable worker instead of selecting a deactivated admission": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1").Obj(),
+			},
+			managersJobs:             []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:         []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			useSecondWorker:          true,
+			worker2Reconnecting:      true,
+			worker2DisconnectedSince: new(now),
+			wantManagersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1").Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+		},
+		"pending wl dispatches to a new worker instead of selecting a deactivated admission": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1").Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			useSecondWorker:  true,
+			wantManagersWorkloads: []kueue.Workload{
+				*pendingManagerWorkload.Clone().NominatedClusterNames("worker1", "worker2").Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			wantWorker2Workloads: []kueue.Workload{
+				*pendingWorkerWorkload.Clone().PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).Obj(),
+			},
 		},
 		"pending wl keeps the admitted remote workload deactivated by its worker instead of rejecting it": {
 			reconcileFor: "wl1",

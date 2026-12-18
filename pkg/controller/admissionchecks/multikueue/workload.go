@@ -272,26 +272,49 @@ func (g *wlGroup) hasRemoteDeactivatedOnWorker() bool {
 	return false
 }
 
-// deactivatedOnAllWorkersMessage returns why the workers deactivated the remote
-// workloads, when every worker the workload can be dispatched to deactivated its
-// remote workload. targetCluster is the only such worker, or empty when the workload
-// can be dispatched to every worker; then no worker may be unreachable. Otherwise,
-// it returns an empty string.
-func (g *wlGroup) deactivatedOnAllWorkersMessage(targetCluster string) string {
-	targets := []string{targetCluster}
-	if targetCluster == "" {
-		if len(g.remotes) == 0 || len(g.unavailableClusters) > 0 {
-			return ""
+// pendingAdmission restricts the preferred admission to the workers the workload
+// can run on. It returns the worker to use, a rejection message if none can run
+// the workload, or two empty strings to keep waiting for other candidates.
+func (g *wlGroup) pendingAdmission(admittingRemote, targetCluster string) (string, string) {
+	if targetCluster != "" {
+		target := g.remotes[targetCluster]
+		if target == nil {
+			return "", ""
 		}
-		targets = slices.Sorted(maps.Keys(g.remotes))
+		deactivated := isDeactivatedOnWorker(g.local, target, g.dispatchAttempt)
+		if workload.IsAdmitted(target) && (workload.IsActive(target) || deactivated) {
+			return targetCluster, ""
+		}
+		if deactivated {
+			return "", g.deactivatedOnAllWorkersMessage([]string{targetCluster})
+		}
+		return "", ""
 	}
-	var reasons []string
-	for _, remote := range targets {
-		wl := g.remotes[remote]
+
+	if admittingRemote != "" && workload.IsActive(g.remotes[admittingRemote]) {
+		return admittingRemote, ""
+	}
+	if g.mayHaveUnreadRemotes() {
+		return "", ""
+	}
+	for _, wl := range g.remotes {
 		if wl == nil || !isDeactivatedOnWorker(g.local, wl, g.dispatchAttempt) {
-			return ""
+			return "", ""
 		}
-		reasons = append(reasons, deactivationReason(remote, wl))
+	}
+
+	// Every worker deactivated its workload. The worker cannot release quota
+	// for an admitted, ownerless workload until the job controller completes eviction.
+	if admittingRemote != "" {
+		return admittingRemote, ""
+	}
+	return "", g.deactivatedOnAllWorkersMessage(slices.Sorted(maps.Keys(g.remotes)))
+}
+
+func (g *wlGroup) deactivatedOnAllWorkersMessage(targets []string) string {
+	reasons := make([]string, 0, len(targets))
+	for _, remote := range targets {
+		reasons = append(reasons, deactivationReason(remote, g.remotes[remote]))
 	}
 	return api.TruncateConditionMessage(deactivatedOnAllWorkersMessagePrefix + strings.Join(reasons, "; "))
 }
@@ -841,35 +864,33 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		}
 	}
 
-	// 6. A deactivated workload can remain admitted until eviction. While the
-	// check is Pending, prefer an active admission before deleting the other candidates.
-	remoteCond, admittingRemote := group.bestMatchByCondition(kueue.WorkloadAdmitted, acs.State == kueue.CheckStatePending)
-
-	// 6a. No admitted remote is visible while the admission check is still Ready.
-	if remoteCond == nil && acs.State == kueue.CheckStateReady {
-		return w.reconcileAdmittingRemoteLost(ctx, log, group, acs)
-	}
-
-	// 6b. An admitting remote is visible: converge onto it.
-	if remoteCond != nil {
-		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
-	}
-
-	// 6c. Reject the workload when every worker it can be dispatched to deactivated
-	// its remote workload. The manager then deactivates the local workload, as for
-	// any rejected check. This runs after step 6b so an admitted remote deactivated
-	// by its worker is handled by reconcileAdmittingRemote until the worker evicts it.
-	if acs.State == kueue.CheckStatePending && group.hasRemoteDeactivatedOnWorker() {
+	// 6. While Pending, selecting a deactivated admission would delete other
+	// candidates before they can admit. Keep the existing eviction path once
+	// the manager has started evicting the local workload.
+	pending := acs.State == kueue.CheckStatePending
+	_, admittingRemote := group.bestMatchByCondition(kueue.WorkloadAdmitted, pending)
+	if pending && workload.IsActive(group.local) && !workload.IsEvicted(group.local) &&
+		(admittingRemote != "" || group.hasRemoteDeactivatedOnWorker()) {
 		targetCluster, err := w.singleTargetCluster(ctx, group)
 		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("getting the target worker cluster: %w", err)
 		}
-		if message := group.deactivatedOnAllWorkersMessage(targetCluster); message != "" {
-			return reconcile.Result{}, w.updateACS(ctx, group.local, acs, kueue.CheckStateRejected, message)
+		var rejectionMessage string
+		admittingRemote, rejectionMessage = group.pendingAdmission(admittingRemote, targetCluster)
+		if rejectionMessage != "" {
+			return reconcile.Result{}, w.updateACS(ctx, group.local, acs, kueue.CheckStateRejected, rejectionMessage)
 		}
 	}
 
-	// 6d. No reachable remote is admitted, so the copied status is stale.
+	// 6a. Converge onto the admitting worker or handle its loss.
+	if admittingRemote != "" {
+		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
+	}
+	if acs.State == kueue.CheckStateReady {
+		return w.reconcileAdmittingRemoteLost(ctx, log, group, acs)
+	}
+
+	// 6b. No admitting remote was selected, so the copied status is stale.
 	// Eviction clears status.clusterName, so while any worker is unreachable a
 	// remote there may still run: keep the status, and retry an evicted workload later.
 	var resetErr error
