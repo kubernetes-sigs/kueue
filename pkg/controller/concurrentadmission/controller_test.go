@@ -3566,6 +3566,12 @@ func TestReconcileVariantCreation(t *testing.T) {
 	spot := variant.Clone().
 		Name(jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), "spot")).
 		AllowedFlavors("spot").Obj()
+	retired := variant.Clone().
+		Name(jobframework.GetWorkloadNameForVariant(parent.GetName(), parent.GetUID(), parent.GroupVersionKind(), "retired")).
+		AllowedFlavors("retired").Obj()
+	// A different request would normally trigger replacement of the reserved variant.
+	reserved := variant.Clone().Name(onDemand.Name).AllowedFlavors("on-demand").
+		Request(corev1.ResourceCPU, "2").SimpleReserveQuota("cq", "on-demand", deletedAt).Obj()
 	bothVariants := []kueue.Workload{*onDemand, *spot}
 
 	// Use a separate reader to simulate changes since the cached snapshot and count live reads.
@@ -3645,6 +3651,14 @@ func TestReconcileVariantCreation(t *testing.T) {
 			liveObjects:     []client.Object{jobParent, deletingJob},
 			wantParentReads: 1,
 			wantOwnerReads:  1,
+		},
+		"flavor replaced while owning Job is deleting only removes the retired variant": {
+			parentSnapshot:       jobParent,
+			existingVariants:     []kueue.Workload{*reserved, *retired},
+			liveObjects:          []client.Object{jobParent, deletingJob},
+			wantParentReads:      1,
+			wantOwnerReads:       1,
+			wantVariantWorkloads: []kueue.Workload{*reserved},
 		},
 		"owning Job replaced under the same name": {
 			parentSnapshot:  jobParent,

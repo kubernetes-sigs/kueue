@@ -242,12 +242,17 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
-	if proceed, err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil || !proceed {
+	proceed, err := r.createVariants(ctx, parent, variants, cqFlavors)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder)
+	// Removed flavors can still be cleaned up when the parent or its owner is unavailable.
+	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder, proceed)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("deleting stale variants: %w", err)
+	}
+	if !proceed {
+		return ctrl.Result{}, nil
 	}
 
 	log.V(5).Info("Syncing variants if needed")
@@ -452,7 +457,13 @@ func (r *variantReconciler) parentAvailableForVariant(ctx context.Context, paren
 	return ownerMetadata.UID == owner.UID && ownerMetadata.DeletionTimestamp.IsZero(), nil
 }
 
-func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) ([]kueue.Workload, error) {
+func (r *variantReconciler) deleteStaleVariants(
+	ctx context.Context,
+	parent *kueue.Workload,
+	variants []kueue.Workload,
+	flavorOrder map[kueue.ResourceFlavorReference]int,
+	checkReservations bool,
+) ([]kueue.Workload, error) {
 	freshVariants := make([]kueue.Workload, 0, len(variants))
 	for i := range variants {
 		v := &variants[i]
@@ -462,7 +473,7 @@ func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kue
 		if flavorExists && !v.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if flavorExists && !workload.HasQuotaReservation(parent) && workload.HasQuotaReservation(v) && !sameResourceRequest(parent, v) {
+		if flavorExists && checkReservations && !workload.HasQuotaReservation(parent) && workload.HasQuotaReservation(v) && !sameResourceRequest(parent, v) {
 			// Replace the stale reservation instead of mutating reserved demand.
 			// Re-creation also discards the old admission checks.
 			if err := workload.RemoveFinalizer(ctx, r.client, v); err != nil {
