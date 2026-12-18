@@ -421,11 +421,13 @@ var _ = ginkgo.Describe("Local-capacity CapacityProvider controller", ginkgo.Lab
 			Status: corev1.ConditionUnknown,
 			Reason: "NodeStatusUnknown",
 		})
+		var unreachableObservation string
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(effectiveGPUQuota(g, cq)).To(gomega.Equal("8"))
 			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
 			g.Expect(observation).NotTo(gomega.BeNil())
 			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.Equal(beforeFailure))
+			unreachableObservation = observation.NodeListResourceVersion
 			var snapshot corev1.NodeList
 			g.Expect(k8sClient.List(ctx, &snapshot, client.MatchingFields{"metadata.name": nodes[1].Name},
 				&client.ListOptions{Raw: &metav1.ListOptions{
@@ -440,6 +442,29 @@ var _ = ginkgo.Describe("Local-capacity CapacityProvider controller", ginkgo.Lab
 					gomega.HaveField("Status", corev1.ConditionUnknown),
 				),
 			))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// Capacity remains eight GPUs, but a second Ready transition needs a
+		// fresh observation to confirm the failure observed by the controller.
+		behavioral.SetNodeCondition(ctx, k8sClient, nodes[1], &corev1.NodeCondition{
+			Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady",
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(effectiveGPUQuota(g, cq)).To(gomega.Equal("8"))
+			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
+			g.Expect(observation).NotTo(gomega.BeNil())
+			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.Equal(unreachableObservation))
+			var snapshot corev1.NodeList
+			g.Expect(k8sClient.List(ctx, &snapshot, client.MatchingFields{"metadata.name": nodes[1].Name},
+				&client.ListOptions{Raw: &metav1.ListOptions{
+					ResourceVersion: observation.NodeListResourceVersion, ResourceVersionMatch: metav1.ResourceVersionMatchExact,
+				}},
+			)).To(gomega.Succeed())
+			g.Expect(snapshot.Items).To(gomega.HaveLen(1))
+			g.Expect(snapshot.Items[0].Status.Conditions).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.NodeReady),
+				gomega.HaveField("Status", corev1.ConditionFalse),
+			)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 

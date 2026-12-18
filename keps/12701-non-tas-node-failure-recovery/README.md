@@ -6,6 +6,7 @@
   - [Goals](#goals)
   - [Non-goals](#non-goals)
 - [Proposal](#proposal)
+  - [User story](#user-story)
 - [Design details](#design-details)
   - [Eligibility and recovery](#eligibility-and-recovery)
   - [Confirming the capacity used for admission](#confirming-the-capacity-used-for-admission)
@@ -64,6 +65,99 @@ shorter recovery window. Once the Job still needs replacement Pods and the
 scheduler has observed an effective quota that reflects the failed node,
 Kueue evicts the Workload and requeues it. Normal admission decides whether it
 can fit or can preempt another Workload.
+
+### User story
+
+A high-priority serving Job loses its worker while a lower-priority batch
+Job occupies the surviving worker. Each worker advertises two GPUs.
+Both Jobs use a standalone ClusterQueue and a LocalQueue named `gpu-queue`
+that points to it. The local CapacityProvider covers the GPU ResourceFlavor,
+and a single-provider DQO targets this ClusterQueue directly.
+
+Configure the recovery feature gates and grace period shown below in
+Configuration. The following relevant manifest fields show the preemption
+policy and Workload priorities. Each Job has two Pods requesting one GPU each.
+The Pods use the same Kubernetes Pod priority.
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: gpu-pool
+spec:
+  namespaceSelector: {}
+  preemption:
+    withinClusterQueue: LowerPriority
+  resourceGroups:
+  - coveredResources: [example.com/gpu]
+    flavors:
+    - name: gpu
+      resources:
+      - name: example.com/gpu
+        nominalQuota: "4"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: serving
+value: 1000
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: batch
+value: 100
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: serving
+  labels:
+    kueue.x-k8s.io/queue-name: gpu-queue
+    kueue.x-k8s.io/priority-class: serving
+spec:
+  parallelism: 2
+  completions: 2
+  backoffLimit: 100
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: serving
+        image: busybox:1.37.0
+        command: ["sh", "-c", "trap 'exit 1' TERM; while true; do sleep 1; done"]
+        resources:
+          limits:
+            example.com/gpu: "1"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: batch
+  labels:
+    kueue.x-k8s.io/queue-name: gpu-queue
+    kueue.x-k8s.io/priority-class: batch
+spec:
+  parallelism: 2
+  completions: 2
+  backoffLimit: 100
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: batch
+        image: busybox:1.37.0
+        command: ["sh", "-c", "trap 'exit 1' TERM; while true; do sleep 1; done"]
+        resources:
+          limits:
+            example.com/gpu: "1"
+```
+
+When the serving Job cannot recover after the grace period and its capacity
+observation confirms the failure, Kueue evicts its Workload with reason
+`NodeFailures`. Normal admission can then preempt the lower-priority batch
+Workload. If confirmation remains unavailable, ordinary recovery applies at
+the effective recovery timeout.
 
 ## Design details
 
@@ -244,6 +338,9 @@ recovery applies. Cluster configuration validation allows either override.
 **DynamicQuotaOrchestration and DQOLocalCapacityProvider.** Early recovery
 depends on both gates and a currently active observation from a single local
 provider. Static quota and Cohort borrowing use the ordinary recovery path.
+This proposal amends KEP-10270 and KEP-12382 for eligible Jobs on a failed node
+when early recovery is enabled. A capacity decrease alone does not trigger
+eviction.
 
 **TopologyAwareScheduling and MultiKueue.** This Alpha path applies to
 locally running non-TAS Jobs. Existing TAS recovery and remote Workload
@@ -256,7 +353,10 @@ recovered without interruption. Require administrator opt-in and recheck
 current Pod readiness before eviction.
 
 Node watches and confirmation reads add work during widespread failure.
-The controller and scheduler space out confirmation retries.
+The controller and scheduler space out confirmation retries. Each confirmation
+read has a two-second timeout, capped by the remaining recovery window.
+Changes to Node Ready status or transition time refresh observations when
+early recovery is enabled.
 
 ### Test plan
 
@@ -266,16 +366,20 @@ The controller and scheduler space out confirmation retries.
 - Integration: stall propagation into the scheduler cache independently of
   DQO status. The retry must wait on the old snapshot and resume on the
   confirmed snapshot. Cover controller restart and preemption disabled.
-- Kind: stop the worker running a high-priority Job with two simulated GPUs
-  per worker. Compare the existing recovery timeout with the expedited path
-  and require replacement Pods Ready on the surviving worker.
+- Kind: use the two simulated GPU workers, Jobs, priorities, standalone
+  ClusterQueue and single-source local DQO from the user story, with
+  `withinClusterQueue: LowerPriority` and the recovery settings in Configuration.
+  Stop the high-priority Job's worker, compare recovery time with the ordinary
+  timeout and require replacement Pods Ready on the surviving worker. Repeat
+  with `withinClusterQueue: Never` and require the low-priority Job to continue.
 
 ### Graduation criteria
 
 - Alpha: disabled by default, documented opt-in, and tests for delayed quota
   propagation and successful recovery.
-- Beta: measure confirmation read cost and recovery latency under multi-node
-  failure and validate behavior on controller restart.
+- Beta: enabled by default, with all reported bugs fixed. Measure confirmation
+  read cost and recovery latency under multi-node failure and validate behavior
+  on controller restart.
 
 ## Implementation history
 

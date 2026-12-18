@@ -80,12 +80,13 @@ func (r *WorkloadReconciler) reconcileNodeFailureRecovery(ctx context.Context, w
 		FailedSince:      ready.LastTransitionTime,
 		RecoveryDeadline: metav1.NewTime(now.Add(remaining)),
 	}
-	confirmed, err := nodefailurerecovery.Confirmed(ctx, r.apiReader, obs, recovery)
+	confirmed, err := nodefailurerecovery.Confirmed(ctx, r.apiReader, obs, recovery, recovery.RecoveryDeadline.Sub(r.clock.Now()))
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(3).Info("Unable to confirm effective quota after node failure", "error", err)
 	}
-	if !confirmed {
-		return true, retry, nil
+	remaining = recovery.RecoveryDeadline.Sub(r.clock.Now())
+	if !confirmed || remaining <= 0 {
+		return true, max(time.Nanosecond, min(retry, remaining)), nil
 	}
 
 	return true, 0, workload.Evict(ctx, r.client, r.recorder, wl,

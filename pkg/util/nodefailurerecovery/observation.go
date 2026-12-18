@@ -18,6 +18,7 @@ package nodefailurerecovery
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,10 +30,14 @@ import (
 
 // Confirmed checks if this effective quota was computed after the specific
 // failure. The API reader must issue an exact Node LIST to the API server.
-func Confirmed(ctx context.Context, reader client.Reader, obs *kueue.LocalCapacityObservation, recovery *kueue.NodeFailureRecoveryStatus) (bool, error) {
-	if reader == nil || obs == nil || obs.NodeListResourceVersion == "" {
+func Confirmed(ctx context.Context, reader client.Reader, obs *kueue.LocalCapacityObservation, recovery *kueue.NodeFailureRecoveryStatus, remaining time.Duration) (bool, error) {
+	if reader == nil || obs == nil || obs.NodeListResourceVersion == "" || remaining <= 0 {
 		return false, nil
 	}
+	// Nomination is serial, so do not let an unavailable API server block
+	// scheduling for unrelated queues or consume the entire recovery window.
+	ctx, cancel := context.WithTimeout(ctx, min(2*time.Second, remaining))
+	defer cancel()
 	var nodes corev1.NodeList
 	if err := reader.List(ctx, &nodes, client.MatchingFields{"metadata.name": recovery.NodeName}, &client.ListOptions{
 		Raw: &metav1.ListOptions{

@@ -133,7 +133,7 @@ func isLocalCapacityProvider(obj client.Object) bool {
 }
 
 // nodeCapacityChangedPredicate filters out Node updates that cannot change the
-// published capacity, most notably periodic kubelet heartbeats.
+// published capacity or its failure observation, notably periodic heartbeats.
 var nodeCapacityChangedPredicate = predicate.Funcs{
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		oldNode, okOld := e.ObjectOld.(*corev1.Node)
@@ -141,11 +141,22 @@ var nodeCapacityChangedPredicate = predicate.Funcs{
 		if !okOld || !okNew {
 			return true
 		}
-		return !equality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
+		if !equality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
 			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
 			oldNode.DeletionTimestamp.IsZero() != newNode.DeletionTimestamp.IsZero() ||
 			!equality.Semantic.DeepEqual(oldNode.Status.Allocatable, newNode.Status.Allocatable) ||
-			utiltas.IsNodeStatusConditionTrue(oldNode.Status.Conditions, corev1.NodeReady) != utiltas.IsNodeStatusConditionTrue(newNode.Status.Conditions, corev1.NodeReady)
+			utiltas.IsNodeStatusConditionTrue(oldNode.Status.Conditions, corev1.NodeReady) != utiltas.IsNodeStatusConditionTrue(newNode.Status.Conditions, corev1.NodeReady) {
+			return true
+		}
+		if !features.Enabled(features.NonTASNodeFailureRecovery) {
+			return false
+		}
+		oldReady := utiltas.GetNodeCondition(oldNode, corev1.NodeReady)
+		newReady := utiltas.GetNodeCondition(newNode, corev1.NodeReady)
+		if oldReady == nil || newReady == nil {
+			return (oldReady == nil) != (newReady == nil)
+		}
+		return oldReady.Status != newReady.Status || !oldReady.LastTransitionTime.Equal(&newReady.LastTransitionTime)
 	},
 }
 

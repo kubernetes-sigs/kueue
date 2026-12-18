@@ -39,11 +39,12 @@ func (s *Scheduler) waitForNodeFailureQuota(ctx context.Context, log logr.Logger
 		return false
 	}
 	confirmed, err := nodefailurerecovery.Confirmed(ctx, s.nodeFailureRecoveryAPIReader,
-		e.clusterQueueSnapshot.LocalCapacityObservation, recovery)
+		e.clusterQueueSnapshot.LocalCapacityObservation, recovery, recovery.RecoveryDeadline.Sub(now))
 	if err != nil {
 		log.V(3).Info("Could not confirm effective quota after node failure", "error", err)
 	}
-	if confirmed {
+	now = s.clock.Now()
+	if confirmed || !now.Before(recovery.RecoveryDeadline.Time) {
 		return false
 	}
 	e.inadmissibleMsg = "Waiting for effective quota that reflects the failed node"
