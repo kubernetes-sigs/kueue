@@ -127,3 +127,103 @@ tests:
       - notExists:
           path: webhooks[?(@.name == "vjob.kb.io")].objectSelector
         documentIndex: 1
+
+  - it: should not set matchConditions on the Pod webhooks by default
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "mpod.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "vpod.kb.io")].matchConditions
+        documentIndex: 1
+
+  - it: should set the configured matchConditions on the Pod webhooks
+    set:
+      integrationWebhooks:
+        podMatchConditions:
+          - name: has-queue-name
+            expression: "(has(object.metadata.labels) && 'kueue.x-k8s.io/queue-name' in object.metadata.labels) || (request.operation == 'UPDATE' && has(oldObject.metadata.labels) && 'kueue.x-k8s.io/queue-name' in oldObject.metadata.labels)"
+          - name: not-opted-out
+            expression: "!has(object.metadata.annotations) || !('example.com/skip' in object.metadata.annotations)"
+    asserts:
+      - equal:
+          path: webhooks[?(@.name == "mpod.kb.io")].matchConditions
+          value:
+            - name: has-queue-name
+              expression: "(has(object.metadata.labels) && 'kueue.x-k8s.io/queue-name' in object.metadata.labels) || (request.operation == 'UPDATE' && has(oldObject.metadata.labels) && 'kueue.x-k8s.io/queue-name' in oldObject.metadata.labels)"
+            - name: not-opted-out
+              expression: "!has(object.metadata.annotations) || !('example.com/skip' in object.metadata.annotations)"
+        documentIndex: 0
+      - exists:
+          path: webhooks[?(@.name == "mpod.kb.io")].namespaceSelector
+        documentIndex: 0
+      - equal:
+          path: webhooks[?(@.name == "vpod.kb.io")].matchConditions
+          value:
+            - name: has-queue-name
+              expression: "(has(object.metadata.labels) && 'kueue.x-k8s.io/queue-name' in object.metadata.labels) || (request.operation == 'UPDATE' && has(oldObject.metadata.labels) && 'kueue.x-k8s.io/queue-name' in oldObject.metadata.labels)"
+            - name: not-opted-out
+              expression: "!has(object.metadata.annotations) || !('example.com/skip' in object.metadata.annotations)"
+        documentIndex: 1
+      - exists:
+          path: webhooks[?(@.name == "vpod.kb.io")].namespaceSelector
+        documentIndex: 1
+
+  - it: should set matchConditions only on the Pod webhooks
+    set:
+      integrationWebhooks:
+        objectSelector:
+          matchExpressions:
+            - key: kueue.x-k8s.io/queue-name
+              operator: Exists
+        podMatchConditions:
+          - name: has-queue-name
+            expression: "has(object.metadata.labels) && 'kueue.x-k8s.io/queue-name' in object.metadata.labels"
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "mjob.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "mstatefulset.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "mclusterqueue.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "mpod.kb.io")].objectSelector
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "vjob.kb.io")].matchConditions
+        documentIndex: 1
+      - notExists:
+          path: webhooks[?(@.name == "vclusterqueue.kb.io")].matchConditions
+        documentIndex: 1
+      - notExists:
+          path: webhooks[?(@.name == "vpod.kb.io")].objectSelector
+        documentIndex: 1
+
+  - it: should render without matchConditions when integrationWebhooks is null
+    set:
+      integrationWebhooks: null
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "mpod.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "vpod.kb.io")].matchConditions
+        documentIndex: 1
+
+  - it: should render without matchConditions when podMatchConditions is null
+    set:
+      integrationWebhooks:
+        objectSelector:
+          matchLabels:
+            example.com/queued: "true"
+        podMatchConditions: null
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "mpod.kb.io")].matchConditions
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "vpod.kb.io")].matchConditions
+        documentIndex: 1
