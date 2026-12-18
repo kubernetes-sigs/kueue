@@ -3482,6 +3482,35 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a cancelled pass does not shorten the backoff for a new reservation", func(t *testing.T) {
+		ctx, _ := utiltesting.ContextWithLog(t)
+		wl := baseWorkloadNeedingSecondPass.Clone().Obj()
+		fakeClock := testingclock.NewFakeClock(now)
+		cl := utiltesting.NewClientBuilder().WithObjects(wl).
+			WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+			Build()
+		manager := NewManagerForUnitTests(cl, nil, WithClock(fakeClock))
+
+		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
+		fakeClock.Step(initialBackoff / 2)
+		// The Workload lost its reservation and got a new one before the first timer fired.
+		manager.DeleteSecondPassWithoutLock(workload.Key(wl))
+		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
+
+		fakeClock.Step(initialBackoff / 2)
+		if early := manager.secondPassQueue.takeAllReady(); len(early) != 0 {
+			t.Error("the cancelled pass made the new reservation ready before its backoff elapsed")
+		}
+		fakeClock.Step(initialBackoff / 2)
+		ready := manager.secondPassQueue.takeAllReady()
+		if len(ready) != 1 {
+			t.Fatalf("Expected one ready workload after the new backoff, got %d", len(ready))
+		}
+		if diff := gocmp.Diff(workload.Key(wl), workload.Key(ready[0].Obj)); diff != "" {
+			t.Errorf("Unexpected ready workload (-want,+got):\n%s", diff)
+		}
+	})
 }
 
 func TestQueueSecondPassRefreshesMultipleNodeReplacementWorkload(t *testing.T) {
@@ -4787,7 +4816,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 		if got := len(manager.getClusterQueue("cq").workloads.inflight); got != 0 {
 			t.Errorf("inflight entries left after requeue of an inadmissible workload: %d", got)
 		}
-		if !manager.secondPassQueue.prequeued.Has("earth/a") {
+		if manager.secondPassQueue.prequeued["earth/a"] == nil {
 			t.Error("second pass request dropped by the requeue")
 		}
 	})
