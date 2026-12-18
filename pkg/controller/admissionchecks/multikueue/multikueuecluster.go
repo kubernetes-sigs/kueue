@@ -723,6 +723,16 @@ func (l *watchLoop) run(ctx context.Context, watcher watch.Interface) {
 func (l *watchLoop) open(ctx context.Context) (watch.Interface, bool) {
 	watcher, err := l.rc.newWatcher(ctx, l.kind, l.w)
 	if err != nil {
+		if ctx.Err() != nil {
+			// StopWatchers cancelled the open, so the watch did not fail. The Workload watch
+			// was already lost, so the worker is still marked disconnected: if the caller's
+			// reconnect fails, the next reconcile then retries it. No reconcile is queued,
+			// because the caller of StopWatchers reconnects, disconnects or removes the worker.
+			if l.isWorkload {
+				l.rc.connState.markDisconnected(l.rc.clock.Now())
+			}
+			return nil, false
+		}
 		if l.isWorkload {
 			l.disconnectWorker(ctx)
 			return nil, false

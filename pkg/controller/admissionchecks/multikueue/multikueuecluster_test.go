@@ -2884,6 +2884,70 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 	}
 }
 
+func TestStopWatchersDuringWatchOpenIsNotAWatchFailure(t *testing.T) {
+	cases := map[string]struct {
+		kind          string
+		watcher       jobframework.MultiKueueWatcher
+		wantConnected bool
+	}{
+		"Workload watch keeps the worker disconnected": {
+			kind:          "Workload.kueue.x-k8s.io",
+			watcher:       &workloadKueueWatcher{},
+			wantConnected: false,
+		},
+		"adapter watch keeps the worker connected": {
+			kind:          "batch/v1, Kind=Job",
+			watcher:       &testMultiKueueWatcher{emptyList: &batchv1.JobList{}},
+			wantConnected: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			watchStarted := make(chan struct{})
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker1").Obj()
+			localClient := getClientBuilder(ctx).WithObjects(cluster).Build()
+			watchEndedCh := make(chan event.GenericEvent, 1)
+			rc := newRemoteClient(localClient, nil, watchEndedCh, nil, defaultOrigin, "worker1", nil)
+			rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+				Watch: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					close(watchStarted)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}).Build())
+			rc.connState.markConnected()
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			rc.setWatchCancel(cancel)
+			t.Cleanup(rc.StopWatchers)
+
+			rc.startWatcher(watchCtx, tc.kind, tc.watcher, nil)()
+			select {
+			case <-watchStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the watch was not opened")
+			}
+			rc.StopWatchers()
+
+			if got := rc.connState.isConnected(); got != tc.wantConnected {
+				t.Errorf("connected = %v, want %v", got, tc.wantConnected)
+			}
+			select {
+			case <-watchEndedCh:
+				t.Error("stopping the watchers while the watch was opening queued a reconcile")
+			default:
+			}
+			failures, _ := rc.adapterWatchFailuresOlderThan(0)
+			if diff := cmp.Diff([]adapterWatchFailure(nil), failures, cmp.AllowUnexported(adapterWatchFailure{})); diff != "" {
+				t.Errorf("unexpected failing adapter watches (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClientConfigToRESTConfig(t *testing.T) {
 	testKubeconfigData := []byte(testKubeconfig("worker1"))
 	existingRateLimiter := flowcontrol.NewFakeNeverRateLimiter()
