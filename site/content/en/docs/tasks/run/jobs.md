@@ -343,3 +343,38 @@ Kubernetes `WorkloadWithJob` feature gate is enabled, including Jobs without gan
 scheduling: the added Pods that fit in the quota are not scheduled until the
 quota for all added Pods is available. See
 [Workload-Aware Scheduling](/docs/concepts/workload_aware_scheduling#elastic-jobs-and-scale-up).
+
+### Partial preemption
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+With [partial preemption](/docs/concepts/preemption/partial_preemption), Kueue can reclaim part of the quota
+of a running Job by evicting some of its Pods, instead of suspending the Job.
+
+To use partial preemption, set up the Job as an ElasticJob as described above, and also do the following:
+
+* Set the `PartialPreemption` feature gate to `true`.
+* Annotate the Job with `kueue.x-k8s.io/partial-preemption: "true"`.
+* Annotate the Pod template with `kueue.x-k8s.io/podset-partial-preemption-min-retained-count`, set to the
+  lowest number of Pods that Kueue leaves running. The value must be lower than the number of Pods of the Job,
+  which is `parallelism`, or `completions` if it is lower.
+* Set `completionMode: Indexed` and `restartPolicy: Never`, and add a `podFailurePolicy` rule that ignores the
+  `DisruptionTarget` Pod condition. Kueue rejects a Job that opts in without these settings. With them, the
+  Pods that Kueue evicts do not count toward `backoffLimit`.
+
+{{< include "examples/jobs/sample-job-partial-preemption.yaml" "yaml" >}}
+
+When Kueue shrinks the Job, the following happens:
+
+* Kueue evicts the Pods with the highest completion indexes.
+* The Job controller creates replacement Pods for those indexes. The replacement Pods stay `SchedulingGated`,
+  and the Job's `parallelism` stays the same.
+* When quota is available again, Kueue removes the scheduling gate from the replacement Pods.
+
+The Job controller creates the replacement Pods after its
+[back-off delay for failed Pods](https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-backoff-failure-policy),
+which grows with the number of Pods that Kueue evicts at once. The replacement Pods can therefore appear
+minutes after the shrink. Kueue can admit the Job at its full size again before the Job controller creates them.
+
+A Pod that exits with code 0 when it is evicted completes its index. Make sure that the containers of the Job
+do not exit successfully on `SIGTERM` before the work of the index is done.

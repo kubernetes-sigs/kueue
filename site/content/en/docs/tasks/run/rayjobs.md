@@ -73,6 +73,16 @@ Kueue controls the `spec.suspend` field of the RayJob. When a RayJob is admitted
 - The RayCluster should be deleted at the end of the job execution, `spec.ShutdownAfterJobFinishes` should be `true`.
 - Because a Kueue workload can have a maximum of 18 PodSets, the maximum number of `spec.rayClusterSpec.workerGroupSpecs` is 17.
 
+### e. Partial preemption
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+A RayJob supports [partial preemption](/docs/concepts/preemption/partial_preemption) in the same way as a
+[RayCluster](/docs/tasks/run/rayclusters/#f-partial-preemption). Set the `kueue.x-k8s.io/elastic-job: "true"` and
+`kueue.x-k8s.io/partial-preemption: "true"` annotations on the RayJob, and the
+`kueue.x-k8s.io/podset-partial-preemption-min-retained-count` annotation on the Pod template of a worker group in
+`spec.rayClusterSpec.workerGroupSpecs`.
+
 ## Example RayJob
 
 In this example, the code is provided to the Ray framework via a ConfigMap.
