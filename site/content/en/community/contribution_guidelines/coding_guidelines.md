@@ -341,6 +341,8 @@ Conventions:
   change its cases.
 - `make ci-lint` reports a loop over a slice that names subtests with a field
   of the case.
+- `make ci-lint` reports a nested `args`, `fields`, `want`, `req` or `resp`
+  struct in a test file.
 
 ### Test Function Naming
 
