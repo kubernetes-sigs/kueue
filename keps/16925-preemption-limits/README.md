@@ -182,6 +182,60 @@ spec:
   windowSeconds: 3600
 ```
 
+#### Story 6 - Different Preemption Limits based on Workload Priority
+
+Block preemptions of high priority workloads, while allowing preemptions of lower priority workloads.
+
+```yaml
+spec:
+  aggregation: "Global"
+  limit: 0
+  windowSeconds: 3600
+  configSelector:
+    matchLabels:
+      example.com/config-name: "prod-preemption-config"
+  ruleNames:
+    - "high-priority-workloads"
+---
+spec:
+  aggregation: "Global"
+  limit: 20
+  windowSeconds: 3600
+  configSelector:
+    matchLabels:
+      example.com/config-name: "prod-preemption-config"
+  ruleNames:
+    - "low-priority-workloads"
+```
+
+`PreemptionConfig` example for limits above:
+
+```yaml
+kind: PreemptionConfig
+metadata:
+  name: "prod-preemption-config"
+  labels:
+    example.com/config-name: "prod-preemption-config"
+spec:
+  rules:
+    - name: "high-priority-worloads"
+      activationPolicy: {trigger: "InsufficientQuota"}
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          priority: {mode: "Base", comparison: "LessThan"}
+          priorityClassSelector:
+            sourceRef: {group: "kueue.x-k8s.io", kind: "WorkloadPriorityClass"}
+            nameExpressions: [{operator: "In", values: ["high-priority"]}]
+    - name: "low-priority-workloads"
+      activationPolicy: {trigger: "InsufficientQuota"}
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          priority: {mode: "Base", comparison: "LessThan"}
+          priorityClassSelector:
+            sourceRef: {group: "kueue.x-k8s.io", kind: "WorkloadPriorityClass"}
+            nameExpressions: [{operator: "In", values: ["low-priority"]}]
+```
+
 ### Caveats
 
 1. **User-managed resource labeling**: Because ClusterQueue names are not currently constrained to 63 characters and Kueue does not automatically inject labels onto cluster-scoped CRDs (as Kubernetes does for Namespaces), users must label ClusterQueues and PreemptionConfigs manually to match selectors. Improving this experience may be considered in future work, but is out of scope for this KEP.
@@ -435,12 +489,6 @@ Timestamps indicating when encountered blocking limits will allow further preemp
 
 In the edge case when a `PreemptionLimit` with `limit: 0` is encountered, it will not be treated as a suitable limit for requeue. If it is a blocking limit and search cannot proceed further, no requeue will happen at all. If this is just a limit for a subset of candidates, timestamps from other limits will be used for requeue.
 
-
-### Rule-Level Rate Limiting via `ruleNames`
-
-To enable safe evolution of `PreemptionConfig`s, the `ruleNames` field in `PreemptionLimitSpec` restricts a limit to a specific subset of rules within matching `PreemptionConfig`s.
-
-This enables cluster administrators to define strict rate limits for a new or experimental rule to restrict its blast radius, and then relax or remove the limit once its stability in the cluster is verified.
 
 #### First Matching Rule Satisfying the Limits
 
