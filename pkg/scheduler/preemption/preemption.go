@@ -451,13 +451,19 @@ func quotaToAdd(wl *workload.Info, requestedQuota resources.FlavorResourceQuanti
 // Resolved once per attempt: both algorithms evaluate several triggers, and the
 // PreemptionConfig must not be re-read for each of them.
 // Returns nil if the ConfigurablePreemptions feature is disabled, or the ClusterQueue
-// references no PreemptionConfig.
+// references no PreemptionConfig or one that is not in the snapshot.
 func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logger, cq *schdcache.ClusterQueueSnapshot, preemptor *workload.Info) *configurable.PreemptionEvaluator {
 	if !features.Enabled(features.ConfigurablePreemptions) || cq == nil || cq.PreemptionConfigName == nil {
 		return nil
 	}
-	evaluator, err := configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, p.client, p.limitsSnapshot, p.preemptionExpectations,
-		*cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
+	var evaluator *configurable.PreemptionEvaluator
+	var err error
+	if cq.PreemptionConfig == nil {
+		err = fmt.Errorf("PreemptionConfig %q not found", *cq.PreemptionConfigName)
+	} else {
+		evaluator, err = configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
+			preemptor, p.candidatesOrdering(log, cq.Name))
+	}
 	if err != nil {
 		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
 		if p.candidateSearchError == nil {

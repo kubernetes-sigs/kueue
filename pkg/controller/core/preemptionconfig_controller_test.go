@@ -21,7 +21,9 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -48,19 +50,35 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 	testCases := map[string]struct {
 		disableGate bool
 		// configs are the PreemptionConfigs that exist in the API server.
-		configs      []string
+		configs []string
+		// cached are the PreemptionConfigs in the cache before Reconcile, in an
+		// older version than the API server's.
+		cached       []string
 		config       string
 		wantRequeued []kueue.ClusterQueueReference
+		// wantCached is the version of the PreemptionConfig that the snapshot of
+		// each ClusterQueue carries after Reconcile, if any.
+		wantCached map[kueue.ClusterQueueReference]string
 	}{
-		"PreemptionConfig created or updated requeues only the ClusterQueues referencing it": {
+		"PreemptionConfig created is cached and requeues only the ClusterQueues referencing it": {
 			configs:      []string{"config-a", "config-b"},
 			config:       "config-a",
 			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-a": "new"},
 		},
-		"PreemptionConfig deleted requeues the ClusterQueues still referencing it": {
-			configs:      []string{"config-b"},
+		"PreemptionConfig updated replaces only its cached version": {
+			configs:      []string{"config-a", "config-b"},
+			cached:       []string{"config-a", "config-b"},
 			config:       "config-a",
 			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-a": "new", "cq-b": "old"},
+		},
+		"PreemptionConfig deleted is removed from the cache and requeues the ClusterQueues still referencing it": {
+			configs:      []string{"config-b"},
+			cached:       []string{"config-a", "config-b"},
+			config:       "config-a",
+			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-b": "old"},
 		},
 		"PreemptionConfig not referenced by any ClusterQueue requeues nothing": {
 			configs: []string{"config-a", "config-b", "unused-config"},
@@ -80,7 +98,7 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
 			objs := []client.Object{utiltesting.MakeNamespace("ns"), flavor}
 			for _, config := range tc.configs {
-				objs = append(objs, utiltestingalpha.MakePreemptionConfig(config).Obj())
+				objs = append(objs, utiltestingalpha.MakePreemptionConfig(config).Label("version", "new").Obj())
 			}
 			var cqs []*kueue.ClusterQueue
 			var lqs []*kueue.LocalQueue
@@ -104,6 +122,9 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()
 			cache := schdcache.New(cl)
 			cache.AddOrUpdateResourceFlavor(log, flavor)
+			for _, config := range tc.cached {
+				cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig(config).Label("version", "old").Obj())
+			}
 			queues, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
 			for _, cq := range cqs {
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
@@ -124,7 +145,7 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 				queues.RequeueWorkload(ctx, &head.Info, qcache.RequeueReasonNoFit, qcache.QuotaReservedReasonWaitingForQuota)
 			}
 
-			r := NewPreemptionConfigReconciler(queues, cache, nil)
+			r := NewPreemptionConfigReconciler(cl, queues, cache, nil)
 			if _, err := r.Reconcile(ctx, reconcile.Request{Name: tc.config}); err != nil {
 				t.Fatal(err)
 			}
@@ -132,6 +153,20 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 
 			if diff := cmp.Diff(wantInadmissible, queues.DumpInadmissible()); diff != "" {
 				t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotCached := make(map[kueue.ClusterQueueReference]string)
+			for cqName := range cqConfigs {
+				if pc := snapshot.ClusterQueue(cqName).PreemptionConfig; pc != nil {
+					gotCached[cqName] = pc.Labels["version"]
+				}
+			}
+			if diff := cmp.Diff(tc.wantCached, gotCached, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected cached PreemptionConfigs (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -144,8 +179,9 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 		return pc
 	}
 	testCases := map[string]struct {
-		event any
-		want  bool
+		featureGates map[featuregate.Feature]bool
+		event        any
+		want         bool
 	}{
 		"create": {
 			event: event.TypedCreateEvent[*kueuealpha.PreemptionConfig]{Object: config(1).Obj()},
@@ -158,14 +194,51 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 			},
 			want: true,
 		},
-		"update without a spec change": {
+		"update that changes a label while PreemptionLimits are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: false},
 			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
 				ObjectOld: config(1).Obj(),
-				ObjectNew: func() *kueuealpha.PreemptionConfig {
-					pc := config(1).Obj()
-					pc.Labels = map[string]string{"team": "ml"}
-					return pc
-				}(),
+				ObjectNew: config(1).Label("team", "ml").Obj(),
+			},
+			want: false,
+		},
+		"update that adds a label": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Obj(),
+				ObjectNew: config(1).Label("team", "ml").Obj(),
+			},
+			want: true,
+		},
+		"update that removes a label": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Obj(),
+			},
+			want: true,
+		},
+		"update that changes a label value": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "stable").Obj(),
+			},
+			want: true,
+		},
+		"update that only changes an annotation": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "canary").Annotation("note", "unrelated").Obj(),
+			},
+			want: false,
+		},
+		"update without any change": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
+			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
+				ObjectOld: config(1).Label("rollout", "canary").Obj(),
+				ObjectNew: config(1).Label("rollout", "canary").Obj(),
 			},
 			want: false,
 		},
@@ -181,6 +254,7 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			r := &PreemptionConfigReconciler{}
 			var got bool
 			switch e := tc.event.(type) {

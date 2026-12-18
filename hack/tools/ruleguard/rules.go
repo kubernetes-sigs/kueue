@@ -49,3 +49,68 @@ func mapTableTests(m dsl.Matcher) {
 				m["body"].Contains(`$t.Run(fmt.Sprintf($*_, $tc.$_.$_, $*_), $*_)`))).
 		Report(`use a map-based table keyed by the test case name instead of ranging over a slice and naming subtests with a field of $tc`)
 }
+
+// asyncAssertionFunc reports Eventually and Consistently that poll a function
+// literal other than func(g gomega.Gomega) { ... }, such as one that returns
+// a bool, a value or an error. Assert with g.Expect inside the function
+// instead, so the code base polls in one way and a failure shows the failed
+// assertion and its values.
+func asyncAssertionFunc(m dsl.Matcher) {
+	// The receiver is the gomega package or the gomega.Gomega of an enclosing
+	// function. Its type is not checked, as ruleguard loads these rules in
+	// modules that do not import gomega.
+	m.Match(
+		`$_.Eventually($f, $*_)`,
+		`$_.Consistently($f, $*_)`,
+	).
+		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
+		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
+}
+
+// quantityEqual reports resource.Quantity values compared by checking Cmp
+// against 0. Use Equal, which says what the check is.
+func quantityEqual(m dsl.Matcher) {
+	m.Import("k8s.io/apimachinery/pkg/api/resource")
+	m.Match(`$q.Cmp($r) == 0`, `0 == $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`$q.Equal($r)`).
+		Report(`use $q.Equal($r) instead of comparing Cmp with 0`)
+	m.Match(`$q.Cmp($r) != 0`, `0 != $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`!$q.Equal($r)`).
+		Report(`use !$q.Equal($r) instead of comparing Cmp with 0`)
+}
+
+// errorMatcherWithMessage reports BeForbiddenError or BeInvalidError combined
+// with a separate substring check of the error message. Use
+// BeForbiddenErrorWithMessage or BeInvalidErrorWithMessage from
+// test/util/behavioral/integration instead. To check more than one substring,
+// combine the *WithMessage matcher with gomega.MatchError.
+func errorMatcherWithMessage(m dsl.Matcher) {
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeForbiddenError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.SatisfyAll($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeForbiddenError(), $*_)`,
+		`$_.And($*_, $_.BeForbiddenError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.And($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeForbiddenError(), $*_)`,
+	).
+		Where(!m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeForbiddenErrorWithMessage instead of combining BeForbiddenError with a message check`)
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeInvalidError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.SatisfyAll($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeInvalidError(), $*_)`,
+		`$_.And($*_, $_.BeInvalidError(), $*_, $_.MatchError($_.ContainSubstring($_)), $*_)`,
+		`$_.And($*_, $_.MatchError($_.ContainSubstring($_)), $*_, $_.BeInvalidError(), $*_)`,
+	).
+		Where(!m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeInvalidErrorWithMessage instead of combining BeInvalidError with a message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeForbiddenError()); $g.Expect($err.Error()).To($_.ContainSubstring($_))`,
+		`$g.Expect($err).Should($_.BeForbiddenError()); $g.Expect($err.Error()).Should($_.ContainSubstring($_))`,
+	).
+		Report(`use BeForbiddenErrorWithMessage instead of a separate message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeInvalidError()); $g.Expect($err.Error()).To($_.ContainSubstring($_))`,
+		`$g.Expect($err).Should($_.BeInvalidError()); $g.Expect($err.Error()).Should($_.ContainSubstring($_))`,
+	).
+		Report(`use BeInvalidErrorWithMessage instead of a separate message check`)
+}

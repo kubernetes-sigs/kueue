@@ -139,8 +139,8 @@ func htmlFuncMap(s string) template.HTML {
 
 func usageFuncMap(usage string) template.HTML {
 	usage = html.EscapeString(usage)
-	usage = strings.TrimSuffix(usage, "\\n")
-	usage = strings.ReplaceAll(usage, "\\n", "<br/>")
+	usage = strings.TrimSuffix(usage, `\n`)
+	usage = strings.ReplaceAll(usage, `\n`, "<br/>")
 	return htmlFuncMap(usage)
 }
 
@@ -232,7 +232,7 @@ func getNoOptDefVal(flag *pflag.Flag) string {
 
 	switch flag.Value.Type() {
 	case "string":
-		return fmt.Sprintf("[=\"%s\"]", flag.NoOptDefVal)
+		return fmt.Sprintf("[=%q]", flag.NoOptDefVal)
 	case "bool":
 		if flag.NoOptDefVal != "true" {
 			return fmt.Sprintf("[=%s]", flag.NoOptDefVal)
@@ -260,13 +260,13 @@ func getDefaultVal(flag *pflag.Flag) string {
 			if flag.Name == "cache-dir" {
 				defaultVal = replaceHomeDir(defaultVal)
 			}
-			defaultVal = fmt.Sprintf("\"%s\"", defaultVal)
+			defaultVal = fmt.Sprintf("%q", defaultVal)
 		case "stringSlice":
 			// For string slices, the default value should not contain '[' ]r ']'
 			defaultVal = strings.TrimPrefix(defaultVal, "[")
 			defaultVal = strings.TrimSuffix(defaultVal, "]")
 			defaultVal = strings.ReplaceAll(defaultVal, " ", "")
-			defaultVal = fmt.Sprintf("\"%s\"", defaultVal)
+			defaultVal = fmt.Sprintf("%q", defaultVal)
 		}
 	}
 

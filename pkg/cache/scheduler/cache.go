@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
@@ -176,11 +177,15 @@ type Cache struct {
 	// Tracks Workload's ClusterQueue assignment throughout its presence in the cache, which is when they reserve quota (`QuotaReserved=True`).
 	workloadAssignedQueues map[workload.Reference]kueue.ClusterQueueReference
 
+	preemptionConfigs map[string]*kueuealpha.PreemptionConfig
+
 	// draBackedResources is the caller's, shared with the queue manager and written
 	// by the DeviceClass handler, which is why it arrives as an option.
 	draBackedResources *dra.ExtendedResourceCache
 	// draSelectorsCache is the Cache's own, built lazily on first use.
 	draSelectorsCache schddra.CELCache
+	// draCountCache is the Cache's own, so that the Pod counts of a snapshot serve the next.
+	draCountCache schddra.CountCache
 	// deviceTaintRulesServed is whether the cluster serves DeviceTaintRules, decided at startup.
 	deviceTaintRulesServed bool
 
@@ -206,6 +211,7 @@ func New(client client.Client, options ...Option) *Cache {
 		client:                 client,
 		resourceFlavors:        make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor),
 		admissionChecks:        make(map[kueue.AdmissionCheckReference]AdmissionCheck),
+		preemptionConfigs:      make(map[string]*kueuealpha.PreemptionConfig),
 		workloadAssignedQueues: make(map[workload.Reference]kueue.ClusterQueueReference),
 		hm:                     hierarchy.NewManager(newCohort),
 		resourceFormatter:      resourceFormatter,
@@ -233,7 +239,6 @@ func (c *Cache) newClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) (*clust
 		resourceNode:        NewResourceNode(),
 		tasCache:            &c.tasCache,
 		AdmissionScope:      cq.Spec.AdmissionScope,
-		resourceFormatter:   c.resourceFormatter,
 		roleTracker:         c.roleTracker,
 		lqMetrics:           c.lqMetrics,
 		customLabels:        c.customLabels,
@@ -532,7 +537,6 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 			admittedUsage:      make(resources.FlavorResourceQuantities),
 			labels:             q.GetLabels(),
 			customLabels:       c.customLabels,
-			resourceFormatter:  c.resourceFormatter,
 		}
 		qImpl.customLabels.LQStore(qKey, q.GetLabels(), q.Annotations)
 		qImpl.resetFlavorsAndResources(cqImpl.resourceNode.Usage, cqImpl.AdmittedUsage)
@@ -817,6 +821,22 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	c.RLock()
 	defer c.RUnlock()
+	return c.clusterQueueForLocalQueueWithoutLock(lqKey)
+}
+
+// RecordClusterQueueMetricsForLocalQueue calls record with the name of the
+// ClusterQueue that holds the LocalQueue, or "" when none does. It holds the
+// read lock during record, so a ClusterQueue that is removed from the cache
+// before its metrics are cleared cannot be recorded again after the clear.
+// record must not call the Cache.
+func (c *Cache) RecordClusterQueueMetricsForLocalQueue(lqKey queue.LocalQueueReference, record func(kueue.ClusterQueueReference)) {
+	c.RLock()
+	defer c.RUnlock()
+	cqName, _ := c.clusterQueueForLocalQueueWithoutLock(lqKey)
+	record(cqName)
+}
+
+func (c *Cache) clusterQueueForLocalQueueWithoutLock(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	for name, cq := range c.hm.ClusterQueues() {
 		if _, ok := cq.localQueues[lqKey]; ok {
 			return name, true
@@ -1351,6 +1371,18 @@ func (c *Cache) ClusterQueuesUsingAdmissionCheck(ac kueue.AdmissionCheckReferenc
 		}
 	}
 	return cqs
+}
+
+func (c *Cache) AddOrUpdatePreemptionConfig(pc *kueuealpha.PreemptionConfig) {
+	c.Lock()
+	defer c.Unlock()
+	c.preemptionConfigs[pc.Name] = pc
+}
+
+func (c *Cache) DeletePreemptionConfig(name string) {
+	c.Lock()
+	defer c.Unlock()
+	delete(c.preemptionConfigs, name)
 }
 
 func (c *Cache) ClusterQueuesUsingPreemptionConfig(name string) []kueue.ClusterQueueReference {

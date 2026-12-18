@@ -34,12 +34,12 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingtrainjob "sigs.k8s.io/kueue/pkg/util/testingjobs/trainjob"
-	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
 )
 
 var (
@@ -85,7 +85,7 @@ func TestValidateCreate(t *testing.T) {
 		"valid topology request in RuntimePatch": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -110,7 +110,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid topology request in TrainJob": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.com/block").
@@ -147,7 +147,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid slice topology request - slice size larger than number of podsets": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -193,16 +193,16 @@ func TestValidateCreate(t *testing.T) {
 func TestDefault(t *testing.T) {
 	testNamespace := utiltesting.MakeNamespaceWrapper("ns").Label(corev1.LabelMetadataName, "ns")
 	testClusterQueue := utiltestingapi.MakeClusterQueue("cluster-queue")
-	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testNamespace.Name).ClusterQueue(testClusterQueue.Name)
+	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testNamespace.Name).ClusterQueue(testClusterQueue.Obj().Name)
 	testTrainJob := testingtrainjob.MakeTrainJob("trainjob", testNamespace.Name).Suspend(false)
 	testExpectedTrainJob := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
+		testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).Obj(),
 	})
 	userRuntimePatch := testingtrainjob.MakeRuntimePatch("example.com/user-manager").Obj()
 	testTrainJobWithUserRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{userRuntimePatch})
 	testTrainJobWithRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 		userRuntimePatch,
-		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+		testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).
 			Annotation("example.com/key", "value").
 			Obj(),
 	})
@@ -243,7 +243,7 @@ func TestDefault(t *testing.T) {
 			trainJob: testTrainJobWithUserRuntimePatch.DeepCopy(),
 			wantTrainJob: testTrainJobWithUserRuntimePatch.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 				userRuntimePatch,
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).Obj(),
 			}).Obj(),
 		},
 		"should preserve an existing Kueue runtime patch without adding a duplicate": {
@@ -316,7 +316,7 @@ func TestDefault(t *testing.T) {
 			}
 
 			if err := cqCache.AddClusterQueue(ctx, cq.Obj()); err != nil {
-				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Obj().Name, err)
 			}
 
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
@@ -328,7 +328,7 @@ func TestDefault(t *testing.T) {
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testNamespace.Name).
-					ClusterQueue(cq.Name).Obj()); err != nil {
+					ClusterQueue(cq.Obj().Name).Obj()); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 			}

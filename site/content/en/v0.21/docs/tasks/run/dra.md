@@ -127,7 +127,7 @@ If you omit `capacity.requests`, Kueue charges the device's
 
 {{% alert title="Note" color="info" %}}
 This feature requires the `KueueDRADeviceFeasibility` feature gate, which is
-disabled by default in v0.20.
+alpha and disabled by default.
 {{% /alert %}}
 
 If your administrator has set up

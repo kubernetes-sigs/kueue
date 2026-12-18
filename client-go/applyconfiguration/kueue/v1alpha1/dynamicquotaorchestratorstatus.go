@@ -26,13 +26,11 @@ import (
 // with apply.
 type DynamicQuotaOrchestratorStatusApplyConfiguration struct {
 	// conditions represents the current state of the DQO.
-	//
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// effectiveCapacity is the combined capacity from the referenced providers.
 	// Each provider's capacity is multiplied by its effectiveCapacityMultiplier.
 	// DQO clears this field if any referenced provider is missing or does not
 	// report CapacitySynchronized=True for its current generation.
-	//
 	EffectiveCapacity *EffectiveCapacityApplyConfiguration `json:"effectiveCapacity,omitempty"`
 }
 

@@ -158,12 +158,12 @@ func SetupGinEngine() (*gin.Engine, error) {
 
 	corsMiddleware, err := middleware.SetupCORS()
 	if err != nil {
-		return nil, fmt.Errorf("error setting up CORS: %v", err)
+		return nil, fmt.Errorf("error setting up CORS: %w", err)
 	}
 	r.Use(corsMiddleware)
 
 	if err := r.SetTrustedProxies(nil); err != nil {
-		return nil, fmt.Errorf("error setting trusted proxies: %v", err)
+		return nil, fmt.Errorf("error setting trusted proxies: %w", err)
 	}
 
 	return r, nil

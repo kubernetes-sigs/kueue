@@ -30,7 +30,6 @@ type MultiKueueConfigSpecApplyConfiguration struct {
 	// clusters is a list of MultiKueueClusters names where the workloads from the ClusterQueue should be distributed.
 	// The order of the list is significant: the Incremental dispatcher nominates clusters
 	// following this order, so the most preferred clusters should be listed first.
-	//
 	Clusters []string `json:"clusters,omitempty"`
 	// quotaManagement is deprecated and ignored since v0.21.
 	// To sum the quotas of the worker ClusterQueues into the manager ClusterQueue,
@@ -38,7 +37,6 @@ type MultiKueueConfigSpecApplyConfiguration struct {
 	// The field is removed in the next API version.
 	//
 	// Deprecated: Kueue ignores this field.
-	//
 	QuotaManagement *kueuev1beta2.MultiKueueConfigQuotaManagementMode `json:"quotaManagement,omitempty"`
 }
 

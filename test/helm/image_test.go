@@ -31,12 +31,6 @@ func packagedKueueChart(appVersion, imageTag string) chartBuilder {
 	)
 }
 
-func packagedPopulatorChart(appVersion, imageTag string) chartBuilder {
-	return releaseChart(populatorChart, appVersion, imageTag,
-		[]string{"kueuePopulator", "image", "tag"},
-	)
-}
-
 func packagedPriorityBoosterChart(appVersion, imageTag string) chartBuilder {
 	return releaseChart(priorityBoosterChart, appVersion, imageTag,
 		[]string{"kueuePriorityBooster", "image", "tag"},
@@ -68,15 +62,6 @@ func TestImageTagsAcrossUpgrades(t *testing.T) {
 				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.6",
 				"kueue-kueueviz-backend.backend":   "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-backend:v0.20.6",
 				"kueue-kueueviz-frontend.frontend": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-frontend:v0.20.6",
-			},
-		},
-		"Populator default tag follows the new appVersion with --reuse-values": {
-			steps: []step{
-				install(packagedPopulatorChart("v0.20.5", ""), ""),
-				reuseValues(packagedPopulatorChart("v0.20.6", ""), ""),
-			},
-			images: map[string]string{
-				"kueue-kueue-populator.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-populator:v0.20.6",
 			},
 		},
 		"Priority Booster default tag follows the new appVersion with --reuse-values": {
@@ -113,14 +98,6 @@ kueueViz:
 				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:custom",
 			},
 		},
-		"Populator preserves a zero image tag": {
-			steps: []step{
-				install(packagedPopulatorChart("v0.20.6", ""), `kueuePopulator: {image: {tag: 0}}`),
-			},
-			images: map[string]string{
-				"kueue-kueue-populator.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-populator:0",
-			},
-		},
 		"Priority Booster preserves a zero image tag": {
 			steps: []step{
 				install(packagedPriorityBoosterChart("v0.20.6", ""), `kueuePriorityBooster: {image: {tag: 0}}`),
@@ -143,6 +120,35 @@ kueueViz:
 				"kueue-kueueviz-backend.backend":   "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-backend:0",
 				"kueue-kueueviz-frontend.frontend": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-frontend:0",
 			},
+		},
+		"An upgrade with the main image tag does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.5", "main"), ""),
+				reuseValues(packagedKueueChart("v0.20.6", ""), ""),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
+		},
+		"An upgrade with a tag matching the new appVersion does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.5", "v0.20.5"), ""),
+				reuseValues(packagedKueueChart("v0.20.6", ""), `controllerManager: {manager: {image: {tag: v0.20.6}}}`),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.6",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
+		},
+		"A fresh install with a mismatched image tag does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.6", "v0.20.5"), ""),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.5",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
 		},
 		"An upgrade from a pre-fix release keeps the old tag and prints a warning": {
 			steps: []step{

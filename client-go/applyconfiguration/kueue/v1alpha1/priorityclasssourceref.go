@@ -30,12 +30,10 @@ type PriorityClassSourceRefApplyConfiguration struct {
 	// group is the API group of the PriorityClass object.
 	// Use "kueue.x-k8s.io" for WorkloadPriorityClass.
 	// Use "scheduling.k8s.io" for Pod PriorityClass.
-	//
 	Group *kueuev1alpha1.PriorityClassGroup `json:"group,omitempty"`
 	// kind is the kind of the PriorityClass object.
 	// Use "WorkloadPriorityClass" for group "kueue.x-k8s.io".
 	// Use "PriorityClass" for group "scheduling.k8s.io".
-	//
 	Kind *kueuev1alpha1.PriorityClassKind `json:"kind,omitempty"`
 }
 

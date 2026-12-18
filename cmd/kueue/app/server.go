@@ -775,7 +775,7 @@ func loadAndValidateConfig(configFile, featureGates string) (ctrl.Options, confi
 		return options, cfg, fmt.Errorf("%w: %w", errConfigLoad, err)
 	}
 
-	if err := config.LoadAndValidateFeatureGates(featureGates, cfg.FeatureGates).ToAggregate(); err != nil {
+	if err := features.LoadAndValidateFeatureGates(featureGates, cfg.FeatureGates).ToAggregate(); err != nil {
 		return options, cfg, fmt.Errorf("%w: %w", errFeatureGates, err)
 	}
 

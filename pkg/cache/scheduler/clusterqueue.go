@@ -100,7 +100,6 @@ type clusterQueue struct {
 	admittedWorkloadsCount             int
 	isStopped                          bool
 	workloadInfoOptions                []workload.InfoOption
-	resourceFormatter                  *resources.ResourceFormatter
 
 	resourceNode resourceNode
 	hierarchy.ClusterQueue[*cohort]
@@ -454,14 +453,10 @@ func (c *clusterQueue) isTASViolated() bool {
 	if !features.Enabled(features.TopologyAwareScheduling) || len(c.tasFlavors) == 0 {
 		return false
 	}
-	// Skip TAS cache validation when MultiKueue is enabled; topology runs on worker clusters.
-	if c.hasMultiKueueAdmissionCheck() {
-		return false
-	}
-	if !c.isTASInitialized() {
-		return true
-	}
-	return false
+	// A ClusterQueue with a MultiKueue AdmissionCheck needs the Topology too: the
+	// topology is assigned on the worker clusters, but the scheduler skips a
+	// ClusterQueue whose TAS usage is not synced, so it would admit nothing.
+	return !c.isTASInitialized()
 }
 
 // UpdateWithFlavors updates a ClusterQueue based on the passed ResourceFlavors set.
@@ -870,19 +865,7 @@ func (c *clusterQueue) updateWorkloadTASUsage(log logr.Logger, wi *workload.Info
 	if !features.Enabled(features.TopologyAwareScheduling) || !wi.IsUsingTAS() {
 		return
 	}
-	key := workload.Key(wi.Obj)
-	log = log.WithValues("workload", klog.KObj(wi.Obj))
-	for tasFlavor, tasUsage := range wi.TASUsage() {
-		tasFlvCache := c.tasCache.Get(tasFlavor)
-		switch {
-		case tasFlvCache == nil:
-			log.V(3).Info("TAS flavor used by workload not found in cache", "resourceFlavor", klog.KRef("", string(tasFlavor)))
-		case op == add:
-			tasFlvCache.addUsage(log, key, tasUsage)
-		case op == subtract:
-			tasFlvCache.removeUsage(log, key)
-		}
-	}
+	c.tasCache.updateWorkloadUsage(log.WithValues("workload", klog.KObj(wi.Obj)), wi, op)
 }
 
 func updateFlavorUsage(newUsage resources.FlavorResourceQuantities, oldUsage resources.FlavorResourceQuantities, op usageOp) {
@@ -908,7 +891,6 @@ func (c *clusterQueue) addLocalQueue(q *kueue.LocalQueue) error {
 		reservedUsage:      make(resources.FlavorResourceQuantities),
 		customLabels:       c.customLabels,
 		labels:             q.GetLabels(),
-		resourceFormatter:  c.resourceFormatter,
 	}
 	if features.Enabled(features.CustomMetricLabels) {
 		c.customLabels.LQStore(qKey, q.Labels, q.Annotations)

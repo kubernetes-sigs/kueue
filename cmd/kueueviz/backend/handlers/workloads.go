@@ -29,11 +29,11 @@ import (
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 type workloadResult struct {
-	*kueueapi.Workload
+	*kueue.Workload
 
 	Preemption       map[string]any   `json:"preemption"`
 	ClusterQueueName string           `json:"clusterQueueName,omitempty"`
@@ -67,11 +67,11 @@ func (h *Handlers) WorkloadDetailsWebSocketHandler() gin.HandlerFunc {
 }
 
 func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identity middleware.Identity) (any, error) {
-	wl := &kueueapi.WorkloadList{}
+	wl := &kueue.WorkloadList{}
 	err := h.client.List(ctx, wl, ctrlclient.InNamespace(namespace))
 
 	if err != nil {
-		return nil, fmt.Errorf("error fetching workloads: %v", err)
+		return nil, fmt.Errorf("error fetching workloads: %w", err)
 	}
 
 	return wl, nil
@@ -79,14 +79,14 @@ func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identit
 
 func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workloadName string, identity middleware.Identity) (any, error) {
 	// Fetch the workload details
-	w := &kueueapi.Workload{}
+	w := &kueue.Workload{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: workloadName}, w)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching workload %s: %v", workloadName, err)
+		return nil, fmt.Errorf("error fetching workload %s: %w", workloadName, err)
 	}
 
 	// Add preemption details if available
-	preempted := apimeta.FindStatusCondition(w.Status.Conditions, kueueapi.WorkloadPreempted)
+	preempted := apimeta.FindStatusCondition(w.Status.Conditions, kueue.WorkloadPreempted)
 
 	res := workloadResult{
 		Workload:         w,
@@ -110,10 +110,10 @@ func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workload
 			hasLocalQueueAccess = err == nil && allowed
 		}
 		if hasLocalQueueAccess {
-			lq := &kueueapi.LocalQueue{}
+			lq := &kueue.LocalQueue{}
 			err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: localQueueName}, lq)
 			if err != nil && !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("error fetching local queue %s: %v", localQueueName, err)
+				return nil, fmt.Errorf("error fetching local queue %s: %w", localQueueName, err)
 			}
 			if err == nil {
 				res.ClusterQueueName = string(lq.Spec.ClusterQueue)
@@ -145,7 +145,7 @@ func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadN
 		FieldSelector: fields.OneTermEqualSelector("involvedObject.name", workloadName),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("error fetching events for workload %s: %v", workloadName, err)
+		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
 	}
 
 	return el.Items, nil

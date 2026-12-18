@@ -32,17 +32,17 @@ func TestUpdate(t *testing.T) {
 	settleTime := time.Now()
 	seedTime := settleTime.Add(time.Millisecond)
 
-	seeded := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
-	settled := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+	seeded := UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")})
+	settled := UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
 
 	seedFn := func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
 		if !found {
-			return UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true}
+			return UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true}
 		}
 		return entry
 	}
 	writerFn := func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
-		return UsageLedgerEntry{Resources: settled, LastUpdate: settleTime, StatusAccounted: entry.StatusAccounted}
+		return UsageLedgerEntry{Usage: settled, LastUpdate: settleTime, StatusAccounted: entry.StatusAccounted}
 	}
 
 	cases := map[string]struct {
@@ -52,17 +52,17 @@ func TestUpdate(t *testing.T) {
 	}{
 		"passes found=false and a zero entry when absent, stores the result": {
 			fn:        seedFn,
-			wantEntry: UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true},
+			wantEntry: UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true},
 		},
 		"passes the current entry when present": {
-			existing:  &UsageLedgerEntry{Resources: settled, LastUpdate: settleTime},
+			existing:  &UsageLedgerEntry{Usage: settled, LastUpdate: settleTime},
 			fn:        seedFn,
-			wantEntry: UsageLedgerEntry{Resources: settled, LastUpdate: settleTime},
+			wantEntry: UsageLedgerEntry{Usage: settled, LastUpdate: settleTime},
 		},
 		"a writer-style update preserves StatusAccounted": {
-			existing:  &UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true},
+			existing:  &UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true},
 			fn:        writerFn,
-			wantEntry: UsageLedgerEntry{Resources: settled, LastUpdate: settleTime, StatusAccounted: true},
+			wantEntry: UsageLedgerEntry{Usage: settled, LastUpdate: settleTime, StatusAccounted: true},
 		},
 	}
 	for name, tc := range cases {
@@ -92,29 +92,25 @@ func TestUpdate(t *testing.T) {
 // readers would count penalties no record backs.
 func TestEntryPenaltyAggregateMatchesRecords(t *testing.T) {
 	entry := UsageLedgerEntry{}
-	entry = entry.withPenalty("ns/wl1", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
-	entry = entry.withPenalty("ns/wl2", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")})
-	entry = entry.withPenalty("ns/wl1", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
+	entry = entry.withPenalty("ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}))
+	entry = entry.withPenalty("ns/wl2", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}))
+	entry = entry.withPenalty("ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}))
 	entry, removed := entry.WithoutPenalty("ns/wl2")
 
-	if got := removed[corev1.ResourceCPU]; got.MilliValue() != 3_000 {
+	if got := removed.AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 3_000 {
 		t.Errorf("WithoutPenalty() removed %dm CPU, want 3000m", got.MilliValue())
 	}
-	sum := corev1.ResourceList{}
+	var sum Usage
 	for _, p := range entry.penaltyRecords {
-		for k, v := range p {
-			q := sum[k]
-			q.Add(v)
-			sum[k] = q
-		}
+		sum = sum.Add(p)
 	}
-	gotAggregate := entry.PendingPenalty()[corev1.ResourceCPU]
-	gotSum := sum[corev1.ResourceCPU]
-	if gotAggregate.MilliValue() != gotSum.MilliValue() {
-		t.Errorf("aggregate %dm != sum of records %dm", gotAggregate.MilliValue(), gotSum.MilliValue())
+	if diff := cmp.Diff(sum, entry.PendingPenalty()); diff != "" {
+		t.Errorf("aggregate differs from the sum of records (-sum,+aggregate):\n%s", diff)
 	}
-	if gotAggregate.MilliValue() != 4_000 {
-		t.Errorf("aggregate CPU = %dm, want 4000m (wl1 replaced to 4, wl2 removed)", gotAggregate.MilliValue())
+	// wl1 was replaced with 4 CPU and wl2 was removed.
+	want := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	if diff := cmp.Diff(want, entry.PendingPenalty().AsResourceList()); diff != "" {
+		t.Errorf("Unexpected aggregate (-want,+got):\n%s", diff)
 	}
 }
 
@@ -123,17 +119,17 @@ func TestEntryPenaltyAggregateMatchesRecords(t *testing.T) {
 func TestEntryPenaltyHelpersDoNotMutateSharedMaps(t *testing.T) {
 	lqKey := utilqueue.NewLocalQueueReference("default", "lq")
 	ledger := NewAfsUsageLedger()
-	ledger.PushPenalty(lqKey, "ns/wl1", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, time.Now())
+	ledger.PushPenalty(lqKey, "ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), time.Now())
 
 	snapshot, found := ledger.Get(lqKey)
 	if !found {
 		t.Fatal("expected the push to create an entry")
 	}
 
-	ledger.PushPenalty(lqKey, "ns/wl2", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}, time.Now())
+	ledger.PushPenalty(lqKey, "ns/wl2", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}), time.Now())
 	ledger.SubPenalty(lqKey, "ns/wl1")
 
-	if got := snapshot.PendingPenalty()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
+	if got := snapshot.PendingPenalty().AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
 		t.Errorf("a later write mutated a fetched aggregate: got %dm, want 2000m", got.MilliValue())
 	}
 	if !snapshot.HasPenaltyRecord("ns/wl1") {

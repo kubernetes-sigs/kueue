@@ -33,13 +33,11 @@ type PreemptionConfigPriorityClassSelectorApplyConfiguration struct {
 	// (matched against Workload.spec.priorityClassRef.group and Workload.spec.priorityClassRef.kind;
 	// workloads without a priorityClassRef do not match when sourceRef is set).
 	// If omitted, priority classes of any supported source (WorkloadPriorityClass or Pod PriorityClass) match.
-	//
 	SourceRef *PriorityClassSourceRefApplyConfiguration `json:"sourceRef,omitempty"`
 	// nameExpressions is a list of priority class name selector requirements
 	// (matched against Workload.spec.priorityClassRef.name). The requirements are ANDed.
 	// If omitted, no priority class name restrictions are enforced.
 	// When set, nameExpressions must contain at least one requirement.
-	//
 	NameExpressions []PriorityClassSelectorRequirementApplyConfiguration `json:"nameExpressions,omitempty"`
 }
 

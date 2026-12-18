@@ -7,12 +7,6 @@ description: >
   Dynamic Resource Allocation (DRA).
 ---
 
-{{% alert title="Warning" color="warning" %}}
-In Kueue 0.18, the DRA feature gates were renamed to avoid conflicts with upstream
-Kubernetes feature gates: `DynamicResourceAllocation` is now `KueueDRAIntegration`,
-and `DRAExtendedResources` is now `KueueDRAIntegrationExtendedResource`.
-{{% /alert %}}
-
 ## Dynamic Resource Allocation
 
 [Dynamic Resource Allocation (DRA)](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)
@@ -55,8 +49,8 @@ below for what that charges. A request for an
 name to charge quota against. The number of units charged is determined by the
 `count` field in the device request (default 1).
 
-Only the `ExactCount` allocation mode is supported. The
-`All` allocation mode is not supported, except for an
+For quota-managed requests, only the `ExactCount` allocation mode is supported.
+The `All` allocation mode is accepted only for an
 [excluded DeviceClass](#excluded-deviceclasses) or an `adminAccess` request.
 
 For setup instructions, see
@@ -84,8 +78,9 @@ feature gate, which is enabled by default since v0.19.
 
 {{% alert title="Note" color="info" %}}
 The extended resource path additionally requires the Kubernetes
-`DRAExtendedResource` feature gate on kube-apiserver and kube-scheduler
-(beta in Kubernetes 1.36).
+`DRAExtendedResource` feature gate on kube-apiserver, kube-controller-manager,
+kube-scheduler, and kubelet.
+It is enabled by default from Kubernetes 1.36 and GA in 1.37.
 {{% /alert %}}
 
 ## Path separation
@@ -231,7 +226,7 @@ its devices:
 ### How the device check works
 
 1. A workload is assigned a flavor with a `topologyName` (a TAS flavor).
-2. Because a Pod's `ResourceClaim` objects do not exist before admission, Kueue builds
+2. Because a Pod's `ResourceClaim` objects might not exist before admission, Kueue builds
    the claims each Pod will need: from its `ResourceClaimTemplate`s, or from the
    `DeviceClass` for an extended resource. For every node that the flavor and the Pod's
    other scheduling constraints allow, Kueue tries to allocate these claims, using the
@@ -334,7 +329,7 @@ does for node taints. To requeue such workloads, enable
   For example, a child Job or a RayCluster owns the Pods of a JobSet, a TrainJob or a
   RayJob. So a preemptor that needs their devices stays pending.
 - **Kubernetes DRA feature gates are read from the Kueue process**: the check follows
-  the gates of the Kubernetes version Kueue is built with, Kubernetes 1.37 for Kueue
+  the gates of the Kubernetes version Kueue is built with, Kubernetes 1.37 since Kueue
   v0.20, not the cluster's. This matters only when objects carry the fields of a DRA
   feature that the kube-scheduler has disabled, for example when the feature is
   disabled on the kube-scheduler but not on the kube-apiserver, or disabled after
@@ -510,8 +505,8 @@ The following limitations apply:
 - **ResourceClaimTemplates only**: Only `ResourceClaimTemplate` references
   are supported. Direct `ResourceClaim` references in the Pod spec are not
   supported and will result in inadmissible workloads.
-- **ExactCount allocation mode only**: the `All` allocation mode is not
-  supported, in an `exactly` request or in an alternative of a `firstAvailable`
+- **ExactCount for quota-managed requests**: the `All` allocation mode is not
+  supported in an `exactly` request or in an alternative of a `firstAvailable`
   one, except for an [excluded DeviceClass](#excluded-deviceclasses) or an
   `adminAccess` request. Kueue reads a `firstAvailable` request only when the
   `KueueDRAIntegrationPrioritizedList` feature gate is enabled, or skips it
@@ -528,8 +523,25 @@ The following limitations apply:
   `exactly` request with `adminAccess: true`, whatever its allocation mode.
   For a DeviceClass that is not [excluded](#excluded-deviceclasses), Kueue still
   checks the request's CEL selectors against the devices in the cluster, so the
-  Workload stays pending until they match enough devices. A MultiKueue manager
-  skips this check; see [MultiKueue](#multikueue).
+  Workload stays pending until they match enough devices or the check reaches
+  its search limit. A MultiKueue manager skips this check; see
+  [MultiKueue](#multikueue).
+- **The `ResourceSlice` CEL check has a search limit**: when the first devices
+  Kueue picks leave a request short, the check tries other combinations, and
+  after 1,000,000 device visits it lets the claim through. The Workload can then
+  hold its quota while its Pods stay `Pending`; see
+  [Pods pending after the workload is admitted](/docs/tasks/run/dra/#pods-pending-after-the-workload-is-admitted).
+- **Recreating a ResourceClaimTemplate updates only some charges**: a
+  template's spec cannot be edited, so you change it by deleting it and creating
+  it again under the same name. Kueue then recomputes the charge of a pending
+  Workload whose Pods are created after admission, such as a Job's. When the
+  Pods exist before admission (plain Pods, a StatefulSet, or the new slice of an
+  [elastic workload](/docs/concepts/elastic_workload/) that scales up), some of
+  them can already have `ResourceClaim` objects from the old template, so Kueue
+  recomputes the charge only when it next reconciles the Workload for another
+  reason, such as a Kueue restart or a DeviceClass being created or deleted. A
+  Workload that has reserved quota keeps its charge, even if its later Pods get
+  `ResourceClaim` objects from the new template.
 - **TAS does not see devices**: without
   [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra), TAS may
   place a Pod on a node without the devices its `ResourceClaimTemplate` requests, and
@@ -558,7 +570,8 @@ The following limitations apply:
   the shared amount, are not supported for `firstAvailable`. When every
   alternative has a CEL selector, Kueue keeps the Workload pending until one
   alternative's selectors match enough devices in the cluster, as for an
-  `exactly` request, and retries the check with backoff. Beyond that, without
+  `exactly` request, and retries the check with backoff. Here too, the check
+  lets the claim through when it reaches its search limit. Beyond that, without
   `KueueDRADeviceFeasibility`, Kueue does not check that any alternative can be
   satisfied by the cluster, so a request whose alternatives are all infeasible
   holds its quota until the Workload is

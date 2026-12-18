@@ -735,24 +735,33 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+		ginkgo.By("Verify PodsReady is WaitForStart")
+		wantCondition := &metav1.Condition{
+			Type:    kueue.WorkloadPodsReady,
+			Status:  metav1.ConditionFalse,
+			Reason:  kueue.WorkloadWaitForStart,
+			Message: "Not all pods are ready or succeeded",
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
 		ginkgo.By("Set PodsScheduled=False")
 		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
 			Status: metav1.ConditionFalse,
 			Reason: kueue.WorkloadWaitForScheduling,
 		})
 
-		ginkgo.By("Verify the PodsReady condition is added")
-		gomega.Eventually(func(g gomega.Gomega) {
+		ginkgo.By("Verify PodsReady stays WaitForStart")
+		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
-				gomega.BeComparableTo(&metav1.Condition{
-					Type:    kueue.WorkloadPodsReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  kueue.WorkloadWaitForStart,
-					Message: "Not all pods are ready or succeeded",
-				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+				gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
 			)
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("Should set PodsReady=False when the job makes no progress", func() {

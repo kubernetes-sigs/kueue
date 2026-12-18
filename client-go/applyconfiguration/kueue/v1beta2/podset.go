@@ -53,10 +53,8 @@ type PodSetApplyConfiguration struct {
 	// Only one podSet within the workload can use this.
 	//
 	// This is an alpha field and requires enabling PartialAdmission feature gate.
-	//
 	MinCount *int32 `json:"minCount,omitempty"`
 	// topologyRequest defines the topology request for the PodSet.
-	//
 	TopologyRequest *PodSetTopologyRequestApplyConfiguration `json:"topologyRequest,omitempty"`
 	// partialPreemption configures partial preemption of this PodSet, in which
 	// Kueue shrinks the PodSet instead of evicting the whole Workload.
@@ -64,7 +62,6 @@ type PodSetApplyConfiguration struct {
 	//
 	// This field is alpha-level, and is ignored by Kueue when the
 	// PartialPreemption feature gate is disabled.
-	//
 	PartialPreemption *PodSetPartialPreemptionApplyConfiguration `json:"partialPreemption,omitempty"`
 }
 

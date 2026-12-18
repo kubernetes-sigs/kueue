@@ -36,18 +36,18 @@ If your repo has certain guidelines for contribution, put them here ahead of the
 
 - **What it does (high level)**:
   - **Regenerates** checked-in artifacts (codegen/mocks, docs site data, Helm-related outputs).
-  - **Runs checks** (Go linters, Go formatting verification, shellcheck, TOC verification, Helm rendering + unit tests, frontend dependency checks).
+  - **Runs checks** (Go linters, Go formatting verification, shellcheck, TOC verification, Helm rendering + unit tests, frontend dependency, lint and formatting checks).
   - **Asserts git cleanliness** for the main “generated/output” paths (see `PATHS_TO_VERIFY` in `hack/make/verify.mk`).
 
 - **Requirements / notes**:
   - **Go**: uses the Go version declared in `go.mod`.
-  - **Docker**: required for `shell-lint` (ShellCheck runs in a container) and `npm-depcheck` (runs in a container).
+  - **Docker**: required for `shell-lint` (ShellCheck runs in a container), `npm-depcheck` (runs in a container), `npm-lint` (runs in a container) and `npm-format-check` (runs in a container).
   - **Parallelism**: override with `VERIFY_NPROCS=<n> make verify` if you want to limit CPU usage.
 
 - **Useful subsets**:
   - **Just regenerate everything**: `make verify-tree-prereqs`
   - **Just run checks**: `make verify-checks`
-  - **Common single checks**: `make ci-lint`, `make fmt-verify`, `make helm-verify`, `make helm-unit-test`, `make toc-verify`, `make shell-lint`, `make npm-depcheck`
+  - **Common single checks**: `make ci-lint`, `make fmt-verify`, `make helm-verify`, `make helm-unit-test`, `make toc-verify`, `make shell-lint`, `make npm-depcheck`, `make npm-lint`, `make npm-format-check`
 
 ### Adding a new step to `make verify`
 
@@ -88,6 +88,6 @@ CI enforces that the YAML and documentation stay in sync. Or simply rely on `mak
 
 ## Issue Assignment Policy
 
-To avoid bottlenecks and ensure issues remain available for active work, we enforce a limit of **8 open assigned issues** per user at a time.
+To avoid bottlenecks and ensure issues remain available for active work, we enforce a limit of **8 open assigned issues** per contributor at a time, and **16 open assigned issues** (2x) for repository top-level approvers (`kueue-approvers` in `OWNERS_ALIASES`).
 
-If you assign yourself to an issue while already having 8 open issues assigned, our automation will automatically unassign you from the new issue. Please finish or `/unassign` one of your existing issues (for example, if it is blocked or deprioritized) before assigning a new one.
+If you assign yourself to an issue while already at your open issue limit, our automation will automatically unassign you from the new issue. Please finish or `/unassign` one of your existing issues (for example, if it is blocked or deprioritized) before assigning a new one.

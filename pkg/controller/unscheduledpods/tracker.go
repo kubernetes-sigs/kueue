@@ -207,7 +207,7 @@ func countsPodsbyStatus(pods []*corev1.Pod) (nonTerminal int64, activeScheduled,
 	activeScheduled = make(map[kueue.PodSetReference]int64)
 	succeeded = make(map[kueue.PodSetReference]int64)
 	for _, pod := range pods {
-		podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		podSetName := utilpod.PodSetName(pod)
 		switch {
 		case pod.Status.Phase == corev1.PodSucceeded:
 			succeeded[podSetName]++
@@ -293,7 +293,7 @@ func schedulingChanged(oldPod, newPod *corev1.Pod) bool {
 		oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
 		oldPod.Annotations[kueue.WorkloadAnnotation] != newPod.Annotations[kueue.WorkloadAnnotation] ||
 		oldPod.Annotations[kueue.WorkloadSliceNameAnnotation] != newPod.Annotations[kueue.WorkloadSliceNameAnnotation] ||
-		oldPod.Labels[constants.PodSetLabel] != newPod.Labels[constants.PodSetLabel]
+		utilpod.PodSetName(oldPod) != utilpod.PodSetName(newPod)
 }
 
 func (t *Tracker) SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration) (string, error) {

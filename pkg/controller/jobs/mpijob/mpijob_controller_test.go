@@ -440,14 +440,14 @@ func TestRunWithPodSetsInfo(t *testing.T) {
 	testCases := map[string]struct {
 		job            *MPIJob
 		podSetsInfo    []podset.PodSetInfo
-		wantErr        bool
+		wantErr        error
 		wantAssignedTo kfmpi.MPIReplicaType
 		wantJob        *MPIJob
 	}{
 		"mismatched length returns an error": {
 			job:         (*MPIJob)(baseJob.Clone().Obj()),
 			podSetsInfo: []podset.PodSetInfo{{}},
-			wantErr:     true,
+			wantErr:     podset.ErrInvalidPodsetInfo,
 		},
 		"matching length runs the job": {
 			job: (*MPIJob)(baseJob.Clone().Obj()),
@@ -455,7 +455,6 @@ func TestRunWithPodSetsInfo(t *testing.T) {
 				{NodeSelector: map[string]string{"assigned": "true"}},
 				{NodeSelector: map[string]string{"assigned": "true"}},
 			},
-			wantErr: false,
 		},
 		"nil launcher replica spec only assigns the worker": {
 			job: func() *MPIJob {
@@ -466,7 +465,6 @@ func TestRunWithPodSetsInfo(t *testing.T) {
 			podSetsInfo: []podset.PodSetInfo{
 				{NodeSelector: map[string]string{"assigned": "true"}},
 			},
-			wantErr:        false,
 			wantAssignedTo: kfmpi.MPIReplicaTypeWorker,
 		},
 		"nil worker replica spec only assigns the launcher": {
@@ -478,7 +476,6 @@ func TestRunWithPodSetsInfo(t *testing.T) {
 			podSetsInfo: []podset.PodSetInfo{
 				{NodeSelector: map[string]string{"assigned": "true"}},
 			},
-			wantErr:        false,
 			wantAssignedTo: kfmpi.MPIReplicaTypeLauncher,
 		},
 		"pod-index-offset 0 is set on Pod templates in a PodSet group": {
@@ -519,8 +516,8 @@ func TestRunWithPodSetsInfo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			err := tc.job.RunWithPodSetsInfo(ctx, nil, tc.podSetsInfo)
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Errorf("RunWithPodSetsInfo() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("RunWithPodSetsInfo() error (-want,+got):\n%s", diff)
 			}
 			if tc.wantAssignedTo != "" {
 				gotNodeSelector := tc.job.Spec.MPIReplicaSpecs[tc.wantAssignedTo].Template.Spec.NodeSelector

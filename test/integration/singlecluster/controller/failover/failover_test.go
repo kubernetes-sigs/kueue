@@ -175,9 +175,9 @@ var _ = ginkgo.Describe("Leader failover", func() {
 
 		ginkgo.By("waiting until the follower has the ClusterQueue active in its cache", func() {
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
-			gomega.Eventually(func() bool {
-				return follower.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))
-			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(follower.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("stopping the leader and admitting a workload on the new leader", func() {
@@ -240,9 +240,9 @@ var _ = ginkgo.Describe("Cohort cycle on a follower", func() {
 
 		ginkgo.By("waiting until the follower has the ClusterQueue active in its cache", func() {
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
-			gomega.Eventually(func() bool {
-				return follower.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))
-			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(follower.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("creating a Cohort cycle above the ClusterQueue", func() {
@@ -255,9 +255,9 @@ var _ = ginkgo.Describe("Cohort cycle on a follower", func() {
 		ginkgo.By("checking that both replicas deactivate the ClusterQueue", func() {
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
 			for _, r := range []*replica{follower, leader} {
-				gomega.Eventually(func() bool {
-					return r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))
-				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeFalse())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))).To(gomega.BeFalse())
+				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 			}
 		})
 
@@ -272,9 +272,9 @@ var _ = ginkgo.Describe("Cohort cycle on a follower", func() {
 		ginkgo.By("checking that both replicas reactivate the ClusterQueue", func() {
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
 			for _, r := range []*replica{follower, leader} {
-				gomega.Eventually(func() bool {
-					return r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))
-				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))).To(gomega.BeTrue())
+				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 			}
 		})
 	})

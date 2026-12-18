@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -30,13 +31,13 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func makeResourceFlavor(name string, nodeLabels map[string]string) *kueueapi.ResourceFlavor {
-	return &kueueapi.ResourceFlavor{
+func makeResourceFlavor(name string, nodeLabels map[string]string) *kueue.ResourceFlavor {
+	return &kueue.ResourceFlavor{
 		Name: name,
-		Spec: kueueapi.ResourceFlavorSpec{NodeLabels: nodeLabels},
+		Spec: kueue.ResourceFlavorSpec{NodeLabels: nodeLabels},
 	}
 }
 
@@ -47,12 +48,13 @@ func makeNode(name string, labels map[string]string) *corev1.Node {
 }
 
 func TestFetchResourceFlavors(t *testing.T) {
+	errList := errors.New("boom")
 	tests := map[string]struct {
 		objs           []ctrlclient.Object
 		funcs          *interceptor.Funcs
 		wantNames      []string
 		wantNodeLabels map[string]map[string]any
-		wantErr        bool
+		wantErr        error
 	}{
 		"no flavors returns nil": {},
 		"returns every flavor": {
@@ -67,8 +69,8 @@ func TestFetchResourceFlavors(t *testing.T) {
 			},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -77,10 +79,10 @@ func TestFetchResourceFlavors(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 
 			got, err := h.fetchResourceFlavors(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchResourceFlavors() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchResourceFlavors() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 
@@ -112,7 +114,7 @@ func TestFetchResourceFlavors(t *testing.T) {
 func TestFetchResourceFlavorDetails(t *testing.T) {
 	cqA := makeClusterQueue("cq-a", "", "spot")
 	cqA.Spec.ResourceGroups[0].CoveredResources = []corev1.ResourceName{corev1.ResourceCPU}
-	cqA.Spec.ResourceGroups[0].Flavors[0].Resources = []kueueapi.ResourceQuota{
+	cqA.Spec.ResourceGroups[0].Flavors[0].Resources = []kueue.ResourceQuota{
 		{Name: corev1.ResourceCPU, NominalQuota: resource.MustParse("4")},
 	}
 
@@ -269,7 +271,7 @@ func TestFetchResourceFlavorDetailsSpec(t *testing.T) {
 	withSpec.Spec.Tolerations = []corev1.Toleration{{Key: "spot", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}}
 
 	tests := map[string]struct {
-		flavor *kueueapi.ResourceFlavor
+		flavor *kueue.ResourceFlavor
 	}{
 		"node labels, taints and tolerations are set": {
 			flavor: withSpec,
@@ -304,7 +306,7 @@ func TestFetchResourceFlavorDetailsGetsFlavorOnce(t *testing.T) {
 	flavorGets := 0
 	funcs := &interceptor.Funcs{
 		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-			if _, ok := obj.(*kueueapi.ResourceFlavor); ok {
+			if _, ok := obj.(*kueue.ResourceFlavor); ok {
 				flavorGets++
 			}
 			return c.Get(ctx, key, obj, opts...)

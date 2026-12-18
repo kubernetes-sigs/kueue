@@ -47,13 +47,11 @@ IMAGE_REGISTRY ?= $(STAGING_IMAGE_REGISTRY)
 IMAGE_REPO := $(IMAGE_REGISTRY)/kueue
 IMAGE_REPO_KUEUEVIZ_BACKEND := $(IMAGE_REGISTRY)/kueueviz-backend
 IMAGE_REPO_KUEUEVIZ_FRONTEND := $(IMAGE_REGISTRY)/kueueviz-frontend
-IMAGE_REPO_KUEUE_POPULATOR := $(IMAGE_REGISTRY)/kueue-populator
 IMAGE_REPO_KUEUE_PRIORITY_BOOSTER := $(IMAGE_REGISTRY)/kueue-priority-booster
 
 IMAGE_TAG := $(IMAGE_REPO):$(GIT_TAG)
 IMAGE_TAG_KUEUEVIZ_BACKEND := $(IMAGE_REPO_KUEUEVIZ_BACKEND):$(GIT_TAG)
 IMAGE_TAG_KUEUEVIZ_FRONTEND := $(IMAGE_REPO_KUEUEVIZ_FRONTEND):$(GIT_TAG)
-IMAGE_TAG_KUEUE_POPULATOR := $(IMAGE_REPO_KUEUE_POPULATOR):$(GIT_TAG)
 IMAGE_TAG_KUEUE_PRIORITY_BOOSTER := $(IMAGE_REPO_KUEUE_PRIORITY_BOOSTER):$(GIT_TAG)
 
 PROJECT_DIR := $(shell dirname $(abspath $(lastword $(MAKEFILE_LIST))))
@@ -66,7 +64,10 @@ TESTING_DIR := $(HACK_DIR)/testing
 MOCKS_DIR := internal/mocks
 
 RAY_VERSION := $(shell grep '^FROM' "${TESTING_DIR}/ray/Dockerfile" | cut -d: -f2 | cut -d@ -f1)
-RAYMINI_VERSION ?= 0.0.5
+# The periodic image push rebuilds ray-project-mini from main. Include the Ray
+# version in the tag so a Ray bump on main does not change the image used by
+# release branches, and a Ray bump PR builds and tests the new Ray locally.
+RAYMINI_VERSION ?= 0.0.5-ray$(RAY_VERSION)
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
@@ -76,11 +77,11 @@ CGO_ENABLED ?= 0
 
 YAML_PROCESSOR_LOG_LEVEL ?= info
 
-IMAGE_BUILD_RETRIABLE_ERRORS := context deadline exceeded|unexpected status from HEAD request to .*: 401 Unauthorized|unexpected status from POST request to .*: 502 Bad Gateway|connection reset by peer|too ?many ?requests|ref .* locked for .*: unavailable|tls handshake timeout|stream error: stream ID [0-9]+; INTERNAL_ERROR|http2: server sent GOAWAY|500 Internal Server Error|i/o timeout
+REGISTRY_RETRIABLE_ERRORS := context deadline exceeded|unexpected status from HEAD request to .*: 401 Unauthorized|502:? Bad Gateway|connection reset by peer|too ?many ?requests|ref .* locked for .*: unavailable|tls handshake timeout|stream error: stream ID [0-9]+; INTERNAL_ERROR|http2: server sent GOAWAY|500:? Internal Server Error|503:? Service Unavailable|i/o timeout
 
 IMAGE_BUILD_RETRY = $(PROJECT_DIR)/hack/testing/retry.sh \
 	--stream \
-	--continue-if "grep -qiE '($(IMAGE_BUILD_RETRIABLE_ERRORS))' {output}" \
+	--continue-if "grep -qiE '($(REGISTRY_RETRIABLE_ERRORS))' {output}" \
 	-- env
 
 MAKE_TIMING ?= $(if $(filter 1 true TRUE yes YES on ON,$(CI)),1,0)
@@ -118,7 +119,7 @@ LD_FLAGS += -X '$(version_pkg).BuildDate=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)'
 
 # Update these variables when preparing a new release or a release branch.
 # Then run `make prepare-release-branch`
-RELEASE_VERSION=v0.21.0
+RELEASE_VERSION=v0.21.2
 RELEASE_BRANCH=main
 # Application version for Helm and npm (strips leading 'v' from RELEASE_VERSION)
 APP_VERSION := $(shell echo $(RELEASE_VERSION) | cut -c2-)
@@ -148,7 +149,6 @@ include hack/make/deps.mk
 
 include hack/make/test.mk
 
-include hack/make/kueue-populator.mk
 include hack/make/kueue-priority-booster.mk
 
 # Repo-wide verification is defined in a separate fragment so it can be read/maintained
@@ -196,7 +196,7 @@ generate-mocks: mockgen ## Generate mockgen mocks
 		-destination=$(MOCKS_DIR)/controller/jobframework/interface.go \
 		-copyright_file hack/boilerplate.txt \
 		-package mocks \
-		sigs.k8s.io/kueue/pkg/controller/jobframework GenericJob,JobWithCustomValidation,JobWithManagedBy,JobWithCustomWorkloadActivation,JobWithCustomAnnotations,MultiKueueAdapter,ElasticWorkloadNameProvider
+		sigs.k8s.io/kueue/pkg/controller/jobframework GenericJob,ComposableJob,JobWithCustomValidation,JobWithManagedBy,JobWithCustomWorkloadActivation,JobWithCustomAnnotations,MultiKueueAdapter,ElasticWorkloadNameProvider
 	$(MOCKGEN) \
 		-destination=$(MOCKS_DIR)/controller/core/resourceflavor_controller.go \
 		-copyright_file hack/boilerplate.txt \
@@ -263,7 +263,7 @@ image-presubmit:
 	BUILDX_BUILDER="$$builder" $(MAKE) -j1 \
 		IMAGE_BUILD_GOMAXPROCS="$(IMAGE_PRESUBMIT_GOMAXPROCS)" \
 		IMAGE_BUILD_GO_PARALLELISM="$(IMAGE_PRESUBMIT_GO_PARALLELISM)" \
-		image-build importer-image kueueviz-image kueue-populator-image kueue-priority-booster-image
+		image-build kueueviz-image kueue-priority-booster-image
 
 # Build the multiplatform container image locally and push to repo.
 .PHONY: image-local-push
@@ -290,11 +290,11 @@ image-build:
 
 .PHONY: image-pushing-periodic
 image-pushing-periodic:
-	$(MAKE) -j3 debug-image-push importer-image-push ray-project-mini-image-build-push
+	$(MAKE) ray-project-mini-image-build-push
 
 .PHONY: image-pushing-postsubmit
 image-pushing-postsubmit:
-	$(MAKE) -j2 image-push helm-chart-push kueueviz-image-push kueue-populator-image-push kueue-priority-booster-image-push
+	$(MAKE) -j2 image-push helm-chart-push kueueviz-image-push kueue-priority-booster-image-push
 
 .PHONY: image-push
 image-push: PUSH=--push
@@ -304,6 +304,7 @@ define _helm_chart_package_recipe
 DEST_CHART_DIR=$(DEST_CHART_DIR) \
 HELM="$(HELM)" YQ="$(YQ)" GIT_TAG="$(GIT_TAG)" IMAGE_REGISTRY="$(IMAGE_REGISTRY)" \
 HELM_CHART_PUSH=$(HELM_CHART_PUSH) \
+REGISTRY_RETRIABLE_ERRORS="$(REGISTRY_RETRIABLE_ERRORS)" \
 ./hack/helm-chart-package.sh
 endef
 
@@ -343,7 +344,6 @@ set-release-branch-images = \
 	$(KUSTOMIZATION_SET_IMAGE) config/components/manager controller=$(STAGING_IMAGE_REGISTRY)/kueue:$(RELEASE_BRANCH) && \
 	$(KUSTOMIZATION_SET_IMAGE) config/components/kueueviz backend=$(STAGING_IMAGE_REGISTRY)/kueueviz-backend:$(RELEASE_BRANCH) && \
 	$(KUSTOMIZATION_SET_IMAGE) config/components/kueueviz frontend=$(STAGING_IMAGE_REGISTRY)/kueueviz-frontend:$(RELEASE_BRANCH) && \
-	$(KUSTOMIZATION_SET_IMAGE) cmd/experimental/kueue-populator/config controller=$(STAGING_IMAGE_REGISTRY)/kueue-populator:$(RELEASE_BRANCH) && \
 	$(KUSTOMIZATION_SET_IMAGE) cmd/experimental/kueue-priority-booster/config controller=$(STAGING_IMAGE_REGISTRY)/kueue-priority-booster:$(RELEASE_BRANCH)
 
 .PHONY: install
@@ -392,7 +392,6 @@ define _prepare_manifests_recipe
 $(KUSTOMIZATION_SET_IMAGE) config/components/manager controller=$(IMAGE_TAG)
 $(KUSTOMIZATION_SET_IMAGE) config/components/kueueviz backend=$(IMAGE_TAG_KUEUEVIZ_BACKEND)
 $(KUSTOMIZATION_SET_IMAGE) config/components/kueueviz frontend=$(IMAGE_TAG_KUEUEVIZ_FRONTEND)
-$(KUSTOMIZATION_SET_IMAGE) cmd/experimental/kueue-populator/config controller=$(IMAGE_TAG_KUEUE_POPULATOR)
 $(KUSTOMIZATION_SET_IMAGE) cmd/experimental/kueue-priority-booster/config controller=$(IMAGE_TAG_KUEUE_PRIORITY_BOOSTER)
 endef
 
@@ -418,7 +417,6 @@ $(KUBECTL) kustomize config/visibility-apf -o $(ARTIFACTS)/visibility-apf.yaml
 $(KUBECTL) kustomize config/kueueviz -o $(ARTIFACTS)/kueueviz.yaml
 $(KUBECTL) kustomize config/kueueviz-single-host -o $(ARTIFACTS)/kueueviz-single-host.yaml
 $(KUBECTL) kustomize config/networkpolicy -o $(ARTIFACTS)/network-policies.yaml
-$(KUBECTL) kustomize cmd/experimental/kueue-populator/config -o $(ARTIFACTS)/kueue-populator.yaml
 $(KUBECTL) kustomize cmd/experimental/kueue-priority-booster/config -o $(ARTIFACTS)/kueue-priority-booster.yaml
 $(KUBECTL) kustomize config/components/map -o $(ARTIFACTS)/workload-map.yaml
 $(KUBECTL) kustomize config/components/crd/alpha -o $(ARTIFACTS)/alpha-crds.yaml
@@ -460,10 +458,6 @@ prepare-release-branch: yq helm-docs ## Prepare the release branch with the rele
 	$(YQ) e '.version = "$(APP_VERSION)" | .packages[""].version = "$(APP_VERSION)"' -i cmd/kueueviz/frontend/package-lock.json
 	$(YQ) e '.version = "$(APP_VERSION)"' -i test/e2e/kueueviz/package.json
 	$(YQ) e '.version = "$(APP_VERSION)" | .packages[""].version = "$(APP_VERSION)"' -i test/e2e/kueueviz/package-lock.json
-	# Update kueue-populator chart version and image tag
-	$(YQ) e '.appVersion = "$(RELEASE_VERSION)" | .version = "$(APP_VERSION)" | .dependencies[0].version = "~$(APP_VERSION)"' -i cmd/experimental/kueue-populator/charts/kueue-populator/Chart.yaml
-	$(YQ) e '.kueuePopulator.image.tag = "$(RELEASE_BRANCH)"' -i cmd/experimental/kueue-populator/charts/kueue-populator/values.yaml
-	$(SED) -r 's/[0-9]+\.[0-9]+\.[0-9]+/$(APP_VERSION)/g' -i cmd/experimental/kueue-populator/README.md -i cmd/experimental/kueue-populator/charts/kueue-populator/README.md
 	# Update kueue-priority-booster chart version and image tag
 	$(YQ) e '.appVersion = "$(RELEASE_VERSION)" | .version = "$(APP_VERSION)" | .dependencies[0].version = "~$(APP_VERSION)"' -i cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster/Chart.yaml
 	$(YQ) e '.kueuePriorityBooster.image.tag = "$(RELEASE_BRANCH)"' -i cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster/values.yaml
@@ -479,49 +473,6 @@ update-security-insights: yq
 	$(YQ) e '.header.project-release = "$(shell echo "$(GIT_TAG)" | $(SED) 's/v//g')"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.distribution-points[0] = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/manifests.yaml"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.dependencies.sbom[0].sbom-file = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/kueue-$(GIT_TAG).spdx.json"' -i SECURITY-INSIGHTS.yaml
-
-
-##@ Debug
-
-# Build an image that can be used with kubectl debug
-# Developers don't need to build this image, as it will be available as us-central1-docker.pkg.dev/k8s-staging-images/kueue/debug
-.PHONY: debug-image-push
-debug-image-push: ## Build and push the debug image to the registry
-	$(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/debug:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/debug:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--push ./hack/debugpod
-
-# Build the importer binary
-.PHONY: importer-build
-importer-build:
-	$(GO_BUILD_ENV) $(GO_CMD) build -ldflags="$(LD_FLAGS)" -o bin/importer cmd/importer/main.go
-
-.PHONY: importer-image-build
-importer-image-build: IMAGE_BUILD_CMD := $(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD)
-importer-image-build:
-	$(IMAGE_BUILD_CMD) \
-		-t $(IMAGE_REGISTRY)/importer:$(GIT_TAG) \
-		-t $(IMAGE_REGISTRY)/importer:$(RELEASE_BRANCH) \
-		--platform=$(PLATFORMS) \
-		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
-		--build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
-		--build-arg CGO_ENABLED=$(CGO_ENABLED) \
-		$(PUSH) \
-		$(IMAGE_BUILD_EXTRA_OPTS) \
-		-f ./cmd/importer/Dockerfile ./
-
-.PHONY: importer-image-push
-importer-image-push: PUSH=--push
-importer-image-push: importer-image-build
-
-# Build a docker local us-central1-docker.pkg.dev/k8s-staging-images/kueue/importer image
-.PHONY: importer-image
-importer-image: PLATFORMS=$(HOST_IMAGE_PLATFORM)
-importer-image: PUSH=--load
-importer-image: importer-image-build
-
 
 # Build the kueueviz dashboard images (frontend and backend)
 .PHONY: kueueviz-image-build
@@ -555,30 +506,6 @@ kueueviz-image-push: kueueviz-image-build
 kueueviz-image: VIZ_PLATFORMS=$(HOST_IMAGE_PLATFORM)
 kueueviz-image: PUSH=--load
 kueueviz-image: kueueviz-image-build
-
-# Build the kueue-populator image
-.PHONY: kueue-populator-image-build
-kueue-populator-image-build:
-	$(MAKE) -C cmd/experimental/kueue-populator image-build \
-	    IMAGE_BUILD_CMD="$(subst ",\",$(IMAGE_BUILD_RETRY) $(IMAGE_BUILD_CMD))" \
-		IMAGE_REGISTRY=$(IMAGE_REGISTRY) \
-		IMAGE_TAG=$(IMAGE_TAG_KUEUE_POPULATOR) \
-		PLATFORMS="$(PLATFORMS)" \
-		BASE_IMAGE=$(BASE_IMAGE) \
-		BUILDER_IMAGE=$(BUILDER_IMAGE) \
-		CGO_ENABLED=$(CGO_ENABLED) \
-		PUSH=$(PUSH) \
-		IMAGE_BUILD_EXTRA_OPTS="$(IMAGE_BUILD_EXTRA_OPTS) -t $(IMAGE_REPO_KUEUE_POPULATOR):$(RELEASE_BRANCH)"
-
-.PHONY: kueue-populator-image-push
-kueue-populator-image-push: PUSH=--push
-kueue-populator-image-push: kueue-populator-image-build
-
-# Build a docker local us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-populator image
-.PHONY: kueue-populator-image
-kueue-populator-image: PLATFORMS=$(HOST_IMAGE_PLATFORM)
-kueue-populator-image: PUSH=--load
-kueue-populator-image: kueue-populator-image-build
 
 # Build the kueue-priority-booster image
 .PHONY: kueue-priority-booster-image-build

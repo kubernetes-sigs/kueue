@@ -168,7 +168,7 @@ func (r *TerminatingPodReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	totalDeletionGracePeriod := time.Duration(ptr.Deref(pod.DeletionGracePeriodSeconds, 0))*time.Second + r.forcefulTerminationGracePeriod
 	eventMessage := fmt.Sprintf(
-		"Pod forcefully terminated after %s grace period due to unreachable node `%s` (triggered by `%s` annotation)",
+		"Pod forcefully terminated after %s grace period due to unreachable node %#q (triggered by %#q annotation)",
 		totalDeletionGracePeriod,
 		node.Name,
 		constants.SafeToForcefullyDeleteAnnotationKey,

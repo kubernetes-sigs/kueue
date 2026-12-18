@@ -24,7 +24,6 @@ import (
 
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
-	"sigs.k8s.io/kueue/pkg/util/resource"
 )
 
 // WorkloadReference identifies the Workload a pending penalty was pushed for.
@@ -38,18 +37,18 @@ type WorkloadReference string
 // Update closures should mutate the copy they receive rather than build a fresh
 // literal, so fields they do not touch are carried forward by construction.
 type UsageLedgerEntry struct {
-	// Resources is the decayed consumed history.
-	Resources corev1.ResourceList
+	// Usage is the decayed consumed history.
+	Usage Usage
 	// pendingPenalty is the aggregate of the entry penalties not yet settled
-	// into Resources, kept equal to the sum of penaltyRecords by withPenalty
+	// into Usage, kept equal to the sum of penaltyRecords by withPenalty
 	// and WithoutPenalty — the only operations that touch the pair.
-	pendingPenalty corev1.ResourceList
+	pendingPenalty Usage
 	// penaltyRecords is the pending penalty per Workload. Recording per
 	// Workload makes the operations idempotent: re-pushing replaces the
 	// Workload's record, and rollback or deletion subtracts exactly what was
 	// recorded.
-	penaltyRecords map[WorkloadReference]corev1.ResourceList
-	// LastUpdate anchors the decay clock: when Resources was last decayed,
+	penaltyRecords map[WorkloadReference]Usage
+	// LastUpdate anchors the decay clock: when Usage was last decayed,
 	// or when the entry was created.
 	LastUpdate time.Time
 	// StatusAccounted records whether the LocalQueue's persisted fair-sharing
@@ -60,7 +59,7 @@ type UsageLedgerEntry struct {
 
 // PendingPenalty returns the aggregate penalty awaiting settlement. The returned
 // map is shared with the entry and must be treated as read-only.
-func (e UsageLedgerEntry) PendingPenalty() corev1.ResourceList {
+func (e UsageLedgerEntry) PendingPenalty() Usage {
 	return e.pendingPenalty
 }
 
@@ -73,15 +72,15 @@ func (e UsageLedgerEntry) HasPenaltyRecord(wlKey WorkloadReference) bool {
 // withPenalty sets the Workload's pending penalty, replacing any previous record,
 // and keeps the aggregate in sync. It copies rather than mutates the maps, which
 // are shared with readers that fetched the entry via Get.
-func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty corev1.ResourceList) UsageLedgerEntry {
+func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty Usage) UsageLedgerEntry {
 	e, _ = e.WithoutPenalty(wlKey)
 	records := maps.Clone(e.penaltyRecords)
 	if records == nil {
-		records = make(map[WorkloadReference]corev1.ResourceList, 1)
+		records = make(map[WorkloadReference]Usage, 1)
 	}
-	records[wlKey] = penalty.DeepCopy()
+	records[wlKey] = maps.Clone(penalty)
 	e.penaltyRecords = records
-	e.pendingPenalty = resource.MergeResourceListKeepSum(e.pendingPenalty, penalty)
+	e.pendingPenalty = e.pendingPenalty.Add(penalty)
 	return e
 }
 
@@ -89,7 +88,7 @@ func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty corev1.Re
 // aggregate, returning the removed amount (nil if none was recorded). The
 // aggregate only ever accumulates recorded amounts, so the subtraction is exact
 // and needs no clamping. Like withPenalty, it copies the shared maps.
-func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEntry, corev1.ResourceList) {
+func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEntry, Usage) {
 	recorded, found := e.penaltyRecords[wlKey]
 	if !found {
 		return e, nil
@@ -98,13 +97,7 @@ func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEn
 	delete(records, wlKey)
 	e.penaltyRecords = records
 
-	negated := make(corev1.ResourceList, len(recorded))
-	for k, v := range recorded {
-		q := v.DeepCopy()
-		q.Neg()
-		negated[k] = q
-	}
-	aggregate := resource.MergeResourceListKeepSum(e.pendingPenalty, negated)
+	aggregate := e.pendingPenalty.Sub(recorded)
 	// Drop the explicit zeros the subtraction leaves behind.
 	for k, v := range aggregate {
 		if v.IsZero() {
@@ -135,9 +128,9 @@ func NewAfsUsageLedger() *AfsUsageLedger {
 // SetForTest unconditionally replaces the entry for a LocalQueue, resetting
 // StatusAccounted and discarding any pending penalty records. It exists to seed
 // consumed history in tests; production writers must use Update.
-func (a *AfsUsageLedger) SetForTest(lqKey utilqueue.LocalQueueReference, resources corev1.ResourceList, lastUpdate time.Time) {
+func (a *AfsUsageLedger) SetForTest(lqKey utilqueue.LocalQueueReference, consumed corev1.ResourceList, lastUpdate time.Time) {
 	a.entries.Add(lqKey, UsageLedgerEntry{
-		Resources:  resources,
+		Usage:      UsageFromResourceList(consumed),
 		LastUpdate: lastUpdate,
 	})
 }

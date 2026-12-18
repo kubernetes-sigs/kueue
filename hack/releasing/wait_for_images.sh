@@ -137,7 +137,7 @@ function check_images() {
   echo "Images:"
   for image in "${images[@]}"; do
     if should_skip_image "${image}" "${RELEASE_VERSION}" "${TMP_IMAGES_FILE}"; then
-      echo "  Skipping \"${image}\" check (introduced in later version)."
+      echo "  Skipping \"${image}\" check (not released in this version)."
       continue
     fi
     echo ""
@@ -150,7 +150,7 @@ function check_images() {
   echo "Charts:"
   for chart in "${charts[@]}"; do
     if should_skip_image "charts/${chart}" "${RELEASE_VERSION}" "${TMP_IMAGES_FILE}"; then
-      echo "  Skipping \"charts/${chart}\" check (introduced in later version)."
+      echo "  Skipping \"charts/${chart}\" check (not released in this version)."
       continue
     fi
     echo ""

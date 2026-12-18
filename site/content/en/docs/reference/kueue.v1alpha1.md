@@ -137,7 +137,7 @@ so that a CapacityProvider can refer to it.</p>
 <tr><td><code>kind</code><br/>string</td><td><code>MultiKueueCapacityProviderConfig</code></td></tr>
     
   
-<tr><td><code>spec,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>spec</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-MultiKueueCapacityProviderConfigSpec"><code>MultiKueueCapacityProviderConfigSpec</code></a>
 </td>
 <td>
@@ -373,7 +373,7 @@ discovered capacity from this provider. It defaults to 1.</p>
 <tbody>
     
   
-<tr><td><code>subtreeRootQuotaRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>subtreeRootQuotaRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDistributionSubtreeRootRef"><code>CapacityDistributionSubtreeRootRef</code></a>
 </td>
 <td>
@@ -667,7 +667,7 @@ DQO does not read or validate the referenced object.</p>
 <tbody>
     
   
-<tr><td><code>capacityDiscovery,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>capacityDiscovery</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDiscovery"><code>CapacityDiscovery</code></a>
 </td>
 <td>
@@ -800,7 +800,7 @@ capacity for the flavor.</p>
 <tbody>
     
   
-<tr><td><code>managerSubtreeRootRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>managerSubtreeRootRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDistributionSubtreeRootRef"><code>CapacityDistributionSubtreeRootRef</code></a>
 </td>
 <td>
@@ -1052,7 +1052,7 @@ All specified criteria within a candidate selector are combined using logical AN
 </td>
 <td>
    <p>clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-Accepts all if not set.</p>
+Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 </tr>
 <tr><td><code>labelSelector</code><br/>
@@ -1060,7 +1060,7 @@ Accepts all if not set.</p>
 </td>
 <td>
    <p>labelSelector defines label selector constraints on candidate Workloads.
-Accepts all if not set.</p>
+Defaults to an empty selector, which accepts all Workloads.</p>
 </td>
 </tr>
 <tr><td><code>numericLabels</code><br/>
@@ -1155,7 +1155,7 @@ and the candidate workloads eligible for preemption.</p>
 </td>
 <td>
    <p>preemptorSelector is a label selector indicating which workloads can trigger preemptions
-using this rule. Accepts all workloads if not set.</p>
+using this rule. Defaults to an empty selector, which accepts all workloads.</p>
 </td>
 </tr>
 <tr><td><code>preemptorPriorityClassSelector</code><br/>
@@ -1168,7 +1168,7 @@ When set alongside preemptorSelector, a preempting workload must satisfy both se
 If omitted or empty, workloads of any priority class can trigger this rule.</p>
 </td>
 </tr>
-<tr><td><code>activationPolicy,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>activationPolicy</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-PreemptionConfigActivationPolicy"><code>PreemptionConfigActivationPolicy</code></a>
 </td>
 <td>
@@ -1417,7 +1417,7 @@ An empty selector ({}) matches all PreemptionConfigs.</p>
 </td>
 <td>
    <p>preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
-If not set, this limit applies to preempting workloads from all ClusterQueues.</p>
+Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 </tr>
 <tr><td><code>preempteeClusterQueueSelector</code><br/>
@@ -1425,7 +1425,7 @@ If not set, this limit applies to preempting workloads from all ClusterQueues.</
 </td>
 <td>
    <p>preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
-If not set, this limit applies to preemptee workloads from all ClusterQueues.</p>
+Defaults to an empty selector, which accepts all ClusterQueues.</p>
 </td>
 </tr>
 <tr><td><code>limit</code> <B>[Required]</B><br/>
@@ -1526,7 +1526,7 @@ For ByPreempteeWorkload aggregation it is <code>&lt;namespace&gt;/&lt;workload-n
 <tbody>
     
   
-<tr><td><code>lastUpdateTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastUpdateTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>

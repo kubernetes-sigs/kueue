@@ -17,8 +17,6 @@ limitations under the License.
 package preemption
 
 import (
-	"context"
-	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -31,8 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clocktesting "k8s.io/utils/clock/testing"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -257,6 +253,10 @@ func TestConfigurablePreemptions(t *testing.T) {
 		wantPreempted                  sets.Set[workload.Reference]
 		wantReasons                    map[workload.Reference]string
 		wantConfigurableReasonsData    map[workload.Reference]*policy.ConfigurablePreemptionReasonData
+
+		// configNotCached puts config only in the API server, as after a start,
+		// before the PreemptionConfig controller has stored it in the cache.
+		configNotCached bool
 	}{
 		"no candidates for CQ without config": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -326,6 +326,18 @@ func TestConfigurablePreemptions(t *testing.T) {
 				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
 			},
 			incoming:      unitWl.Clone().Name("a_incoming").Label("team", "batch").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New[workload.Reference](),
+		},
+		"no candidates while the PreemptionConfig is not in the cache yet": {
+			clusterQueues:   baseCQs,
+			config:          baseConfig,
+			configNotCached: true,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("a_incoming").Obj(),
 			targetCQ:      "a",
 			wantPreempted: sets.New[workload.Reference](),
 		},
@@ -1100,13 +1112,18 @@ func TestConfigurablePreemptions(t *testing.T) {
 			for i := range tc.admitted {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
-			cl := utiltesting.NewClientBuilder().
+			clBuilder := utiltesting.NewClientBuilder().
 				WithLists(&kueue.WorkloadList{Items: tc.admitted}).
-				WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{tc.config}}).
-				WithLists(&corev1.NodeList{Items: tc.nodes}).
-				Build()
+				WithLists(&corev1.NodeList{Items: tc.nodes})
+			if tc.configNotCached {
+				clBuilder = clBuilder.WithObjects(tc.config.DeepCopy())
+			}
+			cl := clBuilder.Build()
 
 			cqCache := schdcache.New(cl)
+			if !tc.configNotCached {
+				cqCache.AddOrUpdatePreemptionConfig(tc.config.DeepCopy())
+			}
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			for _, flavor := range tc.resourceFlavors {
 				cqCache.AddOrUpdateResourceFlavor(log, flavor)
@@ -1241,10 +1258,10 @@ func TestPreemptionOracleConfigurablePreemptions(t *testing.T) {
 			}
 			cl := utiltesting.NewClientBuilder().
 				WithLists(&kueue.WorkloadList{Items: workloads}).
-				WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{preemptionConfig}}).
 				Build()
 
 			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdatePreemptionConfig(preemptionConfig.DeepCopy())
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
 				t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
@@ -1297,14 +1314,7 @@ func TestTakeRetryAt(t *testing.T) {
 func TestTakeCandidateSearchError(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
 	ctx, log := utiltesting.ContextWithLog(t)
-	firstErr := errors.New("first config lookup failed")
-	secondErr := errors.New("second config lookup failed")
-	lookupErrors := map[string]error{"first": firstErr, "second": secondErr}
-	cl := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
-		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
-			return lookupErrors[key.Name]
-		},
-	}).Build()
+	cl := utiltesting.NewClientBuilder().Build()
 	preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
 	firstCQ := &schdcache.ClusterQueueSnapshot{Name: "first", PreemptionConfigName: new("first")}
 	secondCQ := &schdcache.ClusterQueueSnapshot{Name: "second", PreemptionConfigName: new("second")}
@@ -1315,14 +1325,14 @@ func TestTakeCandidateSearchError(t *testing.T) {
 	}
 	preemptor.newConfigurableEvaluator(ctx, log, firstCQ, wl)
 	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
-	if diff := cmp.Diff(firstErr, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
-		t.Fatalf("first error should be retained (-want,+got):\n%s", diff)
+	if got := preemptor.TakeCandidateSearchError(); got == nil || got.Error() != `PreemptionConfig "first" not found` {
+		t.Fatalf("expected missing first config error, got %v", got)
 	}
 	if diff := cmp.Diff(nil, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("error should be cleared after taking it (-want,+got):\n%s", diff)
 	}
 	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
-	if diff := cmp.Diff(secondErr, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
-		t.Fatalf("new error after draining (-want,+got):\n%s", diff)
+	if got := preemptor.TakeCandidateSearchError(); got == nil || got.Error() != `PreemptionConfig "second" not found` {
+		t.Fatalf("expected missing second config error, got %v", got)
 	}
 }

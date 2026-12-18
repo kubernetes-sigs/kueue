@@ -68,7 +68,14 @@ type secondaryWatch struct {
 // A nil authorizer keeps every secondary informer. An authorization error fails
 // the socket closed and returns no GVKs; callers still pass that result to
 // GenericWebSocketHandler so it can write the close frame.
+// A request that the middleware already rejected also returns no GVKs, and it
+// makes no authorization check.
 func (h *Handlers) gvksWithAuthorizedSecondaryWatches(c *gin.Context, identity middleware.Identity, primary []schema.GroupVersionKind, secondary ...secondaryWatch) []schema.GroupVersionKind {
+	// The request gets only the close frame of that rejection. A check here can
+	// fail and replace its close code.
+	if _, rejected := c.Get(middleware.ContextKeyWSError); rejected {
+		return nil
+	}
 	gvks := make([]schema.GroupVersionKind, 0, len(primary)+len(secondary))
 	gvks = append(gvks, primary...)
 	if h.authorizer == nil {

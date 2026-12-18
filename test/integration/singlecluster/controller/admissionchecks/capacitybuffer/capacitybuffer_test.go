@@ -453,6 +453,216 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 			})
 		})
 
+		ginkgo.It("Should create the PodTemplate and the CapacityBuffer when a container mounts a volume that the podset does not define", func() {
+			stateMount := corev1.VolumeMount{Name: "state", MountPath: "/state"}
+			ginkgo.By("Mounting a volume that the podset does not define", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					wl.Spec.PodSets[0].Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{stateMount}
+					g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			var firstBufferUID types.UID
+			pt := &corev1.PodTemplate{}
+			ginkgo.By("Checking that the CapacityBuffer is created and the PodTemplate has a placeholder volume for the mount", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					firstBufferUID = cb.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(pt.Template.Spec.Containers[0].VolumeMounts).To(gomega.BeComparableTo([]corev1.VolumeMount{stateMount}))
+				gomega.Expect(pt.Template.Spec.Volumes).To(gomega.BeComparableTo([]corev1.Volume{{Name: "state", EmptyDir: &corev1.EmptyDirVolumeSource{}}}))
+			})
+
+			ginkgo.By("Deleting only the CapacityBuffer so the controller recreates it while the PodTemplate exists", func() {
+				cb := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+				}
+				gomega.Expect(k8sClient.Delete(ctx, cb)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is recreated and the PodTemplate is kept", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.UID).NotTo(gomega.Equal(firstBufferUID))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				got := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+				gomega.Expect(got.UID).To(gomega.Equal(pt.UID))
+			})
+
+			ginkgo.By("Checking that the podset of the workload has no volume for the mount", func() {
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Spec.PodSets[0].Template.Spec.Containers[0].VolumeMounts).To(gomega.BeComparableTo([]corev1.VolumeMount{stateMount}))
+				gomega.Expect(wl.Spec.PodSets[0].Template.Spec.Volumes).To(gomega.BeEmpty())
+			})
+		})
+
+		ginkgo.It("Should create the PodTemplate and the CapacityBuffer when a container uses a volume device that the podset does not define", func() {
+			stateDevice := corev1.VolumeDevice{Name: "state", DevicePath: "/dev/state"}
+			ginkgo.By("Adding a volume device that the podset does not define", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					wl.Spec.PodSets[0].Template.Spec.Containers[0].VolumeDevices = []corev1.VolumeDevice{stateDevice}
+					g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			var firstBufferUID types.UID
+			pt := &corev1.PodTemplate{}
+			ginkgo.By("Checking that the CapacityBuffer is created and the PodTemplate has no volume device", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					firstBufferUID = cb.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(pt.Template.Spec.Containers[0].VolumeDevices).To(gomega.BeEmpty())
+				gomega.Expect(pt.Template.Spec.Volumes).To(gomega.BeEmpty())
+			})
+
+			ginkgo.By("Deleting only the CapacityBuffer so the controller recreates it while the PodTemplate exists", func() {
+				cb := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+				}
+				gomega.Expect(k8sClient.Delete(ctx, cb)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is recreated and the PodTemplate is kept", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.UID).NotTo(gomega.Equal(firstBufferUID))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				got := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+				gomega.Expect(got.UID).To(gomega.Equal(pt.UID))
+			})
+
+			ginkgo.By("Checking that the podset of the workload keeps the volume device", func() {
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Spec.PodSets[0].Template.Spec.Containers[0].VolumeDevices).To(gomega.BeComparableTo([]corev1.VolumeDevice{stateDevice}))
+			})
+		})
+
+		ginkgo.It("Should create the PodTemplate and the CapacityBuffer when the podset has an ephemeral container", func() {
+			debugger := corev1.EphemeralContainer{Name: "debugger", Image: "busybox"}
+			ginkgo.By("Adding an ephemeral container to the podset", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					wl.Spec.PodSets[0].Template.Spec.EphemeralContainers = []corev1.EphemeralContainer{debugger}
+					g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			var firstBufferUID types.UID
+			pt := &corev1.PodTemplate{}
+			ginkgo.By("Checking that the CapacityBuffer is created and the PodTemplate has no ephemeral container", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					firstBufferUID = cb.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(pt.Template.Spec.EphemeralContainers).To(gomega.BeEmpty())
+			})
+
+			ginkgo.By("Deleting only the CapacityBuffer so the controller recreates it while the PodTemplate exists", func() {
+				cb := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+				}
+				gomega.Expect(k8sClient.Delete(ctx, cb)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is recreated and the PodTemplate is kept", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.UID).NotTo(gomega.Equal(firstBufferUID))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				got := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+				gomega.Expect(got.UID).To(gomega.Equal(pt.UID))
+			})
+
+			ginkgo.By("Checking that the podset of the workload keeps the ephemeral container", func() {
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Spec.PodSets[0].Template.Spec.EphemeralContainers).To(gomega.BeComparableTo([]corev1.EphemeralContainer{debugger}))
+			})
+		})
+
+		ginkgo.It("Should create the PodTemplate and the CapacityBuffer when a container has no image", func() {
+			ginkgo.By("Removing the image of the podset container", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					wl.Spec.PodSets[0].Template.Spec.Containers[0].Image = ""
+					g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			var firstBufferUID types.UID
+			pt := &corev1.PodTemplate{}
+			ginkgo.By("Checking that the CapacityBuffer is created and the PodTemplate has the placeholder image", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					firstBufferUID = cb.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(pt.Template.Spec.Containers[0].Image).To(gomega.Equal("kueue.x-k8s.io/placeholder-image:placeholder"))
+			})
+
+			ginkgo.By("Deleting only the CapacityBuffer so the controller recreates it while the PodTemplate exists", func() {
+				cb := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+				}
+				gomega.Expect(k8sClient.Delete(ctx, cb)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is recreated and the PodTemplate is kept", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.UID).NotTo(gomega.Equal(firstBufferUID))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				got := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+				gomega.Expect(got.UID).To(gomega.Equal(pt.UID))
+			})
+
+			ginkgo.By("Checking that the podset container of the workload has no image", func() {
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Spec.PodSets[0].Template.Spec.Containers[0].Image).To(gomega.BeEmpty())
+			})
+		})
+
 		ginkgo.When("The config has a timeout", func() {
 			ginkgo.BeforeEach(func() {
 				cbc.Spec.TimeoutSeconds = new(int32(1))

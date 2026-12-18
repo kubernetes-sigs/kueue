@@ -41,7 +41,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
-	utiltestingbeta "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestPreemptionLimitReconcile(t *testing.T) {
@@ -290,7 +290,7 @@ func TestPreemptionLimitReconcile(t *testing.T) {
 			preemptionExpectations := preemptexpectations.New()
 			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, nil, qcache.WithPreemptionExpectations(preemptionExpectations))
 			for cq := range allClusterQueues {
-				if err := qManager.AddClusterQueue(ctx, utiltestingbeta.MakeClusterQueue(string(cq)).Obj()); err != nil {
+				if err := qManager.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(string(cq)).Obj()); err != nil {
 					t.Fatalf("Failed adding clusterQueue %s: %v", string(cq), err)
 				}
 			}

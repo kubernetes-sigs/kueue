@@ -26,6 +26,12 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 )
 
+var (
+	errNameRequired     = errors.New("name is required")
+	errInvalidGVKFormat = errors.New("invalid GVK format")
+	errDuplicateGVK     = errors.New("duplicate configuration for GVK")
+)
+
 // NewAdapters creates and returns adapters from the given configurations.
 func NewAdapters(configs []configapi.MultiKueueExternalFramework) ([]*Adapter, error) {
 	configsMap := make(map[schema.GroupVersionKind]configapi.MultiKueueExternalFramework)
@@ -39,7 +45,7 @@ func NewAdapters(configs []configapi.MultiKueueExternalFramework) ([]*Adapter, e
 		}
 
 		if _, exists := configsMap[*gvk]; exists {
-			errs = append(errs, fmt.Errorf("duplicate configuration for GVK %s", gvk))
+			errs = append(errs, fmt.Errorf("%w %s", errDuplicateGVK, gvk))
 			continue
 		}
 
@@ -60,12 +66,12 @@ func NewAdapters(configs []configapi.MultiKueueExternalFramework) ([]*Adapter, e
 // parseGVK parses a string to a GVK
 func parseGVK(name string) (*schema.GroupVersionKind, error) {
 	if name == "" {
-		return nil, errors.New("name is required")
+		return nil, errNameRequired
 	}
 
 	gvk, _ := schema.ParseKindArg(name)
 	if gvk == nil {
-		return nil, fmt.Errorf("invalid GVK format '%s'", name)
+		return nil, fmt.Errorf("%w '%s'", errInvalidGVKFormat, name)
 	}
 	return gvk, nil
 }

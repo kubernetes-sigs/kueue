@@ -27,6 +27,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -154,6 +155,32 @@ func ExpectMultiKueueWorkloadsAdmittedTotalMetric(cq *kueue.ClusterQueue, cluste
 	ginkgo.GinkgoHelper()
 	expectCounterMetric(metrics.MultiKueueWorkloadsAdmittedTotal, v,
 		cq.Name, cluster, roletracker.RoleStandalone)
+}
+
+// GetMultiKueueWorkloadNominationRounds reads the number of observations and
+// their sum from the multikueue_workload_nomination_rounds histogram, so tests
+// can assert on the delta and stay independent of earlier specs.
+func GetMultiKueueWorkloadNominationRounds(cq *kueue.ClusterQueue, dispatcherName string) (int, float64) {
+	ginkgo.GinkgoHelper()
+	metric := metrics.MultiKueueWorkloadNominationRounds.WithLabelValues(cq.Name, dispatcherName, roletracker.RoleStandalone)
+	count, err := testutil.GetHistogramMetricCount(metric)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	sum, err := testutil.GetHistogramMetricValue(metric)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return int(count), sum
+}
+
+func ExpectMultiKueueWorkloadNominationRoundsMetric(cq *kueue.ClusterQueue, dispatcherName string, count int, sum float64) {
+	ginkgo.GinkgoHelper()
+	metric := metrics.MultiKueueWorkloadNominationRounds.WithLabelValues(cq.Name, dispatcherName, roletracker.RoleStandalone)
+	gomega.Eventually(func(g gomega.Gomega) {
+		gotCount, err := testutil.GetHistogramMetricCount(metric)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		gotSum, err := testutil.GetHistogramMetricValue(metric)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(int(gotCount)).To(gomega.Equal(count), "observations of multikueue_workload_nomination_rounds")
+		g.Expect(gotSum).To(gomega.Equal(sum), "sum of multikueue_workload_nomination_rounds")
+	}, Timeout, Interval).Should(gomega.Succeed())
 }
 
 func ExpectAdmissionWaitTimeMetric(cq *kueue.ClusterQueue, priorityClass string, count int) {
@@ -518,4 +545,43 @@ func ExpectPodSchedulingGateRemovalSecondsMetricLessOrEqual(name string, cqName 
 	ginkgo.GinkgoHelper()
 	matcher := gomega.Equal(count)
 	expectHistogramMetric(metrics.PodSchedulingGateRemovalSeconds, matcher, name, string(cqName), strconv.FormatBool(isGroup), roletracker.RoleStandalone)
+}
+
+// SuccessfulReconciles returns the current value of
+// controller_runtime_reconcile_total{controller=controllerName, result="success"}.
+// The counter is controller-wide and increments on a successful reconcile of
+// any object handled by controllerName, not only a specific object created by
+// the caller.
+func SuccessfulReconciles(controllerName string) float64 {
+	ginkgo.GinkgoHelper()
+	families, err := controllermetrics.Registry.Gather()
+	gomega.Expect(err).Should(gomega.Succeed())
+	for _, family := range families {
+		if family.GetName() != "controller_runtime_reconcile_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var controller, result string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "controller":
+					controller = label.GetValue()
+				case "result":
+					result = label.GetValue()
+				}
+			}
+			if controller == controllerName && result == "success" {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// ExpectSuccessfulReconcile waits until SuccessfulReconciles(controllerName) is above before.
+func ExpectSuccessfulReconcile(controllerName string, before float64) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(SuccessfulReconciles(controllerName)).Should(gomega.BeNumerically(">", before))
+	}, Timeout, Interval).Should(gomega.Succeed())
 }

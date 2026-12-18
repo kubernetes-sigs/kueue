@@ -168,6 +168,33 @@ func TestPreemptionLimitBudgetTryConsume(t *testing.T) {
 				Aggregation: kueuealpha.GlobalLimitAggregation,
 			},
 		},
+		"multiple blocking limits on a target with the same retry time return the lexicographically first limit": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(60).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(60).Obj(),
+			},
+			events: EventsByLimit{
+				"limit-b": {policy.GlobalAggregationKey: {now.Add(-15 * time.Second)}},
+				"limit-a": {policy.GlobalAggregationKey: {now.Add(-15 * time.Second)}},
+			},
+			wantOK: false,
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+				RetryAt:     new(now.Add(45 * time.Second)),
+			},
+		},
+		"multiple non-expiring blocking limits on a target return the lexicographically first limit": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(60).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(60).Obj(),
+			},
+			wantOK: false,
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+			},
+		},
 		"taken preemptions alone reaching the limit return nil retry time": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{*global.Clone().Limit(2).Obj()},
 			taken:            preemptionCounts{"global": {policy.GlobalAggregationKey: 2}},
