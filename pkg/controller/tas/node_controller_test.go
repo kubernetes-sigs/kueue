@@ -451,6 +451,25 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 			wantPatchedPods:    []string{"pending-pod-selector"},
 		},
+		"NodeReady missing, pod running -> marked as unavailable": {
+			initObjs: []client.Object{
+				baseNode.Clone().Obj(),
+				baseWorkload.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+		},
+		"NodeReady missing, pending pod ungated onto it -> marked as unavailable, pod patched": {
+			initObjs: []client.Object{
+				baseNode.Clone().Obj(),
+				baseWorkload.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantPatchedPods:    []string{"pending-pod-selector"},
+		},
 		"Two Nodes Deleted, pending pod ungated onto the second one -> workload evicted, pod not patched": {
 			initObjs: []client.Object{
 				workloadWithTwoNodes.DeepCopy(),
