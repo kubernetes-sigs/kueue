@@ -208,20 +208,28 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 			scaleUpInProgress)
 }
 
-// bestMatchByCondition returns condition if there is a workload with a specified condition type,
-// the string identifies the remote cluster.
-func (g *wlGroup) bestMatchByCondition(conditionType string) (*metav1.Condition, string) {
+// bestMatchByCondition returns the earliest true condition and its worker.
+// With preferActive, inactive workloads are considered only if no active workload matches.
+func (g *wlGroup) bestMatchByCondition(conditionType string, preferActive bool) (*metav1.Condition, string) {
 	var (
 		bestMatchCond   *metav1.Condition
 		bestMatchRemote string
+		bestPreferred   bool
 	)
 	for remote, wl := range g.remotes {
-		if wl != nil {
-			cond := apimeta.FindStatusCondition(wl.Status.Conditions, conditionType)
-			if cond != nil && cond.Status == metav1.ConditionTrue && (bestMatchCond == nil || cond.LastTransitionTime.Before(&bestMatchCond.LastTransitionTime)) {
-				bestMatchCond = cond
-				bestMatchRemote = remote
-			}
+		if wl == nil {
+			continue
+		}
+		cond := apimeta.FindStatusCondition(wl.Status.Conditions, conditionType)
+		if cond == nil || cond.Status != metav1.ConditionTrue {
+			continue
+		}
+		preferred := preferActive && workload.IsActive(wl)
+		if bestMatchCond == nil || (preferred && !bestPreferred) ||
+			(preferred == bestPreferred && cond.LastTransitionTime.Before(&bestMatchCond.LastTransitionTime)) {
+			bestMatchCond = cond
+			bestMatchRemote = remote
+			bestPreferred = preferred
 		}
 	}
 	return bestMatchCond, bestMatchRemote
@@ -792,12 +800,12 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	}
 
 	// 3. Finish the local workload when the remote workload is finished.
-	if remoteFinishedCond, remote := group.bestMatchByCondition(kueue.WorkloadFinished); remoteFinishedCond != nil {
+	if remoteFinishedCond, remote := group.bestMatchByCondition(kueue.WorkloadFinished, false); remoteFinishedCond != nil {
 		return w.reconcileRemoteFinished(ctx, log, group, acs, remote, remoteFinishedCond)
 	}
 
 	// 4. Handle workload eviction
-	remoteEvictCond, evictedRemote := group.bestMatchByCondition(kueue.WorkloadEvicted)
+	remoteEvictCond, evictedRemote := group.bestMatchByCondition(kueue.WorkloadEvicted, false)
 	if remoteEvictCond != nil {
 		log = log.WithValues("remote", evictedRemote, "remoteWorkload", klog.KObj(group.remotes[evictedRemote]))
 		ctx = ctrl.LoggerInto(ctx, log)
@@ -833,9 +841,9 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		}
 	}
 
-	// 6. Get the admitting remote.
-	conditionToCheck := kueue.WorkloadAdmitted
-	remoteCond, admittingRemote := group.bestMatchByCondition(conditionToCheck)
+	// 6. A deactivated workload can remain admitted until eviction. While the
+	// check is Pending, prefer an active admission before deleting the other candidates.
+	remoteCond, admittingRemote := group.bestMatchByCondition(kueue.WorkloadAdmitted, acs.State == kueue.CheckStatePending)
 
 	// 6a. No admitted remote is visible while the admission check is still Ready.
 	if remoteCond == nil && acs.State == kueue.CheckStateReady {

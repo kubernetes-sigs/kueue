@@ -102,6 +102,23 @@ func TestWlReconcile(t *testing.T) {
 		})
 	workerDeactivatedWorkloadBuilder := workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
 		Annotation(dispatchAttemptAnnotation, firstAttempt)
+	deactivatedAdmittedWorkerWorkload := baseWorkloadBuilder.Clone().
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Annotation(dispatchAttemptAnnotation, firstAttempt).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
+		AdmittedAt(true, earlier).
+		Active(false).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadDeactivationTarget,
+			Status:  metav1.ConditionTrue,
+			Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+			Message: "Admission check(s): [prov-req], were rejected",
+		})
+	admittedWorkerWorkload := baseWorkloadBuilder.Clone().
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Annotation(dispatchAttemptAnnotation, firstAttempt).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+		AdmittedAt(true, now)
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -1006,7 +1023,7 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
-		"admitted wl keeps the admitted remote workload deactivated by its worker until the worker evicts it": {
+		"ready wl keeps its deactivated admitted worker despite a later active admission": {
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -1016,30 +1033,14 @@ func TestWlReconcile(t *testing.T) {
 						Message: `The workload was admitted on "worker1"`,
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
 					ClusterName("worker1").
 					Obj(),
 			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, firstAttempt).
-					Active(false).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Condition(metav1.Condition{
-						Type:    kueue.WorkloadDeactivationTarget,
-						Status:  metav1.ConditionTrue,
-						Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-						Message: "Admission check(s): [prov-req], were rejected",
-					}).
-					Obj(),
-			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			useSecondWorker:  true,
+			worker2Workloads: []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
 			wantManagersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					AdmissionCheck(kueue.AdmissionCheckState{
@@ -1048,30 +1049,12 @@ func TestWlReconcile(t *testing.T) {
 						Message: `The workload was admitted on "worker1"`,
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
 					ClusterName("worker1").
 					Obj(),
 			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, firstAttempt).
-					Active(false).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Condition(metav1.Condition{
-						Type:    kueue.WorkloadDeactivationTarget,
-						Status:  metav1.ConditionTrue,
-						Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-						Message: "Admission check(s): [prov-req], were rejected",
-					}).
-					Obj(),
-			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
 			wantWorker1Jobs: []batchv1.Job{
 				*baseJobBuilder.Clone().
 					PrebuiltWorkloadAnnotation("wl1").
@@ -1079,35 +1062,60 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"pending wl prefers the active admitted worker over an earlier deactivated admission": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
+					Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
+			useSecondWorker:  true,
+			worker2Workloads: []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker2"`,
+					}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
+					ClusterName("worker2").
+					Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker2Workloads: []kueue.Workload{*admittedWorkerWorkload.DeepCopy()},
+			wantWorker2Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
+					EventType: "Normal",
+					Reason:    "MultiKueue",
+					Message:   `The workload was admitted on "worker2"`,
+				},
+			},
+			wantResult: &reconcile.Result{RequeueAfter: defaultWorkerLostTimeout, Priority: new(handler.LowPriority)},
+		},
 		"pending wl keeps the admitted remote workload deactivated by its worker instead of rejecting it": {
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
 					Obj(),
 			},
-			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			worker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, firstAttempt).
-					Active(false).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Condition(metav1.Condition{
-						Type:    kueue.WorkloadDeactivationTarget,
-						Status:  metav1.ConditionTrue,
-						Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-						Message: "Admission check(s): [prov-req], were rejected",
-					}).
-					Obj(),
-			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
 			wantManagersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					AdmissionCheck(kueue.AdmissionCheckState{
@@ -1116,30 +1124,12 @@ func TestWlReconcile(t *testing.T) {
 						Message: `The workload was admitted on "worker1"`,
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), earlier).
 					ClusterName("worker1").
 					Obj(),
 			},
-			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
-			wantWorker1Workloads: []kueue.Workload{
-				*baseWorkloadBuilder.Clone().
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
-					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-					Annotation(dispatchAttemptAnnotation, firstAttempt).
-					Active(false).
-					Condition(metav1.Condition{
-						Type:   kueue.WorkloadAdmitted,
-						Status: metav1.ConditionTrue,
-						Reason: "Admitted",
-					}).
-					Condition(metav1.Condition{
-						Type:    kueue.WorkloadDeactivationTarget,
-						Status:  metav1.ConditionTrue,
-						Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-						Message: "Admission check(s): [prov-req], were rejected",
-					}).
-					Obj(),
-			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*deactivatedAdmittedWorkerWorkload.DeepCopy()},
 			wantWorker1Jobs: []batchv1.Job{
 				*baseJobBuilder.Clone().
 					PrebuiltWorkloadAnnotation("wl1").
