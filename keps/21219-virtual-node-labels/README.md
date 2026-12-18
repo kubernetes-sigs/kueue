@@ -8,37 +8,31 @@
 - [Proposal](#proposal)
   - [Terminology](#terminology)
   - [User Stories](#user-stories)
-    - [Story 1: Copying partition data to Node labels updates many Nodes on each change](#story-1-copying-partition-data-to-node-labels-updates-many-nodes-on-each-change)
-    - [Story 2: A job must wait for a healthy rack and start when one recovers](#story-2-a-job-must-wait-for-a-healthy-rack-and-start-when-one-recovers)
-    - [Story 3: A plain Pod combines a managed key with a label of the Node object](#story-3-a-plain-pod-combines-a-managed-key-with-a-label-of-the-node-object)
-    - [Story 4: Dynamic key names and a higher cost limit](#story-4-dynamic-key-names-and-a-higher-cost-limit)
+    - [Story 1: Partition data comes from a custom resource instead of Node labels](#story-1-partition-data-comes-from-a-custom-resource-instead-of-node-labels)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
     - [Writers of the watched objects control TAS placement for all tenants](#writers-of-the-watched-objects-control-tas-placement-for-all-tenants)
     - [A Node object can have a label with a managed key](#a-node-object-can-have-a-label-with-a-managed-key)
-    - [A CEL expression can use too much CPU or memory](#a-cel-expression-can-use-too-much-cpu-or-memory)
-    - [A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it](#a-pod-keeps-a-managed-key-when-kueues-pod-mutating-webhook-does-not-handle-it)
-    - [A managed key added to a Pod before Kueue's webhook is not enforced](#a-managed-key-added-to-a-pod-before-kueues-webhook-is-not-enforced)
     - [A source that cannot sync stops all admission](#a-source-that-cannot-sync-stops-all-admission)
-    - [Frequent changes of the watched objects increase the work of Kueue's scheduler](#frequent-changes-of-the-watched-objects-increase-the-work-of-kueues-scheduler)
-    - [Users cannot see virtual node labels on Nodes or the removed constraints on Pods](#users-cannot-see-virtual-node-labels-on-nodes-or-the-removed-constraints-on-pods)
+    - [A Pod can keep a managed key, or lose it without a check](#a-pod-can-keep-a-managed-key-or-lose-it-without-a-check)
+    - [Evaluations and requeues increase the load of kueue-controller-manager](#evaluations-and-requeues-increase-the-load-of-kueue-controller-manager)
 - [Design Details](#design-details)
   - [API](#api)
     - [Configuration API](#configuration-api)
-    - [Pod annotations](#pod-annotations)
+    - [Annotations](#annotations)
     - [Feature gate](#feature-gate)
-  - [Validation](#validation)
-    - [Configuration validation](#configuration-validation)
-    - [Pod validation](#pod-validation)
-  - [Handling](#handling)
-    - [Watched objects](#watched-objects)
-    - [Evaluation of the expression](#evaluation-of-the-expression)
-    - [Effective node labels](#effective-node-labels)
-    - [Flavor eligibility](#flavor-eligibility)
-    - [Removal of managed keys from Pods](#removal-of-managed-keys-from-pods)
-    - [Rollout and rollback](#rollout-and-rollback)
+  - [Configuration validation](#configuration-validation)
+  - [Computation of virtual node labels](#computation-of-virtual-node-labels)
+  - [Effective node labels](#effective-node-labels)
+  - [Flavor eligibility](#flavor-eligibility)
+  - [Removal of managed keys from Pods](#removal-of-managed-keys-from-pods)
+  - [Workloads that Kueue builds from Pods](#workloads-that-kueue-builds-from-pods)
+  - [Change of the sources](#change-of-the-sources)
   - [Observability](#observability)
   - [Interactions](#interactions)
+    - [Features that work without changes](#features-that-work-without-changes)
+    - [Features that need extra code](#features-that-need-extra-code)
+    - [Combinations that are not supported](#combinations-that-are-not-supported)
   - [Test Plan](#test-plan)
     - [Prerequisite testing updates](#prerequisite-testing-updates)
     - [Unit tests](#unit-tests)
@@ -54,13 +48,10 @@
   - [Copy the data to Node labels](#copy-the-data-to-node-labels)
   - [A Kueue API object that holds the labels of each node](#a-kueue-api-object-that-holds-the-labels-of-each-node)
   - [Sources in an API object instead of the Configuration](#sources-in-an-api-object-instead-of-the-configuration)
-  - [Allow multiple sources to manage the same key](#allow-multiple-sources-to-manage-the-same-key)
   - [A sync policy for each source](#a-sync-policy-for-each-source)
   - [State the constraint in a Kueue annotation instead of the node selector](#state-the-constraint-in-a-kueue-annotation-instead-of-the-node-selector)
-  - [Remove the managed keys when Kueue ungates the Pod](#remove-the-managed-keys-when-kueue-ungates-the-pod)
   - [Remove the managed keys from the Pod template of the job](#remove-the-managed-keys-from-the-pod-template-of-the-job)
   - [Support a Topology without a hostname level](#support-a-topology-without-a-hostname-level)
-  - [Validate the Topology in a webhook](#validate-the-topology-in-a-webhook)
   - [Describe the data with DRA](#describe-the-data-with-dra)
 <!-- /toc -->
 
@@ -74,50 +65,52 @@ Admins can then use topology and health data that changes often in TAS without w
 
 ## Motivation
 
-Currently, TAS ([KEP-2724](../2724-topology-aware-scheduling/README.md)) reads all node labels from Node objects.
+TAS ([KEP-2724](../2724-topology-aware-scheduling/README.md)) reads all node labels from Node objects.
 It uses them for the `Topology` levels, for the node labels of a `ResourceFlavor`, and for the node selector and node affinity of a PodSet.
 
 Clusters with accelerators describe each node with data that changes often, such as the partitions that the node belongs to and the health of each partition.
-In some platforms and ecosystem projects, a platform or hardware controller keeps topology or partition data in custom resources instead of Node labels.
-Examples include TPU dynamic-slicing partition data, Topograph's `nfd` engine writing NFD `NodeFeature` and `NodeFeatureGroup` objects (group membership requires NFD's `NodeFeatureGroupAPI` feature gate, which is Alpha and disabled by default), and tier-1 Volcano `HyperNode` objects that list `Node` members directly.
-To use such data in TAS today, the platform or admin must copy it to Node labels, so one change of a partition updates every Node of the partition.
-The API server sends each full Node update to every cluster-wide Node watcher, such as `kube-scheduler`, `kube-controller-manager`, and monitoring agents.
-In a 1,024-node control-plane benchmark with 20 cluster-wide Node watchers and 64 16-node partitions, 20 partition updates per second caused 314.5 Node patches/s, 6,289 watch events/s (76.59 MiB/s), and 1.32 CPU cores above idle across `kube-apiserver`, `etcd`, `kube-controller-manager`, and `kube-scheduler`.
-Replacing those Node updates with 19.7 status patches/s across the 64 custom resources of one kind watched by 4 active watchers (3 client watchers) reduced watch traffic to 78.6 events/s (0.34 MiB/s) and net control-plane CPU to 0.09 cores (93% lower), while evaluating a 16-node partition CEL expression takes about 0.56 ms per evaluation.
+Some platforms keep this data in custom resources.
+The main example is the `PartitionTree` kind of the [partition-tree](https://github.com/ai-on-gke/partition-tree) project, which describes the hierarchy and the health of TPU partitions.
+Other examples are the NFD `NodeFeature` objects that Topograph's `nfd` engine writes, and tier-1 Volcano `HyperNode` objects.
+Each project defines its own schema, so Kueue cannot read these custom resources directly.
 
-Kueue cannot read these custom resources directly, because each platform or project defines its own schema.
+To use such data in TAS today, the platform or the admin must copy it to Node labels.
+One change of a partition then updates every Node of the partition, and the API server sends each full Node update to every cluster-wide Node watcher.
+
+A control-plane benchmark with 1,024 nodes, 64 partitions of 16 nodes and 20 partition updates per second shows the cost:
+
+| Location of the partition data | Writes | Watch events | Control-plane CPU above idle |
+| --- | --- | --- | --- |
+| Node labels, with 20 cluster-wide Node watchers | 314.5 Node patches/s | 6,289/s (76.59 MiB/s) | 1.32 cores |
+| 64 custom resources of one kind, with 4 watchers | 19.7 status patches/s | 78.6/s (0.34 MiB/s) | 0.09 cores (93% lower) |
+
+The CPU is the total of `kube-apiserver`, `etcd`, `kube-controller-manager` and `kube-scheduler`.
+One evaluation of the CEL expression for a 16-node partition takes about 0.56 ms.
 
 ### Goals
 
-- Compute labels for each node in `kueue-controller-manager` from custom resources of any kind, with a CEL expression from the Kueue Configuration.
+- Compute labels for each node from custom resources of any kind, with a CEL expression from the Kueue Configuration.
 - Use these labels in TAS wherever TAS reads node labels.
-- Follow the changes of the custom resources.
-  For example, when a partition becomes healthy, Kueue admits the workloads that wait for it, without a change of Node objects and without a restart.
+- Follow the changes of the custom resources, without a change of Node objects and without a restart.
 - Remove these labels from the node selector and node affinity of a Pod before `kube-scheduler` sees the Pod.
 - Limit the cost of the CEL expressions and the label keys that they can set.
 
 ### Non-Goals
 
-- Write the computed labels to Node objects.
-- Support a `ResourceFlavor` without TAS, or a `Topology` that does not declare `kubernetes.io/hostname` as its lowest level.
-  The [flavor eligibility](#flavor-eligibility) rule rejects such a flavor for a PodSet that uses a managed key.
+- Write the computed labels to Node objects, or make them visible to `kube-scheduler`.
+  Virtual node labels have an effect only when TAS chooses the node.
+- Support a `ResourceFlavor` without TAS, or a `Topology` whose lowest level is not `kubernetes.io/hostname`.
 - Support Pods that Kueue does not manage, such as the Pods of a DaemonSet.
 - Support managed keys in `topologySpreadConstraints`, `podAffinity` or `podAntiAffinity`.
 - Evict a running workload when a virtual node label changes.
-- Read a CEL expression from a file.
-- Join or combine data across multiple objects in one CEL expression (each expression evaluates a single object).
+- Combine data from several objects in one CEL expression.
+  Each evaluation reads one object.
 
 ## Proposal
 
 Add a `virtualNodeLabels` section to the Kueue Configuration.
-Each entry of `virtualNodeLabels.sources` names a kind of custom resource, a CEL expression that maps one object of the kind to labels for nodes, and the label keys that the entry manages.
-
-`kueue-controller-manager` watches the objects and evaluates the expression when an object changes.
-TAS reads the labels of the Node object together with the computed labels.
-
-`kube-scheduler` knows only the labels of the Node object.
-Kueue therefore removes the managed keys from the node selector and the node affinity of a Pod when the Pod is created.
-TAS checks these constraints when it admits the Workload, and it pins each Pod to the node that it chose.
+Each entry of `virtualNodeLabels.sources` names a kind of custom resource and the label keys that the entry manages.
+A CEL expression in the entry maps one object of the kind to labels for nodes.
 
 This KEP amends KEP-2724, which assumes that every node label is on the Node object.
 
@@ -128,20 +121,23 @@ This KEP amends KEP-2724, which assumes that every node label is on the Node obj
 - **source**: One entry of `virtualNodeLabels.sources`.
 - **managed key**: A label key that is an entry of `managedKeys` of a source, or that starts with an entry of its `managedKeyPrefixes`.
   A source can set only its managed keys.
-  Kueue removes managed keys from Pods and ignores labels with these keys on Node objects.
 - **effective node labels**: The labels of the Node object whose key is not a managed key, combined with the virtual node labels of the node.
 - **uses a managed key**: A PodSet uses a managed key when the key is in its node selector or in an expression of its required node affinity.
 - **eligible flavor**: A `ResourceFlavor` with TAS whose `Topology` declares `kubernetes.io/hostname` as its lowest level.
-  Any other flavor is ineligible.
-- **Pod-based integrations**: The integrations whose Pods Kueue gates and strips in its Pod mutating webhook before admission: `pod`, `deployment`, `statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset`, and `disaggregatedset.x-k8s.io/disaggregatedset`.
-  For `pod` and `deployment`, Kueue builds the Workload from the Pods.
-  For the others, Kueue builds a prebuilt Workload from the Pod template of the parent object.
+- **Pod-based integrations**: `pod`, `deployment`, `statefulset`, `leaderworkerset.x-k8s.io/leaderworkerset` and `disaggregatedset.x-k8s.io/disaggregatedset`.
+  Kueue's Pod mutating webhook gates their Pods before admission.
 
 ### User Stories
 
-#### Story 1: Copying partition data to Node labels updates many Nodes on each change
+#### Story 1: Partition data comes from a custom resource instead of Node labels
 
-An admin runs a cluster where a hardware controller describes each rack of accelerator nodes in a `Partition` object.
+An admin runs a cluster of accelerator nodes.
+A hardware controller describes the partitions of the nodes and their health in custom resources, such as the `PartitionTree` objects of the [partition-tree](https://github.com/ai-on-gke/partition-tree) project.
+The admin wants TAS to use this data without a copy in Node labels, because each change of a copy updates many Nodes.
+
+The example uses a simplified schema with one partition per object.
+A real `PartitionTree` holds a tree of partitions in its status.
+CEL has no recursion, so the expression for it handles a fixed number of tree levels and is longer.
 
 ```yaml
 apiVersion: topology.example.com/v1beta1
@@ -192,193 +188,94 @@ spec:
     - nodeLabel: topology.example.com/partition-block
     - nodeLabel: topology.example.com/partition-rack
     - nodeLabel: kubernetes.io/hostname
----
-apiVersion: kueue.x-k8s.io/v1beta2
-kind: ResourceFlavor
-metadata:
-  name: accelerators
-spec:
-  nodeLabels:
-    cloud.provider.com/node-group: accelerators
-  topologyName: accelerators
 ```
-
-#### Story 2: A job must wait for a healthy rack and start when one recovers
 
 A user runs a Job that must fit in one rack and run only on healthy partitions.
-While no healthy rack has room, the Workload stays pending, and its `QuotaReserved` condition gives the reason, as for any TAS workload that does not fit.
-When the hardware controller sets a `Partition` to `Healthy`, Kueue admits the Workload on that rack.
-The Pods are created without the `partition-state` node selector, and TAS pins each Pod to its node.
+The Pod template of the Job has these fields:
 
 ```yaml
-apiVersion: batch/v1
-kind: Job
 metadata:
-  name: training
-  labels:
-    kueue.x-k8s.io/queue-name: user-queue
-spec:
-  parallelism: 2
-  completions: 2
-  template:
-    metadata:
-      annotations:
-        kueue.x-k8s.io/podset-required-topology: topology.example.com/partition-rack
-    spec:
-      nodeSelector:
-        topology.example.com/partition-state: Healthy
-      containers:
-        - name: trainer
-          image: registry.example.com/trainer:latest
-      restartPolicy: Never
-```
-
-#### Story 3: A plain Pod combines a managed key with a label of the Node object
-
-A user creates a plain Pod that needs an `amd64` node on a healthy partition.
-TAS checks both expressions when it chooses the node.
-Kueue removes the `partition-state` expression when the Pod is created and keeps the `kubernetes.io/arch` expression, which `kube-scheduler` checks.
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: worker
-  labels:
-    kueue.x-k8s.io/queue-name: user-queue
   annotations:
     kueue.x-k8s.io/podset-required-topology: topology.example.com/partition-rack
 spec:
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: kubernetes.io/arch
-                operator: In
-                values: ["amd64"]
-              - key: topology.example.com/partition-state
-                operator: In
-                values: ["Healthy"]
-  containers:
-    - name: worker
-      image: registry.example.com/worker:latest
+  nodeSelector:
+    topology.example.com/partition-state: Healthy
 ```
 
-#### Story 4: Dynamic key names and a higher cost limit
+While no healthy rack has room, the Workload stays pending, as for any TAS workload that does not fit.
+When the hardware controller sets a `Partition` to `Healthy`, Kueue admits the Workload on that rack.
+The Pods are created without the `partition-state` node selector, and TAS pins each Pod to its node.
 
-An admin configures a source for `PartitionTree` objects, as in the [partition-tree](https://github.com/ai-on-gke/partition-tree) project.
-The label keys contain the shape of a partition (`topology.example.com/partition-<shape>-id` and `topology.example.com/partition-<shape>-state`), and the set of shapes is not fixed in advance.
-The admin therefore puts the fixed accelerator key in `managedKeys` and `topology.example.com/partition-` in `managedKeyPrefixes`.
-The admin also raises `costLimit` above the default of 1,000,000 for a complex expression or a large object (up to 4096 nodes).
-
-The example uses a simplified schema with one partition per object.
-A real `PartitionTree` holds a tree of partitions in its status, and CEL has no recursion, so its expression handles a fixed number of tree levels and is longer.
-
-```yaml
-virtualNodeLabels:
-  sources:
-    - apiVersion: topology.example.com/v1beta1
-      kind: PartitionTree
-      managedKeys:
-        - topology.example.com/accelerator
-      managedKeyPrefixes:
-        - topology.example.com/partition-
-      costLimit: 2000000
-      expression: |
-        object.spec.nodes.transformMapEntry(i, name, {name: {
-          "topology.example.com/accelerator": object.spec.accelerator,
-          "topology.example.com/partition-" + object.spec.shape + "-id": object.metadata.name,
-          "topology.example.com/partition-" + object.spec.shape + "-state": object.status.state
-        }})
-```
+If the label keys depend on the data, for example `topology.example.com/partition-<shape>-id`, the admin lists the prefix `topology.example.com/partition-` in `managedKeyPrefixes`.
 
 ### Notes/Constraints/Caveats
 
-- A managed key is virtual in the whole cluster.
-  Kueue ignores a label with that key on Node objects, and removes the key from every Pod that has the `kueue.x-k8s.io/topology` scheduling gate.
-  For a Pod-based integration, Kueue adds that gate before admission, so it also removes a managed key in a preferred node affinity term of a Pod that is later admitted to a flavor without TAS.
 - Kueue checks virtual node labels only when it admits a Workload.
   If a label changes after that, `kube-scheduler` still binds the Pod to the assigned node.
-  With a label of the Node object, `kube-scheduler` would leave the Pod pending.
+  With a label of the Node object, `kube-scheduler` leaves the Pod pending.
+- The feature needs the `pod` integration, also in a cluster that runs only Jobs (see [Configuration validation](#configuration-validation)).
+  The Configuration in the Kueue manifests enables it.
 - `kueue-controller-manager` needs the `get`, `list` and `watch` permissions for each watched kind.
-  The Kueue manifests do not grant them.
+  The Kueue manifests do not grant them, so the admin adds them.
 
 ### Risks and Mitigations
 
 #### Writers of the watched objects control TAS placement for all tenants
 
 A user who can create or update objects of a watched kind sets the virtual node labels.
-That user can delay the workloads of other users, for example with a health value that their node selectors exclude.
-That user can also move nodes between `ResourceFlavor`s and topology domains that use managed keys.
-Each update makes `kueue-controller-manager` evaluate one expression and can requeue inadmissible workloads.
-
+That user can delay the workloads of other users, or move nodes between `ResourceFlavor`s and topology domains.
 Admins must grant write access to a watched kind as carefully as the permission to change Node labels.
 A source can set only its managed keys, and a managed key cannot be a key of Kubernetes itself.
-The limits on an expression and its result, and the batching of requeues, bound the work for one update.
 
 #### A Node object can have a label with a managed key
 
 The virtual node label wins.
 For a managed key, Kueue never reads the label of the Node object, also when no source sets a value for the node.
-If Kueue read that label, a node would fall back to a stale Node label when an object is deleted, a node is removed from an object, or an evaluation fails.
+Otherwise, a node falls back to a stale Node label when an object is deleted or an evaluation fails.
 A broad entry of `managedKeyPrefixes`, such as `topology.example.com/`, therefore hides every Node label with that prefix from TAS.
 
 In Alpha, Kueue does not report such a label, or a value that differs from the virtual node label.
 The Beta criteria add this report.
 
-#### A CEL expression can use too much CPU or memory
+#### A source that cannot sync stops all admission
 
-Kueue evaluates an expression for each change of a watched object.
-Kueue compiles each expression at startup, limits its size, and stops an evaluation that exceeds `costLimit`.
-`costLimit` is a runtime CEL cost budget, not a wall-clock timeout or strict memory cap.
-Kueue also limits the result of each watched object to 4096 nodes and 64 labels per node.
-`kueue-controller-manager` keeps the watched objects in memory, so a kind with many large objects increases its memory use.
-Use `namespace` and `labelSelector` when only a subset of objects belongs to a source, so other objects are not cached.
-When an evaluation fails or exceeds `costLimit`, Kueue removes the virtual labels that the object previously set, as for a deleted object.
-[Evaluation of the expression](#evaluation-of-the-expression) gives the reasons and the consequences.
-Monitor `kueue_virtual_node_labels_evaluations_total` with `result="error"` and controller logs, and raise `costLimit` if needed.
+Kueue admits no Workload until every source is synced (see [Computation of virtual node labels](#computation-of-virtual-node-labels)).
+A missing custom resource definition, a missing permission to list the objects, or a `namespace` for a cluster-scoped kind prevents the sync.
+This blocks every ClusterQueue, also one without TAS.
+`kueue-controller-manager` keeps running, logs the error, and reports `kueue_virtual_node_labels_source_synced` as `0`.
+It retries for a missing definition or permission, so a definition that is installed later unblocks admission.
+An admin must install the custom resource definition and grant the permissions before adding the source.
 
-#### A Pod keeps a managed key when Kueue's Pod mutating webhook does not handle it
+#### A Pod can keep a managed key, or lose it without a check
 
 Kueue removes managed keys only in its Pod mutating webhook.
 The webhook handles a Pod only in a namespace that matches `managedJobsNamespaceSelector` and that the webhook configuration does not exclude.
-By default, both exclude `kube-system` and the namespace of Kueue.
 Any other Pod keeps its managed keys and stays unschedulable, because no Node object has them.
-This includes the Pods of a `Job` that Kueue admits with TAS in a managed namespace, when the webhook configuration excludes the Pods.
-The same happens when another mutating webhook adds a managed key to a Pod after Kueue's webhook.
+The same applies when another webhook adds a managed key to a Pod after Kueue's webhook.
 Such a Pod has a `FailedScheduling` event and no `kueue.x-k8s.io/dropped-virtual-node-labels` annotation.
 
-#### A managed key added to a Pod before Kueue's webhook is not enforced
+When another admission plugin adds a managed key before Kueue's webhook, Kueue removes the key.
+For a job, TAS does not check that key, because the Pod template of the job does not have it.
+Admins must not add managed keys to Pods with other admission plugins.
 
-A mutating admission plugin, policy, or webhook that runs before Kueue's Pod mutating webhook, such as `PodNodeSelector`, can add a managed key to a Pod.
-Kueue removes it like any other managed key when the Pod carries `kueue.x-k8s.io/topology`.
-TAS checks the key only for `pod` and `deployment`, where Kueue builds the Workload from the Pod.
-For all other integrations, Kueue builds the Workload from a Pod template of the parent object that does not have the key, so nothing enforces it and the Pod runs without the constraint.
-With a label on the Node object, `kube-scheduler` would enforce it.
-Admins must not inject managed keys through Pod-level admission steps that run before Kueue's Pod mutating webhook.
+#### Evaluations and requeues increase the load of kueue-controller-manager
 
-#### A source that cannot sync stops all admission
+Kueue evaluates an expression for each change of a watched object.
+A change of the effective node labels also requeues the inadmissible workloads of the affected ClusterQueues.
 
-Kueue admits no Workload until every source has listed its objects.
-If the custom resource definition of the kind is not installed, if `namespace` is set on a cluster-scoped kind, or if `kueue-controller-manager` lacks the `list` or `watch` permission for it, this blocks every ClusterQueue, also one without TAS.
-`kueue-controller-manager` keeps running and serves its webhooks.
-It logs the error (such as the missing kind or invalid `namespace` scope) and reports `kueue_virtual_node_labels_source_synced` as `0`.
-An admin must install the custom resource definition and grant the permissions before adding the source.
-
-#### Frequent changes of the watched objects increase the work of Kueue's scheduler
-
-A change of a virtual node label is a change of the node labels that TAS reads.
-Kueue then builds its view of the topology again and requeues the inadmissible workloads of the affected ClusterQueues.
-Kueue ignores an update that does not change the effective node labels, and it batches the requeues (see [Interactions](#interactions)).
-
-#### Users cannot see virtual node labels on Nodes or the removed constraints on Pods
-
-`kubectl` shows neither the virtual node labels of a Node nor the constraints that Kueue removed from a Pod.
-A user can think that Kueue or `kube-scheduler` ignored a node selector.
-The `kueue.x-k8s.io/dropped-virtual-node-labels` annotation of the Pod lists the removed keys, and the Pod template of the job keeps the original constraints.
+- Kueue compiles each expression at startup, limits its size and the size of its result, and stops an evaluation that exceeds `costLimit`.
+- Kueue ignores an update that does not change the effective node labels, and it batches the requeues (see [Interactions](#interactions)).
+- `namespace` and `labelSelector` limit the watch, and the memory for it, to the objects that a source needs.
 
 ## Design Details
+
+The feature has four parts, and each part has a subsection below:
+
+1. A controller computes the virtual node labels from the watched objects.
+2. TAS reads the effective node labels instead of the labels of the Node object.
+3. Flavor assignment rejects a flavor that cannot enforce a managed key.
+4. Kueue's Pod mutating webhook removes the managed keys from Pods.
+   For the Pod-based integrations, it also records the removed constraints, which Kueue uses when it builds a Workload from Pods.
 
 ### API
 
@@ -392,7 +289,7 @@ type Configuration struct {
 	// custom resources and uses in Topology-Aware Scheduling.
 	// The labels exist only in memory and are never written to Node objects.
 	// When unset, Kueue watches no custom resources and does not change Pods.
-	// Requires the TASVirtualNodeLabels feature gate.
+	// This field is alpha-level, guarded by the TASVirtualNodeLabels feature gate.
 	// +optional
 	VirtualNodeLabels *VirtualNodeLabels `json:"virtualNodeLabels,omitempty"`
 }
@@ -400,8 +297,8 @@ type Configuration struct {
 // VirtualNodeLabels defines the sources of virtual node labels.
 type VirtualNodeLabels struct {
 	// Sources lists the kinds of custom resources that Kueue watches.
-	// Kueue admits no Workload until it has listed the objects of every
-	// source for the first time.
+	// Kueue admits no Workload until it has listed and evaluated the objects
+	// of every source for the first time.
 	// Two sources must not have the same group and kind, and their
 	// ManagedKeys and ManagedKeyPrefixes must not overlap.
 	// At most 16 sources are allowed.
@@ -453,7 +350,8 @@ type VirtualNodeLabelSource struct {
 	// Kueue removes these keys from the node selector and node affinity of
 	// the Pods that it places with Topology-Aware Scheduling, and it ignores
 	// labels with these keys on Node objects.
-	// Keys in the kubernetes.io, k8s.io and kueue.x-k8s.io domains are not allowed.
+	// Keys in the kubernetes.io, k8s.io and kueue.x-k8s.io domains, and in
+	// their subdomains, are not allowed.
 	// At most 64 entries are allowed.
 	// +optional
 	ManagedKeys []string `json:"managedKeys,omitempty"`
@@ -465,7 +363,8 @@ type VirtualNodeLabelSource struct {
 	// an object.
 	// A prefix must start with a domain and "/", for example
 	// "topology.example.com/" or "topology.example.com/partition-".
-	// Prefixes in the kubernetes.io, k8s.io and kueue.x-k8s.io domains are not allowed.
+	// Prefixes in the kubernetes.io, k8s.io and kueue.x-k8s.io domains, and in
+	// their subdomains, are not allowed.
 	// At most 16 entries are allowed.
 	// +optional
 	ManagedKeyPrefixes []string `json:"managedKeyPrefixes,omitempty"`
@@ -480,119 +379,97 @@ type VirtualNodeLabelSource struct {
 }
 ```
 
-#### Pod annotations
+#### Annotations
 
-Kueue sets two annotations on the Pods from which it removes managed keys.
+```go
+const (
+	// DroppedVirtualNodeLabelsAnnotation is an annotation that Kueue sets on a
+	// Pod from which it removes managed keys.
+	// The value lists the removed label keys, sorted and separated by commas.
+	// It also lists the managed keys of the flavor that Kueue does not copy
+	// to the Pod.
+	// The annotation is for users and admins who inspect the Pod.
+	// Kueue does not read it.
+	DroppedVirtualNodeLabelsAnnotation = "kueue.x-k8s.io/dropped-virtual-node-labels"
 
-- `kueue.x-k8s.io/dropped-virtual-node-labels` lists the removed keys, sorted and separated by commas.
-  For a Pod of a Pod-based integration, it also lists the managed keys of the flavor that Kueue does not copy to the Pod.
-  It is only for users and admins who inspect the Pod.
-- `kueue.x-k8s.io/virtual-node-label-constraints` is set only on Pods of the Pod-based integrations.
-  Its value is a JSON object with two optional fields.
-  `nodeSelector` holds the removed node selector entries, and Kueue omits it when it removed none.
-  `nodeAffinity` holds the full original `spec.affinity.nodeAffinity` of the Pod, also when Kueue removed only a node selector entry.
-  Kueue omits it only when the Pod had no node affinity or an empty one.
-  For `pod` and `deployment`, Kueue reads the annotation when it builds the Workload from the Pod (see [Removal of managed keys from Pods](#removal-of-managed-keys-from-pods)).
+	// VirtualNodeLabelConstraintsAnnotation is an annotation in which Kueue
+	// records the node constraints that it removes from a Pod of a Pod-based
+	// integration. Kueue sets it in the Pod mutating webhook.
+	//
+	// The value is a JSON object with two optional fields:
+	// - nodeSelector: the removed entries of the node selector of the Pod.
+	// - nodeAffinity: the full node affinity of the Pod before the removal.
+	//   Kueue records it also when it removes only a node selector entry.
+	// For example:
+	// {"nodeSelector":{"topology.example.com/partition-state":"Healthy"}}
+	//
+	// Kueue uses the recorded constraints when it builds the Workload from
+	// the Pod, so that Topology-Aware Scheduling checks them.
+	// If Kueue removed a node selector entry or a required node affinity
+	// expression from any Pod of a PodSet, it also copies the annotation to
+	// the Pod template of the PodSet in the Workload.
+	// Such a PodSet needs an eligible flavor.
+	VirtualNodeLabelConstraintsAnnotation = "kueue.x-k8s.io/virtual-node-label-constraints"
+)
+```
 
 #### Feature gate
 
 The feature gate is `TASVirtualNodeLabels`.
 It is Alpha and disabled by default, and it requires `TopologyAwareScheduling`.
+When it is disabled, Kueue ignores `virtualNodeLabels` and both annotations.
+An admin who disables it follows the order in [Change of the sources](#change-of-the-sources).
 
-### Validation
+### Configuration validation
 
-#### Configuration validation
+If `TASVirtualNodeLabels` is enabled, `kueue-controller-manager` validates `virtualNodeLabels` at startup and does not start when the section is invalid.
+If the feature gate is disabled, Kueue does not validate the section.
 
-`kueue-controller-manager` validates the Configuration at startup and does not start when the Configuration is invalid.
-It reads the section only at startup, so a change needs a restart.
-
-Validation enforces the rules in the comments of the [Configuration API](#configuration-api), except the scope of `namespace`, which Kueue checks at discovery (see [Watched objects](#watched-objects)).
+Validation enforces the rules in the comments of the [Configuration API](#configuration-api), except the scope of `namespace`, which Kueue checks when it starts the watch.
 It also rejects:
 
-- `sources` that are not empty when `TASVirtualNodeLabels` is disabled.
-- `sources` that are not empty when `integrations.frameworks` does not list `pod`, also when it is unset or lists another Pod-based integration.
-  Kueue removes managed keys in its Pod mutating webhook, and that webhook does nothing when the `pod` integration is disabled.
-  The default Configuration in the Kueue manifests enables the integration.
-- A `namespace` or a `labelSelector` that Kubernetes does not accept.
+- A non-empty `sources` list when the `pod` integration is not enabled.
+  The feature needs this integration for every type of job, because Kueue removes managed keys in its Pod mutating webhook.
+  That webhook does nothing when the integration is disabled.
+  `integrations.frameworks` enables the integration when it lists `pod`, or an integration that enables `pod` implicitly, such as `deployment`.
+  The implicit form is enough to remove the managed keys, but Kueue manages plain Pods only when the list has `pod`, as today.
 - An `expression` that is longer than 65536 bytes or does not compile.
   An expression can use the CEL standard library and the CEL extensions for optional types, bindings, strings, lists and two-variable comprehensions.
-  Validation also rejects an expression whose result type is known before evaluation and is not a map from node name to a map of label keys and values, for example `["node-1"]`.
-- An entry of `managedKeys` that is not a valid label key, or an entry of `managedKeyPrefixes` that is not the beginning of a valid label key.
-  A prefix needs its domain, because a prefix such as `node-` would match `node-role.kubernetes.io/control-plane`.
-- A managed key or prefix in a subdomain of `kubernetes.io`, `k8s.io` or `kueue.x-k8s.io`, such as `topology.kubernetes.io`.
-  This protects labels such as `kubernetes.io/hostname` and `topology.kubernetes.io/zone`.
-- Two sources with overlapping managed keys: the same entry in `managedKeys`, or an entry of `managedKeys` or `managedKeyPrefixes` of one source that starts with an entry of `managedKeyPrefixes` of the other.
+- A managed key that is not a valid label key, or a prefix that is not the beginning of one.
 
-#### Pod validation
+### Computation of virtual node labels
 
-When `TASVirtualNodeLabels` is enabled, Kueue's Pod validating webhook checks the `kueue.x-k8s.io/virtual-node-label-constraints` annotation on every created Pod in namespaces that the webhook handles, also when the Pod has no queue or `virtualNodeLabels.sources` is empty.
-It rejects the Pod when the value:
+A new controller in `kueue-controller-manager` watches the objects of each source.
+For each created or updated object, it evaluates the expression and stores the labels in the TAS cache.
+When an object is deleted or stops matching `labelSelector`, the controller removes the labels of that object.
 
-- is not a JSON object of the form in [Pod annotations](#pod-annotations),
-- has a node selector key that is not a managed key,
-- has a node selector entry that is not a valid label key and value,
-- has an invalid `nodeAffinity` (checked against Kubernetes node affinity rules, including operators, label keys and values, `matchFields` selectors, and preferred term weights in 1..100, so invalid expressions removed by the mutating webhook are rejected at Pod creation), or
-- has a recorded `nodeAffinity` (treating an omitted one as empty) that, after applying the [removal of managed keys](#removal-of-managed-keys-from-pods) to its required and preferred terms, differs from the node affinity of the Pod.
+- **First sync**: A source is synced after it lists its objects for the first time and evaluates each of them, also when an evaluation fails.
+  Kueue admits no Workload until every source is synced.
+  Otherwise, a flavor that uses managed keys has no matching node at startup, and Kueue assigns the next flavor of the ClusterQueue.
+- **Limits**: Kueue rejects a result with more than 4096 nodes, or with more than 64 labels for one node.
+  The limits apply to the result of one object, not to a source or to the cluster.
+- **Failed evaluation**: When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue removes the labels that the object set before, as for a deleted object.
+  Kueue does not keep the last successful labels, because a replica that starts later does not have them.
+  If no other object sets the key for the node, the node then matches a `NotIn` or `DoesNotExist` expression on that key.
+- **Several objects**: When several objects of one source set the same key on a node, the object that is last in the order of namespace and name wins.
+  When Kueue removes the labels of that object, for example after a failed evaluation, the value of the next object applies.
+  A node selector such as `partition-state: Healthy` can then match the node again.
+  The Beta criteria review this precedence.
 
-A value that passes has the same effect as the same constraints in the Pod spec, so a user gains nothing by setting the annotation.
-The last check also rejects a Pod whose node affinity another mutating webhook changed after Kueue's webhook.
-After creation, the annotation is immutable.
+### Effective node labels
 
-### Handling
+TAS reads the effective node labels wherever it reads node labels today:
 
-#### Watched objects
+- to match nodes to a `ResourceFlavor`,
+- to build the `Topology` levels, and
+- to check the node selector and node affinity of a PodSet.
 
-- `kueue-controller-manager` watches the objects of each source on every replica.
-  A replica that becomes the leader already has the virtual node labels.
-- Kueue admits no Workload until every source has listed its objects for the first time.
-  Before that, a flavor that uses managed keys has no matching node, and Kueue would assign the next flavor of the ClusterQueue instead.
-- If the kind is not served, or if `kueue-controller-manager` lacks the `list` or `watch` permission for it, Kueue retries with a delay that grows from 1s to 30s and keeps waiting.
-- Static configuration validation runs before discovery, so it cannot check whether a kind is cluster-scoped.
-  When discovery returns a cluster-scoped kind for a source that sets `namespace`, Kueue logs an error, does not start a watch, and keeps `kueue_virtual_node_labels_source_synced` at `0`.
-  Admission then stays blocked until the admin corrects the Configuration.
-- When an object is deleted, or when its labels change so that it no longer matches `labelSelector`, Kueue removes the labels that the object set.
-- If the custom resource definition is deleted after the first listing, Kueue does not return to discovery or reset `kueue_virtual_node_labels_source_synced` to `0`.
-  A restart is required to discover a recreated definition with a different resource name.
+Capacity, taints and readiness still come from the Node object.
 
-#### Evaluation of the expression
+A change of the effective node labels has the same effect as a label change of the Node object.
+TAS reads the new labels in the next scheduling cycle, and Kueue requeues the inadmissible workloads.
 
-Kueue evaluates the expression of the source for each created or updated object.
-The variable `object` holds the object.
-
-The result must be a map from node name to a map of label keys and values.
-Kueue rejects a result that:
-
-- does not have this form,
-- has more than 4096 nodes for the object, or more than 64 labels for one node,
-- has an empty node name,
-- has a label key that is not a valid label key,
-- has a label key that is not a managed key of the source, or
-- has a label value that is not a valid label value.
-
-The 4096-node and 64-label limits apply only to the result of one watched object.
-Kueue enforces no limit on the total number of nodes or virtual labels of a source or of the cluster.
-Together with `costLimit`, the two limits bound the memory and work of one evaluation.
-A cluster with more than 4096 nodes works when each watched object covers at most 4096 nodes, such as one object per rack or partition.
-
-When an evaluation fails, exceeds `costLimit`, or gives a rejected result, Kueue removes the virtual labels that the object previously set, as for a deleted object, until a later evaluation succeeds.
-Kueue logs the error with the name of the object and counts it in `kueue_virtual_node_labels_evaluations_total` with `result="error"`.
-Clearing instead of retaining avoids admitting workloads on stale labels (such as `Healthy`) and ensures every replica derives the same effective node labels from current cluster state regardless of restart timing.
-When several objects of one source set the same key on a node, clearing a failing winning object also exposes another object's value.
-Because clearing also drops topology levels on transient errors and still admits `NotIn` or `DoesNotExist` selectors, a configurable failure policy, handling of overlapping objects within one source, and a gauge for objects currently failing evaluation are reviewed for Beta.
-
-#### Effective node labels
-
-- The effective node labels of a node are the labels of the Node object whose key is not a managed key, together with the virtual node labels of the node.
-  Kueue ignores a label of the Node object whose key is a managed key (see [A Node object can have a label with a managed key](#a-node-object-can-have-a-label-with-a-managed-key)).
-  Two sources cannot set the same key, because configuration validation rejects overlapping managed keys.
-- When several objects of one source set the same key on a node, the object that is last in the order of namespace and name wins.
-- The result is the same whether Kueue sees the Node object or the watched object first.
-- TAS reads the effective node labels wherever it reads node labels: to match nodes to a `ResourceFlavor`, to build the `Topology` levels, and to check the node selector and node affinity of a PodSet.
-  Capacity, taints and readiness still come from the Node object.
-- A change of the effective node labels has the same effect as a label change of the Node object.
-  TAS reads the new labels in the next scheduling cycle, and Kueue uses the effective node labels when matching nodes to TAS flavors to requeue inadmissible workloads on virtual-label changes, Node updates (such as readiness, taints, unschedulable state, or allocatable changes), and freed non-TAS or residual TAS Pod capacity.
-
-#### Flavor eligibility
+### Flavor eligibility
 
 Only an eligible flavor can enforce a managed key.
 Its `TopologyAssignment` names nodes, so Kueue pins each Pod to a node that TAS checked against the effective node labels.
@@ -601,79 +478,71 @@ Any other flavor leaves the choice of the node to `kube-scheduler`, which does n
 When Kueue assigns flavors to a PodSet, a flavor that is not eligible does not fit if one of these is true:
 
 - The PodSet uses a managed key.
-- The Pod template of the PodSet carries the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
+- The Pod template of the PodSet has the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
 - `spec.nodeLabels` of the flavor has a managed key.
 - A level of the `Topology` of the flavor is a managed key.
 
-Kueue checks the second condition whenever `TASVirtualNodeLabels` is enabled, even when the replica has no matching source configured or `virtualNodeLabels.sources` is empty.
+The `QuotaReserved` condition of the Workload then has the message `Flavor "<name>" does not support virtual node labels`.
+A managed key in a preferred node affinity term does not make a flavor unfit, because a preference needs no enforcement.
 
-The `QuotaReserved` condition of the Workload then has the message `Flavor "<name>" does not support virtual node labels`, next to the other reasons why flavors do not fit.
-If the flavor is a TAS flavor whose topology information is not yet in the TAS cache, the message is instead `Flavor "<name>" information missing in TAS cache`.
-
-In a ClusterQueue that has flavors with and without TAS, a PodSet gets a TAS flavor only when it has a TAS annotation.
-There, a PodSet that uses a managed key needs such an annotation, for example `kueue.x-k8s.io/podset-unconstrained-topology: "true"`.
-
-A managed key in a preferred node affinity term does not make a flavor unfit, because a preference does not need to be enforced.
-
-A flavor without TAS can give only quota for a resource that the Pods do not request, such as the output of a resource transformation.
-Such a flavor does not choose nodes, so the first two conditions do not apply to it when the PodSet has a TAS annotation.
-The `spec.nodeLabels` condition still applies to it.
+A flavor without TAS can give quota for resources that the Pods do not request, such as the output of a resource transformation.
+For a PodSet with a TAS annotation, the first two conditions do not apply to such a flavor, because the TAS flavor chooses the nodes.
 
 Ungating does not change.
 The `TopologyAssignment` of an eligible flavor has only the `kubernetes.io/hostname` level, so Kueue adds only that node selector to the Pod.
 
-#### Removal of managed keys from Pods
+### Removal of managed keys from Pods
 
-Kueue's Pod mutating webhook changes a Pod at creation when the Pod has the `kueue.x-k8s.io/topology` scheduling gate.
+Kubernetes rejects an update that removes a node selector entry or a required node affinity expression from a Pod, also while the Pod has scheduling gates.
+Kueue therefore removes the managed keys when the Pod is created, in its Pod mutating webhook.
+
+The webhook changes a Pod that has the `kueue.x-k8s.io/topology` scheduling gate.
 The Pods of a job that Kueue admitted with TAS have the gate, and the webhook adds it to the Pods of the Pod-based integrations.
-The Pod template of a job object keeps its managed keys.
-
 The webhook:
 
 1. Removes the managed keys from the node selector.
-2. Removes the expressions with a managed key from each term of the required node affinity.
-   If a term has no expression or field left, the webhook removes the whole required node affinity.
-   The terms are alternatives, and TAS can choose a node that matches only this term.
-3. Removes the expressions with a managed key from each term of the preferred node affinity, and removes a term that has no expression or field left.
-4. Lists the removed keys in `kueue.x-k8s.io/dropped-virtual-node-labels`.
+2. Removes the expressions with a managed key from each term of the required and the preferred node affinity.
+   If a required term has no expression or field left, the webhook removes the whole required node affinity.
+   The terms are alternatives, so the node that TAS chose can match only this term and fail the others.
+3. Lists the removed keys in the `kueue.x-k8s.io/dropped-virtual-node-labels` annotation.
 
-Step 2 is safe because of [flavor eligibility](#flavor-eligibility): TAS checks the original terms and pins the Pod to one node.
+The removal is safe because of [flavor eligibility](#flavor-eligibility): TAS checks the original constraints and pins the Pod to one node.
 
-For a Pod of a Pod-based integration, the webhook also:
+The Pod template of a job keeps its managed keys, so the PodSet of the Workload has them.
+Kueue copies `spec.nodeLabels` of the flavor to the Pod template of a job as today, and the webhook removes the managed keys from its Pods.
+A Pod of a Pod-based integration exists before Kueue assigns a flavor, so Kueue does not copy the managed keys of the flavor to that Pod.
 
-- Computes the role hash of the Pod before it removes the keys.
-  The role hash also covers the constraints that the annotation already records.
+### Workloads that Kueue builds from Pods
+
+For the `pod` and `deployment` integrations, Kueue builds the Workload from the Pods, after the webhook removed the managed keys.
+The webhook therefore records the removed constraints of each Pod of a Pod-based integration in the `kueue.x-k8s.io/virtual-node-label-constraints` annotation (see [Annotations](#annotations)).
+Kueue uses the recorded constraints in the PodSet, and TAS checks them like the constraints of a job.
+
+- The webhook computes the role hash of a Pod before it removes the managed keys.
   Pods that differ only in managed keys then stay in different PodSets.
-- Records the removed constraints in `kueue.x-k8s.io/virtual-node-label-constraints` (see [Pod annotations](#pod-annotations)).
+- Kueue's Pod validating webhook checks the annotation.
+  It rejects an invalid value and a node selector key that is not a managed key.
+  It also rejects a recorded node affinity that, without its managed keys, differs from the node affinity of the Pod.
+  After the creation of the Pod, the annotation is immutable.
+  A value that passes has the same effect as the same constraints in the Pod spec, so a user gains nothing by setting the annotation.
 
-When Kueue builds the Workload from such a Pod (for `pod` and `deployment`), it adds the recorded node selector entries to the node selector of the Pod.
-A recorded entry does not replace an entry of the Pod with the same key.
-When the annotation has a `nodeAffinity`, Kueue uses it in place of the node affinity of the Pod.
-If any Pod of a PodSet carries the annotation with a non-empty `nodeSelector` or with a required node affinity that differs from the Pod spec, Kueue also copies the annotation to the Pod template of the PodSet in the Workload.
-When only preferred node affinity terms changed (or the annotation is empty), Kueue does not copy it, so a flavor without TAS still fits.
-When Kueue starts a Pod of a Pod-based integration, it does not copy managed keys from `spec.nodeLabels` of the flavor to the Pod, and it adds these keys to `kueue.x-k8s.io/dropped-virtual-node-labels`.
-For a job object, Kueue copies them to the Pod template as today, and the webhook removes them from the Pods.
+The other Pod-based integrations build the Workload from the Pod template of the parent object, which keeps its managed keys, so they do not read the annotation.
 
-The API server can call the webhook more than once for one request, and a user can set the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
-A call on a Pod without managed keys changes nothing.
-When the annotation exists and the webhook removes managed keys, the webhook adds the removed node selector entries to the annotation.
-An entry from the Pod replaces a recorded entry with the same key.
-The webhook records the node affinity only if the annotation has none.
-If the annotation has a node affinity and Kueue's Pod mutating webhook removes a managed key from the node affinity of the Pod, it rejects the Pod, because it cannot merge the two.
+### Change of the sources
 
-#### Rollout and rollback
-
-Kueue reads `virtualNodeLabels` only at startup, so a change of `sources` restarts every replica.
+Kueue reads `virtualNodeLabels` only at startup, so a change of the sources needs a restart of every replica.
 During the restart, one replica can remove a managed key from a Pod while another replica admits the Workload and does not check that key.
+The admin therefore holds admission on the ClusterQueues that use the changed managed keys.
+Two more rules keep the constraints of the Pods:
 
-- If `TASVirtualNodeLabels` is enabled, a replica without the source still needs an eligible flavor for a PodSet that carries `kueue.x-k8s.io/virtual-node-label-constraints`.
-  An admin therefore enables the feature gate on all replicas before adding the first source, and disables it only after removing all sources and the pending Pods that carry the annotation.
-- Kueue removes a managed key from Pods and ignores it on Node objects, whether or not Node objects have a label with that key.
-  An admin can therefore add a source while the Node labels are still present, compare the placement, and remove the Node labels later.
-  Pods that were created before the source keep their managed keys and need the Node labels until they finish.
-  A rollback needs the Node labels again.
-- Other Workloads are not protected during the restart.
-  The admin must hold admission on a ClusterQueue that uses the changed managed keys and has an ineligible flavor, a Pod-based integration other than `pod` and `deployment`, or a `NotIn` or `DoesNotExist` node affinity on these keys.
+- **First source**: The admin enables the feature gate on all replicas before adding the first source.
+  A replica without the source then still needs an eligible flavor for a PodSet with the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
+- **Removal of a source**: The admin copies the data to Node labels again, removes the source, and then deletes the pending Pods from which Kueue removed managed keys.
+  These Pods are then created again with their constraints.
+  The admin disables the feature gate only after these steps, because Kueue then ignores the recorded constraints.
+
+Kueue ignores a managed key on Node objects, so an admin can add a source before removing the Node labels.
+A Pod that was created before the source keeps its managed keys and needs the Node labels.
 
 The user documentation gives the steps for a rollout and a rollback.
 
@@ -684,40 +553,46 @@ The user documentation gives the steps for a rollout and a rollback.
 | `kueue_virtual_node_labels_evaluations_total` | Counter | `source`, `result`, `replica_role` | Evaluations of the expression of a source. `result` is `success` or `error`. |
 | `kueue_virtual_node_labels_evaluation_duration_seconds` | Histogram | `source`, `replica_role` | Duration of one evaluation. |
 | `kueue_virtual_node_labels_nodes_enriched` | Gauge | `source`, `replica_role` | Distinct node names for which the source sets a label, including names without a Node object. |
-| `kueue_virtual_node_labels_source_synced` | Gauge | `source`, `replica_role` | `1` when the source has listed its objects, otherwise `0`. |
+| `kueue_virtual_node_labels_source_synced` | Gauge | `source`, `replica_role` | `1` when the source is synced, otherwise `0`. |
 
 The `source` label holds the kind and group of the source, for example `Partition.topology.example.com`.
-`kueue-controller-manager` logs when a source starts and finishes its first listing, when its kind is not served, when `namespace` is set for a cluster-scoped kind, and when an evaluation fails.
 
 ### Interactions
 
-- **TAS preemption and other TAS feature gates**, such as `TASRespectNodeAffinityPreferred`, `TASTopologySpreading`, `TASMultiLayerTopology` and `TASResidualPodAccounting`: they read the effective node labels.
-- **`ElasticJobsViaWorkloadSlicesWithTAS`**: Kueue checks a new workload slice against the effective node labels, and does not evict an existing slice when a virtual node label changes.
-- **`TASFailedNodeReplacement`**: Kueue still detects a failed node from the conditions and taints of the Node object.
-  A change of a virtual node label does not start a replacement, and Kueue checks a replacement node against the effective node labels.
-- **`TASNodeFeasibilityForAllLevels`**: with this feature gate TAS checks each node also when the `Topology` has no hostname level.
-  The `TopologyAssignment` still names domains with several nodes, so such a flavor is not eligible.
-- **`SchedulerLibraryIntegration` and `SchedulerLibraryDeepIntegration`**: the scheduler library runs inside Kueue and reads the effective node labels, and Kueue still pins each Pod to `kubernetes.io/hostname` before `kube-scheduler` runs.
-  `SchedulerLibraryDeepIntegration` must also restrict simulated Pods to the nodes of the topology snapshot of the flavor, so that it cannot select a node without a virtual topology level.
+#### Features that work without changes
+
+The TAS features in this list read node labels through the TAS cache, so they use the effective node labels.
+
+- TAS preemption, and the feature gates `TASRespectNodeAffinityPreferred`, `TASTopologySpreading`, `TASMultiLayerTopology` and `TASResidualPodAccounting`.
+- `ElasticJobsViaWorkloadSlicesWithTAS` and `TASFailedNodeReplacement`.
+  A change of a virtual node label does not evict a workload slice and does not start a node replacement.
+- `SchedulerLibraryIntegration`: the scheduler library runs inside Kueue, and Kueue still pins each Pod to its node.
+- All job integrations that support TAS, except the Pod-based integrations (see the next list).
+- MultiKueue: each worker cluster has its own `virtualNodeLabels` section.
+  The manager cluster must not list the managed keys of a worker cluster.
+  Otherwise, it removes these keys from the Pods that it copies to the worker.
+
+#### Features that need extra code
+
+- **Pod-based integrations**: Kueue does not copy the managed keys of the flavor to their Pods.
+  For `pod` and `deployment`, Kueue also uses the recorded constraints of the Pods in the Workload (see [Workloads that Kueue builds from Pods](#workloads-that-kueue-builds-from-pods)).
+- **Inadmissible workload requeue** ([KEP-16450](../16450-configurable-inadmissible-workload-requeuer/README.md)): a change of the effective node labels is a new requeue trigger.
+  If the watched objects change often, a longer `inadmissibleWorkloadRequeuer.batchPeriod` reduces the number of requeues.
+- **`SchedulerLibraryDeepIntegration`**: the simulation must restrict Pods to the nodes of the topology snapshot of the flavor, so that it cannot select a node without a virtual topology level.
   This work is an Alpha prerequisite (see [Alpha](#alpha)).
-  Delegation to `kube-scheduler` without a hostname pin (for example with native Kubernetes `PodGroup` objects) is not supported, because `kube-scheduler` reads only Node objects.
-  If the simulator profiles later enable `InterPodAffinity` or `PodTopologySpread`, the simulation accepts a managed key as a `topologyKey`, but `kube-scheduler` checks it against the Node objects.
-- **Inadmissible workload requeue** ([KEP-16450](../16450-configurable-inadmissible-workload-requeuer/README.md)): a change of the effective node labels is a requeue trigger.
-  Frequent changes of the watched objects cause an inadmissible workload requeue in every batch period.
-  A longer `inadmissibleWorkloadRequeuer.batchPeriod` reduces their number.
-- **`ProvisioningRequest` and `CapacityBufferACC`**: not supported in Alpha for a PodSet that uses a managed key, or for a flavor with a managed key in `spec.nodeLabels`.
-  Kueue copies these node selectors to the Pod templates that it creates for those admission checks.
-  The autoscaler finds no node group with these labels, so the admission check does not become `Ready`.
-- **`DQOLocalCapacityProvider`**: not supported in Alpha for a flavor whose `spec.nodeLabels` or `Topology` levels use a managed key.
-  The local capacity provider reads only the labels of the Node object, so it counts no matching node for such a flavor.
-- **MultiKueue**: virtual node labels belong to a worker cluster.
-  Each worker cluster needs its own `virtualNodeLabels` section, and the manager cluster must not list worker-only managed keys in `virtualNodeLabels`.
-  Otherwise, on the manager, flavor eligibility rejects a non-TAS flavor and Kueue's Pod mutating webhook strips managed keys from a Pod before copying it and its annotations to the worker.
-  A worker without `TASVirtualNodeLabels` then ignores the recorded annotation, and a worker with different managed keys rejects the Pod.
-- **DRA**: a node selector of a `ResourceSlice` must not have a managed key, because `kube-scheduler` checks it against the Node object.
-- **Job integrations**: the feature covers every integration that supports TAS.
-- **`topologySpreadConstraints`, `podAffinity` and `podAntiAffinity`**: Kueue does not remove managed keys from these fields.
-  `kube-scheduler` checks them against the Node objects, which do not have the labels.
+
+#### Combinations that are not supported
+
+The Beta criteria review only `ProvisioningRequest`, `CapacityBufferACC`, `DQOLocalCapacityProvider` and a `Topology` without a hostname level.
+
+- **A flavor without TAS, or a `Topology` without a hostname level**, also with `TASNodeFeasibilityForAllLevels`: see [Flavor eligibility](#flavor-eligibility).
+- **Placement by `kube-scheduler`**: `kube-scheduler` reads only Node objects, so virtual node labels work only when Kueue TAS chooses the node.
+  A topology constraint of Kubernetes Workload-Aware Scheduling on a managed key is not supported.
+  Delegation to `kube-scheduler` without a hostname pin, for example with native Kubernetes `PodGroup` objects, is also not supported.
+- **`topologySpreadConstraints`, `podAffinity` and `podAntiAffinity`** with a managed key: Kueue does not remove managed keys from these fields, and `kube-scheduler` checks them against the Node objects.
+- **`ProvisioningRequest` and `CapacityBufferACC`**, for a PodSet that uses a managed key or a flavor with a managed key in `spec.nodeLabels`: the autoscaler finds no node group with these labels.
+- **`DQOLocalCapacityProvider`**, for a flavor with a managed key in `spec.nodeLabels` or in its `Topology` levels: the provider reads only Node objects.
+- **DRA**: a node selector of a `ResourceSlice` with a managed key, because `kube-scheduler` checks it against the Node object.
 
 ### Test Plan
 
@@ -731,21 +606,22 @@ None.
 
 #### Unit tests
 
-- Configuration validation: each rule in [Configuration validation](#configuration-validation), and the scope check of `namespace` at discovery.
+- Configuration validation: each rule in [Configuration validation](#configuration-validation).
+- The disabled feature gate: no validation, and Kueue ignores `virtualNodeLabels` and both annotations.
 - Evaluation: the accepted form and each rejected form of the result, both kinds of managed keys, and the cost limit.
-- Effective node labels: both orders of arrival, a Node label with a managed key, several objects of one source, a deleted object, and a failed evaluation after a successful one.
-- Requeue of inadmissible workloads after a change of a virtual node label, of a Node object, or of the Pod usage.
-- Flavor eligibility: each of the four conditions, for an eligible flavor and for each type of ineligible flavor.
-- Removal of managed keys from Pods: each field, a second call of the webhook, an existing annotation, and the role hash.
-- Pod validation, and a Workload built from Pods with recorded constraints.
+- Effective node labels: a Node label with a managed key, a deleted object, and a failed evaluation after a successful one.
+- Several objects that set the same key on a node, also after a failed evaluation of the winning object.
+- Flavor eligibility: each of the four conditions, for an eligible flavor, for each type of ineligible flavor, and for a flavor that gives only quota.
+- Removal of managed keys from Pods: each field, a repeated call of the webhook that changes nothing, and the role hash.
+- Pod validation, and a Workload built from Pods with recorded constraints, also on only some Pods of a PodSet.
+- Requeue of inadmissible workloads after a change of a virtual node label.
 - `SchedulerLibraryIntegration` and `SchedulerLibraryDeepIntegration`: placement and preemption with virtual node labels.
 
 #### Integration tests
 
-- A source whose custom resource definition is installed before or after Kueue starts: Kueue admits Workloads only after the source has listed its objects.
+- Kueue admits Workloads only after each source is synced, also when the custom resource definition is installed after Kueue starts.
 - A source with `labelSelector` ignores non-matching objects, and removes the labels of an object that stops matching.
 - A Job and a plain Pod that use managed keys are admitted on nodes whose Node objects do not have the labels, and their Pods have no managed key.
-- A Pod group and a plain Pod on a flavor with a managed key in `spec.nodeLabels` have no managed key, and `kueue.x-k8s.io/dropped-virtual-node-labels` lists the removed keys.
 - A Workload that waits for a label value is admitted after an update of the watched object.
 - A Workload that uses a managed key stays pending, with the message, in a ClusterQueue without an eligible flavor.
 
@@ -765,22 +641,18 @@ The test also checks that the metrics are exposed.
 
 #### Beta
 
-- The feature gate is enabled by default.
-- Reported bugs are fixed.
+- The feature gate is enabled by default, and reported bugs are fixed.
 - A scale test shows the CPU and memory use of `kueue-controller-manager` and the admission latency with thousands of nodes and frequent updates of the watched objects.
 - The behavior with `ProvisioningRequest`, `CapacityBufferACC` and `DQOLocalCapacityProvider` is defined.
 - Kueue reports a Node object that has a label with a managed key, and a value that differs from the virtual node label.
 - These choices are reviewed again with user feedback:
-  - Support for a `Topology` without a hostname level (see [Alternatives](#alternatives)).
-  - The sources in an API object instead of the Configuration (see [Alternatives](#alternatives)).
+  - The sources in an API object instead of the Configuration, so that a change needs no restart.
+  - Support for a `Topology` without a hostname level.
   - An API field instead of the `kueue.x-k8s.io/virtual-node-label-constraints` annotation.
   - A source that is not synced blocks only the flavors that use its managed keys.
-  - A rejection, at admission, of a Workload whose Pods Kueue's Pod mutating webhook does not handle.
-  - A rejection or check of a Pod that has a managed key absent from its Workload.
-  - Allowing multiple sources to manage overlapping keys with a precedence rule (see [Alternatives](#alternatives)).
-  - More than one source for a group and kind.
-  - A configurable evaluation-failure policy (for example, clearing versus retaining an object's virtual labels on error), handling of overlapping objects within one source, and a gauge for objects currently failing evaluation.
-  - A change of `sources` that needs no pause or drain of admission.
+  - The policy for a failed evaluation (remove or keep the labels of the object), and the precedence between objects that set the same key on a node.
+  - Overlapping managed keys between sources, with a precedence rule, and more than one source for a group and kind.
+    Alpha rejects both, and a later release can relax these rules.
 
 #### Stable
 
@@ -793,7 +665,10 @@ The test also checks that the metrics are exposed.
 ## Drawbacks
 
 - `kueue-controller-manager` runs CEL expressions from the Configuration and watches kinds that Kueue does not define.
-- Every Pod that TAS places must pass through Kueue's Pod mutating webhook, and the `pod` integration must be enabled.
+- Only Kueue knows the virtual node labels.
+  `kube-scheduler`, autoscalers and other components that read Node objects do not see them, and `kubectl` does not show them.
+- Every Pod that TAS places must pass through Kueue's Pod mutating webhook, so the `pod` integration must be enabled.
+  The Pod then differs from the Pod template of its job.
 - A change of the sources needs a restart of `kueue-controller-manager`.
 
 ## Alternatives
@@ -801,17 +676,17 @@ The test also checks that the metrics are exposed.
 ### Copy the data to Node labels
 
 This is what admins and external controllers do today.
-For example, [Topograph](https://github.com/dsx-ai-factory/topograph) discovers cluster network and accelerator topology and writes Node labels (`fabric.topograph.run/tier-N`, `accelerator.topograph.run/domain`, and `accelerator.topograph.run/sub-domain`) in its `k8s` engine, targeting schedulers including Kueue TAS.
+For example, the `k8s` engine of [Topograph](https://github.com/dsx-ai-factory/topograph) writes the network and accelerator topology to Node labels for schedulers such as Kueue TAS.
 Node labels work well for static physical topology that changes rarely.
-However, the watch-amplification cost in [Motivation](#motivation) applies to any writer of Node labels, not only manual copying, whenever labels change often.
-Topograph also does not publish node or partition health, so fast-changing state such as partition health is the main case that benefits from avoiding Node label updates.
-(Topograph's separate `nfd` engine writes NFD `NodeFeature` and `NodeFeatureGroup` custom resources instead of Node labels, which virtual node labels can complement rather than replace.)
+However, the watch cost in [Motivation](#motivation) applies to every writer of Node labels, not only to manual copies, when the labels change often.
+Topograph also does not publish the health of nodes or partitions, so data such as partition health is the main case for virtual node labels.
 
 ### A Kueue API object that holds the labels of each node
 
 A hardware controller, or an adapter for it, writes the labels of each node to an object of a new Kueue kind.
 Kueue then needs no CEL expressions and watches only its own kind.
-This KEP does not choose it because each vendor needs an adapter that keeps a second copy of the data in a Kueue format, and each change of the data becomes one more write to the API server.
+This KEP does not choose it.
+Each vendor needs an adapter that keeps a second copy of the data, and each change of the data becomes one more write to the API server.
 
 ### Sources in an API object instead of the Configuration
 
@@ -819,52 +694,34 @@ An API object can change without a restart and can report errors in its status.
 This KEP does not choose it for Alpha.
 A user who can create such an object makes `kueue-controller-manager` watch any kind that it can read and run any expression.
 The Configuration limits this to the admin who deploys Kueue, and it already holds CEL expressions, in the device selectors of the DRA integration.
-The Beta criteria review this choice again.
-
-### Allow multiple sources to manage the same key
-
-Kueue could allow two sources to declare overlapping `managedKeys` or `managedKeyPrefixes` and resolve conflicts by list order (for example, later source wins).
-This can help when migrating from one custom resource kind to another or layering override sources.
-In Alpha, validation rejects overlapping keys and prefixes across sources to keep ownership unambiguous.
-Relaxing this check later is backwards-compatible, and the Beta criteria review it again.
 
 ### A sync policy for each source
 
-A `syncPolicy` field of a source could let Kueue admit Workloads before the source has listed its objects, for example for a kind that is installed after Kueue.
+A `syncPolicy` field of a source lets Kueue admit Workloads before the source is synced, for example for a kind that is installed after Kueue.
 This KEP does not add it, because the need is not proven.
 If users need it, a general option for all the kinds that Kueue watches is better than an option for virtual node labels only.
 
 ### State the constraint in a Kueue annotation instead of the node selector
 
-A user could state a constraint on a virtual node label in an annotation of the Pod template, next to the TAS annotations, and Kueue would skip copying managed keys from `spec.nodeLabels` of a flavor when starting a workload or Pod.
+A user states a constraint on a virtual node label in an annotation of the Pod template, next to the TAS annotations.
 Then `kube-scheduler` never sees a managed key, and Kueue removes nothing from Pods.
-This KEP does not choose it because existing workloads and external controllers that already set `nodeSelector` and `nodeAffinity` for those labels would require manifest or code changes, and users would need a second syntax for node constraints alongside standard Kubernetes `nodeSelector` and `nodeAffinity`.
-
-### Remove the managed keys when Kueue ungates the Pod
-
-Kubernetes rejects an update that removes a node selector entry or an expression of the required node affinity from a Pod, also while the Pod has scheduling gates.
+This KEP does not choose it.
+Existing workloads and controllers that set `nodeSelector` and `nodeAffinity` need changes, and users need a second syntax for node constraints.
 
 ### Remove the managed keys from the Pod template of the job
 
-Kueue could remove the managed keys when it starts a job and restore them when it stops the job.
-This does not work for node affinity.
-Some job controllers, such as JobSet, reject a change of the node affinity of an existing job, and Kueue restores only labels, annotations, node selectors, tolerations and scheduling gates when it stops a job.
+Kueue removes the managed keys from the Pod template when it starts a job, and restores them when it stops the job.
+This does not work for node affinity, because some job controllers, such as JobSet, reject a change of the node affinity of an existing job.
 It also does not cover the Pod-based integrations.
 
 ### Support a Topology without a hostname level
 
-Kueue could pin each Pod to the nodes of its assigned domain with a node affinity that lists their hostnames, and record the domain in a Pod annotation.
-The list grows with the domain, and Kueue has to find, when it ungates the Pod, the nodes of the domain that match the removed constraints.
-The Beta criteria review this again.
-
-### Validate the Topology in a webhook
-
-A webhook could reject a `Topology` that has a managed key as a level and no hostname level.
-This KEP does not choose it.
-That webhook cannot check the PodSets and flavors that the [flavor eligibility](#flavor-eligibility) rule covers, and the rule is still needed for a `Topology` that exists before the admin adds a source.
+Kueue pins each Pod to the nodes of its assigned domain with a node affinity that lists their hostnames.
+The list grows with the domain, and Kueue must find, when it ungates the Pod, the nodes of the domain that match the removed constraints.
 
 ### Describe the data with DRA
 
 DRA ([KEP-2941](../2941-DRA/README.md)) describes the devices of a node and their attributes outside the Node object.
 It fits the health of a device.
-It does not give TAS the levels of a `Topology` or the node labels of a `ResourceFlavor`, and a workload must then request devices with ResourceClaims instead of node selectors.
+It does not give TAS the levels of a `Topology` or the node labels of a `ResourceFlavor`.
+A workload must also request devices with ResourceClaims instead of node selectors.
