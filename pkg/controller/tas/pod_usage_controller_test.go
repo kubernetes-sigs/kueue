@@ -576,7 +576,7 @@ func TestReconcileNotifiesFreedNodeOnUntrackPod(t *testing.T) {
 			}
 			freeCapacity := func() string {
 				t.Helper()
-				snapshot, err := cache.Snapshot(ctx)
+				snapshot, err := cache.Snapshot(ctx, schdcache.WithSchedulerSimulator())
 				if err != nil {
 					t.Fatal(err)
 				}

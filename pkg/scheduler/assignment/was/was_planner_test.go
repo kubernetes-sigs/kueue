@@ -356,7 +356,7 @@ func newTestSnapshot(ctx context.Context, t *testing.T, log logr.Logger, flavorQ
 		t.Fatalf("adding workload %q to the cache", victimName)
 	}
 
-	snapshot, err := cache.Snapshot(ctx)
+	snapshot, err := cache.Snapshot(ctx, schdcache.WithSchedulerSimulator())
 	if err != nil {
 		t.Fatalf("building snapshot: %v", err)
 	}
@@ -1577,7 +1577,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 				}
 			}
 
-			snapshot, err := cache.Snapshot(ctx)
+			snapshot, err := cache.Snapshot(ctx, schdcache.WithSchedulerSimulator())
 			if err != nil {
 				t.Fatalf("building snapshot: %v", err)
 			}

@@ -303,7 +303,8 @@ func (s *Snapshot) Log(log logr.Logger) {
 }
 
 type snapshotOption struct {
-	afsUsageLedger *queueafs.AfsUsageLedger
+	afsUsageLedger         *queueafs.AfsUsageLedger
+	withSchedulerSimulator bool
 }
 
 type SnapshotOption func(*snapshotOption)
@@ -311,6 +312,15 @@ type SnapshotOption func(*snapshotOption)
 func WithAfsUsageLedger(ledger *queueafs.AfsUsageLedger) SnapshotOption {
 	return func(o *snapshotOption) {
 		o.afsUsageLedger = ledger
+	}
+}
+
+// WithSchedulerSimulator initializes Snapshot's scheduling simulators
+// (ShallowSimulator and DeepSimulator) in setupTAS for active ClusterQueues
+// that use them.
+func WithSchedulerSimulator() SnapshotOption {
+	return func(o *snapshotOption) {
+		o.withSchedulerSimulator = true
 	}
 }
 
@@ -336,7 +346,7 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
 	if tasEnabled {
 		snap.nodesSnapshot = c.tasCache.nodesCache.snapshot()
-		if err := c.setupTAS(ctx, &snap); err != nil {
+		if err := c.setupTAS(ctx, &snap, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -476,12 +486,12 @@ func (c *Cache) snapshotActiveClusterQueues(
 	return nil
 }
 
-func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
+func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot, opts *snapshotOption) error {
 	// Set up native NodeFeasibilityEvaluator
 	snap.NativeNodeEvaluator = newNativeNodeEvaluator(snap.nodesSnapshot)
 
-	needsShallow := c.needsSimulator(kueue.KubeSchedulerShallowIntegration)
-	needsDeep := c.needsSimulator(kueue.KubeSchedulerDeepIntegration)
+	needsShallow := opts.withSchedulerSimulator && c.needsSimulator(kueue.KubeSchedulerShallowIntegration)
+	needsDeep := opts.withSchedulerSimulator && c.needsSimulator(kueue.KubeSchedulerDeepIntegration)
 	useSimulator := needsShallow || needsDeep
 	useDRAChecker := features.Enabled(features.KueueDRADeviceFeasibility)
 	if !useSimulator && !useDRAChecker {
