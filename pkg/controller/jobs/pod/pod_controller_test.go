@@ -399,6 +399,12 @@ func TestRun(t *testing.T) {
 	roleA := "role-a"
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	runInfoRoleA := []podset.PodSetInfo{{Name: kueue.NewPodSetReference(roleA)}}
+	invalidStartErr := apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "p1", nil)
+	invalidStartInterceptors := interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			return invalidStartErr
+		},
+	}
 
 	gatedGroupPod := func(name, cpu string) corev1.Pod {
 		return *testingpod.MakePod(name, metav1.NamespaceDefault).
@@ -517,15 +523,17 @@ func TestRun(t *testing.T) {
 		Obj()
 
 	testCases := map[string]struct {
-		initObjects  []client.Object
-		wl           *kueue.Workload
-		pods         []corev1.Pod
-		runInfo      []podset.PodSetInfo
-		isGroup      bool
-		featureGates map[featuregate.Feature]bool
-		wantErr      error
-		wantPods     []corev1.Pod
-		wantEvents   []utiltesting.EventRecord
+		initObjects   []client.Object
+		wl            *kueue.Workload
+		pods          []corev1.Pod
+		runInfo       []podset.PodSetInfo
+		isGroup       bool
+		interceptors  interceptor.Funcs
+		featureGates  map[featuregate.Feature]bool
+		wantErr       error
+		wantPermanent bool
+		wantPods      []corev1.Pod
+		wantEvents    []utiltesting.EventRecord
 	}{
 		"pod set info > 1 for the single pod": {
 			wl:       utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).Obj(),
@@ -533,6 +541,36 @@ func TestRun(t *testing.T) {
 			runInfo:  make([]podset.PodSetInfo, 2),
 			wantErr:  podset.ErrInvalidPodsetInfo,
 			wantPods: []corev1.Pod{*testingpod.MakePod("test-pod", metav1.NamespaceDefault).Obj()},
+		},
+		"invalid start for a single pod is permanent": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj(),
+			pods: []corev1.Pod{*testingpod.MakePod("p1", metav1.NamespaceDefault).
+				Image("", nil).
+				Request(corev1.ResourceCPU, "1").
+				KueueSchedulingGate().
+				Obj()},
+			runInfo:       []podset.PodSetInfo{{Name: kueue.DefaultPodSetName}},
+			interceptors:  invalidStartInterceptors,
+			wantErr:       invalidStartErr,
+			wantPermanent: true,
+			wantPods: []corev1.Pod{*testingpod.MakePod("p1", metav1.NamespaceDefault).
+				Image("", nil).
+				Request(corev1.ResourceCPU, "1").
+				KueueSchedulingGate().
+				Obj()},
+		},
+		"invalid start for a pod group is not permanent": {
+			wl:           wlWithRoleA("1"),
+			pods:         []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo:      runInfoRoleA,
+			isGroup:      true,
+			interceptors: invalidStartInterceptors,
+			wantErr:      invalidStartErr,
+			wantPods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
 		},
 		"honest group within reservation is ungated": {
 			wl:       wlWithRoleA("1"),
@@ -837,6 +875,7 @@ func TestRun(t *testing.T) {
 				WithIndex(&corev1.LimitRange{}, utilindexer.LimitRangeHasContainerOrPodType, utilindexer.IndexLimitRangeHasContainerOrPodType).
 				WithObjects(tc.initObjects...).
 				WithLists(&corev1.PodList{Items: tc.pods}).
+				WithInterceptorFuncs(tc.interceptors).
 				Build()
 			recorder := &utiltesting.EventRecorder{}
 
@@ -845,8 +884,9 @@ func TestRun(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("error mismatch (-want +got):\n%s", diff)
 			}
-			if tc.wantErr != nil && podset.IsPermanent(tc.wantErr) && !podset.IsPermanent(gotErr) {
-				t.Errorf("got error %v, want permanent", gotErr)
+			wantPermanent := podset.IsPermanent(tc.wantErr) || tc.wantPermanent
+			if gotPermanent := podset.IsPermanent(gotErr); gotPermanent != wantPermanent {
+				t.Errorf("got permanent = %t, want %t (error: %v)", gotPermanent, wantPermanent, gotErr)
 			}
 
 			gotPods := make([]corev1.Pod, len(tc.pods))
