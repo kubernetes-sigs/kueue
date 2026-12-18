@@ -12,7 +12,7 @@ A `PreemptionConfig` made of BuiltIn rules runs the same classical or Fair Shari
 This file gives the rules and passes for every `spec.preemption` setting.
 [Expressing `spec.preemption` in a `PreemptionConfig`](README.md#expressing-specpreemption-in-a-preemptionconfig-since-v022) explains how an admin moves a ClusterQueue.
 
-- Kueue does not generate these configs: the admin creates the `PreemptionConfig`, references it from the ClusterQueue, and sets the `spec.preemption` policies to `Never`.
+- Kueue does not generate these configs: the admin creates the `PreemptionConfig` and references it from the ClusterQueue, where it replaces `spec.preemption`.
 - Global Fair Sharing decides which section applies: [Fair Sharing](#fair-sharing-preemption) when it is enabled, [classical](#classical-preemption) otherwise.
 - All rules use `algorithm: BuiltIn` and the `Always` trigger.
 - A rule is needed only when its setting asks for it, and a pass without rules is left out.
@@ -50,10 +50,10 @@ This base selector matches workloads that use a needed resource their ClusterQue
 
 Classical preemption makes up to two attempts, and each becomes a pass:
 
-| Pass | `preemptorBorrowing` | Rules | What it does |
-| ---- | -------------------- | ----- | ------------ |
-| `borrowing` | `Allowed` | `local`, `hierarchical-reclaim`, `borrow` | Lets the preemptor ClusterQueue borrow. In other ClusterQueues, it takes only hierarchical reclaim candidates and, with the `borrow` rule, lower-priority candidates up to the threshold. |
-| `non-borrowing` | `Forbidden` | `local`, `reclaim` | Takes any candidate that `reclaimWithinCohort` allows, as long as the preemptor ClusterQueue ends within its nominal quota. |
+| Pass | `preemptorQuota` | Rules | What it does |
+| ---- | ---------------- | ----- | ------------ |
+| `borrowing` | `Any` | `local`, `hierarchical-reclaim`, `borrow` | Lets the preemptor ClusterQueue borrow. In other ClusterQueues, it takes only hierarchical reclaim candidates and, with the `borrow` rule, lower-priority candidates up to the threshold. |
+| `non-borrowing` | `WithinNominal` | `local`, `reclaim` | Takes any candidate that `reclaimWithinCohort` allows, as long as the preemptor ClusterQueue ends within its nominal quota. |
 
 - **Order:** `borrowing` runs first, for every setting.
 - **No reclaim:** when `reclaimWithinCohort` is `Never`, there are no passes, and the default single pass runs `local`.
@@ -79,8 +79,8 @@ spec:
       candidateSelectors:
         - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromPreemptorSubtree}
   passes:
-    - {name: borrowing, preemptorBorrowing: Allowed, ruleNames: [local, hierarchical-reclaim]}
-    - {name: non-borrowing, preemptorBorrowing: Forbidden, ruleNames: [local, reclaim]}
+    - {name: borrowing, preemptorQuota: Any, ruleNames: [local, hierarchical-reclaim]}
+    - {name: non-borrowing, preemptorQuota: WithinNominal, ruleNames: [local, reclaim]}
 ```
 
 The README shows the [same config with `borrowWithinCohort`](README.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022).
