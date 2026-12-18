@@ -652,10 +652,9 @@ One inherent risk is users deploying ill-defined preemption configs that could l
 
 A config with BuiltIn rules must list every part of the policy it replaces.
 If it leaves out the hierarchical reclaim rule or the classical passes, it reclaims less, or in another order, than the `spec.preemption` it was meant to match.
-Mitigations:
+Kueue does not reject such configs, including ones that can loop: for example, a `quota: Borrowing` selector without `priority.comparison: LessThan` in a pass that allows borrowing lets two borrowing ClusterQueues preempt each other (see [Caveats](#caveats)).
 
-1. **Ready-made configs** — [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) gives the rules and passes for every `spec.preemption` setting.
-2. **Validation** — Under classical preemption, the webhook rejects a BuiltIn rule that could preempt any borrower while the preemptor ClusterQueue borrows (see [admission webhooks](#interaction-with-global-fair-sharing-configuration-and-admission-webhooks-since-v022)).
+Mitigation: [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) gives the rules and passes for every `spec.preemption` setting.
 
 #### Performance degradation
 
@@ -1566,9 +1565,6 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
   - BuiltIn rules use earlier trigger tiers than Configurable rules, and no tier has both.
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
-- When global Fair Sharing is off:
-  - A BuiltIn selector with `quota: Borrowing` in a pass with `preemptorBorrowing: Allowed` (including the default pass) must set `priority.comparison: LessThan`.
-    Otherwise two borrowing ClusterQueues could preempt each other; `borrowWithinCohort` has the same requirement.
 - When global Fair Sharing is on:
   - Rejects `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules, and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
     Fair Sharing preemption has no borrowing and non-borrowing attempts; what these fields should mean there is left for a later version.
@@ -1596,7 +1592,7 @@ They do not apply to the candidates of Configurable rules.
 **Mixed cohorts:**
 A cohort can mix `ClusterQueue`s using `spec.preemption` and `ClusterQueue`s using `PreemptionConfig` (for example, during migration).
 Quota, DRS accounting, and admission order remain shared across the cohort.
-To avoid cross-CQ preemption loops, use BuiltIn rules, or strict lower-priority selectors on Configurable rules.
+To avoid cross-CQ preemption loops, use the BuiltIn rules and passes of the [mapping file](SPEC_PREEMPTION_TRANSLATION.md), or strict lower-priority selectors.
 
 #### Expressing `spec.preemption` in a `PreemptionConfig` (since v0.22)
 
@@ -1677,7 +1673,6 @@ to implement this enhancement.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with Configurable rules.
-   - With global Fair Sharing off, reject a BuiltIn `quota: Borrowing` selector without `priority.comparison: LessThan` in a pass with `preemptorBorrowing: Allowed`.
    - With global Fair Sharing on, reject `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
