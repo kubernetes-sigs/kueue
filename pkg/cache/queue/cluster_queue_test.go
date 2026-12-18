@@ -277,6 +277,41 @@ func TestPushOrUpdateRequeueStateChanged(t *testing.T) {
 	}
 }
 
+func TestPushOrUpdatePreemptionGateClosedStaysInadmissible(t *testing.T) {
+	now := time.Now()
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+
+	wlOpen := utiltestingapi.MakeWorkload("workload-1", defaultNamespace).
+		Creation(now).
+		PreemptionGates(kueue.PreemptionGate{Name: "gate"}).
+		Obj()
+	workload.OpenPreemptionGate(wlOpen, "gate", metav1.NewTime(now))
+	cq.PushOrUpdate(workload.NewInfo(log, wlOpen))
+
+	popped := cq.Pop()
+	if popped == nil {
+		t.Fatal("expected popped workload")
+	}
+	cq.requeueIfNotPresent(log, popped, false, RequeueReasonNoFit, "")
+	if inadmissible, _ := cq.DumpInadmissible(); len(inadmissible) != 1 {
+		t.Fatalf("got %d inadmissible workloads after requeue, want 1", len(inadmissible))
+	}
+
+	wlClosed := wlOpen.DeepCopy()
+	workload.SetPreemptionGatePosition(wlClosed, "gate", kueue.PreemptionGatePositionClosed, metav1.NewTime(now))
+	cq.PushOrUpdate(workload.NewInfo(log, wlClosed))
+
+	if active, _ := cq.Dump(); len(active) != 0 {
+		t.Errorf("got %d active workloads after closing gate, want 0", len(active))
+	}
+	if got := cq.workloads.GetInadmissible(workload.Key(wlClosed)); got == nil {
+		t.Error("expected workload to stay inadmissible after closing gate")
+	} else if diff := cmp.Diff(wlClosed, got.Obj); diff != "" {
+		t.Errorf("inadmissible workload mismatch (-want,+got):\n%s", diff)
+	}
+}
+
 func TestPushOrUpdateGenerationChanged(t *testing.T) {
 	now := time.Now()
 
