@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -515,6 +514,14 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 					Request(corev1.ResourceCPU, "3").Obj(),
 			},
 		},
+		"running TAS pod does not notify freed node": {
+			objects: []client.Object{runningTASPod},
+		},
+		"non-TAS pod that becomes TAS frees non-TAS usage": {
+			seedNonTASPod:    runningNonTASPod,
+			objects:          []client.Object{runningTASPod},
+			wantPendingNodes: sets.New("node-a"),
+		},
 		"terminated TAS pod notifies freed node": {
 			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			objects:          []client.Object{terminatedTASPod},
@@ -554,12 +561,8 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 	for name, tc := range tests {
 		for _, enableVectorizedRequests := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s (VectorizedResourceRequests=%t)", name, enableVectorizedRequests), func(t *testing.T) {
-				featureGates := maps.Clone(tc.featureGates)
-				if featureGates == nil {
-					featureGates = make(map[featuregate.Feature]bool)
-				}
-				featureGates[features.VectorizedResourceRequests] = enableVectorizedRequests
-				features.SetFeatureGatesDuringTest(t, featureGates)
+				features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, enableVectorizedRequests)
+				features.SetFeatureGatesDuringTest(t, tc.featureGates)
 				ctx, log := utiltesting.ContextWithLog(t)
 
 				builder := utiltesting.NewClientBuilder().WithObjects(tc.objects...)
