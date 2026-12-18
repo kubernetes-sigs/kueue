@@ -5964,6 +5964,7 @@ var _ = ginkgo.Describe("Job controller with TAS and ElasticJobsViaWorkloadSlice
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		replacement := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, &origin)
 		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, replacement)
+		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(&origin))
 		var domain tas.TopologyDomainAssignment
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(gomega.Succeed())
