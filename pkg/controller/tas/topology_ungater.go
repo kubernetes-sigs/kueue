@@ -768,17 +768,17 @@ func readRankMappingsIfAvailable(log logr.Logger,
 		return nil, nil, nil
 	}
 
-	rankToDomainID := rankToDomainID(psa.TopologyAssignment)
+	domainIDsByRank := rankToDomainID(psa.TopologyAssignment)
 	for rank, pod := range result {
-		if lendFreeCapacity && rank >= len(rankToDomainID) {
+		if lendFreeCapacity && rank >= len(domainIDsByRank) {
 			continue
 		}
-		if rank >= int(*psa.Count) || rank >= len(rankToDomainID) {
+		if rank >= int(*psa.Count) || rank >= len(domainIDsByRank) {
 			// The assignment can cover fewer pods than the PodSet count (e.g. a slice size
 			// that does not evenly divide it), and an Indexed Job with completions above
 			// parallelism creates pods at ranks above the count.
 			log.V(3).Info("pod rank is out of range for the assigned topology domains, falling back to greedy assignment",
-				"pod", klog.KObj(pod), "rank", rank, "podSetCount", *psa.Count, "assignedPodCount", len(rankToDomainID))
+				"pod", klog.KObj(pod), "rank", rank, "podSetCount", *psa.Count, "assignedPodCount", len(domainIDsByRank))
 			return nil, nil, nil
 		}
 		// Lending ungates a pod into another rank's domain when its own domain is full,
@@ -787,7 +787,7 @@ func readRankMappingsIfAvailable(log logr.Logger,
 		if lendFreeCapacity || utilpod.HasGate(pod, kueue.TopologySchedulingGate) {
 			continue
 		}
-		expectedDomainID := rankToDomainID[rank]
+		expectedDomainID := domainIDsByRank[rank]
 		levelKeys := psa.TopologyAssignment.Levels
 		podLevelValues := utiltas.LevelValues(levelKeys, pod.Spec.NodeSelector)
 		podDomainID := utiltas.DomainID(podLevelValues)
@@ -799,7 +799,7 @@ func readRankMappingsIfAvailable(log logr.Logger,
 		}
 	}
 
-	return result, rankToDomainID, nil
+	return result, domainIDsByRank, nil
 }
 
 func rankToDomainID(ta *kueue.TopologyAssignment) []utiltas.TopologyDomainID {
