@@ -42,6 +42,7 @@ import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
 import { podCount } from "../utils/workloadStatus";
+import { WorkloadConditionType } from "../constants/workloadConditions";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
 // writes as "(UID: <workload-uid>, JobUID: <job-uid>)".
@@ -197,7 +198,9 @@ const Dashboard = () => {
                 {
                   workloads.filter((wl) =>
                     wl.status?.conditions?.some(
-                      (condition) => condition.type === "Finished" && condition.status === "True"
+                      (condition) =>
+                        condition.type === WorkloadConditionType.Finished &&
+                        condition.status === "True"
                     )
                   ).length
                 }
@@ -355,7 +358,7 @@ const Dashboard = () => {
                 );
                 // Determine Finished status
                 const finishedCondition = workload.status?.conditions?.find(
-                  (cond) => cond.type === "Finished" && cond.status === "True"
+                  (cond) => cond.type === WorkloadConditionType.Finished && cond.status === "True"
                 );
                 const statusIcon = finishedCondition ? (
                   <CheckCircle style={{ color: "green" }} />
@@ -390,7 +393,7 @@ const Dashboard = () => {
                       <TableCell className="admission-status-column">
                         {(() => {
                           const admittedCondition = workload.status?.conditions?.find(
-                            (cond) => cond.type === "Admitted"
+                            (cond) => cond.type === WorkloadConditionType.Admitted
                           );
                           const admissionStatus =
                             admittedCondition && admittedCondition.status === "True"
