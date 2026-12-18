@@ -148,7 +148,7 @@ func matchDevicesForSource(
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
-) ([]resourcev1.Device, field.ErrorList) {
+) ([]resourcev1.Device, []deviceID, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
 	selectorSelectors, compErrs := compileCELSelectors(
@@ -156,12 +156,12 @@ func matchDevicesForSource(
 		reqPath, "deviceSelector CEL compilation failed",
 	)
 	if len(compErrs) > 0 {
-		return nil, compErrs
+		return nil, nil, compErrs
 	}
 
 	sliceList, err := sliceCache.ListByDriver(ctx, driver)
 	if err != nil {
-		return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("failed to list ResourceSlices: %w", err))}
+		return nil, nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("failed to list ResourceSlices: %w", err))}
 	}
 	slices := eligibleSlices(ctx, sliceList)
 	log.V(5).Info("Listed ResourceSlices for device matching", "driver", driver, "slices", len(sliceList), "eligibleSlices", len(slices))
@@ -197,7 +197,7 @@ func processCounterCharge(
 ) (corev1.ResourceList, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
-	matched, errs := matchDevicesForSource(ctx, sliceCache, counterConfig.driver, counterConfig.deviceSelector, classSelectors, requestSelectors, reqPath)
+	matched, _, errs := matchDevicesForSource(ctx, sliceCache, counterConfig.driver, counterConfig.deviceSelector, classSelectors, requestSelectors, reqPath)
 	if len(errs) > 0 {
 		return nil, errs
 	}
@@ -225,6 +225,12 @@ func processCounterCharge(
 	)}
 }
 
+// deviceID identifies a device within the ResourceSlices of one driver.
+type deviceID struct {
+	pool   string
+	device string
+}
+
 func matchDevicesWithSelectors(
 	ctx context.Context,
 	slices []*resourcev1.ResourceSlice,
@@ -232,8 +238,9 @@ func matchDevicesWithSelectors(
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
-) ([]resourcev1.Device, field.ErrorList) {
+) ([]resourcev1.Device, []deviceID, field.ErrorList) {
 	var allMatched []resourcev1.Device
+	var ids []deviceID
 	for _, slice := range slices {
 		for i := range slice.Spec.Devices {
 			dev := &slice.Spec.Devices[i]
@@ -245,25 +252,26 @@ func matchDevicesWithSelectors(
 			}
 			if selectorMatch, err := evaluateSelectorsOnDevice(ctx, selectorSelectors, celDev); !selectorMatch {
 				if err != nil {
-					return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in deviceSelector for device %s: %w", dev.Name, err))}
+					return nil, nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in deviceSelector for device %s: %w", dev.Name, err))}
 				}
 				continue
 			}
 			if classMatch, err := evaluateSelectorsOnDevice(ctx, classSelectors, celDev); !classMatch {
 				if err != nil {
-					return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in DeviceClass selector for device %s: %w", dev.Name, err))}
+					return nil, nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in DeviceClass selector for device %s: %w", dev.Name, err))}
 				}
 				continue
 			}
 			if requestMatch, err := evaluateSelectorsOnDevice(ctx, requestSelectors, celDev); requestMatch {
 				allMatched = append(allMatched, *dev)
+				ids = append(ids, deviceID{pool: slice.Spec.Pool.Name, device: dev.Name})
 			} else if err != nil {
-				return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in request selector for device %s: %w", dev.Name, err))}
+				return nil, nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in request selector for device %s: %w", dev.Name, err))}
 			}
 		}
 	}
 
-	return allMatched, nil
+	return allMatched, ids, nil
 }
 
 func computeCounterCharges(

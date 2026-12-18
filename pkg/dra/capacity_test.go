@@ -393,6 +393,19 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		Device("d-0").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
 		Device("d-1").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
 		Obj()
+	splitXYSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Device("d-1").DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	xPoolSliceA := testingdra.MakeResourceSlice("x-pool", driverA).
+		Pool("x-pool", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	yPoolSliceA := testingdra.MakeResourceSlice("y-pool", driverA).
+		Pool("y-pool", 1, 1).
+		Device("d-0").DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Obj()
 	mixedSliceA := testingdra.MakeResourceSlice("a", driverA).
 		Pool("a", 1, 1).
 		Device("a-0").
@@ -487,6 +500,26 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		"a device without a requested dimension does not serve the count": {
 			slices:  []client.Object{onePixelSliceA},
 			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"a device with every requested dimension serves the count": {
+			slices:  []client.Object{xySliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {
+					"example.com/x": resource.MustParse("50"),
+					"example.com/y": resource.MustParse("50"),
+				},
+			},
+		},
+		"devices that each have only one requested dimension do not serve the count": {
+			slices:  []client.Object{splitXYSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"devices with the same name in different pools are different devices": {
+			slices:  []client.Object{xPoolSliceA, yPoolSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
 			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
 		},
 		"the errors of every driver are returned when no driver serves the request": {

@@ -354,7 +354,7 @@ func TestSelectorErrorPaths(t *testing.T) {
 		},
 		"request selector evaluation error": {
 			run: func() field.ErrorList {
-				_, errs := matchDevicesWithSelectors(ctx, slices, []dracel.CompilationResult{validSelector}, nil, nil, reqPath)
+				_, _, errs := matchDevicesWithSelectors(ctx, slices, []dracel.CompilationResult{validSelector}, nil, nil, reqPath)
 				return errs
 			},
 			wantField:  reqPath.String(),
