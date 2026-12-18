@@ -150,7 +150,22 @@ func newFirstFlavorHarness(t *testing.T, nodeCPU string) *firstFlavorHarness {
 			Obj()).
 		Obj()
 
-	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
+	return buildHarness(t, now, topology, nodes, resourceFlavors, []kueue.ClusterQueue{clusterQueue}, []kueue.Workload{*pending}, queues)
+}
+
+// harnessOption adjusts the scheduler a harness builds.
+type harnessOption func(*harnessConfig)
+
+type harnessConfig struct {
+	fairSharing *config.FairSharing
+}
+
+// withoutFairSharing builds the scheduler with fair sharing off, so the entries are ordered by
+// the classical iterator instead of the cohort tournament.
+func withoutFairSharing() harnessOption {
+	return func(c *harnessConfig) {
+		c.fairSharing = nil
+	}
 }
 
 func buildHarness(
@@ -159,15 +174,16 @@ func buildHarness(
 	topology kueue.Topology,
 	nodes []corev1.Node,
 	resourceFlavors []kueue.ResourceFlavor,
-	clusterQueue kueue.ClusterQueue,
-	pending kueue.Workload,
+	clusterQueues []kueue.ClusterQueue,
+	workloads []kueue.Workload,
 	queues []kueue.LocalQueue,
+	opts ...harnessOption,
 ) *firstFlavorHarness {
 	t.Helper()
 	ctx, log := utiltesting.ContextWithLog(t)
 	clientBuilder := utiltesting.NewClientBuilder().
 		WithLists(
-			&kueue.WorkloadList{Items: []kueue.Workload{pending}},
+			&kueue.WorkloadList{Items: workloads},
 			&kueue.TopologyList{Items: []kueue.Topology{topology}},
 			&corev1.NodeList{Items: nodes},
 			&kueue.LocalQueueList{Items: queues}).
@@ -189,7 +205,8 @@ func buildHarness(
 		cqCache.AddOrUpdateResourceFlavor(log, &resourceFlavors[i])
 		cqCache.AddOrUpdateTopology(log, &topology)
 	}
-	for _, cq := range []*kueue.ClusterQueue{&clusterQueue} {
+	for i := range clusterQueues {
+		cq := &clusterQueues[i]
 		if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
 			t.Fatalf("Inserting ClusterQueue %q in cache: %v", cq.Name, err)
 		}
@@ -208,10 +225,18 @@ func buildHarness(
 		}
 	}
 
-	scheduler := New(qManager, cqCache, cl, recorder,
+	cfg := harnessConfig{fairSharing: &config.FairSharing{}}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	schedulerOpts := []Option{
 		WithClock(t, testingclock.NewFakeClock(now)),
-		WithFairSharing(&config.FairSharing{}),
-		WithPreemptionExpectations(preemptexpectations.New()))
+		WithPreemptionExpectations(preemptexpectations.New()),
+	}
+	if cfg.fairSharing != nil {
+		schedulerOpts = append(schedulerOpts, WithFairSharing(cfg.fairSharing))
+	}
+	scheduler := New(qManager, cqCache, cl, recorder, schedulerOpts...)
 	wg := sync.WaitGroup{}
 	scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
 		func() { wg.Add(1) },
@@ -383,7 +408,7 @@ func newTwoFlavorHarness(t *testing.T) *twoFlavorHarness {
 			Request(corev1.ResourceCPU, "1020m").
 			Obj()).
 		Obj()
-	return &twoFlavorHarness{buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)}
+	return &twoFlavorHarness{buildHarness(t, now, topology, nodes, resourceFlavors, []kueue.ClusterQueue{clusterQueue}, []kueue.Workload{*pending}, queues)}
 }
 
 func (h *twoFlavorHarness) expectAdmittedOnSecondFlavor(t *testing.T) {
@@ -509,7 +534,7 @@ func newThreeFlavorHarness(t *testing.T) *threeFlavorHarness {
 			Request(corev1.ResourceCPU, "1020m").
 			Obj()).
 		Obj()
-	return &threeFlavorHarness{buildHarness(t, now, topology, nodes, flavors, clusterQueue, *pending, queues)}
+	return &threeFlavorHarness{buildHarness(t, now, topology, nodes, flavors, []kueue.ClusterQueue{clusterQueue}, []kueue.Workload{*pending}, queues)}
 }
 
 func (h *threeFlavorHarness) expectAdmittedOnThirdFlavor(t *testing.T) {
@@ -620,7 +645,7 @@ func newTwoPodSetHarness(t *testing.T) *firstFlavorHarness {
 				Obj(),
 		).
 		Obj()
-	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
+	return buildHarness(t, now, topology, nodes, resourceFlavors, []kueue.ClusterQueue{clusterQueue}, []kueue.Workload{*pending}, queues)
 }
 
 // TestScheduleReportsPlacementFailureWhenEveryFlavorIsRejected covers the group whose only
@@ -719,5 +744,123 @@ func newSingleFlavorGroupHarness(t *testing.T) *firstFlavorHarness {
 				Obj(),
 		).
 		Obj()
-	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
+	return buildHarness(t, now, topology, nodes, resourceFlavors, []kueue.ClusterQueue{clusterQueue}, []kueue.Workload{*pending}, queues)
+}
+
+// TestScheduleOrdersRetriedAssignmentBeforePriority covers the ordering consequence of the
+// retry. Entries are ranked by the flavors they borrow on before priority, so a Workload that
+// the retry moves from a nominal flavor to a borrowing one has to be ranked on the borrowing
+// assignment: otherwise it is picked first, takes the lendable quota from the Cohort, and a
+// higher-priority Workload that borrows is left out.
+//
+// cq-low's only nominal flavor cannot place its PodSet and its second flavor has no quota of
+// its own, so its Workload is nominated on the nominal flavor and the retry moves it onto the
+// borrowing one. cq-high has no quota at all and borrows from cq-lender. Both PodSets are
+// 1020m on a 2-CPU node, so only one of them can be placed.
+func TestScheduleOrdersRetriedAssignmentBeforePriority(t *testing.T) {
+	for _, fairSharing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fairSharing=%v", fairSharing), func(t *testing.T) {
+			var opts []harnessOption
+			if !fairSharing {
+				opts = append(opts, withoutFairSharing())
+			}
+			h := newPriorityOrderingHarness(t, opts...)
+			h.runCycles(1)
+
+			if got := admittedFlavorForPodSet(h.ctx, t, h.cl, "high"); got != "tas-flavor-b" {
+				t.Errorf("the higher-priority Workload was admitted on %q, want tas-flavor-b: it borrows the same quota as the lower-priority Workload and has to be ordered first", got)
+			}
+			if got := admittedFlavorForPodSet(h.ctx, t, h.cl, "low"); got != "" {
+				t.Errorf("the lower-priority Workload was admitted on %q, want no admission: the retry moved it onto a borrowing flavor, so it is ranked behind the higher-priority Workload", got)
+			}
+		})
+	}
+}
+
+// newPriorityOrderingHarness builds the three ClusterQueues from the ordering report: one that
+// only lends, one whose nominal flavor cannot place the PodSet and which borrows to place it,
+// and one that has no quota of its own.
+func newPriorityOrderingHarness(t *testing.T, opts ...harnessOption) *firstFlavorHarness {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	topology := *utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	queues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("lq-lender", "default").ClusterQueue("cq-lender").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-low", "default").ClusterQueue("cq-low").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-high", "default").ClusterQueue("cq-high").Obj(),
+	}
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("node-a").
+			Label("tas-flavor", "a").
+			Label(corev1.LabelHostname, "node-a").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+		*testingnode.MakeNode("node-b").
+			Label("tas-flavor", "b").
+			Label(corev1.LabelHostname, "node-b").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("2"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+	resourceFlavors := []kueue.ResourceFlavor{
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-a").
+			NodeLabel("tas-flavor", "a").
+			TopologyName("tas-single-level").
+			Obj(),
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-b").
+			NodeLabel("tas-flavor", "b").
+			TopologyName("tas-single-level").
+			Obj(),
+	}
+	newCQ := func(name string, quotas ...kueue.FlavorQuotas) kueue.ClusterQueue {
+		return *utiltestingapi.MakeClusterQueue(name).
+			Cohort("tas-cohort").
+			QueueingStrategy(kueue.StrictFIFO).
+			Preemption(kueue.ClusterQueuePreemption{
+				WithinClusterQueue:  kueue.PreemptionPolicyNever,
+				ReclaimWithinCohort: kueue.PreemptionPolicyNever,
+			}).
+			FlavorFungibility(kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.MayStopSearch,
+				WhenCanPreempt: kueue.TryNextFlavor,
+			}).
+			ResourceGroup(quotas...).
+			Obj()
+	}
+	clusterQueues := []kueue.ClusterQueue{
+		newCQ("cq-lender", *utiltestingapi.MakeFlavorQuotas("tas-flavor-b").Resource(corev1.ResourceCPU, "2").Obj()),
+		newCQ("cq-low",
+			*utiltestingapi.MakeFlavorQuotas("tas-flavor-a").Resource(corev1.ResourceCPU, "1020m").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("tas-flavor-b").Resource(corev1.ResourceCPU, "0").Obj(),
+		),
+		newCQ("cq-high", *utiltestingapi.MakeFlavorQuotas("tas-flavor-b").Resource(corev1.ResourceCPU, "0").Obj()),
+	}
+	workloads := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("low", "default").
+			Queue("lq-low").
+			Creation(now).
+			Priority(10).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj()).
+			Obj(),
+		*utiltestingapi.MakeWorkload("high", "default").
+			Queue("lq-high").
+			Creation(now).
+			Priority(100).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj()).
+			Obj(),
+	}
+	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueues, workloads, queues, opts...)
 }
