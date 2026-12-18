@@ -1680,7 +1680,7 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 		// These checks are considered valid by this logic, as intended,
 		// because checks with empty OnFlavor lists have their lists populated
 		// with all flavors in the CQ when initially processed by Kueue.
-		return admissionChecksForAdmission(log, allChecks, *wl.Status.Admission)
+		return AdmissionChecksForAdmission(log, allChecks, *wl.Status.Admission)
 	}
 
 	// Before flavor assignment, add only checks that apply to all flavors.
@@ -1691,7 +1691,7 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 	// Eviction resets retrying checks to Pending. Keep their retry counts until
 	// the next reservation tells us which flavor-specific checks still apply.
 	for _, check := range wl.Status.AdmissionChecks {
-		if check.State == kueue.CheckStatePending && ptr.Deref(check.RetryCount, 0) > 0 {
+		if isPendingRetry(check) {
 			if _, configured := allChecks[check.Name]; configured {
 				checks.Insert(check.Name)
 			}
@@ -1701,7 +1701,8 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 	return checks
 }
 
-func admissionChecksForAdmission(_ logr.Logger, acs AdmissionChecks, admission kueue.Admission) sets.Set[kueue.AdmissionCheckReference] {
+// AdmissionChecksForAdmission returns the checks required by the assigned flavors.
+func AdmissionChecksForAdmission(_ logr.Logger, acs AdmissionChecks, admission kueue.Admission) sets.Set[kueue.AdmissionCheckReference] {
 	admissionFlavors := findAdmissionFlavors(admission)
 	return filterChecks(acs, func(acFlavors flavorSet) bool {
 		return admissionFlavors.Intersection(acFlavors).Len() > 0
