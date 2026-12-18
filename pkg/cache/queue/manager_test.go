@@ -33,7 +33,6 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -48,7 +47,6 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	queuemocks "sigs.k8s.io/kueue/internal/mocks/cache/queue"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -3216,69 +3214,65 @@ func (c *fakeStatusChecker) ClusterQueueActive(name kueue.ClusterQueueReference)
 	return strings.Contains(string(name), "active-")
 }
 
-func (c *fakeStatusChecker) ClusterQueueForLocalQueue(queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
-	return "", false
-}
-
 func TestDefaultLocalQueueExist(t *testing.T) {
+	defaultLQ := utiltestingapi.MakeLocalQueue("default", "ns").ClusterQueue("cq").Obj()
 	cases := map[string]struct {
-		managerQueues []*kueue.LocalQueue
-		// checkerQueues are the LocalQueues the status checker knows, held ones included.
-		checkerQueues map[queue.LocalQueueReference]kueue.ClusterQueueReference
-		noChecker     bool
-		want          bool
+		add    []*kueue.LocalQueue
+		hold   []*kueue.LocalQueue
+		resume []*kueue.LocalQueue
+		remove []*kueue.LocalQueue
+		want   bool
 	}{
-		"default LocalQueue in the queue manager": {
-			managerQueues: []*kueue.LocalQueue{
-				utiltestingapi.MakeLocalQueue("default", "ns").ClusterQueue("cq").Obj(),
-			},
+		"active": {
+			add:  []*kueue.LocalQueue{defaultLQ.DeepCopy()},
 			want: true,
 		},
-		"held default LocalQueue known only to the status checker": {
-			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
-				queue.NewLocalQueueReference("ns", "default"): "cq",
-			},
+		"held without being added first": {
+			hold: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
 			want: true,
 		},
-		"default LocalQueue in another namespace": {
-			managerQueues: []*kueue.LocalQueue{
-				utiltestingapi.MakeLocalQueue("default", "other").ClusterQueue("cq").Obj(),
-			},
-			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
-				queue.NewLocalQueueReference("other", "default"): "cq",
-			},
+		"held after being active": {
+			add:  []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			hold: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			want: true,
 		},
-		"only a non-default LocalQueue": {
-			managerQueues: []*kueue.LocalQueue{
-				utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
-			},
-			checkerQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
-				queue.NewLocalQueueReference("ns", "lq"): "cq",
-			},
+		"deleted while held": {
+			hold:   []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			remove: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
 		},
-		"no status checker": {
-			noChecker: true,
+		"deleted after being held and resumed": {
+			hold:   []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			resume: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			remove: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+		},
+		"in another namespace": {
+			add:  []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("default", "active").ClusterQueue("cq").Obj()},
+			hold: []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("default", "held").ClusterQueue("cq").Obj()},
+		},
+		"only non-default LocalQueues": {
+			add:  []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("active", "ns").ClusterQueue("cq").Obj()},
+			hold: []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("held", "ns").ClusterQueue("cq").Obj()},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			ctx, _ := utiltesting.ContextWithLog(t)
-			var checker StatusChecker
-			if !tc.noChecker {
-				mockChecker := queuemocks.NewMockStatusChecker(gomock.NewController(t))
-				mockChecker.EXPECT().ClusterQueueActive(gomock.Any()).Return(true).AnyTimes()
-				mockChecker.EXPECT().ClusterQueueForLocalQueue(gomock.Any()).DoAndReturn(
-					func(key queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
-						cq, ok := tc.checkerQueues[key]
-						return cq, ok
-					}).AnyTimes()
-				checker = mockChecker
-			}
-			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), checker)
-			for _, lq := range tc.managerQueues {
+			ctx, log := utiltesting.ContextWithLog(t)
+			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), nil)
+			for _, lq := range tc.add {
 				if err := manager.AddLocalQueue(ctx, lq); err != nil {
 					t.Fatalf("Adding LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
 				}
+			}
+			for _, lq := range tc.hold {
+				manager.HoldLocalQueue(log, lq)
+			}
+			for _, lq := range tc.resume {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Resuming LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
+				}
+			}
+			for _, lq := range tc.remove {
+				manager.DeleteLocalQueue(log, lq)
 			}
 			if got := manager.DefaultLocalQueueExist("ns"); got != tc.want {
 				t.Errorf("DefaultLocalQueueExist(%q) = %v, want %v", "ns", got, tc.want)

@@ -262,6 +262,8 @@ func (r *LocalQueueReconciler) Create(e event.TypedCreateEvent[*kueue.LocalQueue
 		if err := r.queues.AddLocalQueue(ctx, e.Object); err != nil {
 			log.Error(err, "Failed to add localQueue to the queueing system")
 		}
+	} else {
+		r.queues.HoldLocalQueue(log, e.Object)
 	}
 
 	if err := r.cache.AddLocalQueue(e.Object); err != nil {
@@ -336,7 +338,7 @@ func (r *LocalQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.LocalQueue
 			log.Error(err, "Failed to add localQueue to the queueing system")
 		}
 	default:
-		r.queues.DeleteLocalQueue(log, e.ObjectOld)
+		r.queues.HoldLocalQueue(log, e.ObjectNew)
 	}
 
 	// Clear after manager update to avoid race with concurrent metric reports.

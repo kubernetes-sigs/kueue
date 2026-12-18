@@ -51,6 +51,7 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -167,8 +168,10 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(defaultLq), defaultLq)).Should(gomega.Succeed())
 						g.Expect(defaultLq.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.LocalQueueActive, "Stopped"))
-						// Stopped can be written before the create handler registers the LocalQueue in the cache.
-						g.Expect(queueManager.DefaultLocalQueueExist(ns.Name)).Should(gomega.BeTrue())
+						// Stopped can be written before the create handler runs. The handler adds the
+						// LocalQueue to the queue manager first and to the cache last.
+						_, found := schedulerCache.ClusterQueueForLocalQueue(utilqueue.Key(defaultLq))
+						g.Expect(found).Should(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 

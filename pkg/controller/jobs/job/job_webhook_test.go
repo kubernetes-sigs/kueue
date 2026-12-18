@@ -1733,8 +1733,8 @@ func TestDefault(t *testing.T) {
 			}
 
 			for _, q := range tc.queues {
-				// Like the LocalQueue controller, keep held LocalQueues out of the queue manager.
 				if ptr.Deref(q.Spec.StopPolicy, kueue.None) != kueue.None {
+					queueManager.HoldLocalQueue(log, &q)
 					continue
 				}
 				if err := queueManager.AddLocalQueue(ctx, &q); err != nil {

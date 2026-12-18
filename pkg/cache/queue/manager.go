@@ -160,6 +160,9 @@ type Manager struct {
 	client        client.Client
 	statusChecker StatusChecker
 	localQueues   map[queue.LocalQueueReference]*LocalQueue
+	// heldLocalQueues tracks the LocalQueues with stopPolicy Hold or
+	// HoldAndDrain. They exist in the cluster but are not in localQueues.
+	heldLocalQueues sets.Set[queue.LocalQueueReference]
 	// Tracks Workload's LocalQueue assignment throughout its whole lifetime (including running and finished).
 	workloadAssignedQueues map[workload.Reference]queue.LocalQueueReference
 	finishedWorkloads      map[workload.Reference]queue.LocalQueueReference
@@ -207,6 +210,7 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		client:                 client,
 		statusChecker:          checker,
 		localQueues:            make(map[queue.LocalQueueReference]*LocalQueue),
+		heldLocalQueues:        sets.New[queue.LocalQueueReference](),
 		workloadAssignedQueues: make(map[workload.Reference]queue.LocalQueueReference),
 		finishedWorkloads:      make(map[workload.Reference]queue.LocalQueueReference),
 		unadmittedWorkloads:    newUnadmittedWorkloads(),
@@ -531,20 +535,14 @@ func (m *Manager) DeleteClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) {
 }
 
 // DefaultLocalQueueExist returns whether the namespace has a LocalQueue named
-// "default". The queue manager drops LocalQueues whose stopPolicy is Hold or
-// HoldAndDrain, so a held default LocalQueue is looked up in the status checker,
-// which keeps it. Otherwise jobs created in the namespace while it is held would
-// get no queue-name and run outside Kueue.
+// "default", including a held one.
 func (m *Manager) DefaultLocalQueueExist(namespace string) bool {
 	key := queue.DefaultQueueKey(namespace)
 	m.RLock()
+	defer m.RUnlock()
+
 	_, ok := m.localQueues[key]
-	m.RUnlock()
-	if ok || m.statusChecker == nil {
-		return ok
-	}
-	_, ok = m.statusChecker.ClusterQueueForLocalQueue(key)
-	return ok
+	return ok || m.heldLocalQueues.Has(key)
 }
 
 // addLocalQueueLocked registers the local queue under the manager lock and
@@ -558,6 +556,7 @@ func (m *Manager) addLocalQueueLocked(ctx context.Context, q *kueue.LocalQueue) 
 	if _, ok := m.localQueues[key]; ok {
 		return nil, fmt.Errorf("queue %q already exists", q.Name)
 	}
+	m.heldLocalQueues.Delete(key)
 	qImpl := newLocalQueue(q)
 	m.localQueues[key] = qImpl
 
@@ -674,9 +673,24 @@ func (m *Manager) UpdateLocalQueue(log logr.Logger, q *kueue.LocalQueue) error {
 	return nil
 }
 
+// HoldLocalQueue stops queueing the workloads of a LocalQueue with stopPolicy
+// Hold or HoldAndDrain, but remembers that the LocalQueue exists.
+func (m *Manager) HoldLocalQueue(log logr.Logger, q *kueue.LocalQueue) {
+	m.Lock()
+	defer m.Unlock()
+	m.deleteLocalQueueWithoutLock(log, q)
+	m.heldLocalQueues.Insert(queue.Key(q))
+}
+
+// DeleteLocalQueue removes a LocalQueue, held or not.
 func (m *Manager) DeleteLocalQueue(log logr.Logger, q *kueue.LocalQueue) {
 	m.Lock()
 	defer m.Unlock()
+	m.heldLocalQueues.Delete(queue.Key(q))
+	m.deleteLocalQueueWithoutLock(log, q)
+}
+
+func (m *Manager) deleteLocalQueueWithoutLock(log logr.Logger, q *kueue.LocalQueue) {
 	key := queue.Key(q)
 	qImpl := m.localQueues[key]
 	if qImpl == nil {

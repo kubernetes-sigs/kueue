@@ -2136,13 +2136,17 @@ func TestLocalQueueHeldDefaultQueueExists(t *testing.T) {
 	cases := map[string]struct {
 		createPolicy kueue.StopPolicy
 		updatePolicy *kueue.StopPolicy
+		missingCQ    bool
 	}{
-		"created active":                    {createPolicy: kueue.None},
-		"created with Hold":                 {createPolicy: kueue.Hold},
-		"created with HoldAndDrain":         {createPolicy: kueue.HoldAndDrain},
-		"updated from None to Hold":         {createPolicy: kueue.None, updatePolicy: new(kueue.Hold)},
-		"updated from None to HoldAndDrain": {createPolicy: kueue.None, updatePolicy: new(kueue.HoldAndDrain)},
-		"updated from Hold to None":         {createPolicy: kueue.Hold, updatePolicy: new(kueue.None)},
+		"created active":                                  {createPolicy: kueue.None},
+		"created with Hold":                               {createPolicy: kueue.Hold},
+		"created with HoldAndDrain":                       {createPolicy: kueue.HoldAndDrain},
+		"updated from None to Hold":                       {createPolicy: kueue.None, updatePolicy: new(kueue.Hold)},
+		"updated from None to HoldAndDrain":               {createPolicy: kueue.None, updatePolicy: new(kueue.HoldAndDrain)},
+		"updated from Hold to None":                       {createPolicy: kueue.Hold, updatePolicy: new(kueue.None)},
+		"updated from Hold to HoldAndDrain":               {createPolicy: kueue.Hold, updatePolicy: new(kueue.HoldAndDrain)},
+		"created with Hold, missing ClusterQueue":         {createPolicy: kueue.Hold, missingCQ: true},
+		"created with HoldAndDrain, missing ClusterQueue": {createPolicy: kueue.HoldAndDrain, missingCQ: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2155,12 +2159,14 @@ func TestLocalQueueHeldDefaultQueueExists(t *testing.T) {
 
 			cl := utiltesting.NewClientBuilder().WithObjects(cq, lq).WithStatusSubresource(cq, lq).Build()
 			cqCache := schdcache.New(cl)
-			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
-				t.Fatalf("Adding ClusterQueue to cache: %v", err)
-			}
 			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
-			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
-				t.Fatalf("Adding ClusterQueue to manager: %v", err)
+			if !tc.missingCQ {
+				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Adding ClusterQueue to cache: %v", err)
+				}
+				if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Adding ClusterQueue to manager: %v", err)
+				}
 			}
 			r := NewLocalQueueReconciler(cl, qManager, cqCache)
 
