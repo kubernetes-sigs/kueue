@@ -781,3 +781,177 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 		fakeClock:       testingclock.NewFakeClock(now),
 	}, cases)
 }
+
+func TestScheduleForPartialPreemptionWithOverlappingTargets(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	overlap := scheduleTestCase{
+		featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		additionalClusterQueues: []kueue.ClusterQueue{
+			*utiltestingapi.MakeClusterQueue("a").Cohort("cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny}).
+				Obj(),
+			*utiltestingapi.MakeClusterQueue("b").Cohort("cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+				Obj(),
+			*utiltestingapi.MakeClusterQueue("c").Cohort("cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny}).
+				Obj(),
+		},
+		workloads: []kueue.Workload{
+			*utiltestingapi.MakeWorkload("in", "default").UID("wl-in").Queue("a").Priority(3).
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			*utiltestingapi.MakeWorkload("next", "default").UID("wl-next").Queue("c").Priority(2).
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			*utiltestingapi.MakeWorkload("p", "default").Queue("b").Priority(0).
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 4).
+					Request(corev1.ResourceCPU, "1").
+					PartialPreemptionMinRetainedCount(2).
+					Obj()).
+				SimpleReserveQuota("b", "default", now).
+				Obj(),
+			*utiltestingapi.MakeWorkload("q", "default").Queue("b").Priority(1).
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 4).
+					Request(corev1.ResourceCPU, "1").
+					PartialPreemptionMinRetainedCount(2).
+					Obj()).
+				SimpleReserveQuota("b", "default", now).
+				Obj(),
+		},
+		wantWorkloads: []kueue.Workload{
+			*utiltestingapi.MakeWorkload("in", "default").UID("wl-in").Queue("a").Priority(3).
+				Request(corev1.ResourceCPU, "1").
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadQuotaReserved,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+					Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed. Pending the preemption of 1 workload(s)",
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadAdmitted,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+					Message:            "The workload has no reservation",
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				ResourceRequests(kueue.PodSetRequest{
+					Name:      "main",
+					Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				}).
+				Obj(),
+			*utiltestingapi.MakeWorkload("next", "default").UID("wl-next").Queue("c").Priority(2).
+				Request(corev1.ResourceCPU, "1").
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadQuotaReserved,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+					Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed. Pending the preemption of 1 workload(s)",
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadAdmitted,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+					Message:            "The workload has no reservation",
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				ResourceRequests(kueue.PodSetRequest{
+					Name:      "main",
+					Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				}).
+				Obj(),
+			// "p" shrinks for "in", "q" for "next": both keep 3 of their 4 Pods.
+			*utiltestingapi.MakeWorkload("p", "default").Queue("b").Priority(0).
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 4).
+					Request(corev1.ResourceCPU, "1").
+					PartialPreemptionMinRetainedCount(2).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("b").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "default", "4").
+						Count(4).
+						PartialPreemptionRetainedCount(3).
+						Obj()).
+					Obj(), now).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPartiallyPreempted,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.InCohortReclamationReason,
+					Message:            `Requested scale-down of PodSet "main" to 3 to accommodate workload default/in`,
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				Obj(),
+			*utiltestingapi.MakeWorkload("q", "default").Queue("b").Priority(1).
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 4).
+					Request(corev1.ResourceCPU, "1").
+					PartialPreemptionMinRetainedCount(2).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("b").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "default", "4").
+						Count(4).
+						PartialPreemptionRetainedCount(3).
+						Obj()).
+					Obj(), now).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPartiallyPreempted,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.InCohortReclamationReason,
+					Message:            `Requested scale-down of PodSet "main" to 3 to accommodate workload default/next`,
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				Obj(),
+		},
+		wantAssignments: map[workload.Reference]kueue.Admission{
+			"default/p": *utiltestingapi.MakeAdmission("b").
+				PodSets(utiltestingapi.MakePodSetAssignment("main").
+					Assignment(corev1.ResourceCPU, "default", "4").
+					Count(4).
+					Obj()).
+				Obj(),
+			"default/q": *utiltestingapi.MakeAdmission("b").
+				PodSets(utiltestingapi.MakePodSetAssignment("main").
+					Assignment(corev1.ResourceCPU, "default", "4").
+					Count(4).
+					Obj()).
+				Obj(),
+		},
+		wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+			"a": {"default/in"},
+			"c": {"default/next"},
+		},
+		wantPreemptionTargetRecomputations: map[string]map[string]int{
+			"c": {"new_targets": 1},
+		},
+	}
+
+	withoutCandidateOrderCache := overlap
+	withoutCandidateOrderCache.featureGates = map[featuregate.Feature]bool{
+		features.PartialPreemption:                      true,
+		features.ClassicalPreemptionCandidateOrderCache: false,
+	}
+
+	cases := map[string]scheduleTestCase{
+		"reclaim from a different victim after partial preemption":      overlap,
+		"reclaim from a different victim without candidate order cache": withoutCandidateOrderCache,
+	}
+
+	runScheduleTestCases(t, scheduleTestConfig{
+		queues: []kueue.LocalQueue{
+			*utiltestingapi.MakeLocalQueue("a", "default").ClusterQueue("a").Obj(),
+			*utiltestingapi.MakeLocalQueue("b", "default").ClusterQueue("b").Obj(),
+			*utiltestingapi.MakeLocalQueue("c", "default").ClusterQueue("c").Obj(),
+		},
+		resourceFlavors: []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
+		fakeClock:       testingclock.NewFakeClock(now),
+	}, cases)
+}
