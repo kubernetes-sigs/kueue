@@ -203,8 +203,12 @@ func (r *Reconciler) mapDistributingDQOs(ctx context.Context, _ client.Object) [
 		r.logger().Error(err, "Failed to list distributing DynamicQuotaOrchestrators")
 		return nil
 	}
-	requests := make([]ctrl.Request, 0, len(distributingDQOs))
-	for _, orchestrator := range distributingDQOs {
+	return requestsForDQOs(distributingDQOs)
+}
+
+func requestsForDQOs(orchestrators []kueuealpha.DynamicQuotaOrchestrator) []ctrl.Request {
+	requests := make([]ctrl.Request, 0, len(orchestrators))
+	for _, orchestrator := range orchestrators {
 		requests = append(requests, ctrl.Request{
 			Name: orchestrator.Name,
 		})
@@ -213,13 +217,13 @@ func (r *Reconciler) mapDistributingDQOs(ctx context.Context, _ client.Object) [
 }
 
 func (r *Reconciler) clusterQueueEventHandler() handler.EventHandler {
-	broadcast := handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs)
+	enqueueAll := handler.EnqueueRequestsFromMapFunc(r.mapDistributingDQOs)
 	return handler.Funcs{
 		// A direct ClusterQueue root can disappear or be recreated, changing
 		// whether another subtree can take over its retained effective quotas.
-		CreateFunc:  broadcast.Create,
-		DeleteFunc:  broadcast.Delete,
-		GenericFunc: broadcast.Generic,
+		CreateFunc:  enqueueAll.Create,
+		DeleteFunc:  enqueueAll.Delete,
+		GenericFunc: enqueueAll.Generic,
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[ctrl.Request]) {
 			for _, req := range r.mapClusterQueueUpdate(ctx, e.ObjectOld.(*kueue.ClusterQueue), e.ObjectNew.(*kueue.ClusterQueue)) {
 				q.Add(req)
@@ -234,38 +238,39 @@ func (r *Reconciler) mapClusterQueueUpdate(ctx context.Context, oldCQ, newCQ *ku
 		r.logger().Error(err, "Failed to list distributing DynamicQuotaOrchestrators")
 		return nil
 	}
-
-	cohorts := sets.New[string]()
-	broadcast := oldCQ.UID != newCQ.UID
-	if !broadcast && len(distributingDQOs) != 0 {
-		for _, parent := range []kueue.CohortReference{oldCQ.Spec.CohortName, newCQ.Spec.CohortName} {
-			_, err := r.walkCohortAncestors(ctx, string(parent), func(name string) bool {
-				if cohorts.Has(name) {
-					return true
-				}
-				cohorts.Insert(name)
-				return false
-			})
-			if err != nil {
-				r.logger().V(4).Info("Broadcasting ClusterQueue update after Cohort ancestry lookup failed", "clusterQueue", klog.KObj(newCQ), "error", err)
-				broadcast = true
-				break
-			}
-		}
+	if len(distributingDQOs) == 0 {
+		return nil
+	}
+	if oldCQ.UID != newCQ.UID {
+		return requestsForDQOs(distributingDQOs)
 	}
 
-	oldOwner, newOwner := effectiveQuotasOrchestratorRef(oldCQ), effectiveQuotasOrchestratorRef(newCQ)
-	oldIsDQO := oldOwner != nil && isDynamicQuotaOrchestratorRef(*oldOwner)
-	newIsDQO := newOwner != nil && isDynamicQuotaOrchestratorRef(*newOwner)
+	cohorts := sets.New[string]()
+	collectCohort := func(name string) bool {
+		if cohorts.Has(name) {
+			return false
+		}
+		cohorts.Insert(name)
+		return true
+	}
+	oldParent, newParent := oldCQ.Spec.CohortName, newCQ.Spec.CohortName
+	_, err = r.walkCohortAncestors(ctx, string(oldParent), collectCohort)
+	if err == nil && oldParent != newParent {
+		_, err = r.walkCohortAncestors(ctx, string(newParent), collectCohort)
+	}
+	if err != nil {
+		r.logger().V(4).Info("Enqueueing all distributing DynamicQuotaOrchestrators after Cohort ancestry lookup failed", "clusterQueue", klog.KObj(newCQ), "error", err)
+		return requestsForDQOs(distributingDQOs)
+	}
+
 	var requests []ctrl.Request
 	for i := range distributingDQOs {
 		dqo := &distributingDQOs[i]
 		root := dqo.Spec.CapacityDistribution.SubtreeRootQuotaRef
-		if broadcast ||
-			(root.Kind == kueuealpha.ClusterQueueSubtreeRootRefKind && root.Name == newCQ.Name) ||
+		if (root.Kind == kueuealpha.ClusterQueueSubtreeRootRefKind && root.Name == newCQ.Name) ||
 			(root.Kind == kueuealpha.CohortSubtreeRootRefKind && cohorts.Has(root.Name)) ||
-			(oldIsDQO && oldOwner.Name == dqo.Name) ||
-			(newIsDQO && newOwner.Name == dqo.Name) {
+			ownsEffectiveQuotas(dqo.Name, oldCQ.Status.EffectiveQuotas) ||
+			ownsEffectiveQuotas(dqo.Name, newCQ.Status.EffectiveQuotas) {
 			requests = append(requests, ctrl.Request{Name: dqo.Name})
 		}
 	}

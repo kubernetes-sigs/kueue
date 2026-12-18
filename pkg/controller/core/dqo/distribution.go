@@ -234,6 +234,11 @@ func isDynamicQuotaOrchestratorRef(ref kueue.EffectiveQuotaStatusOrchestratorRef
 		(ref.APIGroup == "" || ref.APIGroup == kueuealpha.SchemeGroupVersion.Group)
 }
 
+// ownsEffectiveQuotas reports whether the DynamicQuotaOrchestrator with the given name wrote the effective quotas.
+func ownsEffectiveQuotas(orchestratorName string, quotas *kueue.EffectiveQuotaStatus) bool {
+	return quotas != nil && isDynamicQuotaOrchestratorRef(quotas.OrchestratorRef) && quotas.OrchestratorRef.Name == orchestratorName
+}
+
 // subtreeCovers conservatively treats a missing root or target, or a cyclic
 // hierarchy, as covered: it cannot prove that the previous owner has stopped
 // managing the target.
@@ -689,7 +694,7 @@ func (r *Reconciler) ancestry(
 	found := false
 	missing, err := r.walkCohortAncestors(ctx, currentName, func(name string) bool {
 		found = name == candidate.Name
-		return found
+		return !found
 	})
 	if found {
 		return ancestorPresent, nil
@@ -707,16 +712,16 @@ func (r *Reconciler) ancestry(
 var errCohortCycle = errors.New("cycle in Cohort ancestry")
 
 // walkCohortAncestors visits each Cohort name starting at currentName, stopping
-// if visit returns true. A missing Cohort ends the walk as an implicit root,
+// if yield returns false. A missing Cohort ends the walk as an implicit root,
 // and its name is returned so callers can distinguish a missing target.
-func (r *Reconciler) walkCohortAncestors(ctx context.Context, currentName string, visit func(string) bool) (string, error) {
+func (r *Reconciler) walkCohortAncestors(ctx context.Context, currentName string, yield func(string) bool) (string, error) {
 	visited := sets.New[string]()
 	for currentName != "" {
 		if visited.Has(currentName) {
 			return "", errCohortCycle
 		}
 		visited.Insert(currentName)
-		if visit(currentName) {
+		if !yield(currentName) {
 			return "", nil
 		}
 		var cohort kueue.Cohort
