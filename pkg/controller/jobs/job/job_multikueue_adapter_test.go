@@ -355,23 +355,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 }
 
 func Test_multiKueueAdapter_SyncJob(t *testing.T) {
-	type fields struct {
-		featureGates map[featuregate.Feature]bool
-	}
-	type args struct {
-		localClient  client.Client
-		remoteClient client.Client
-		key          types.NamespacedName
-		workloadName string
-		origin       string
-	}
-	type want struct {
-		err       bool
-		deferred  bool
-		localJob  *batchv1.Job
-		remoteJob *batchv1.Job
-	}
-
 	schema := runtime.NewScheme()
 	_ = scheme.AddToScheme(schema)
 	_ = kueue.AddToScheme(schema)
@@ -383,384 +366,332 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 		Type:   batchv1.JobSuccessCriteriaMet,
 		Status: corev1.ConditionFalse,
 	}
+	errTest := errors.New("test-error")
+	errTestPatch := errors.New("test-patch-error")
 
 	tests := map[string]struct {
-		fields fields
-		args   args
-		want   want
+		featureGates map[featuregate.Feature]bool
+		localClient  client.Client
+		remoteClient client.Client
+		key          types.NamespacedName
+		workloadName string
+		origin       string
+
+		wantErr       error
+		wantDeferred  bool
+		wantLocalJob  *batchv1.Job
+		wantRemoteJob *batchv1.Job
 	}{
 		"FailureToRetrieveLocalJob": {
-			args: args{
-				localClient: fake.NewClientBuilder().Build(),
-			},
-			want: want{
-				err: true,
-			},
+			localClient: fake.NewClientBuilder().Build(),
+			wantErr:     cmpopts.AnyError,
 		},
 		"FailureToRetrieveRemoteJob": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					ManagedBy("parent").Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
-					Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
-						return errors.New("test-error")
-					},
-				}).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				err:      true,
-				localJob: newJob().ManagedBy("parent").Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				ManagedBy("parent").Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+					return errTest
+				},
+			}).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			wantErr:      errTest,
+			wantLocalJob: newJob().ManagedBy("parent").Obj(),
 		},
 		"RemoteJobNotFound": {
-			fields: fields{
-				featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
-			},
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					ManagedBy("parent").Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				localJob: newJob().ManagedBy("parent").Obj(),
-				remoteJob: newJob().Label(kueue.MultiKueueOriginLabel, "").
-					PrebuiltWorkloadLabel("").
-					Obj(),
-			},
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				ManagedBy("parent").Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			wantLocalJob: newJob().ManagedBy("parent").Obj(),
+			wantRemoteJob: newJob().Label(kueue.MultiKueueOriginLabel, "").
+				PrebuiltWorkloadLabel("").
+				Obj(),
 		},
 		"RemoteJobInProgress_LocalIsManagedButStillSuspended": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				localJob: newJob().
-					ResourceVersion("2").
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			wantLocalJob: newJob().
+				ResourceVersion("2").
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"RemoteJobInProgress_LocalIsManagedAndUnsuspended": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				localJob: newJob().
-					ResourceVersion("2").
-					Suspend(false).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			wantLocalJob: newJob().
+				ResourceVersion("2").
+				Suspend(false).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"RemoteJobFinished_Completed": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobComplete,
-						Status: corev1.ConditionTrue,
-					}).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				localJob: newJob().
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobComplete,
-						Status: corev1.ConditionTrue,
-					}).
-					Suspend(false).
-					ResourceVersion("2").
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobComplete,
+					Status: corev1.ConditionTrue,
+				}).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			wantLocalJob: newJob().
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobComplete,
+					Status: corev1.ConditionTrue,
+				}).
+				Suspend(false).
+				ResourceVersion("2").
+				Obj(),
 		},
 		"RemoteJobFinished_Failed": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Suspend(false).
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobFailed,
-						Status: corev1.ConditionTrue,
-					}).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				localJob: newJob().
-					Suspend(false).
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobFailed,
-						Status: corev1.ConditionTrue,
-					}).
-					ResourceVersion("2").
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().Suspend(false).Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Suspend(false).
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobFailed,
+					Status: corev1.ConditionTrue,
+				}).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			wantLocalJob: newJob().
+				Suspend(false).
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobFailed,
+					Status: corev1.ConditionTrue,
+				}).
+				ResourceVersion("2").
+				Obj(),
 		},
 		"ElasticJob_RemoteInSync": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: "test-workload",
-			},
-			want: want{
-				localJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: "test-workload",
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"ElasticJob_LocalIsStale": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(2).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: "test-workload",
-			},
-			want: want{
-				localJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(2).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(2).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: "test-workload",
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(2).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"ElasticJob_WorkloadNameOnlyChange_EdgeCase": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: "test-workload-new",
-			},
-			want: want{
-				localJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					ResourceVersion("2").
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					SetAnnotation(constants.PrebuiltWorkloadAnnotation, "test-workload-new").
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: "test-workload-new",
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				ResourceVersion("2").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "test-workload-new").
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"ElasticJob_RemoteOutOfSync": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
-			},
-			want: want{
-				localJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					ResourceVersion("2").
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b2").
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				ResourceVersion("2").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b2").
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		"ElasticJob_RemoteOutOfSync_PatchFailure": {
-			args: args{
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj()).
-					WithInterceptorFuncs(interceptor.Funcs{
-						Patch: func(ctx context.Context, client client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-							return errors.New("test-patch-error")
-						},
-					}).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
-			},
-			want: want{
-				err: true,
-				localJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj(),
-				remoteJob: newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj(),
-			},
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, client client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						return errTestPatch
+					},
+				}).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
+			wantErr:      errTestPatch,
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj(),
 		},
 		// Regression test for #11115: when an elastic sync is needed AND the local
 		// Job is still suspended (remote unsuspended and not finished), SyncJob must
 		// still report deferred=true — the deferred flag must not be dropped on the
 		// elastic-sync return path.
 		"ElasticJob_DeferredWhenLocalSuspended": {
-			args: args{
-				// local: suspended (default), elastic, parallelism 22.
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Parallelism(22).
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				// remote: unsuspended and not finished, elastic, parallelism unset
-				// (mismatch with local -> needElasticJobSync is true).
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Suspend(false).
-					PrebuiltWorkloadLabel("test-workload").
-					Condition(runningJobCondition).
-					Obj()).Build(),
-				key:          client.ObjectKeyFromObject(newJob().Obj()),
-				workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
-			},
+			// local: suspended (default), elastic, parallelism 22.
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			// remote: unsuspended and not finished, elastic, parallelism unset
+			// (mismatch with local -> needElasticJobSync is true).
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Suspend(false).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
 			// localJob/remoteJob left nil: the deferred path patches the local
 			// JobSuspended condition with a wall-clock timestamp not worth asserting
 			// here. This case guards the deferred flag, not the patched objects.
-			want: want{
-				deferred: true,
-			},
+			wantDeferred: true,
 		},
 		// Regression tests for re-dispatch scenario where the worker Job restarts
 		// with failed=0 but the manager already has non-zero failed counter.
 		// The old wholesale status copy was rejected by the K8s 1.35+ API server
 		// (RejectDecreasingFailedCounter). mergeJobStatus clamps it to max(local, remote).
 		"RedispatchWithDecreasingFailed_LocalUnsuspended": {
-			args: args{
-				// Local (manager) Job is unsuspended, failed=1 from previous dispatch.
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Suspend(false).
-					Failed(1).
-					Obj()).Build(),
-				// Remote (worker) Job is the NEW dispatch: failed=0, active=2.
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Suspend(false).
-					Active(2).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				// Manager Job must keep failed=1 (not decrease to 0), and pick up active=2.
-				localJob: newJob().
-					Suspend(false).
-					Failed(1).
-					Active(2).
-					Obj(),
-				remoteJob: newJob().
-					Suspend(false).
-					Active(2).
-					Obj(),
-			},
+			// Local (manager) Job is unsuspended, failed=1 from previous dispatch.
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Suspend(false).
+				Failed(1).
+				Obj()).Build(),
+			// Remote (worker) Job is the NEW dispatch: failed=0, active=2.
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Suspend(false).
+				Active(2).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			// Manager Job must keep failed=1 (not decrease to 0), and pick up active=2.
+			wantLocalJob: newJob().
+				Suspend(false).
+				Failed(1).
+				Active(2).
+				Obj(),
+			wantRemoteJob: newJob().
+				Suspend(false).
+				Active(2).
+				Obj(),
 		},
 		"RedispatchWithDecreasingFailed_LocalSuspendedRemoteFinished": {
-			args: args{
-				// Local (manager) Job is suspended, failed=2.
-				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Failed(2).
-					Obj()).Build(),
-				// Remote Job finished successfully with failed=0.
-				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobComplete,
-						Status: corev1.ConditionTrue,
-					}).
-					Obj()).Build(),
-				key: client.ObjectKeyFromObject(newJob().Obj()),
-			},
-			want: want{
-				// Manager keeps failed=2 (monotonic) but picks up the Complete condition.
-				localJob: newJob().
-					Failed(2).
-					Condition(batchv1.JobCondition{
-						Type:   batchv1.JobComplete,
-						Status: corev1.ConditionTrue,
-					}).
-					Obj(),
-			},
+			// Local (manager) Job is suspended, failed=2.
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Failed(2).
+				Obj()).Build(),
+			// Remote Job finished successfully with failed=0.
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobComplete,
+					Status: corev1.ConditionTrue,
+				}).
+				Obj()).Build(),
+			key: client.ObjectKeyFromObject(newJob().Obj()),
+			// Manager keeps failed=2 (monotonic) but picks up the Complete condition.
+			wantLocalJob: newJob().
+				Failed(2).
+				Condition(batchv1.JobCondition{
+					Type:   batchv1.JobComplete,
+					Status: corev1.ConditionTrue,
+				}).
+				Obj(),
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			// Setup feature gates if any provided.
-			features.SetFeatureGatesDuringTest(t, tt.fields.featureGates)
+			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 
 			adapter := &multiKueueAdapter{}
 			ctx, _ := utiltesting.ContextWithLog(t)
 
-			origin := tt.args.origin
+			origin := tt.origin
 			if origin == "" {
 				origin = "origin1"
 			}
 
-			if tt.args.remoteClient != nil {
+			if tt.remoteClient != nil {
 				remoteJobs := &batchv1.JobList{}
-				if err := tt.args.remoteClient.List(ctx, remoteJobs); err == nil {
+				if err := tt.remoteClient.List(ctx, remoteJobs); err == nil {
 					for i := range remoteJobs.Items {
 						j := &remoteJobs.Items[i]
 						if j.Labels == nil {
@@ -768,7 +699,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 						}
 						if j.Labels[kueue.MultiKueueOriginLabel] == "" {
 							j.Labels[kueue.MultiKueueOriginLabel] = origin
-							if err := tt.args.remoteClient.Update(ctx, j); err != nil {
+							if err := tt.remoteClient.Update(ctx, j); err != nil {
 								t.Fatalf("failed to prepare remote job origin label: %v", err)
 							}
 						}
@@ -776,41 +707,41 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				}
 			}
 
-			if tt.want.remoteJob != nil {
-				if tt.want.remoteJob.Labels == nil {
-					tt.want.remoteJob.Labels = make(map[string]string)
+			if tt.wantRemoteJob != nil {
+				if tt.wantRemoteJob.Labels == nil {
+					tt.wantRemoteJob.Labels = make(map[string]string)
 				}
-				if tt.want.remoteJob.Labels[kueue.MultiKueueOriginLabel] == "" {
-					tt.want.remoteJob.Labels[kueue.MultiKueueOriginLabel] = origin
+				if tt.wantRemoteJob.Labels[kueue.MultiKueueOriginLabel] == "" {
+					tt.wantRemoteJob.Labels[kueue.MultiKueueOriginLabel] = origin
 				}
 			}
 
 			// Function call under test with result (deferred, error) assertion.
-			gotDeferred, gotErr := adapter.SyncJob(ctx, tt.args.localClient, tt.args.remoteClient, tt.args.key, tt.args.workloadName, origin)
-			if (gotErr != nil) != tt.want.err {
-				t.Errorf("SyncJob() error = %v, wantErr %v", gotErr, tt.want.err)
+			gotDeferred, gotErr := adapter.SyncJob(ctx, tt.localClient, tt.remoteClient, tt.key, tt.workloadName, origin)
+			if diff := cmp.Diff(tt.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("SyncJob() error mismatch (-want,+got):\n%s", diff)
 			}
-			if gotDeferred != tt.want.deferred {
-				t.Errorf("SyncJob() deferred = %v, want %v for case %q", gotDeferred, tt.want.deferred, name)
+			if gotDeferred != tt.wantDeferred {
+				t.Errorf("SyncJob() deferred = %v, want %v for case %q", gotDeferred, tt.wantDeferred, name)
 			}
 
 			// Side effect assertion: changes to the local job. Must have (not nil) both the client and the job.
-			if tt.args.localClient != nil && tt.want.localJob != nil {
+			if tt.localClient != nil && tt.wantLocalJob != nil {
 				got := &batchv1.Job{}
-				if err := tt.args.localClient.Get(ctx, client.ObjectKeyFromObject(tt.want.localJob), got); err != nil {
+				if err := tt.localClient.Get(ctx, client.ObjectKeyFromObject(tt.wantLocalJob), got); err != nil {
 					t.Errorf("SyncJob() unexpected assertion error retrieving local job: %v", err)
 				}
-				if diff := cmp.Diff(tt.want.localJob, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+				if diff := cmp.Diff(tt.wantLocalJob, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 					t.Errorf("SyncJob() localJob (-want,+got):\n%s", diff)
 				}
 			}
 			// Side effect assertion: changes on the remote job. Must have (not nil) both the client and the job.
-			if tt.args.remoteClient != nil && tt.want.remoteJob != nil {
+			if tt.remoteClient != nil && tt.wantRemoteJob != nil {
 				got := &batchv1.Job{}
-				if err := tt.args.remoteClient.Get(ctx, client.ObjectKeyFromObject(tt.want.remoteJob), got); err != nil {
+				if err := tt.remoteClient.Get(ctx, client.ObjectKeyFromObject(tt.wantRemoteJob), got); err != nil {
 					t.Errorf("SyncJob() unexpected assertion error retrieving remote job: %v", err)
 				}
-				if diff := cmp.Diff(tt.want.remoteJob, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+				if diff := cmp.Diff(tt.wantRemoteJob, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 					t.Errorf("SyncJob() remoteJob (-want,+got):\n%s", diff)
 				}
 			}
