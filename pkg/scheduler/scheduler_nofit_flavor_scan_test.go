@@ -622,3 +622,102 @@ func newTwoPodSetHarness(t *testing.T) *firstFlavorHarness {
 		Obj()
 	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
 }
+
+// TestScheduleReportsPlacementFailureWhenEveryFlavorIsRejected covers the group whose only
+// flavor cannot place the PodSets. The retry rejects that flavor and recomputes, and the
+// recompute would then skip every flavor of the group: the scan has nothing left to evaluate,
+// so the group ends with no flavor and no status. AssignFlavors stops at that group, leaving
+// the later PodSets out of the assignment, and the TAS pass dereferences the missing
+// assignment.
+//
+// The ClusterQueue has a single flavor, but the cluster has two, so the retry budget
+// (len(snapshot.ResourceFlavors)-1) still allows one recompute: the retry bound is counted
+// over the cluster's flavors while the rejection is recorded per resource group.
+func TestScheduleReportsPlacementFailureWhenEveryFlavorIsRejected(t *testing.T) {
+	for _, fungibility := range []bool{true, false} {
+		t.Run(fmt.Sprintf("flavorFungibility=%v", fungibility), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate,
+				features.FlavorFungibility, fungibility)
+			h := newSingleFlavorGroupHarness(t)
+			h.runCycles(1)
+			h.expectPending(t)
+
+			var wl kueue.Workload
+			if err := h.cl.Get(h.ctx, client.ObjectKey{Namespace: "default", Name: "pending"}, &wl); err != nil {
+				t.Fatalf("Getting the pending Workload: %v", err)
+			}
+			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+			if !strings.Contains(cond.Message, "doesn't allow to fit") {
+				t.Errorf("QuotaReserved message = %q, want it to explain the topology placement failure",
+					cond.Message)
+			}
+		})
+	}
+}
+
+// newSingleFlavorGroupHarness builds a ClusterQueue with one flavor in its resource group and
+// a node too small for the Workload's PodSets, in a cluster that also has a second flavor
+// belonging to another ClusterQueue. The Workload has two PodSets in separate topology groups,
+// so the assignment has a group behind the one whose only flavor is rejected.
+func newSingleFlavorGroupHarness(t *testing.T) *firstFlavorHarness {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	topology := *utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	queues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("tas-lq", "default").ClusterQueue("tas-cq").Obj(),
+	}
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("node-a").
+			Label("tas-flavor", "a").
+			Label(corev1.LabelHostname, "node-a").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+	resourceFlavors := []kueue.ResourceFlavor{
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-a").
+			NodeLabel("tas-flavor", "a").
+			TopologyName("tas-single-level").
+			Obj(),
+		// The second flavor belongs to another ClusterQueue; it is in the cluster, not in
+		// this ClusterQueue's resource group.
+		*utiltestingapi.MakeResourceFlavor("tas-flavor-b").
+			NodeLabel("tas-flavor", "b").
+			TopologyName("tas-single-level").
+			Obj(),
+	}
+	clusterQueue := *utiltestingapi.MakeClusterQueue("tas-cq").
+		Cohort("tas-cohort").
+		QueueingStrategy(kueue.StrictFIFO).
+		Preemption(kueue.ClusterQueuePreemption{
+			WithinClusterQueue:  kueue.PreemptionPolicyNever,
+			ReclaimWithinCohort: kueue.PreemptionPolicyNever,
+		}).
+		FlavorFungibility(kueue.FlavorFungibility{
+			WhenCanBorrow:  kueue.MayStopSearch,
+			WhenCanPreempt: kueue.TryNextFlavor,
+		}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-flavor-a").Resource(corev1.ResourceCPU, "2040m").Obj(),
+		).
+		Obj()
+	pending := utiltestingapi.MakeWorkload("pending", "default").
+		Queue("tas-lq").
+		Creation(now).
+		Priority(equalTestPriority).
+		PodSets(
+			*utiltestingapi.MakePodSet("one", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj(),
+			*utiltestingapi.MakePodSet("two", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1020m").
+				Obj(),
+		).
+		Obj()
+	return buildHarness(t, now, topology, nodes, resourceFlavors, clusterQueue, *pending, queues)
+}

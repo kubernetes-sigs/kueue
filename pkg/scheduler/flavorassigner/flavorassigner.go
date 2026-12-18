@@ -912,7 +912,16 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		// A flavor whose topology placement failed is skipped the same way as one
 		// the quota scan already tried: the scan stopped on it before reaching the
 		// flavors behind it, so retrying it first would never get past it.
-		triedFlavors = triedFlavors.Union(a.wl.FlavorScanState.PlacementRejectedForGroup(psIDs))
+		//
+		// The union is only taken when it leaves a flavor to evaluate. Skipping every
+		// flavor of the group would leave it with no flavor and no status, and an empty
+		// status reads as Fit: AssignFlavors would stop at that group, with the PodSets
+		// behind it missing from the assignment. Rejections covering the whole group is
+		// the case where the retry has nothing to advance to, so the group is evaluated
+		// from its first flavor again.
+		if combined := triedFlavors.Union(a.wl.FlavorScanState.PlacementRejectedForGroup(psIDs)); !combined.HasAll(resourceGroup.Flavors...) {
+			triedFlavors = combined
+		}
 	}
 
 	// We will only check against the flavors' labels for the resource.
