@@ -41,16 +41,18 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 // PartialPreemptionPodSet returns the single PodSet that can be shrunk.
 //
 // In Alpha, two kinds of Workloads are evicted whole:
-//   - a Workload with the MultiKueue origin label, which MultiKueue dispatched
-//     to a worker cluster: the manager cannot learn about a partial release on
-//     the worker yet;
+//   - a Workload whose Pods run on a MultiKueue worker cluster: the manager
+//     cannot learn about a partial release on the worker yet, and the worker
+//     cannot shrink Pods the manager does not count. Both copies are covered:
+//     the worker's own, which carries the MultiKueue origin label, and the
+//     manager's, which names the worker cluster in status.clusterName;
 //   - with waitForPodsReady enabled, a Workload that has not reached PodsReady
 //     for the first time. Only the first time matters: a Workload that was
 //     ready before (PodsReady is True, or False with the WaitForRecovery reason)
 //     stays shrinkable. A Workload without the PodsReady condition, where
 //     readiness is not tracked, stays shrinkable too.
 func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (kueue.PodSetReference, bool) {
-	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
+	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || runsOnMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
 		return "", false
 	}
 
@@ -74,9 +76,16 @@ func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (ku
 	return shrinkablePodSet, shrinkablePodSet != ""
 }
 
-func isMultiKueueWorker(wl *kueue.Workload) bool {
-	_, found := wl.Labels[kueue.MultiKueueOriginLabel]
-	return found
+// runsOnMultiKueueWorker reports whether the Workload's Pods run on a worker cluster of a
+// MultiKueue setup. The worker's own copy carries the MultiKueue origin label. The manager's copy
+// does not: it names the worker cluster it was dispatched to in status.clusterName. Shrinking the
+// manager's copy releases quota without any Pod giving it back, because the Pods that run are on
+// the worker and keep the count they were admitted for there.
+func runsOnMultiKueueWorker(wl *kueue.Workload) bool {
+	if _, found := wl.Labels[kueue.MultiKueueOriginLabel]; found {
+		return true
+	}
+	return ptr.Deref(wl.Status.ClusterName, "") != ""
 }
 
 func hasReachedPodsReady(wl *kueue.Workload) bool {

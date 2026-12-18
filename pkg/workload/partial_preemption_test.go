@@ -197,3 +197,53 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 		})
 	}
 }
+
+// TestPartialPreemptionPodSetMultiKueue covers a Workload whose Pods run on a MultiKueue worker
+// cluster. The worker's own copy carries the MultiKueue origin label, but the manager's copy does
+// not: it names the worker cluster in status.clusterName instead. Shrinking the manager's copy
+// releases quota that no Pod gives back, because the worker keeps every Pod it was admitted for,
+// so a Workload that runs on a worker cluster is evicted whole.
+func TestPartialPreemptionPodSetMultiKueue(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+	cases := map[string]struct {
+		mutate func(*kueue.Workload)
+		want   kueue.PodSetReference
+	}{
+		"not dispatched by MultiKueue": {
+			mutate: func(*kueue.Workload) {},
+			want:   "main",
+		},
+		"worker's copy of a dispatched Workload": {
+			mutate: func(wl *kueue.Workload) {
+				if wl.Labels == nil {
+					wl.Labels = make(map[string]string, 1)
+				}
+				wl.Labels[kueue.MultiKueueOriginLabel] = "manager"
+			},
+		},
+		"manager's copy of a dispatched Workload": {
+			mutate: func(wl *kueue.Workload) {
+				worker := "worker-1"
+				wl.Status.ClusterName = &worker
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 10).
+					Request(corev1.ResourceCPU, "1").
+					PartialPreemptionMinRetainedCount(4).
+					Obj()).
+				Obj()
+			tc.mutate(wl)
+			requests := []PodSetResources{{Name: "main", Count: 10}}
+
+			got, ok := PartialPreemptionPodSet(wl, requests)
+			if wantOk := tc.want != ""; got != tc.want || ok != wantOk {
+				t.Errorf("PartialPreemptionPodSet() = (%q, %t), want (%q, %t)", got, ok, tc.want, wantOk)
+			}
+		})
+	}
+}
