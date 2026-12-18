@@ -555,7 +555,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 
-	if mode == flavorassigner.Preempt && s.blockPreempt(log, e, snapshot, cq) {
+	if mode == flavorassigner.Preempt && s.blockPreempt(ctx, log, e, snapshot, cq) {
 		return
 	}
 
@@ -656,10 +656,17 @@ func deferRefilledEntry(log logr.Logger, e *entry, mode flavorassigner.FlavorAss
 // blockPreempt reports whether an entry in Preempt mode cannot issue
 // preemptions, because there are no preemption candidates or its
 // preemption gate is closed.
-func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
+func (s *Scheduler) blockPreempt(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.quotaReservedReason = e.assignment.BlockedPreemptionReason(cq, e.Obj)
+		// Preserve the existing reason when only the device check blocks fit.
+		// Planner causes still apply when the topology capacity itself is full.
+		if e.quotaReservedReason == kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed &&
+			features.Enabled(features.KueueDRADeviceFeasibility) && snapshot.UsesDevices(e.Obj) &&
+			cq.Fits(e.assignmentUsage(log)) == schdcache.FitsCheckOk && !e.devicesFit(ctx, log, snapshot, cq, nil) {
+			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		}
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}

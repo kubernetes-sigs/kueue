@@ -194,7 +194,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 	}{
 		"TAS recompute across flavor switch requeues only after retryAt": {
 			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptions: true},
-			wantReason:   kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+			wantReason:   kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
 		},
 		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {
 			featureGates: map[featuregate.Feature]bool{
