@@ -23,15 +23,16 @@ import (
 	"errors"
 	"sync"
 
-	v1 "k8s.io/api/core/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
+	schedlibstate "sigs.k8s.io/scheduler-library/pkg/state"
+
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
-	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
-	schedlibstate "sigs.k8s.io/scheduler-library/pkg/state"
 )
 
 var _ simulator.ClusterState = (*clusterStateAdapter)(nil)
@@ -49,8 +50,8 @@ type clusterStateAdapter struct {
 	shallowState *managedState
 	emptyState   *managedState
 
-	nodes map[string]*v1.Node
-	pods  map[client.ObjectKey]*v1.Pod
+	nodes map[string]*corev1.Node
+	pods  map[client.ObjectKey]*corev1.Pod
 }
 
 type managedState struct {
@@ -73,36 +74,42 @@ type managedState struct {
 func NewWASClusterStateAdapter(
 	ctx context.Context,
 	restConfig *rest.Config,
-) (*clusterStateAdapter, error) {
-	return newWASClusterStateAdapter(ctx, restConfig)
+) (simulator.ClusterState, error) {
+	if adapter, err := newWASClusterStateAdapter(ctx, restConfig); err != nil {
+		// Return interface-typed CLusterState to enable nil-safe operations.
+		return nil, err
+	} else {
+		return adapter, nil
+	}
 }
 
 func newWASClusterStateAdapter(
 	ctx context.Context,
 	restConfig *rest.Config,
 	opts ...schedLibSimulator.SimulatorOption,
-) (*clusterStateAdapter, error) {
-	schedSim, err := newSchedulingSimulator(ctx, restConfig, newWASSchedulerConfig(), opts...)
+) (newAdapter *clusterStateAdapter, err error) {
+	var schedSim *schedLibSimulator.SchedulingSimulator
+	schedSim, err = newSchedulingSimulator(ctx, restConfig, newWASSchedulerConfig(), opts...)
 	if err != nil {
-		return nil, err
+		return
 	}
-	newAdapter := &clusterStateAdapter{
-		nodes: make(map[string]*v1.Node),
-		pods:  make(map[client.ObjectKey]*v1.Pod),
+	newAdapter = &clusterStateAdapter{
+		nodes: make(map[string]*corev1.Node),
+		pods:  make(map[client.ObjectKey]*corev1.Pod),
 	}
 	if features.Enabled(features.SchedulerLibraryDeepIntegration) {
 		if newAdapter.deepState, err = newManagedState(ctx, schedSim); err != nil {
-			return nil, err
+			return
 		}
 	}
 	if newAdapter.shallowState, err = newManagedState(ctx, schedSim); err != nil {
-		return nil, err
+		return
 	}
 	if newAdapter.emptyState, err = newManagedState(ctx, schedSim); err != nil {
-		return nil, err
+		return
 	}
 	newAdapter.emptyState.simulateEmpty = true
-	return newAdapter, nil
+	return
 }
 
 func newManagedState(ctx context.Context, sim *schedLibSimulator.SchedulingSimulator) (*managedState, error) {
@@ -116,15 +123,12 @@ func newManagedState(ctx context.Context, sim *schedLibSimulator.SchedulingSimul
 }
 
 func (cs *clusterStateAdapter) NewSimulators(ctx context.Context, options ...simulator.Option) (simulator.Simulators, error) {
-	cs.mx.Lock()
-	defer cs.mx.Unlock()
-
-	panic("unimplemented")
+	return simulator.Simulators{}, errors.ErrUnsupported
 }
 
 // SyncNodes adds/updates the state of the Nodes in all cluster state instances.
 // Nodes are identified by their Name.
-func (cs *clusterStateAdapter) SyncNodes(ctx context.Context, nodes ...*v1.Node) error {
+func (cs *clusterStateAdapter) SyncNodes(ctx context.Context, nodes ...*corev1.Node) error {
 	cs.mx.Lock()
 	defer cs.mx.Unlock()
 
@@ -157,7 +161,7 @@ func (cs *clusterStateAdapter) DeleteNodes(ctx context.Context, nodes ...string)
 	return errors.Join(errs...)
 }
 
-func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *v1.Node, newNode *v1.Node) error {
+func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *corev1.Node, newNode *corev1.Node) error {
 	return errors.Join(
 		cs.deepState.syncNode(ctx, oldNode, newNode),
 		cs.shallowState.syncNode(ctx, oldNode, newNode),
@@ -168,7 +172,7 @@ func (cs *clusterStateAdapter) syncNodeOnAll(ctx context.Context, oldNode *v1.No
 // SyncPods adds/updates the state of the Pods in all cluster state instances.
 // The "empty" state only tracks Pods that are not managed by Kueue.
 // It remains clean of Kueue-managed Pods.
-func (cs *clusterStateAdapter) SyncPods(ctx context.Context, pods ...*v1.Pod) error {
+func (cs *clusterStateAdapter) SyncPods(ctx context.Context, pods ...*corev1.Pod) error {
 	cs.mx.Lock()
 	defer cs.mx.Unlock()
 
@@ -203,7 +207,7 @@ func (cs *clusterStateAdapter) DeletePods(ctx context.Context, pods ...client.Ob
 	return errors.Join(errs...)
 }
 
-func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod *v1.Pod, newPod *v1.Pod) error {
+func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod *corev1.Pod, newPod *corev1.Pod) error {
 	return errors.Join(
 		cs.deepState.syncPod(ctx, oldPod, newPod),
 		cs.shallowState.syncPod(ctx, oldPod, newPod),
@@ -211,7 +215,7 @@ func (cs *clusterStateAdapter) syncPodOnAll(ctx context.Context, oldPod *v1.Pod,
 	)
 }
 
-func (ms *managedState) syncNode(ctx context.Context, old, new *v1.Node) (err error) {
+func (ms *managedState) syncNode(ctx context.Context, old, new *corev1.Node) (err error) {
 	if ms == nil {
 		return nil
 	}
@@ -227,7 +231,7 @@ func (ms *managedState) syncNode(ctx context.Context, old, new *v1.Node) (err er
 	return
 }
 
-func (ms *managedState) syncPod(ctx context.Context, old, new *v1.Pod) error {
+func (ms *managedState) syncPod(ctx context.Context, old, new *corev1.Pod) error {
 	if ms == nil {
 		return nil
 	}
@@ -262,7 +266,7 @@ func (ms *managedState) syncPod(ctx context.Context, old, new *v1.Pod) error {
 	return nil
 }
 
-func managedByKueue(pod *v1.Pod) bool {
+func managedByKueue(pod *corev1.Pod) bool {
 	wl, hasWl := pod.Annotations[kueue.WorkloadAnnotation]
 	return hasWl && wl != ""
 }

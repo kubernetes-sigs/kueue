@@ -31,37 +31,38 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-type simulatorOptions struct {
+type SimulatorOptions struct {
 	assumedWorkloads []*kueue.Workload
 	ConfigureShallow bool
 	ConfigureDeep    bool
 }
 
-type Option func(*simulatorOptions)
+type Option func(*SimulatorOptions)
 
 // WithAssumedWorkloads configures the assumed workloads for virtual pod generation and deduplication
 func WithAssumedWorkloads(wls []*kueue.Workload) Option {
-	return func(o *simulatorOptions) {
+	return func(o *SimulatorOptions) {
 		o.assumedWorkloads = wls
 	}
 }
 
 // WithShallow requests a shallow-integration SchedulerSimulator from ClusterState.NewSimulators.
 func WithShallow() Option {
-	return func(o *simulatorOptions) {
+	return func(o *SimulatorOptions) {
 		o.ConfigureShallow = true
 	}
 }
 
 // WithDeep requests a deep-integration SchedulerSimulator from ClusterState.NewSimulators.
 func WithDeep() Option {
-	return func(o *simulatorOptions) {
+	return func(o *SimulatorOptions) {
 		o.ConfigureDeep = true
 	}
 }
 
-func BuildOptions(options ...Option) *simulatorOptions {
-	opts := &simulatorOptions{}
+// BuildOptions applies the given options and returns the resulting SimulatorOptions.
+func BuildOptions(options ...Option) *SimulatorOptions {
+	opts := &SimulatorOptions{}
 	for _, opt := range options {
 		if opt != nil {
 			opt(opts)

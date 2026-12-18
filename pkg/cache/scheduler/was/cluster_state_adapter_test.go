@@ -19,6 +19,7 @@ limitations under the License.
 package was
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -39,9 +41,9 @@ func newTestClusterStateAdapter(t *testing.T) *clusterStateAdapter {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
-	cs, err := NewWASClusterStateAdapter(t.Context(), nil)
+	cs, err := newWASClusterStateAdapter(t.Context(), nil)
 	if err != nil {
-		t.Fatalf("NewWASClusterStateAdapter() unexpected error: %v", err)
+		t.Fatalf("newWASClusterStateAdapter() unexpected error: %v", err)
 	}
 	return cs
 }
@@ -683,9 +685,9 @@ func TestClusterStateAdapter_DeepIntegrationDisabled(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, false)
 
-	cs, err := NewWASClusterStateAdapter(t.Context(), nil)
+	cs, err := newWASClusterStateAdapter(t.Context(), nil)
 	if err != nil {
-		t.Fatalf("NewWASClusterStateAdapter() unexpected error: %v", err)
+		t.Fatalf("newWASClusterStateAdapter() unexpected error: %v", err)
 	}
 	if cs.deepState != nil {
 		t.Fatalf("deepState = %v, want nil when SchedulerLibraryDeepIntegration is disabled", cs.deepState)
@@ -727,4 +729,35 @@ func TestClusterStateAdapter_DeepIntegrationDisabled(t *testing.T) {
 
 	assertStateContents(t, "shallowState", cs.shallowState, nil, nil)
 	assertStateContents(t, "emptyState", cs.emptyState, nil, nil)
+}
+
+func TestNewWASClusterStateAdapter(t *testing.T) {
+	t.Run("valid config returns non-nil ClusterState and unimplemented NewSimulators error", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+		features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+		cs, err := NewWASClusterStateAdapter(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("NewWASClusterStateAdapter() unexpected error: %v", err)
+		}
+		if cs == nil {
+			t.Fatal("NewWASClusterStateAdapter() = nil, want non-nil ClusterState")
+		}
+
+		if _, err := cs.NewSimulators(t.Context()); !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("NewSimulators() error = %v, want %v", err, errors.ErrUnsupported)
+		}
+	})
+
+	t.Run("invalid restConfig returns untyped nil ClusterState", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+
+		cs, err := NewWASClusterStateAdapter(t.Context(), &rest.Config{Host: "://invalid"})
+		if err == nil {
+			t.Fatal("NewWASClusterStateAdapter() expected error, got nil")
+		}
+		if cs != nil {
+			t.Errorf("NewWASClusterStateAdapter() = %#v, want untyped nil", cs)
+		}
+	})
 }
