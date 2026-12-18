@@ -3284,7 +3284,7 @@ func TestGetPendingWorkloadsInfo(t *testing.T) {
 }
 
 func TestQueueSecondPassIfNeeded(t *testing.T) {
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 
 	baseWorkloadBuilder := utiltestingapi.MakeWorkload("foo", "default").
 		Queue("tas-main").
@@ -3507,7 +3507,7 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 		if len(ready) != 1 {
 			t.Fatalf("Expected one ready workload after the new backoff, got %d", len(ready))
 		}
-		if diff := gocmp.Diff(workload.Key(wl), workload.Key(ready[0].Obj)); diff != "" {
+		if diff := gocmp.Diff(wl, ready[0].Obj); diff != "" {
 			t.Errorf("Unexpected ready workload (-want,+got):\n%s", diff)
 		}
 	})
