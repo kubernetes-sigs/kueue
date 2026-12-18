@@ -173,20 +173,18 @@ func processCapacityCharge(
 	// A driver whose devices refuse the request is skipped, as the allocator places it elsewhere.
 	result := corev1.ResourceList{}
 	var usable int64
-	var firstErrs field.ErrorList
+	var driverErrs field.ErrorList
 	for _, m := range matches {
 		charge, accepted, errs := driverCapacityCharge(log, m, exactly, reqPath)
 		if len(errs) > 0 {
-			if firstErrs == nil {
-				firstErrs = errs
-			}
+			driverErrs = append(driverErrs, errs...)
 			continue
 		}
 		usable += accepted
 		mergeLargestCharge(result, charge)
 	}
 	if usable == 0 {
-		return nil, firstErrs
+		return nil, driverErrs
 	}
 	if usable < count {
 		return nil, field.ErrorList{field.InternalError(

@@ -2092,7 +2092,8 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
    kube-scheduler can allocate the devices of the request from any of these drivers.
    A driver is not charged when its sources match no device, its devices lack a requested
    capacity dimension, or their `RequestPolicy` refuses the request.
-   A device without a capacity dimension that the request does not ask for still accepts the request.
+   A device without a capacity dimension that the request does not ask for still accepts the request,
+   when another matched device of the driver has that dimension (see Capacity Lifecycle Scenarios).
    The Workload is not admitted when fewer than `count` matched devices accept the request
 
 The rounded charge (not the raw request) appears in

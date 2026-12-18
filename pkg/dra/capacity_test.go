@@ -379,6 +379,15 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 		Pool("a", 1, 1).
 		Device("a-0").AllowMultipleAllocations(true).
 		Obj()
+	noPixelSliceB := testingdra.MakeResourceSlice("b", driverB).
+		Pool("b", 1, 1).
+		Device("b-0").AllowMultipleAllocations(true).
+		Obj()
+	onePixelSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").DeviceCapacity(pixel, "100", nil).AllowMultipleAllocations(true).
+		Device("a-1").AllowMultipleAllocations(true).
+		Obj()
 	xySliceA := testingdra.MakeResourceSlice("a", driverA).
 		Pool("a", 1, 1).
 		Device("d-0").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
@@ -473,6 +482,19 @@ func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
 					"example.com/x": resource.MustParse("100"),
 					"example.com/y": resource.MustParse("200"),
 				},
+			},
+		},
+		"a device without a requested dimension does not serve the count": {
+			slices:  []client.Object{onePixelSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"the errors of every driver are returned when no driver serves the request": {
+			slices:  []client.Object{validValuesSliceA, noPixelSliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(reqPath, nil, ""),
+				field.InternalError(reqPath, errors.New("")),
 			},
 		},
 		"a request that every driver's RequestPolicy refuses is invalid": {
