@@ -246,6 +246,11 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("Waiting for the Job on the manager and worker1 to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(lowJob))
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, client.ObjectKeyFromObject(lowJob))
+		})
+
 		ginkgo.By("Updating the worker job status to active=1", func() {
 			createdJob := batchv1.Job{}
 			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
@@ -377,6 +382,11 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 				behavioral.ExpectRemoteWorkloadSpec(g, workerLowWorkload, managerLowWl)
 				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, lowWlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Waiting for the Job on the manager and worker1 to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(lowJob))
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, client.ObjectKeyFromObject(lowJob))
 		})
 
 		ginkgo.By("Updating the worker job status to active=1", func() {

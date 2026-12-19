@@ -335,6 +335,10 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("waiting for the Job on worker1 to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, client.ObjectKeyFromObject(job))
+		})
+
 		ginkgo.By("updating the worker job status", func() {
 			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -434,6 +438,7 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 				g.Expect(createdJob.Spec.Suspend).To(gomega.Equal(new(false)))
 				g.Expect(createdJob.Spec.Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue("example.com/pool", "a"))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, jobKey)
 		})
 
 		ginkgo.By("syncing an active Pod from the worker1 Job to the manager Job", func() {
@@ -1493,6 +1498,10 @@ var _ = ginkgo.Describe("MultiKueue Job readmission", ginkgo.Label("area:multiku
 				managerJob.Status.Failed = 1
 				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &managerJob)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("waiting for the Job on worker1 to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, client.ObjectKeyFromObject(job))
 		})
 
 		ginkgo.By("updating worker job status with fresh failed=0 and ready=1", func() {
