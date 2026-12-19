@@ -205,6 +205,40 @@ func TestReconcile(t *testing.T) {
 	}
 	emptyModeLQ := utiltestingapi.MakeLocalQueue("lq-empty-mode", "default").ClusterQueue("cq-empty-mode").Obj()
 
+	// The ResourceGroup lists gpu-a before gpu-b, but the explicit Variants rank b before a.
+	explicitVariantsCQ := utiltestingapi.MakeClusterQueue("cq-explicit").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("cpu-flavor").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("gpu-a").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("gpu-b").Obj(),
+		).
+		ExplicitVariant("b", "gpu-b", "cpu-flavor").
+		ExplicitVariant("a", "gpu-a", "cpu-flavor").
+		Obj()
+	explicitVariantsLQ := utiltestingapi.MakeLocalQueue("lq-explicit", "default").ClusterQueue("cq-explicit").Obj()
+	// headAndWorkers is a Job with a CPU-only head and GPU workers.
+	headAndWorkers := []kueue.PodSet{
+		*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("workers", 2).Request(corev1.ResourceCPU, "1").Request("example.com/gpu", "1").Obj(),
+	}
+	explicitParent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-explicit").Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		PodSets(headAndWorkers...)
+	explicitVariant := func(name string, flavors ...kueue.ResourceFlavorReference) *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload(name, "default").
+			Queue("lq-explicit").PodSets(headAndWorkers...).AllowedFlavors(flavors...).PreemptionGates(caGate()).
+			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "")
+	}
+	// headOnCPUWorkersOnGPUB is the admission of the "b" Variant: the head is on the
+	// shared CPU flavor and the workers are on the racing GPU flavor.
+	headOnCPUWorkersOnGPUB := utiltestingapi.MakeAdmission("cq-explicit").PodSets(
+		utiltestingapi.MakePodSetAssignment("head").
+			Assignment(corev1.ResourceCPU, "cpu-flavor", "1").Obj(),
+		utiltestingapi.MakePodSetAssignment("workers").Count(2).
+			Assignment(corev1.ResourceCPU, "gpu-b", "2").
+			Assignment("example.com/gpu", "gpu-b", "2").Obj(),
+	).Obj()
+
 	// readyCheck returns a Ready admission check state carrying pod set updates
 	// which identify the flavor of the Variant it was set on.
 	readyCheck := func(name kueue.AdmissionCheckReference, flavor string) kueue.AdmissionCheckState {
@@ -2604,6 +2638,68 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"explicitVariants: parent without variants creates only the listed variants, each with all its flavors": {
+			parentWorkload:     explicitParent.Clone().Obj(),
+			wantParentWorkload: explicitParent.Clone().Obj(),
+			wantVariantWorkloads: []kueue.Workload{
+				*explicitVariant("wl-variant-b-c751f", "gpu-b", "cpu-flavor").Obj(),
+				*explicitVariant("wl-variant-a-1d27b", "gpu-a", "cpu-flavor").Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Namespace: "default", Name: "wl-12345"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    ReasonCreatedVariant,
+					Message:   `Variant Workload "default/wl-variant-b-c751f" created`,
+				},
+				{
+					Key:       types.NamespacedName{Namespace: "default", Name: "wl-12345"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    ReasonCreatedVariant,
+					Message:   `Variant Workload "default/wl-variant-a-1d27b" created`,
+				},
+			},
+		},
+		"explicitVariants: variant b admitted with the head on the CPU flavor, deactivate a which is later in the list": {
+			parentWorkload: explicitParent.Clone().ReserveQuotaAt(headOnCPUWorkersOnGPUB, fakeNow).AdmittedAt(true, fakeNow).Obj(),
+			variantWorkloads: []kueue.Workload{
+				*explicitVariant("wl-variant-b", "gpu-b", "cpu-flavor").ReserveQuotaAt(headOnCPUWorkersOnGPUB, fakeNow).AdmittedAt(true, fakeNow).Obj(),
+				*explicitVariant("wl-variant-a", "gpu-a", "cpu-flavor").Obj(),
+			},
+			wantParentWorkload: explicitParent.Clone().ReserveQuotaAt(headOnCPUWorkersOnGPUB, fakeNow).AdmittedAt(true, fakeNow).Obj(),
+			wantVariantWorkloads: []kueue.Workload{
+				*explicitVariant("wl-variant-b", "gpu-b", "cpu-flavor").ReserveQuotaAt(headOnCPUWorkersOnGPUB, fakeNow).AdmittedAt(true, fakeNow).Obj(),
+				*explicitVariant("wl-variant-a", "gpu-a", "cpu-flavor").Active(false).Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Namespace: "default", Name: "wl-variant-a"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    ReasonDeactivatedVariant,
+					Message:   `Variant Workload deactivated due to being lower priority than admitted Variant "default/wl-variant-b"`,
+				},
+			},
+		},
+		"explicitVariants: variant with an outdated list of flavors is deleted": {
+			parentWorkload: explicitParent.Clone().Obj(),
+			variantWorkloads: []kueue.Workload{
+				*explicitVariant("wl-variant-b", "gpu-b", "cpu-flavor").Obj(),
+				// A Variant from the time when the ClusterQueue had no explicitVariants.
+				*explicitVariant("wl-variant-gpu-a", "gpu-a").Obj(),
+			},
+			wantParentWorkload: explicitParent.Clone().Obj(),
+			wantVariantWorkloads: []kueue.Workload{
+				*explicitVariant("wl-variant-b", "gpu-b", "cpu-flavor").Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Namespace: "default", Name: "wl-12345"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    ReasonDeletedVariant,
+					Message:   `Variant Workload "default/wl-variant-gpu-a" deleted; allowed flavors "gpu-a" no longer match the ClusterQueue`,
+				},
+			},
+		},
 		"parent marked finished, mark all variants finished": {
 			parentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
 				Queue("lq").
@@ -3193,6 +3289,7 @@ func TestReconcile(t *testing.T) {
 					noPolicyCQ.DeepCopy(),
 					nilModeCQ.DeepCopy(),
 					emptyModeCQ.DeepCopy(),
+					explicitVariantsCQ.DeepCopy(),
 				}
 				lqs := []*kueue.LocalQueue{
 					defaultLQ.DeepCopy(),
@@ -3203,6 +3300,7 @@ func TestReconcile(t *testing.T) {
 					noPolicyLQ.DeepCopy(),
 					nilModeLQ.DeepCopy(),
 					emptyModeLQ.DeepCopy(),
+					explicitVariantsLQ.DeepCopy(),
 				}
 
 				for _, cq := range cqs {
@@ -3514,12 +3612,13 @@ func TestCreateVariantsAlreadyExists(t *testing.T) {
 		Request(corev1.ResourceCPU, "1").
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
 		Obj()
-	existing := generateVariant(parent, "spot")
+	spotVariants := concurrentadmission.Variants(nil, []kueue.ResourceFlavorReference{"spot"})
+	existing := generateVariant(parent, spotVariants[0])
 	cl := utiltesting.NewClientBuilder().WithObjects(parent, existing).Build()
 	r := &variantReconciler{client: cl, recorder: &utiltesting.EventRecorder{}}
 
 	// Empty variants slice so hasVariantWithFlavor is false and Create is attempted.
-	err := r.createVariants(t.Context(), parent, nil, []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("spot").Obj()})
+	err := r.createVariants(t.Context(), parent, nil, spotVariants, nil)
 	if err != nil {
 		t.Fatalf("createVariants() with a pre-existing variant should be a no-op, got error: %v", err)
 	}
@@ -3536,8 +3635,9 @@ func TestGenerateVariantDoesNotShareMetadata(t *testing.T) {
 		Obj()
 	original := parent.DeepCopy()
 
-	spot := generateVariant(parent, "spot")
-	onDemand := generateVariant(parent, "on-demand")
+	variants := concurrentadmission.Variants(nil, []kueue.ResourceFlavorReference{"spot", "on-demand"})
+	spot := generateVariant(parent, variants[0])
+	onDemand := generateVariant(parent, variants[1])
 
 	if diff := cmp.Diff(original.ObjectMeta, parent.ObjectMeta); diff != "" {
 		t.Errorf("generateVariant() modified the parent metadata (-want,+got):\n%s", diff)

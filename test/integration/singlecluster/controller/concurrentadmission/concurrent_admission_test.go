@@ -743,6 +743,9 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				AdmissionCheckStrategy(
 					*utiltestingapi.MakeAdmissionCheckStrategyRule(kueue.AdmissionCheckReference(ac.Name), kueue.ResourceFlavorReference(flavorProvReq.Name)).Obj(),
 				).Obj()
+		})
+
+		ginkgo.JustBeforeEach(func() {
 			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
 
 			lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
@@ -755,6 +758,33 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorProvReq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorReservation, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+		})
+
+		ginkgo.When("the provisioning Variant has a creation delay", func() {
+			ginkgo.BeforeEach(func() {
+				cq.Spec.ConcurrentAdmissionPolicy.ExplicitVariants = []kueue.ConcurrentAdmissionExplicitVariant{
+					{Name: "reservation", AllowedResourceFlavors: []kueue.ResourceFlavorReference{"reservation"}},
+					{Name: "fallback", AllowedResourceFlavors: []kueue.ResourceFlavorReference{"provreq-flavor"}, CreateDelaySeconds: new(int32(2))},
+				}
+			})
+
+			ginkgo.It("starts the fallback admission check only after the creation deadline", func() {
+				parent := utiltestingapi.MakeWorkload("waiting", ns.Name).ParentVariant().
+					Queue(kueue.LocalQueueName(lq.Name)).Request(corev1.ResourceCPU, "1").Obj()
+				behavioral.MustCreate(ctx, k8sClient, parent)
+				deadline := parent.CreationTimestamp.Add(2 * time.Second)
+				gomega.Eventually(func(g gomega.Gomega) {
+					list := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					fallback := getVariantByFlavor(list, parent.Name, flavorProvReq.Name)
+					g.Expect(fallback).NotTo(gomega.BeNil())
+					g.Expect(fallback.CreationTimestamp.Time).To(gomega.BeTemporally(">=", deadline))
+					g.Expect(workload.HasQuotaReservation(fallback)).To(gomega.BeTrue())
+					g.Expect(fallback.Status.AdmissionChecks).To(gomega.ContainElement(gomega.BeComparableTo(
+						kueue.AdmissionCheckState{Name: kueue.AdmissionCheckReference(ac.Name), State: kueue.CheckStatePending},
+						ignoreVolatileCheckFields)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 		})
 
 		ginkgo.It("releases stale variant quota and only admits the updated parent with sufficient quota", func() {
@@ -1466,6 +1496,239 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 					g.Expect(wl.Status.Admission).To(gomega.BeNil())
 				}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
+		})
+	})
+
+	ginkgo.When("ClusterQueue has explicit Variants that share a CPU flavor", func() {
+		const (
+			gpu        corev1.ResourceName           = "example.com/gpu"
+			cpuFlavor  kueue.ResourceFlavorReference = "cpu-flavor"
+			gpuAFlavor kueue.ResourceFlavorReference = "gpu-a"
+			gpuBFlavor kueue.ResourceFlavorReference = "gpu-b"
+			// The values of the allowed flavors annotation of the Variants.
+			variantAFlavors = "gpu-a,cpu-flavor"
+			variantBFlavors = "gpu-b,cpu-flavor"
+		)
+		gpuTaint := corev1.Taint{Key: "gpu", Value: "true", Effect: corev1.TaintEffectNoSchedule}
+		gpuToleration := corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule}
+		var cq *kueue.ClusterQueue
+		var lq *kueue.LocalQueue
+		var flavorCPU, flavorGPUA, flavorGPUB *kueue.ResourceFlavor
+		var parentWl *kueue.Workload
+
+		ginkgo.BeforeEach(func() {
+			// Only the workers tolerate the taint of the GPU flavors, so the head can use only cpu-flavor.
+			flavorCPU = utiltestingapi.MakeResourceFlavor(string(cpuFlavor)).Obj()
+			flavorGPUA = utiltestingapi.MakeResourceFlavor(string(gpuAFlavor)).Taint(gpuTaint).Obj()
+			flavorGPUB = utiltestingapi.MakeResourceFlavor(string(gpuBFlavor)).Taint(gpuTaint).Obj()
+			behavioral.MustCreate(ctx, k8sClient, flavorCPU)
+			behavioral.MustCreate(ctx, k8sClient, flavorGPUA)
+			behavioral.MustCreate(ctx, k8sClient, flavorGPUB)
+
+			// The ResourceGroup lists gpu-a before gpu-b, but the explicit Variants
+			// rank b before a. gpu-b has no GPU quota at the start.
+			cq = utiltestingapi.MakeClusterQueue("cq-explicit-variants").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(flavorCPU.Name).Resource(corev1.ResourceCPU, "10").Resource(gpu, "0").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(flavorGPUA.Name).Resource(corev1.ResourceCPU, "10").Resource(gpu, "4").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(flavorGPUB.Name).Resource(corev1.ResourceCPU, "10").Resource(gpu, "0").Obj(),
+				).
+				ExplicitVariant("b", gpuBFlavor, cpuFlavor).
+				ExplicitVariant("a", gpuAFlavor, cpuFlavor).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			parentWl = utiltestingapi.MakeWorkload("parent-head-workers", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ParentVariant().
+				PodSets(
+					*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("workers", 2).Request(corev1.ResourceCPU, "1").Request(gpu, "1").Toleration(gpuToleration).Obj(),
+				).
+				Obj()
+		})
+
+		ginkgo.AfterEach(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorGPUB, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorGPUA, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorCPU, true)
+		})
+
+		updateCQ := func(update func(*kueue.ClusterQueue)) {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedCq kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), &updatedCq)).To(gomega.Succeed())
+				update(&updatedCq)
+				g.Expect(k8sClient.Update(ctx, &updatedCq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
+		setQuota := func(flavor kueue.ResourceFlavorReference, resourceName corev1.ResourceName, value string) {
+			ginkgo.GinkgoHelper()
+			updateCQ(func(c *kueue.ClusterQueue) {
+				behavioral.SetFlavorResourceNominalQuota(c, string(flavor), resourceName, value)
+			})
+		}
+
+		getVariant := func(g gomega.Gomega, parentName, allowedFlavors string) *kueue.Workload {
+			list := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			variant := getVariantByFlavor(list, parentName, allowedFlavors)
+			g.Expect(variant).NotTo(gomega.BeNil(), "Variant with flavors %s", allowedFlavors)
+			return variant
+		}
+
+		expectParentAdmitted := func(workersFlavor kueue.ResourceFlavorReference) {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parentWl), parentWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(parentWl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(parentWl)).To(gomega.BeFalse())
+				gotFlavors := make(map[kueue.PodSetReference]map[corev1.ResourceName]kueue.ResourceFlavorReference)
+				for _, psa := range parentWl.Status.Admission.PodSetAssignments {
+					gotFlavors[psa.Name] = psa.Flavors
+				}
+				g.Expect(gotFlavors).To(gomega.Equal(map[kueue.PodSetReference]map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					"head":    {corev1.ResourceCPU: cpuFlavor},
+					"workers": {corev1.ResourceCPU: workersFlavor, gpu: workersFlavor},
+				}))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
+
+		// With 1 CPU on cpu-flavor, the head of Variant b needs the CPU that Variant a holds.
+		// The migration frees it, so the scheduler evicts Variant a and does not preempt it.
+		ginkgo.DescribeTable("admits the head on cpu-flavor and migrates the workers to the GPU flavor of a better Variant",
+			func(cpuQuota string) {
+				setQuota(cpuFlavor, corev1.ResourceCPU, cpuQuota)
+				behavioral.MustCreate(ctx, k8sClient, parentWl)
+
+				ginkgo.By("Verifying that Kueue creates only the two explicit Variants")
+				gomega.Eventually(func(g gomega.Gomega) {
+					list := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					g.Expect(list.Items).To(gomega.HaveLen(3), "the parent and two Variants")
+					getVariant(g, parentWl.Name, variantBFlavors)
+					getVariant(g, parentWl.Name, variantAFlavors)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				ginkgo.By("Verifying that the parent is admitted with the workers on gpu-a")
+				expectParentAdmitted(gpuAFlavor)
+
+				ginkgo.By("Giving GPU quota to gpu-b and verifying that the scheduler evicts Variant a for the migration")
+				setQuota(gpuBFlavor, gpu, "4")
+				gomega.Eventually(func(g gomega.Gomega) {
+					evicted := apimeta.FindStatusCondition(getVariant(g, parentWl.Name, variantAFlavors).Status.Conditions, kueue.WorkloadEvicted)
+					g.Expect(evicted).NotTo(gomega.BeNil())
+					g.Expect(evicted.Reason).To(gomega.Equal(kueue.WorkloadEvictedByFlavorMigration))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				ginkgo.By("Verifying that the parent migrates with the workers on gpu-b")
+				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, parentWl)
+				expectParentAdmitted(gpuBFlavor)
+			},
+			ginkgo.Entry("cpu-flavor has quota for both heads", "10"),
+			ginkgo.Entry("cpu-flavor has quota for only one head", "1"),
+		)
+
+		ginkgo.It("does not migrate a CPU-only workload to a Variant with the same flavors", func() {
+			cpuOnlyWl := utiltestingapi.MakeWorkload("cpu-only", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ParentVariant().
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+
+			ginkgo.By("Removing the CPU quota of cpu-flavor, so that the scheduler admits no Variant")
+			setQuota(cpuFlavor, corev1.ResourceCPU, "0")
+
+			var variantA *kueue.Workload
+			ginkgo.By("Creating the CPU-only workload and waiting for its two Variants")
+			behavioral.MustCreate(ctx, k8sClient, cpuOnlyWl)
+			gomega.Eventually(func(g gomega.Gomega) {
+				getVariant(g, cpuOnlyWl.Name, variantBFlavors)
+				variantA = getVariant(g, cpuOnlyWl.Name, variantAFlavors)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// Both Variants put the workload on cpu-flavor. The test admits Variant a first,
+			// because the order of a race between the Variants is not fixed.
+			ginkgo.By("Reserving quota on cpu-flavor for Variant a")
+			integration.SetQuotaReservation(ctx, k8sClient, client.ObjectKeyFromObject(variantA),
+				utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, cpuFlavor, "1").Obj()).
+					Obj())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cpuOnlyWl), cpuOnlyWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(cpuOnlyWl)).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Giving cpu-flavor quota for one CPU and verifying that the scheduler keeps Variant b pending")
+			setQuota(cpuFlavor, corev1.ResourceCPU, "1")
+			gomega.Eventually(func(g gomega.Gomega) {
+				quotaReserved := apimeta.FindStatusCondition(getVariant(g, cpuOnlyWl.Name, variantBFlavors).Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(quotaReserved).NotTo(gomega.BeNil())
+				g.Expect(quotaReserved.Message).To(gomega.Equal("The admitted Variant already uses the same flavors"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Verifying that the scheduler does not evict Variant a")
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variantA), variantA)).To(gomega.Succeed())
+				g.Expect(apimeta.FindStatusCondition(variantA.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeNil())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cpuOnlyWl), cpuOnlyWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(cpuOnlyWl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(cpuOnlyWl)).To(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("migrates without preempting a lower priority workload that uses the rest of the shared flavor", func() {
+			lowWl := utiltestingapi.MakeWorkload("low-cpu-only", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ParentVariant().
+				Priority(0).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			parentWl.Spec.Priority = new(int32(100))
+			// Each Variant of the low priority workload puts it on cpu-flavor. Thus, it stays
+			// on the Variant that the scheduler admits first.
+			expectLowWlNotPreempted := func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowWl), lowWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(lowWl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(lowWl)).To(gomega.BeFalse())
+				list := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				for i := range list.Items {
+					if metav1.IsControlledBy(&list.Items[i], lowWl) {
+						g.Expect(apimeta.FindStatusCondition(list.Items[i].Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeNil(), "Variant %s", list.Items[i].Name)
+					}
+				}
+			}
+
+			ginkgo.By("Limiting cpu-flavor to two CPUs and allowing preemption of lower priority workloads")
+			updateCQ(func(c *kueue.ClusterQueue) {
+				behavioral.SetFlavorResourceNominalQuota(c, string(cpuFlavor), corev1.ResourceCPU, "2")
+				c.Spec.Preemption = &kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}
+			})
+
+			ginkgo.By("Creating the low priority workload and waiting for its admission on cpu-flavor")
+			behavioral.MustCreate(ctx, k8sClient, lowWl)
+			gomega.Eventually(expectLowWlNotPreempted, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Creating the parent workload and verifying that it uses the last CPU of cpu-flavor")
+			behavioral.MustCreate(ctx, k8sClient, parentWl)
+			expectParentAdmitted(gpuAFlavor)
+
+			// The eviction of Variant a frees the CPU that the head of Variant b needs.
+			ginkgo.By("Giving GPU quota to gpu-b and verifying that the low priority workload is not preempted")
+			setQuota(gpuBFlavor, gpu, "4")
+			gomega.Consistently(expectLowWlNotPreempted, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Verifying that the parent migrates with the workers on gpu-b and the low priority workload stays admitted")
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, parentWl)
+			expectParentAdmitted(gpuBFlavor)
+			expectLowWlNotPreempted(gomega.Default)
 		})
 	})
 })

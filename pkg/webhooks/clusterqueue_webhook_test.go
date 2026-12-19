@@ -35,6 +35,15 @@ import (
 func TestValidateClusterQueue(t *testing.T) {
 	specPath := field.NewPath("spec")
 	resourceGroupsPath := specPath.Child("resourceGroups")
+	explicitVariantsPath := specPath.Child("concurrentAdmissionPolicy", "explicitVariants")
+	explicitVariantsCQ := func() *utiltestingapi.ClusterQueueWrapper {
+		return utiltestingapi.MakeClusterQueue("cluster-queue").
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("cpu-flavor").Resource("cpu", "1").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("gpu-a").Resource("cpu", "1").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("gpu-b").Resource("cpu", "1").Obj(),
+			)
+	}
 
 	testCases := map[string]struct {
 		clusterQueue *kueue.ClusterQueue
@@ -459,6 +468,47 @@ func TestValidateClusterQueue(t *testing.T) {
 			wantDetail:   "must be one of the flavors defined in the ClusterQueue: [flavor1]",
 			wantBadValue: "non-existent-flavor",
 		},
+		"ConcurrentAdmissionPolicy with explicitVariants that put the head on a shared CPU flavor": {
+			clusterQueue: explicitVariantsCQ().
+				ExplicitVariant("a", "gpu-a", "cpu-flavor").
+				ExplicitVariant("b", "gpu-b", "cpu-flavor").
+				Obj(),
+		},
+		"ConcurrentAdmissionPolicy with an explicitVariants flavor that is not in the ResourceGroup": {
+			clusterQueue: explicitVariantsCQ().ExplicitVariant("a", "gpu-a", "non-existent-flavor").Obj(),
+			wantErr: field.ErrorList{
+				field.NotSupported(explicitVariantsPath.Index(0).Child("allowedResourceFlavors").Index(1),
+					kueue.ResourceFlavorReference("non-existent-flavor"), []kueue.ResourceFlavorReference{}),
+			},
+			wantBadValue: "non-existent-flavor",
+		},
+		"ConcurrentAdmissionPolicy with explicitVariants that start with the same flavor": {
+			clusterQueue: explicitVariantsCQ().
+				ExplicitVariant("a", "gpu-a", "cpu-flavor").
+				ExplicitVariant("a-only", "gpu-a").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Duplicate(explicitVariantsPath.Index(1).Child("allowedResourceFlavors").Index(0), kueue.ResourceFlavorReference("gpu-a")),
+			},
+			wantBadValue: "gpu-a",
+		},
+		"ConcurrentAdmissionPolicy with an explicit Variant that lists a flavor twice": {
+			clusterQueue: explicitVariantsCQ().ExplicitVariant("a", "gpu-a", "cpu-flavor", "cpu-flavor").Obj(),
+			wantErr: field.ErrorList{
+				field.Duplicate(explicitVariantsPath.Index(0).Child("allowedResourceFlavors").Index(2), kueue.ResourceFlavorReference("cpu-flavor")),
+			},
+			wantBadValue: "cpu-flavor",
+		},
+		"ConcurrentAdmissionPolicy with explicitVariants and lastAcceptableFlavorName is forbidden": {
+			clusterQueue: explicitVariantsCQ().
+				LastAcceptableFlavorName("gpu-a").
+				ExplicitVariant("a", "gpu-a", "cpu-flavor").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(explicitVariantsPath, ""),
+			},
+			wantDetail: "may not be set together with migration.constraints.lastAcceptableFlavorName",
+		},
 		"valid assignment planner: KueueNative": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("cluster-queue").
 				Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KueueNative)).
@@ -644,6 +694,24 @@ func TestValidateClusterQueueUpdate(t *testing.T) {
 					"field is immutable"),
 			},
 			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+		},
+		"flavor that explicitVariants uses cannot be removed from the ResourceGroup": {
+			oldClusterQueue: utiltestingapi.MakeClusterQueue("cluster-queue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("cpu-flavor").Resource("cpu", "1").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("gpu-a").Resource("cpu", "1").Obj(),
+				).
+				ExplicitVariant("a", "gpu-a", "cpu-flavor").
+				Obj(),
+			newClusterQueue: utiltestingapi.MakeClusterQueue("cluster-queue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-a").Resource("cpu", "1").Obj()).
+				ExplicitVariant("a", "gpu-a", "cpu-flavor").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			wantErr: field.ErrorList{
+				field.NotSupported(field.NewPath("spec", "concurrentAdmissionPolicy", "explicitVariants").Index(0).Child("allowedResourceFlavors").Index(1),
+					kueue.ResourceFlavorReference("cpu-flavor"), []kueue.ResourceFlavorReference{}),
+			},
 		},
 		"ConcurrentAdmissionPolicy cannot be removed": {
 			oldClusterQueue: utiltestingapi.MakeClusterQueue("cluster-queue").

@@ -36,6 +36,7 @@ import (
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
 
 const (
@@ -286,6 +287,45 @@ func validateConcurrentAdmissionPolicy(cq *kueue.ClusterQueue, path *field.Path)
 			"StrictFIFO queueing strategy cannot be used when ConcurrentAdmissionPolicy is defined"))
 	}
 
+	allErrs = append(allErrs, validateExplicitVariants(cq, path.Child("concurrentAdmissionPolicy", "explicitVariants"))...)
+	return allErrs
+}
+
+// validateExplicitVariants does not check that the names are unique, because the
+// API server does it for the list map.
+func validateExplicitVariants(cq *kueue.ClusterQueue, path *field.Path) field.ErrorList {
+	policy := cq.Spec.ConcurrentAdmissionPolicy
+	if !concurrentadmission.HasExplicitVariants(policy) {
+		return nil
+	}
+	var allErrs field.ErrorList
+	if policy.Migration.Constraints != nil && policy.Migration.Constraints.LastAcceptableFlavorName != nil {
+		allErrs = append(allErrs, field.Forbidden(path, "may not be set together with migration.constraints.lastAcceptableFlavorName"))
+	}
+	validFlavors := utilqueue.AllFlavors(cq.Spec.ResourceGroups)
+	// The first flavor identifies the Variant, so it must be unique. The CRD makes
+	// sure that each Variant has at least one flavor.
+	firstFlavors := sets.New[kueue.ResourceFlavorReference]()
+	for i, variant := range policy.ExplicitVariants {
+		flavorsPath := path.Index(i).Child("allowedResourceFlavors")
+		// The list is atomic, because the order matters. Thus, the API server does
+		// not reject duplicates.
+		variantFlavors := sets.New[kueue.ResourceFlavorReference]()
+		for j, flavor := range variant.AllowedResourceFlavors {
+			if !validFlavors.Has(flavor) {
+				allErrs = append(allErrs, field.NotSupported(flavorsPath.Index(j), flavor, sets.List(validFlavors)))
+			}
+			if variantFlavors.Has(flavor) {
+				allErrs = append(allErrs, field.Duplicate(flavorsPath.Index(j), flavor))
+			}
+			variantFlavors.Insert(flavor)
+		}
+		if firstFlavor := variant.AllowedResourceFlavors[0]; firstFlavors.Has(firstFlavor) {
+			allErrs = append(allErrs, field.Duplicate(flavorsPath.Index(0), firstFlavor))
+		} else {
+			firstFlavors.Insert(firstFlavor)
+		}
+	}
 	return allErrs
 }
 

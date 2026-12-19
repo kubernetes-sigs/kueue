@@ -27,8 +27,24 @@ type ConcurrentAdmissionPolicyApplyConfiguration struct {
 	// Once one of the Variants is admitted, the Parent Workload gets also admitted. The Variants that pursue more
 	// favorable flavors keep trying to get admitted and if they succeed, the Workload migrates to the new flavor.
 	// The Variants that pursue less favorable flavors are deactivated.
-	// Flavor preferences are expressed through the order of flavors in the ClusterQueue.
+	// Flavor preferences are expressed through the order of flavors in the ClusterQueue,
+	// or through the order of explicitVariants when it is set.
 	Migration *ConcurrentAdmissionMigrationApplyConfiguration `json:"migration,omitempty"`
+	// explicitVariants defines the Variants that Kueue creates for each Workload.
+	// Use it when PodSets need different flavors, for example a CPU head and GPU workers.
+	// If not set, Kueue creates one Variant for each flavor of the ResourceGroup, and
+	// that Variant can use only its flavor.
+	// If set, Kueue creates only the listed Variants. The list order sets the
+	// preference: the first Variant is the most preferred.
+	// It cannot be set together with migration.constraints.lastAcceptableFlavorName.
+	// The policy is immutable, so the ResourceGroup must keep each flavor that
+	// explicitVariants uses. To remove such a flavor, re-create the ClusterQueue.
+	// Shared quota counts as free only after Kueue admits a Variant: a more preferred
+	// Variant then counts the quota of the admitted Variant as free, because the
+	// migration evicts it. Before that, each Variant charges the shared quota.
+	//
+	// This field is alpha and requires the ConcurrentAdmission feature gate.
+	ExplicitVariants []ConcurrentAdmissionExplicitVariantApplyConfiguration `json:"explicitVariants,omitempty"`
 }
 
 // ConcurrentAdmissionPolicyApplyConfiguration constructs a declarative configuration of the ConcurrentAdmissionPolicy type for use with
@@ -42,5 +58,18 @@ func ConcurrentAdmissionPolicy() *ConcurrentAdmissionPolicyApplyConfiguration {
 // If called multiple times, the Migration field is set to the value of the last call.
 func (b *ConcurrentAdmissionPolicyApplyConfiguration) WithMigration(value *ConcurrentAdmissionMigrationApplyConfiguration) *ConcurrentAdmissionPolicyApplyConfiguration {
 	b.Migration = value
+	return b
+}
+
+// WithExplicitVariants adds the given value to the ExplicitVariants field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ExplicitVariants field.
+func (b *ConcurrentAdmissionPolicyApplyConfiguration) WithExplicitVariants(values ...*ConcurrentAdmissionExplicitVariantApplyConfiguration) *ConcurrentAdmissionPolicyApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithExplicitVariants")
+		}
+		b.ExplicitVariants = append(b.ExplicitVariants, *values[i])
+	}
 	return b
 }

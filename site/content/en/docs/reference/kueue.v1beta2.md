@@ -1045,8 +1045,9 @@ Additionally after the admission, Workloads can still try to pursue capacity on 
 It enables them to migrate to more preferable, whenever capacity appears.</p>
 <p>When set, resourceGroups must contain exactly one group with at most
 32 flavors, and queueingStrategy must be BestEffortFIFO. Kueue creates
-a Variant Workload for each flavor, even if unsuitable, multiplying the
-number of Workloads that the scheduler and controllers process.
+a Variant Workload for each flavor (or for each entry of
+explicitVariants), even if unsuitable, multiplying the number of
+Workloads that the scheduler and controllers process.
 This field is immutable.</p>
 </td>
 </tr>
@@ -1331,7 +1332,57 @@ feature gate is disabled.</p>
 The order is based on the order of flavors in ClusterQueue.
 It can only be used if the Mode is <code>TryPreferredFlavors</code>.
 If the Mode is <code>TryPreferredFlavors</code> and LastAcceptableFlavorName is not specified, then
-Workload can migrate to any flavor that is more preferable than the one it was admitted to.</p>
+Workload can migrate to any flavor that is more preferable than the one it was admitted to.
+It cannot be set together with explicitVariants.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `ConcurrentAdmissionExplicitVariant`     {#kueue-x-k8s-io-v1beta2-ConcurrentAdmissionExplicitVariant}
+    
+
+**Appears in:**
+
+- [ConcurrentAdmissionPolicy](#kueue-x-k8s-io-v1beta2-ConcurrentAdmissionPolicy)
+
+
+<p>ConcurrentAdmissionExplicitVariant defines one Variant of a Workload.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>name</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>name identifies the Variant and must be unique in the ClusterQueue.
+Kueue uses it in the name of the Variant Workload.</p>
+</td>
+</tr>
+<tr><td><code>allowedResourceFlavors</code> <B>[Required]</B><br/>
+<a href="#kueue-x-k8s-io-v1beta2-ResourceFlavorReference"><code>[]ResourceFlavorReference</code></a>
+</td>
+<td>
+   <p>allowedResourceFlavors lists the flavors of the ResourceGroup that the PodSets
+of the Variant can use. Kueue tries them for each PodSet in the ResourceGroup
+order, as for other Workloads.
+The first flavor identifies the Variant and must be unique among the Variants.
+Put the flavor that the Variants race for first, then the shared flavors.
+allowedResourceFlavors can be up to 32.</p>
+</td>
+</tr>
+<tr><td><code>createDelaySeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>createDelaySeconds is the time to wait after the parent Workload is created
+before this Variant can reserve quota or start admission checks. Preemption
+by another Workload restarts the delay; flavor migration does not.
+If omitted or zero, the Variant is eligible immediately.</p>
 </td>
 </tr>
 </tbody>
@@ -1409,7 +1460,27 @@ All Variants belong to the same &quot;Parent&quot; Workload, and are picked up b
 Once one of the Variants is admitted, the Parent Workload gets also admitted. The Variants that pursue more
 favorable flavors keep trying to get admitted and if they succeed, the Workload migrates to the new flavor.
 The Variants that pursue less favorable flavors are deactivated.
-Flavor preferences are expressed through the order of flavors in the ClusterQueue.</p>
+Flavor preferences are expressed through the order of flavors in the ClusterQueue,
+or through the order of explicitVariants when it is set.</p>
+</td>
+</tr>
+<tr><td><code>explicitVariants</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-ConcurrentAdmissionExplicitVariant"><code>[]ConcurrentAdmissionExplicitVariant</code></a>
+</td>
+<td>
+   <p>explicitVariants defines the Variants that Kueue creates for each Workload.
+Use it when PodSets need different flavors, for example a CPU head and GPU workers.
+If not set, Kueue creates one Variant for each flavor of the ResourceGroup, and
+that Variant can use only its flavor.
+If set, Kueue creates only the listed Variants. The list order sets the
+preference: the first Variant is the most preferred.
+It cannot be set together with migration.constraints.lastAcceptableFlavorName.
+The policy is immutable, so the ResourceGroup must keep each flavor that
+explicitVariants uses. To remove such a flavor, re-create the ClusterQueue.
+Shared quota counts as free only after Kueue admits a Variant: a more preferred
+Variant then counts the quota of the admitted Variant as free, because the
+migration evicts it. Before that, each Variant charges the shared quota.</p>
+<p>This field is alpha and requires the ConcurrentAdmission feature gate.</p>
 </td>
 </tr>
 </tbody>
@@ -3293,6 +3364,8 @@ this time would be reset to null.</p>
 
 - [ConcurrentAdmissionConstraints](#kueue-x-k8s-io-v1beta2-ConcurrentAdmissionConstraints)
 
+- [ConcurrentAdmissionExplicitVariant](#kueue-x-k8s-io-v1beta2-ConcurrentAdmissionExplicitVariant)
+
 - [FlavorQuotas](#kueue-x-k8s-io-v1beta2-FlavorQuotas)
 
 - [FlavorUsage](#kueue-x-k8s-io-v1beta2-FlavorUsage)
@@ -4167,6 +4240,15 @@ Requires enabling the TASFailedNodeReplacement feature gate.</p>
 <td>
    <p>preemptionGates is a list of states of gates governing whether the workload
 can trigger preemptions.</p>
+</td>
+</tr>
+<tr><td><code>lastVariantPreemptionTime</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>lastVariantPreemptionTime is the most recent time a Variant was preempted
+by another Workload. Concurrent Admission records it on the parent when
+explicit Variants have creation delays, so their delays survive restarts.</p>
 </td>
 </tr>
 </tbody>

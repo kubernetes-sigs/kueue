@@ -107,11 +107,136 @@ spec:
       onFlavors: [zone-a, zone-b, zone-c]
 ```
 
+### Explicit Variants
+
+By default, Kueue creates one Variant for each ResourceFlavor, and each Variant
+can use only its flavor. Thus, all pod sets of a Workload must fit on the same
+flavor. Use `explicitVariants` when the pod sets need different flavors.
+
+When `explicitVariants` is set, Kueue creates only the listed Variants. Each
+entry has these fields:
+
+- `name` identifies the Variant. Kueue uses it in the name of the Variant
+  Workload.
+- `allowedResourceFlavors` lists the flavors that the pod sets of the Variant
+  can use. Kueue tries them for each pod set in the `resourceGroup` order. The
+  first flavor identifies the Variant. Put the flavor that the Variants race
+  for first, then the shared flavors.
+- `createDelaySeconds` sets how long to wait before trying this Variant.
+  Omit it or set it to zero to start immediately.
+
+The list order sets the preference for the migration: the first Variant is the
+most preferred. Also, keep these rules in mind:
+
+- Shared quota counts as free only after Kueue admits a Variant. A more
+  preferred Variant then counts the quota of the admitted Variant as free,
+  because the migration evicts it. Before that, each Variant charges the
+  shared quota.
+- `concurrentAdmissionPolicy` is immutable. Thus, the `resourceGroup` must keep
+  each flavor that `explicitVariants` uses. To remove such a flavor, re-create
+  the `ClusterQueue`.
+
+For example, a RayJob has a CPU head and GPU workers. Only the workers tolerate
+the taint of the GPU flavors, and `cpu-flavor` is first in the `resourceGroup`.
+Thus, Kueue puts the head on `cpu-flavor` and the workers on the GPU flavor of
+the Variant. If `gpu-a100` has no capacity, the Workload starts on `gpu-h100`.
+When `gpu-a100` has capacity, the Workload migrates to it:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: gpu-a100
+spec:
+  nodeLabels:
+    gpu-type: a100
+  nodeTaints:
+  - key: nvidia.com/gpu
+    value: "present"
+    effect: NoSchedule
+---
+# gpu-h100 is the same as gpu-a100, with the gpu-type: h100 node label.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cluster-queue
+spec:
+  namespaceSelector: {}
+  concurrentAdmissionPolicy:
+    migration:
+      mode: TryPreferredFlavors
+    explicitVariants:
+    - name: a100
+      allowedResourceFlavors: [gpu-a100, cpu-flavor]
+    - name: h100
+      allowedResourceFlavors: [gpu-h100, cpu-flavor]
+  resourceGroups:
+  - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+    flavors:
+    - name: cpu-flavor
+      resources:
+      - name: cpu
+        nominalQuota: 16
+      - name: memory
+        nominalQuota: 64Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 0
+    - name: gpu-a100
+      resources:
+      - name: cpu
+        nominalQuota: 64
+      - name: memory
+        nominalQuota: 256Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 8
+    - name: gpu-h100
+      resources:
+      - name: cpu
+        nominalQuota: 64
+      - name: memory
+        nominalQuota: 256Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 8
+```
+
+The `ClusterQueue` must also cover `memory`, because the KubeRay submitter Pod
+requests memory.
+
+### Giving a reservation a head start
+
+For a ClusterQueue with reserved and on-demand flavors in one resource group,
+this policy lets only the reservation Variant pursue a Workload for its
+first hour. The clock starts when the parent Workload is created.
+
+```yaml
+spec:
+  concurrentAdmissionPolicy:
+    migration:
+      mode: TryPreferredFlavors
+    explicitVariants:
+    - name: reservation
+      allowedResourceFlavors: [reserved-p4de]
+    - name: on-demand
+      allowedResourceFlavors: [on-demand-g7]
+      createDelaySeconds: 3600
+```
+
+If reserved quota becomes available after 30 minutes, the reservation Variant
+can admit the Workload then. While the parent waits, the on-demand Variant
+cannot reserve quota or start admission checks until the hour is up. At that
+point it can try even if nothing in the cluster has changed. Both Variants
+still need quota and must pass their admission checks.
+
+A controller restart preserves the deadline. Preemption by another Workload
+starts a new delay; migration between sibling Variants does not. The delay
+does not change flavor preference or the configured migration policy.
+
 ## Parent and Variant Workloads
 
 When Concurrent Admission is enabled for the `ClusterQueue`, Kueue marks the
 original Workload as a Parent and creates Variant Workloads owned by that Parent.
-Each Variant is constrained to one ResourceFlavor.
+Each Variant is constrained to one ResourceFlavor, or to the flavors of its
+entry in `explicitVariants`.
 
 Parent Workloads are labeled with `kueue.x-k8s.io/concurrent-admission-parent`
 set to `"true"`. A Parent Workload can have metadata like this:
@@ -168,10 +293,11 @@ Concurrent Admission currently has the following constraints:
 - The `concurrentAdmissionPolicy` field is immutable after the `ClusterQueue` is
   created.
 - `TryPreferredFlavors` is the only supported migration mode.
-- Each Variant admits all pod sets of the Workload to the same single
-  ResourceFlavor. Workloads whose pod sets require different flavors at the same
-  time (heterogeneous pod sets), such as a RayJob with a CPU head pod and GPU
-  worker pods, cannot be admitted under Concurrent Admission.
+- Without `explicitVariants`, each Variant admits all pod sets of the Workload
+  to the same single ResourceFlavor. If the pod sets of a Workload need
+  different flavors, such as a RayJob with a CPU head pod and GPU worker pods,
+  use [Explicit Variants](#explicit-variants).
+- `explicitVariants` cannot be set together with `lastAcceptableFlavorName`.
 
 ## What's next?
 

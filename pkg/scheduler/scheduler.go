@@ -581,7 +581,7 @@ func (s *Scheduler) processEntry(
 
 	if mode == flavorassigner.Preempt {
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
-		s.issuePreemptions(ctx, log, e, preemptionTargets)
+		s.issuePreemptions(ctx, log, e, withoutSiblings(e.Obj, preemptionTargets))
 		return
 	}
 
@@ -609,7 +609,8 @@ func (s *Scheduler) processEntry(
 
 // skipForAdmittedVariant reports whether a ConcurrentAdmission variant must
 // not be processed because a more favorable variant is already admitted, or a
-// less favorable variant is admitted and migrating from it is not allowed.
+// less favorable variant is admitted and migrating from it is not allowed or
+// does not change the flavors.
 func (s *Scheduler) skipForAdmittedVariant(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
 	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsVariant(e.Obj) {
 		return false
@@ -620,8 +621,21 @@ func (s *Scheduler) skipForAdmittedVariant(log logr.Logger, e *entry, snapshot *
 		e.markSkipped("A more favorable variant is already admitted")
 		return true
 	}
-	if lessFavorableSibling := s.findAdmittedLessFavorableSibling(&e.Info, snapshot); lessFavorableSibling != nil && !s.isMigrationAllowed(cq, e, log) {
+	lessFavorableSibling := s.findAdmittedLessFavorableSibling(&e.Info, snapshot)
+	if lessFavorableSibling != nil && !s.isMigrationAllowed(cq, e, log) {
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
+		return true
+	}
+	// Variants that share flavors can give the same placement. A migration then
+	// only evicts the job and admits it again.
+	if lessFavorableSibling != nil && concurrentadmission.HasExplicitVariants(cq.ConcurrentAdmissionPolicy) && e.hasSameFlavors(lessFavorableSibling.Obj) {
+		log.V(3).Info("Skipping migration as the admitted variant already uses the same flavors", "lessFavorableVariant", klog.KObj(lessFavorableSibling.Obj))
+		e.inadmissibleMsg = "The admitted Variant already uses the same flavors"
+		// The Variant was evaluated, so the concurrent admission controller can open
+		// the preemption gate of a less preferred Variant.
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		// The flavors fit, so the next cycle starts the flavor scan again.
+		e.FlavorScanState = nil
 		return true
 	}
 	return false
@@ -866,6 +880,19 @@ func (s *Scheduler) issueMigration(ctx context.Context, log logr.Logger, e *entr
 	}
 }
 
+// withoutSiblings removes the Variants of the same Parent from the targets. The
+// migration target of computeAssignmentPlan is such a Variant. The scheduler does
+// not preempt it: issueMigration evicts it after the Variant fits.
+func withoutSiblings(wl *kueue.Workload, targets []*preemption.Target) []*preemption.Target {
+	parentUID := concurrentadmission.GetParentWorkloadUID(wl)
+	if parentUID == "" {
+		return targets
+	}
+	return slices.DeleteFunc(slices.Clone(targets), func(t *preemption.Target) bool {
+		return concurrentadmission.GetParentWorkloadUID(t.WorkloadInfo.Obj) == parentUID
+	})
+}
+
 func (s *Scheduler) issuePreemptions(ctx context.Context, log logr.Logger, e *entry, preemptionTargets []*preemption.Target) {
 	preempted, errors, err := s.preemptor.IssuePreemptions(ctx, s.cache, &e.Info, preemptionTargets, e.clusterQueueSnapshot)
 	if err != nil {
@@ -1020,6 +1047,16 @@ func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapsho
 		// devicesFit checked the assignment, so this is not expected.
 		log.Info("Booked a Workload whose devices do not fit what is left in the cycle")
 	}
+}
+
+// hasSameFlavors reports whether the assignment of the entry uses the same flavor
+// as the admission of wl for each PodSet and resource.
+func (e *entry) hasSameFlavors(wl *kueue.Workload) bool {
+	flavors := e.readResourceToFlavorMapping()
+	psas := wl.Status.Admission.PodSetAssignments
+	return len(flavors) == len(psas) && !slices.ContainsFunc(psas, func(psa kueue.PodSetAssignment) bool {
+		return !maps.Equal(flavors[psa.Name], psa.Flavors)
+	})
 }
 
 func (e *entry) readResourceToFlavorMapping() workload.PodSetResourcesToFlavors {
@@ -1783,7 +1820,7 @@ func (s *Scheduler) findAdmittedMoreFavorableSibling(wl *workload.Info, snap *sc
 //
 // A Sibling is a Workload belonging to the same Parent Workload (part of the
 // Concurrent Admission feature). Favorability is determined by the order of
-// Resource Flavors defined in the ClusterQueue
+// the Variants of the ClusterQueue (see concurrentadmission.VariantFlavors).
 func (s *Scheduler) findAdmittedSibling(wl *workload.Info, snap *schdcache.Snapshot, compareFunc func(siblingIdx, wlIdx int) bool) *workload.Info {
 	if !features.Enabled(features.ConcurrentAdmission) {
 		return nil
@@ -1796,7 +1833,7 @@ func (s *Scheduler) findAdmittedSibling(wl *workload.Info, snap *schdcache.Snaps
 	if cq == nil || len(cq.ResourceGroups) == 0 {
 		return nil
 	}
-	flavors := cq.ResourceGroups[0].Flavors
+	flavors := concurrentadmission.VariantFlavors(cq.ConcurrentAdmissionPolicy, cq.ResourceGroups[0].Flavors)
 	wlFlavorIdx, err := resolveFlavorIndex(wl, flavors)
 	if err != nil {
 		return nil
@@ -1869,7 +1906,7 @@ func resolveFlavorIndex(wl *workload.Info, flavors []kueue.ResourceFlavorReferen
 	}
 	idx := slices.Index(flavors, flavor)
 	if idx == -1 {
-		return -1, fmt.Errorf("flavor %s not found in ClusterQueue flavors", flavor)
+		return -1, fmt.Errorf("flavor %s does not identify a Variant of the ClusterQueue", flavor)
 	}
 	return idx, nil
 }
@@ -1928,6 +1965,16 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	}
 
 	slicePreemptTargets, replaceableWorkloadSlice := workloadslicing.ReplacedWorkloadSlice(wl, snap)
+	// The migration evicts the admitted less favorable Variant (see issueMigration), so its
+	// quota is free for this Variant. Without this, a flavor that explicitVariants share
+	// charges the same job twice.
+	var migrationTargets []*preemption.Target
+	if concurrentadmission.HasExplicitVariants(cq.ConcurrentAdmissionPolicy) {
+		if sibling := s.findAdmittedLessFavorableSibling(wl, snap); sibling != nil {
+			migrationTargets = []*preemption.Target{{WorkloadInfo: sibling}}
+			defer snap.SimulateWorkloadRemoval(preemption.WorkloadReplacements(migrationTargets))()
+		}
+	}
 	flvAssigner := flavorassigner.New(
 		wl, cq, snap.ResourceFlavors, fairsharing.Enabled(s.fairSharing), preemption.NewOracle(s.preemptor, snap),
 		replaceableWorkloadSlice, s.quotaCheckStrategy, s.resourceFormatter, s.schedulingCycle,
@@ -1969,7 +2016,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	}
 
 	if assignmentPlan.CanFit() {
-		assignmentPlan.PreemptionTargets = append(slicePreemptTargets, assignmentPlan.PreemptionTargets...)
+		assignmentPlan.PreemptionTargets = slices.Concat(slicePreemptTargets, migrationTargets, assignmentPlan.PreemptionTargets)
 	}
 	if features.Enabled(features.UnadmittedWorkloadsObservability) {
 		assignmentPlan.Assignment.ResolveNoFitReason(cq)
