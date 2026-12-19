@@ -87,6 +87,8 @@ type Preemptor struct {
 	// selection across exhausted strategy iterations (keeping the limit expected to
 	// unlock candidates at the earliest possible time) until TakeBlockingLimit clears it.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// candidateSearchFailed records whether any candidate search failed since the last reset.
+	candidateSearchFailed bool
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -421,6 +423,14 @@ func (p *Preemptor) TakeBlockingLimit() *policy.BlockingPreemptionLimit {
 	return blockingLimit
 }
 
+// TakeCandidateSearchFailed reports whether any candidate search failed since
+// the last call and clears the flag.
+func (p *Preemptor) TakeCandidateSearchFailed() bool {
+	failed := p.candidateSearchFailed
+	p.candidateSearchFailed = false
+	return failed
+}
+
 // quotaToAdd returns the usage that admitting wl adds to the snapshot. A preemptor
 // taking a second pass keeps its quota reservation, which the snapshot already
 // counts, so it adds no usage and only its topology assignment has to fit.
@@ -448,10 +458,16 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 	}
 	if cq.PreemptionConfig == nil {
 		log.Error(nil, "PreemptionConfig not found, skipping configurable preemptions", "preemptionConfigName", *cq.PreemptionConfigName)
+		p.candidateSearchFailed = true
 		return nil
 	}
-	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
+	evaluator, err := configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, cq.PreemptionConfig, p.limitsSnapshot, p.preemptionExpectations,
 		preemptor, p.candidatesOrdering(log, cq.Name))
+	if err != nil {
+		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
+		p.candidateSearchFailed = true
+	}
+	return evaluator
 }
 
 // candidatesOrdering returns the order in which the preemption candidates are
