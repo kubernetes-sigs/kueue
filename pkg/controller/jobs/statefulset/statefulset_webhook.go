@@ -20,6 +20,7 @@ import (
 	"context"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -62,11 +63,21 @@ func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
 	}
 	obj := &appsv1.StatefulSet{}
 	if options.NoopWebhook {
-		return webhook.SetupNoopWebhook(mgr, obj)
+		if err := webhook.SetupNoopWebhook(mgr, obj); err != nil {
+			return err
+		}
+	} else {
+		if err := ctrl.NewWebhookManagedBy(mgr, obj).
+			WithDefaulter(wh).
+			WithValidator(wh).
+			WithLogConstructor(roletracker.WebhookLogConstructor(options.RoleTracker)).
+			Complete(); err != nil {
+			return err
+		}
 	}
-	return ctrl.NewWebhookManagedBy(mgr, obj).
-		WithDefaulter(wh).
-		WithValidator(wh).
+	return ctrl.NewWebhookManagedBy(mgr, &autoscalingv1.Scale{}).
+		WithValidator(&scaleWebhook{webhook: wh, noop: options.NoopWebhook}).
+		WithValidatorCustomPath(scaleValidationPath).
 		WithLogConstructor(roletracker.WebhookLogConstructor(options.RoleTracker)).
 		Complete()
 }

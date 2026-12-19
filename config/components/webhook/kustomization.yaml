@@ -72,6 +72,7 @@ replacements:
         - webhooks.[name=vrayservice.kb.io].namespaceSelector
         - webhooks.[name=vsparkapplication.kb.io].namespaceSelector
         - webhooks.[name=vstatefulset.kb.io].namespaceSelector
+        - webhooks.[name=vstatefulsetscale.kb.io].namespaceSelector
         - webhooks.[name=vtfjob.kb.io].namespaceSelector
         - webhooks.[name=vtrainjob.kb.io].namespaceSelector
         - webhooks.[name=vxgboostjob.kb.io].namespaceSelector
