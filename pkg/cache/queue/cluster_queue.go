@@ -280,7 +280,7 @@ func newClusterQueue(
 		withEnableAdmissionFs(enableAdmissionFs),
 		withAfsUsageLedger(afsUsageLedger),
 	)
-	err := cqImpl.Update(ctrl.LoggerFrom(ctx), cq)
+	err := cqImpl.Update(ctrl.LoggerFrom(ctx), cq, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -338,8 +338,11 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 	}
 }
 
-// Update updates the properties of this ClusterQueue.
-func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue) error {
+// Update updates the properties of this ClusterQueue. When it starts
+// referencing another PreemptionConfig, or none, the scheduling hashes of its
+// queued workloads include the PreemptorHashFields hashFieldsOf returns for
+// it, nil if hashFieldsOf is nil.
+func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue, hashFieldsOf func(configName string) *workload.PreemptorHashFields) error {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	c.name = kueue.ClusterQueueReference(apiCQ.Name)
@@ -355,11 +358,16 @@ func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue) error 
 	}
 	if oldName, oldUsesConfig := c.preemptionConfigNameLocked(); usesConfig != oldUsesConfig || configName != oldName {
 		c.preemptionConfig = nil
+		var fields *workload.PreemptorHashFields
 		if usesConfig {
-			c.preemptionConfig = &preemptionConfigState{configName: configName}
+			if hashFieldsOf != nil {
+				fields = hashFieldsOf(configName)
+			}
+			c.preemptionConfig = &preemptionConfigState{configName: configName, hashFields: fields}
 		}
-		// The Manager sets the fields of the new PreemptionConfig, if it has them.
-		c.updatePreemptorHashFieldsLocked(log, nil)
+		c.updatePreemptorHashFieldsLocked(log, fields)
+		// The bulk moves recorded so far were decided under other rules.
+		c.hashToBulkMoveReason = make(map[workload.EquivalenceHash]QuotaReservedReason)
 	}
 	c.active = apimeta.IsStatusConditionTrue(apiCQ.Status.Conditions, kueue.ClusterQueueActive)
 	if features.Enabled(features.ConcurrentAdmission) {
@@ -376,7 +384,8 @@ type preemptionConfigState struct {
 	// hashFields are the PreemptorHashFields of the PreemptionConfig, which the
 	// scheduling hashes of the workloads in the ClusterQueue include. Nil while
 	// the Manager does not have the PreemptionConfig, see
-	// Manager.AddOrUpdatePreemptionConfig.
+	// Manager.AddOrUpdatePreemptionConfig: the scheduler then skips configurable
+	// preemption, so the scheduling shape is all it reads.
 	hashFields *workload.PreemptorHashFields
 }
 
@@ -452,15 +461,16 @@ func (c *ClusterQueue) AddFromLocalQueue(log logr.Logger, q *LocalQueue, roleTra
 			// Parent Workloads are not pushed onto heap
 			continue
 		}
-		if c.workloads.GetTracked(workloadKey(info)) == nil {
+		key := workloadKey(info)
+		tracked := c.workloads.GetTracked(key) != nil
+		if !tracked {
 			info.SetPreemptorHashFields(log, c.preemptorHashFieldsLocked())
 		}
 		// A workload already tracked as inadmissible stays there; retrying it
 		// is owned by the requeue paths, which respect the backoff time.
 		// As in PushOrUpdate, park an untracked workload until backoffWaitingTimeExpired.
 		if !c.backoffWaitingTimeExpired(info) {
-			key := workload.Key(info.Obj)
-			if c.workloads.GetTracked(key) == nil {
+			if !tracked {
 				c.workloads.InsertInadmissible(key, info)
 			}
 			continue
@@ -523,8 +533,9 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		c.workloads.InsertInadmissible(key, wInfo)
 		return
 	}
-	// Skip to inadmissible if the workload's equivalence class was already bulk-moved to inadmissible.
-	if c.bulkMovesByHash() && c.workloads.GetActive(key) == nil && validSchedulingHash(wInfo.SchedulingHash) {
+	// Skip to inadmissible if the workload's equivalence class was already bulk-moved to inadmissible
+	// (only for BestEffortFIFO; StrictFIFO preserves strict ordering).
+	if c.queueingStrategy == kueue.BestEffortFIFO && c.workloads.GetActive(key) == nil && wInfo.SchedulingHash != workload.SchedulingHashUnknown {
 		if _, has := c.hashToBulkMoveReason[wInfo.SchedulingHash]; has {
 			c.workloads.InsertInadmissible(key, wInfo)
 			return
@@ -673,7 +684,7 @@ func resolveQuotaReservedReason(reason QuotaReservedReason) QuotaReservedReason 
 // will be put into the inadmissibleWorkloads.
 // When SchedulingEquivalenceHashing is enabled and the reason is NoFit or
 // PreemptionNoCandidates, equivalent workloads in the heap are bulk-moved
-// to inadmissible, see bulkMovesByHash.
+// to inadmissible.
 func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info, immediate bool, reason RequeueReason, quotaReservedReason QuotaReservedReason) bool {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
@@ -726,7 +737,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 	}
 	log.V(3).Info(logMsg, "clusterQueue", klog.KRef("", string(c.name)), "workload", klog.KObj(wInfo.Obj))
 
-	if features.Enabled(features.SchedulingEquivalenceHashing) && validSchedulingHash(wInfo.SchedulingHash) &&
+	if features.Enabled(features.SchedulingEquivalenceHashing) && wInfo.SchedulingHash != workload.SchedulingHashUnknown &&
 		triggersBulkMove(reason) {
 		if moved := c.handleInadmissibleHash(wInfo.SchedulingHash, resolveQuotaReservedReason(quotaReservedReason)); moved > 0 {
 			log.V(3).Info("Bulk-moved equivalent workloads to inadmissible", "clusterQueue", klog.KRef("", string(c.name)), "hash", wInfo.SchedulingHash, "movedCount", moved)
@@ -756,21 +767,12 @@ func triggersBulkMove(reason RequeueReason) bool {
 	return reason == RequeueReasonNoFit || reason == RequeueReasonPreemptionNoCandidates
 }
 
-// bulkMovesByHash reports whether workloads are moved to inadmissible by their
-// scheduling hash. Only BestEffortFIFO queues do it; in StrictFIFO the head
-// workload stays in the heap and must not cause equivalent workloads to be
-// skipped. A ClusterQueue using a PreemptionConfig does it only once the
-// scheduling hashes include its PreemptorHashFields, as the rules may tell
-// apart workloads with the same scheduling shape.
-func (c *ClusterQueue) bulkMovesByHash() bool {
-	return c.queueingStrategy == kueue.BestEffortFIFO && (c.preemptionConfig == nil || c.preemptionConfig.hashFields != nil)
-}
-
 // handleInadmissibleHash bulk-moves all heap workloads matching the given
-// scheduling hash to inadmissibleWorkloads, see bulkMovesByHash. Returns the
-// number moved.
+// scheduling hash to inadmissibleWorkloads. Returns the number moved.
+// Only applies to BestEffortFIFO queues; in StrictFIFO the head workload
+// stays in the heap and must not cause equivalent workloads to be skipped.
 func (c *ClusterQueue) handleInadmissibleHash(hash workload.EquivalenceHash, reason QuotaReservedReason) int {
-	if !c.bulkMovesByHash() {
+	if c.queueingStrategy != kueue.BestEffortFIFO {
 		return 0
 	}
 	c.hashToBulkMoveReason[hash] = reason

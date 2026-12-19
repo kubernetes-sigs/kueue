@@ -46,8 +46,33 @@ func TestPreemptorHashFields(t *testing.T) {
 						PriorityClassIn("low").
 						Priority(kueuealpha.Boosted, kueuealpha.LessThan).
 						NumericLabels(kueuealpha.PreemptionConfigNumericLabelConstraint{Key: "tpus", MaxValue: new(int32(8))}).
+						Execution(&kueuealpha.PreemptionConfigDurationConstraint{MinSeconds: new(int32(60))}).
+						SinceCreation(&kueuealpha.PreemptionConfigDurationConstraint{MaxSeconds: new(int32(3600))}).
 						Obj()).
 				Obj(),
+		},
+		"time comparisons read the durations of the preemptor": {
+			config: kueuetestalpha1.MakePreemptionConfig("config").
+				Rules(
+					kueuetestalpha1.MakePreemptionRule("older", kueuealpha.Always,
+						withinCQ().SinceCreation(&kueuealpha.PreemptionConfigDurationConstraint{Comparison: new(kueuealpha.GreaterThan)}).Obj(),
+					).Obj(),
+					kueuetestalpha1.MakePreemptionRule("ran-less", kueuealpha.Always,
+						withinCQ().Execution(&kueuealpha.PreemptionConfigDurationConstraint{Comparison: new(kueuealpha.LessThan)}).Obj(),
+					).Obj(),
+				).
+				Obj(),
+			want: workload.PreemptorHashFields{CreationTime: true, PastExecutionTime: true},
+		},
+		"only the time comparison that is set is read": {
+			config: kueuetestalpha1.MakePreemptionConfig("config").
+				Rule("older", kueuealpha.Always,
+					withinCQ().
+						SinceCreation(&kueuealpha.PreemptionConfigDurationConstraint{Comparison: new(kueuealpha.GreaterThan)}).
+						Execution(&kueuealpha.PreemptionConfigDurationConstraint{MaxSeconds: new(int32(60))}).
+						Obj()).
+				Obj(),
+			want: workload.PreemptorHashFields{CreationTime: true},
 		},
 		"preemptor selectors, numeric comparisons, base priority and WithinLocalQueue": {
 			config: kueuetestalpha1.MakePreemptionConfig("config").

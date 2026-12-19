@@ -173,7 +173,7 @@ func WithAdjustmentInputs(in AdjustmentInputs) InfoOption {
 // NewInfoFromClient resolves resource defaults before constructing an Info.
 // The workload itself is retained without modification.
 func NewInfoFromClient(ctx context.Context, cl client.Client, wl *kueue.Workload, opts ...InfoOption) *Info {
-	info := &Info{}
+	info := newInfo(opts)
 	info.UpdateFromClient(ctx, cl, wl, opts...)
 	return info
 }

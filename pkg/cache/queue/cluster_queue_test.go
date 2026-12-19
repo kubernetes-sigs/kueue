@@ -1602,7 +1602,7 @@ func TestClusterQueueImpl(t *testing.T) {
 							Values:   []string{"eng", "sales"},
 						},
 					},
-				}).Obj())
+				}).Obj(), nil)
 			if err != nil {
 				t.Fatalf("Failed updating clusterQueue: %v", err)
 			}
@@ -2479,21 +2479,19 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 			reason:           RequeueReasonNoFit,
 			wantHash:         false,
 		},
-		// A PreemptionConfig selects candidates by properties of the preemptor
-		// that the scheduling hash leaves out. Until the Manager has the PreemptionConfig,
-		// a head that cannot be admitted must not take the rest of its scheduling
-		// hash to inadmissible.
-		"nofit with a PreemptionConfig the Manager does not have does not trigger hash": {
+		// The scheduler skips configurable preemption for a PreemptionConfig it
+		// does not have, so the scheduling shape is all it reads.
+		"nofit with a PreemptionConfig the Manager does not have triggers hash": {
 			configurablePreemptions: true,
 			annotations:             withConfig,
 			reason:                  RequeueReasonNoFit,
-			wantHash:                false,
+			wantHash:                true,
 		},
-		"preempt no candidates with a PreemptionConfig the Manager does not have does not trigger hash": {
+		"preempt no candidates with a PreemptionConfig the Manager does not have triggers hash": {
 			configurablePreemptions: true,
 			annotations:             withConfig,
 			reason:                  RequeueReasonPreemptionNoCandidates,
-			wantHash:                false,
+			wantHash:                true,
 		},
 		"PreemptionConfig is ignored with ConfigurablePreemptions disabled": {
 			annotations: withConfig,
@@ -2534,51 +2532,73 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 	}
 }
 
-// Referencing a PreemptionConfig stops bulk moves by hash until the ClusterQueue
-// has its PreemptorHashFields, but the workloads already bulk-moved keep their reason until they are
-// requeued.
-func TestUpdateWithPreemptionConfigStopsBulkMoves(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
-	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
-	ctx, log := utiltesting.ContextWithLog(t)
-	apiCQ := utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()
-	cq, err := newClusterQueue(ctx, apiCQ, nil, defaultOrdering, nil, nil)
-	if err != nil {
-		t.Fatalf("Failed to create ClusterQueue: %v", err)
+// A bulk move recorded under the preemption rules of one PreemptionConfig, or
+// of none, does not hold once the ClusterQueue references another one, or none:
+// a new workload sharing the hash is not sent to inadmissible on that record.
+func TestUpdatePreemptionConfigReferenceForgetsBulkMoves(t *testing.T) {
+	cases := map[string]struct {
+		configName        string
+		updatedConfigName string
+		wantForgotten     bool
+	}{
+		"starting to reference a PreemptionConfig": {
+			updatedConfigName: "config",
+			wantForgotten:     true,
+		},
+		"switching to another PreemptionConfig": {
+			configName:        "config",
+			updatedConfigName: "other",
+			wantForgotten:     true,
+		},
+		"dropping the reference": {
+			configName:    "config",
+			wantForgotten: true,
+		},
+		"keeping the reference": {
+			configName:        "config",
+			updatedConfigName: "config",
+		},
 	}
-	newInfo := func(name string) *workload.Info {
-		wl := utiltestingapi.MakeWorkload(name, defaultNamespace).
-			Request(corev1.ResourceCPU, "1").Obj()
-		info := workload.NewInfo(log, wl)
-		info.SchedulingHash = "shared-hash"
-		return info
-	}
-	cq.PushOrUpdate(newInfo("queued"))
-	cq.RequeueIfNotPresent(ctx, newInfo("head"), RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
-	if active, inadmissible := cq.Pending(); active != 0 || inadmissible != 2 {
-		t.Fatalf("Pending() = (active %d, inadmissible %d), want (active 0, inadmissible 2) before the PreemptionConfig is referenced", active, inadmissible)
-	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+			withConfig := func(configName string) *kueue.ClusterQueue {
+				cq := utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO)
+				if configName != "" {
+					cq.Annotation(kueuealpha.PreemptionConfigNameAnnotation, configName)
+				}
+				return cq.Obj()
+			}
+			cq, err := newClusterQueue(ctx, withConfig(tc.configName), nil, defaultOrdering, nil, nil)
+			if err != nil {
+				t.Fatalf("Failed to create ClusterQueue: %v", err)
+			}
+			newInfo := func(name string) *workload.Info {
+				return workload.NewInfo(log, utiltestingapi.MakeWorkload(name, defaultNamespace).
+					Request(corev1.ResourceCPU, "1").Obj())
+			}
+			cq.PushOrUpdate(newInfo("queued"))
+			cq.RequeueIfNotPresent(ctx, newInfo("head"), RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
+			if active, inadmissible := cq.Pending(); active != 0 || inadmissible != 2 {
+				t.Fatalf("Pending() = (active %d, inadmissible %d), want (active 0, inadmissible 2) before the update", active, inadmissible)
+			}
 
-	withConfig := apiCQ.DeepCopy()
-	withConfig.Annotations = map[string]string{kueuealpha.PreemptionConfigNameAnnotation: "config"}
-	if err := cq.Update(log, withConfig); err != nil {
-		t.Fatalf("Failed to update ClusterQueue: %v", err)
-	}
-	if reason, ok := cq.GetNoFitReason("default/queued"); !ok || reason != string(kueue.WorkloadQuotaReservedReasonWaitingForQuota) {
-		t.Errorf("GetNoFitReason() = (%q, %v), want (%q, true) for a workload bulk-moved before the update", reason, ok, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
-	}
-	cq.PushOrUpdate(newInfo("added-later"))
-	cq.RequeueIfNotPresent(ctx, newInfo("head-2"), RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
-	if active, _ := cq.Pending(); active != 1 {
-		t.Errorf("Active workloads = %d, want 1 before the ClusterQueue has the PreemptorHashFields", active)
-	}
-
-	if err := cq.Update(log, apiCQ); err != nil {
-		t.Fatalf("Failed to update ClusterQueue: %v", err)
-	}
-	cq.RequeueIfNotPresent(ctx, newInfo("head-3"), RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
-	if active, _ := cq.Pending(); active != 0 {
-		t.Errorf("Active workloads = %d, want 0 after the bulk move resumes", active)
+			if err := cq.Update(log, withConfig(tc.updatedConfigName), nil); err != nil {
+				t.Fatalf("Failed to update ClusterQueue: %v", err)
+			}
+			cq.PushOrUpdate(newInfo("added-later"))
+			wantActive := 0
+			if tc.wantForgotten {
+				wantActive = 1
+			}
+			if active, _ := cq.Pending(); active != wantActive {
+				t.Errorf("Active workloads = %d after the update, want %d", active, wantActive)
+			}
+			if _, ok := cq.GetNoFitReason("default/queued"); ok == tc.wantForgotten {
+				t.Errorf("GetNoFitReason() found = %v for a workload bulk-moved before the update, want %v", ok, !tc.wantForgotten)
+			}
+		})
 	}
 }
 
@@ -2627,7 +2647,7 @@ func TestSetPreemptorHashFieldsRehashesQueuedWorkloads(t *testing.T) {
 	}
 	wantHashes(1, 1)
 
-	if err := cq.Update(log, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
+	if err := cq.Update(log, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj(), nil); err != nil {
 		t.Fatalf("Failed to update ClusterQueue: %v", err)
 	}
 	if a, b := hashOf("default/team-a"), hashOf("default/team-b"); a != b {
@@ -2664,7 +2684,7 @@ func TestSetPreemptorHashFieldsForgetsBulkMovesOfPreviousRules(t *testing.T) {
 
 	withB := apiCQ.DeepCopy()
 	withB.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = "config-b"
-	if err := cq.Update(log, withB); err != nil {
+	if err := cq.Update(log, withB, nil); err != nil {
 		t.Fatalf("Failed to update ClusterQueue: %v", err)
 	}
 	cq.setPreemptorHashFields(log, "config-b", &workload.PreemptorHashFields{LabelKeys: []string{"team"}})

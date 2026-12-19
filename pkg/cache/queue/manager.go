@@ -204,6 +204,9 @@ type Manager struct {
 	// preemptorHashFields holds the PreemptorHashFields of each PreemptionConfig
 	// that the PreemptionConfig controller stores in the scheduler cache, by name.
 	preemptorHashFields map[string]*workload.PreemptorHashFields
+	// preemptionConfigUsers holds the ClusterQueues referencing each
+	// PreemptionConfig, by name.
+	preemptionConfigUsers map[string]sets.Set[kueue.ClusterQueueReference]
 }
 
 // NewManager is a factory for cache.queue.Manager. For tests,
@@ -218,6 +221,7 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		finishedWorkloads:      make(map[workload.Reference]queue.LocalQueueReference),
 		unadmittedWorkloads:    newUnadmittedWorkloads(),
 		preemptorHashFields:    make(map[string]*workload.PreemptorHashFields),
+		preemptionConfigUsers:  make(map[string]sets.Set[kueue.ClusterQueueReference]),
 		workloadOrdering: workload.Ordering{
 			PodsReadyRequeuingTimestamp: config.EvictionTimestamp,
 		},
@@ -371,7 +375,10 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 	}
 	m.hm.AddClusterQueue(cqImpl)
 	m.hm.UpdateClusterQueueEdge(kueue.ClusterQueueReference(cq.Name), cq.Spec.CohortName)
-	m.setPreemptorHashFieldsLocked(ctrl.LoggerFrom(ctx), cqImpl)
+	if name, ok := cqImpl.preemptionConfigName(); ok {
+		m.trackPreemptionConfigUserLocked(cqImpl.name, "", false, name, true)
+		cqImpl.setPreemptorHashFields(ctrl.LoggerFrom(ctx), name, m.preemptorHashFields[name])
+	}
 
 	// Iterate through existing queues, as queues corresponding to this cluster
 	// queue might have been added earlier.
@@ -466,10 +473,12 @@ func (m *Manager) UpdateClusterQueue(log logr.Logger, cq *kueue.ClusterQueue, re
 	}
 
 	oldActive := cqImpl.Active()
-	if err := cqImpl.Update(log, cq); err != nil {
+	oldConfigName, oldUsesConfig := cqImpl.preemptionConfigName()
+	if err := cqImpl.Update(log, cq, m.preemptorHashFieldsOfLocked); err != nil {
 		return err
 	}
-	m.setPreemptorHashFieldsLocked(log, cqImpl)
+	configName, usesConfig := cqImpl.preemptionConfigName()
+	m.trackPreemptionConfigUserLocked(cqName, oldConfigName, oldUsesConfig, configName, usesConfig)
 	oldRoot, hadRoot := hierarchy.RootCohortName(cqImpl.Parent())
 	m.hm.UpdateClusterQueueEdge(cqName, cq.Spec.CohortName)
 
@@ -526,6 +535,9 @@ func (m *Manager) DeleteClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) {
 		return
 	}
 	cqName := kueue.ClusterQueueReference(cq.Name)
+	if name, ok := cqImpl.preemptionConfigName(); ok {
+		m.trackPreemptionConfigUserLocked(cqName, name, true, "", false)
+	}
 	m.hm.DeleteClusterQueue(cqName)
 	clearCQMetrics(cqName)
 	for _, lq := range m.localQueues {
@@ -990,14 +1002,13 @@ func (m *Manager) AddOrUpdatePreemptionConfig(log logr.Logger, pc *kueuealpha.Pr
 		return
 	}
 	m.preemptorHashFields[pc.Name] = fields
-	for _, cq := range m.hm.ClusterQueues() {
-		cq.setPreemptorHashFields(log, pc.Name, fields)
-	}
+	m.setPreemptorHashFieldsOfUsersLocked(log, pc.Name, fields)
 }
 
 // DeletePreemptionConfig forgets the PreemptorHashFields of the
-// PreemptionConfig. The ClusterQueues that reference it stop bulk-moving
-// workloads by their scheduling hash until it is added again.
+// PreemptionConfig. The scheduling hashes of the workloads in the ClusterQueues
+// that reference it then cover the scheduling shape alone, as the scheduler
+// skips configurable preemption without the PreemptionConfig.
 func (m *Manager) DeletePreemptionConfig(log logr.Logger, name string) {
 	m.Lock()
 	defer m.Unlock()
@@ -1005,16 +1016,47 @@ func (m *Manager) DeletePreemptionConfig(log logr.Logger, name string) {
 		return
 	}
 	delete(m.preemptorHashFields, name)
-	for _, cq := range m.hm.ClusterQueues() {
-		cq.setPreemptorHashFields(log, name, nil)
+	m.setPreemptorHashFieldsOfUsersLocked(log, name, nil)
+}
+
+// setPreemptorHashFieldsOfUsersLocked sets the PreemptorHashFields of the
+// PreemptionConfig on the ClusterQueues that reference it, recomputing the
+// scheduling hashes of their queued workloads. Must be called with the lock held.
+func (m *Manager) setPreemptorHashFieldsOfUsersLocked(log logr.Logger, configName string, fields *workload.PreemptorHashFields) {
+	for cqName := range m.preemptionConfigUsers[configName] {
+		if cq := m.hm.ClusterQueue(cqName); cq != nil {
+			cq.setPreemptorHashFields(log, configName, fields)
+		}
 	}
 }
 
-// setPreemptorHashFieldsLocked sets on the ClusterQueue the PreemptorHashFields
-// of the PreemptionConfig it references. Must be called with the lock held.
-func (m *Manager) setPreemptorHashFieldsLocked(log logr.Logger, cq *ClusterQueue) {
-	if name, ok := cq.preemptionConfigName(); ok {
-		cq.setPreemptorHashFields(log, name, m.preemptorHashFields[name])
+// preemptorHashFieldsOfLocked returns the PreemptorHashFields of the
+// PreemptionConfig, or nil if the Manager does not have it. Must be called
+// with the lock held.
+func (m *Manager) preemptorHashFieldsOfLocked(configName string) *workload.PreemptorHashFields {
+	return m.preemptorHashFields[configName]
+}
+
+// trackPreemptionConfigUserLocked records that the ClusterQueue stopped
+// referencing the old PreemptionConfig, if any, and references the new one, if
+// any. Must be called with the lock held.
+func (m *Manager) trackPreemptionConfigUserLocked(cqName kueue.ClusterQueueReference, oldName string, oldOK bool, newName string, newOK bool) {
+	if oldOK == newOK && oldName == newName {
+		return
+	}
+	if oldOK {
+		if users := m.preemptionConfigUsers[oldName]; users != nil {
+			users.Delete(cqName)
+			if users.Len() == 0 {
+				delete(m.preemptionConfigUsers, oldName)
+			}
+		}
+	}
+	if newOK {
+		if m.preemptionConfigUsers[newName] == nil {
+			m.preemptionConfigUsers[newName] = sets.New[kueue.ClusterQueueReference]()
+		}
+		m.preemptionConfigUsers[newName].Insert(cqName)
 	}
 }
 

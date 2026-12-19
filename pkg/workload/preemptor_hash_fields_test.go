@@ -18,6 +18,7 @@ package workload
 
 import (
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -34,6 +35,7 @@ func TestSchedulingHashPreemptorHashFields(t *testing.T) {
 			Label("team", "a").Label("kueue.x-k8s.io/job-uid", "uid-1")
 	}
 	labels := &PreemptorHashFields{LabelKeys: []string{"team"}}
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	cases := map[string]struct {
 		fields      *PreemptorHashFields
 		otherFields *PreemptorHashFields
@@ -85,6 +87,34 @@ func TestSchedulingHashPreemptorHashFields(t *testing.T) {
 			fields: &PreemptorHashFields{LocalQueue: true},
 			a:      base().Obj(),
 			b:      utiltestingapi.MakeWorkload("wl", "other").Queue("lq").Priority(10).Request(corev1.ResourceCPU, "1").Label("team", "a").Obj(),
+		},
+		"the creation time tells workloads apart when a rule compares it": {
+			fields: &PreemptorHashFields{CreationTime: true},
+			a:      base().Creation(created).Obj(),
+			b:      base().Creation(created.Add(time.Second)).Obj(),
+		},
+		"workloads created at the same time are equivalent when a rule compares it": {
+			fields:   &PreemptorHashFields{CreationTime: true},
+			a:        base().Creation(created).Obj(),
+			b:        base().Creation(created).Label("kueue.x-k8s.io/job-uid", "uid-2").Obj(),
+			wantSame: true,
+		},
+		"the creation time does not tell workloads apart when no rule compares it": {
+			fields:   labels,
+			a:        base().Creation(created).Obj(),
+			b:        base().Creation(created.Add(time.Second)).Obj(),
+			wantSame: true,
+		},
+		"the past execution time tells workloads apart when a rule compares it": {
+			fields: &PreemptorHashFields{PastExecutionTime: true},
+			a:      base().Obj(),
+			b:      base().PastAdmittedTime(60).Obj(),
+		},
+		"no past execution time equals zero when a rule compares it": {
+			fields:   &PreemptorHashFields{PastExecutionTime: true},
+			a:        base().Obj(),
+			b:        base().PastAdmittedTime(0).Obj(),
+			wantSame: true,
 		},
 		"fields no rule reads do not tell workloads apart": {
 			fields:   labels,

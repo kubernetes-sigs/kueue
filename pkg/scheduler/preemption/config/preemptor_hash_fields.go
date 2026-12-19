@@ -51,6 +51,11 @@ func PreemptorHashFields(config *kueuealpha.PreemptionConfig) *workload.Preempto
 			}
 			fields.BasePriority = fields.BasePriority || (selector.Priority != nil && selector.Priority.Mode == kueuealpha.Base)
 			fields.LocalQueue = fields.LocalQueue || selector.Scope == kueuealpha.WithinLocalQueue
+			if t := selector.TimeConstraints; t != nil {
+				// A comparison reads the duration of the preemptor.
+				fields.CreationTime = fields.CreationTime || (t.SinceCreation != nil && t.SinceCreation.Comparison != nil)
+				fields.PastExecutionTime = fields.PastExecutionTime || (t.Execution != nil && t.Execution.Comparison != nil)
+			}
 		}
 	}
 	slices.Sort(fields.LabelKeys)

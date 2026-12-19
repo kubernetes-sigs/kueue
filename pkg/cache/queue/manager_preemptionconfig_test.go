@@ -19,6 +19,7 @@ package queue
 import (
 	"maps"
 	"testing"
+	"time"
 
 	gocmp "github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
@@ -53,12 +54,6 @@ func TestRequeueWorkloadWithPreemptionConfig(t *testing.T) {
 	}{
 		active:       map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/team-a", "default/team-a-later", "default/team-b"}},
 		inadmissible: map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/head", "default/team-b-later"}},
-	}
-	notBulkMoved := struct {
-		active, inadmissible map[kueue.ClusterQueueReference][]workload.Reference
-	}{
-		active:       map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/team-a", "default/team-a-later", "default/team-b", "default/team-b-later"}},
-		inadmissible: map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/head"}},
 	}
 	cases := map[string]struct {
 		disableConfigurablePreemptions bool
@@ -95,20 +90,25 @@ func TestRequeueWorkloadWithPreemptionConfig(t *testing.T) {
 			wantInadmissible: wholeClass,
 			wantNoFitReason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 		},
-		"a PreemptionConfig the Manager does not have prevents the bulk move": {
-			wantActive:       notBulkMoved.active,
-			wantInadmissible: notBulkMoved.inadmissible,
+		// The scheduler skips configurable preemption for a PreemptionConfig it
+		// does not have, so the scheduling shape is all it reads.
+		"a PreemptionConfig the Manager does not have bulk-moves by the scheduling shape": {
+			wantBulkMoved:    []workload.Reference{"default/team-a", "default/team-b"},
+			wantInadmissible: wholeClass,
+			wantNoFitReason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 		},
 		"another PreemptionConfig does not apply to the ClusterQueue": {
 			configBeforeClusterQueue: kueuetestalpha1.MakePreemptionConfig("other").Obj(),
-			wantActive:               notBulkMoved.active,
-			wantInadmissible:         notBulkMoved.inadmissible,
+			wantBulkMoved:            []workload.Reference{"default/team-a", "default/team-b"},
+			wantInadmissible:         wholeClass,
+			wantNoFitReason:          kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 		},
-		"a deleted PreemptionConfig prevents the bulk move": {
+		"a deleted PreemptionConfig bulk-moves by the scheduling shape": {
 			configBeforeClusterQueue: byTeam,
 			deleteConfig:             true,
-			wantActive:               notBulkMoved.active,
-			wantInadmissible:         notBulkMoved.inadmissible,
+			wantBulkMoved:            []workload.Reference{"default/team-a", "default/team-b"},
+			wantInadmissible:         wholeClass,
+			wantNoFitReason:          kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 		},
 		"the PreemptionConfig is ignored with ConfigurablePreemptions disabled": {
 			disableConfigurablePreemptions: true,
@@ -273,14 +273,11 @@ func TestAddOrUpdatePreemptionConfigRehashesReferencingClusterQueues(t *testing.
 	if teamsApart("cq") {
 		t.Error("Scheduling hashes still tell the teams apart after deleting the PreemptionConfig")
 	}
-	if cq := manager.getClusterQueue("cq"); cq.bulkMovesByHash() {
-		t.Error("bulkMovesByHash() = true after deleting the PreemptionConfig, want false")
-	}
 }
 
 // A ClusterQueue gets the PreemptorHashFields of the PreemptionConfig it
 // references when it is added or updated, if the Manager has them. The bulk
-// moves recorded before are forgotten only when it gets other ones.
+// moves recorded before are forgotten when the reference changes.
 func TestUpdateClusterQueueSetsPreemptorHashFields(t *testing.T) {
 	byTeam := func(name string) *kueuealpha.PreemptionConfig {
 		return kueuetestalpha1.MakePreemptionConfig(name).
@@ -303,7 +300,8 @@ func TestUpdateClusterQueueSetsPreemptorHashFields(t *testing.T) {
 			wantBulkMovesForgotten: true,
 		},
 		"referencing a PreemptionConfig the Manager does not have": {
-			updatedConfigName: "missing",
+			updatedConfigName:      "missing",
+			wantBulkMovesForgotten: true,
 		},
 		"switching to another PreemptionConfig the Manager has": {
 			configName:             "missing",
@@ -312,13 +310,15 @@ func TestUpdateClusterQueueSetsPreemptorHashFields(t *testing.T) {
 			wantBulkMovesForgotten: true,
 		},
 		"switching to a PreemptionConfig the Manager does not have": {
-			configName:        "config",
-			updatedConfigName: "missing",
-			wantFields:        true,
+			configName:             "config",
+			updatedConfigName:      "missing",
+			wantFields:             true,
+			wantBulkMovesForgotten: true,
 		},
 		"dropping the reference": {
-			configName: "config",
-			wantFields: true,
+			configName:             "config",
+			wantFields:             true,
+			wantBulkMovesForgotten: true,
 		},
 		"keeping the reference": {
 			configName:        "config",
@@ -362,6 +362,15 @@ func TestUpdateClusterQueueSetsPreemptorHashFields(t *testing.T) {
 			}
 			if _, kept := cq.hashToBulkMoveReason["bulk-moved"]; kept == tc.wantBulkMovesForgotten {
 				t.Errorf("Bulk move recorded before UpdateClusterQueue kept = %v, want %v", kept, !tc.wantBulkMovesForgotten)
+			}
+
+			// An update of the PreemptionConfig reaches the ClusterQueue only if it references it now.
+			edited := byTeam("config")
+			edited.Spec.Rules[0].PreemptorSelector.MatchLabels = map[string]string{"class": "prod"}
+			manager.AddOrUpdatePreemptionConfig(log, edited)
+			referencesConfig := tc.updatedConfigName == "config" && !tc.disableConfigurablePreemptions
+			if got := cq.PreemptorHashFields() == manager.preemptorHashFields["config"]; got != referencesConfig {
+				t.Errorf("ClusterQueue got the fields of the updated PreemptionConfig = %v, want %v", got, referencesConfig)
 			}
 		})
 	}
@@ -535,5 +544,57 @@ func TestRequeueWorkloadWithPreemptorHashFieldsChangedWhileInflight(t *testing.T
 				t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// A rule comparing the time since creation of the candidates with the
+// preemptor's tells apart workloads created at different times, and only those,
+// so a requeued workload bulk-moves only the ones created at the same time.
+func TestRequeueWorkloadWithCreationTimeComparison(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	cl := utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace))
+	manager := NewManagerForUnitTests(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
+	manager.AddOrUpdatePreemptionConfig(log, kueuetestalpha1.MakePreemptionConfig("config").
+		Rule("older-than-preemptor", kueuealpha.Always,
+			kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+				SinceCreation(&kueuealpha.PreemptionConfigDurationConstraint{Comparison: new(kueuealpha.GreaterThan)}).
+				Obj()).
+		Obj())
+	if err := manager.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).
+		Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj()); err != nil {
+		t.Fatalf("Failed adding ClusterQueue: %v", err)
+	}
+	if err := manager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()); err != nil {
+		t.Fatalf("Failed adding LocalQueue: %v", err)
+	}
+	created := time.Now().Truncate(time.Second)
+	newWorkload := func(name string, creation time.Time) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(name, defaultNamespace).Queue("lq").Creation(creation).
+			Request(corev1.ResourceCPU, "1").Obj()
+	}
+	head := newWorkload("head", created)
+	if err := cl.Create(ctx, head); err != nil {
+		t.Fatalf("Failed adding Workload to the client: %v", err)
+	}
+	cq := manager.getClusterQueue("cq")
+	// Increase the popCycle to ensure that the head will be added as inadmissible.
+	cq.popCycle++
+	for _, wl := range []*kueue.Workload{newWorkload("same-time", created), newWorkload("later", created.Add(time.Second))} {
+		if err := manager.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+			t.Fatalf("Failed adding Workload %q: %v", wl.Name, err)
+		}
+	}
+	info := workload.NewInfo(log, head)
+	// Set by Heads when the scheduler pops the workload.
+	info.ClusterQueue = "cq"
+	manager.RequeueWorkload(ctx, info, RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
+
+	if diff := gocmp.Diff(map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/later"}}, manager.Dump(), cmpDump); diff != "" {
+		t.Errorf("Unexpected active workloads (-want,+got):\n%s", diff)
+	}
+	if diff := gocmp.Diff(map[kueue.ClusterQueueReference][]workload.Reference{"cq": {"default/head", "default/same-time"}}, manager.DumpInadmissible(), cmpDump); diff != "" {
+		t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
 	}
 }

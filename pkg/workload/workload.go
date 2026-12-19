@@ -163,9 +163,9 @@ func WithSkipSchedulingHash() InfoOption {
 	}
 }
 
-// WithPreemptorHashFields sets the PreemptorHashFields the scheduling hash
-// includes. Nil keeps the ones the Info has; Info.SetPreemptorHashFields
-// clears them.
+// WithPreemptorHashFields sets the PreemptorHashFields the scheduling hash of
+// a new Info includes. Info.Update ignores it; Info.SetPreemptorHashFields
+// changes them later.
 func WithPreemptorHashFields(fields *PreemptorHashFields) InfoOption {
 	return func(o *InfoOptions) {
 		o.preemptorHashFields = fields
@@ -319,9 +319,19 @@ func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
 
 // NewInfo builds an Info, computing the scheduling hash with log.
 func NewInfo(log logr.Logger, w *kueue.Workload, opts ...InfoOption) *Info {
-	info := &Info{}
+	info := newInfo(opts)
 	info.Update(log, w, opts...)
 	return info
+}
+
+// newInfo returns an empty Info with the fields that only the options given
+// when it is built set.
+func newInfo(opts []InfoOption) *Info {
+	options := defaultOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	return &Info{PreemptorHashFields: options.preemptorHashFields}
 }
 
 // updateDerivedFields recomputes the scheduling hash, unless
@@ -364,6 +374,11 @@ type PreemptorHashFields struct {
 	BasePriority bool
 	// LocalQueue is set if the LocalQueue is read.
 	LocalQueue bool
+	// CreationTime is set if the time since creation is read.
+	CreationTime bool
+	// PastExecutionTime is set if the execution time is read. A pending
+	// workload is not admitted, so its execution time is the past one.
+	PastExecutionTime bool
 }
 
 // Differ reports whether the rules reading fields may tell a and b apart.
@@ -398,6 +413,12 @@ func (fields *PreemptorHashFields) shape(wl *kueue.Workload) map[string]any {
 	if fields.LocalQueue {
 		shape["localQueue"] = queue.KeyFromWorkload(wl)
 	}
+	if fields.CreationTime {
+		shape["creationTimestamp"] = wl.CreationTimestamp
+	}
+	if fields.PastExecutionTime {
+		shape["pastExecutionSeconds"] = ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0)
+	}
 	if len(shape) == 0 {
 		return nil
 	}
@@ -415,11 +436,7 @@ func (i *Info) Update(log logr.Logger, wl *kueue.Workload, opts ...InfoOption) {
 	prev := i.snapshotHashInputs()
 	i.Obj = wl
 	i.rebuildTotalRequests(&options)
-	fieldsChanged := options.preemptorHashFields != nil && options.preemptorHashFields != i.PreemptorHashFields
-	if fieldsChanged {
-		i.PreemptorHashFields = options.preemptorHashFields
-	}
-	if fieldsChanged || i.shouldUpdateDerivedFields(prev) {
+	if i.shouldUpdateDerivedFields(prev) {
 		i.updateDerivedFields(log, options.skipSchedulingHash)
 	}
 }
