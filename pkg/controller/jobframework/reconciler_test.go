@@ -432,7 +432,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			podSets: []kueue.PodSet{*utiltestingapi.MakePodSet("main", 2).Obj()},
 			objs: []client.Object{
 				utiltestingapi.MakeWorkload(
-					GetWorkloadNameForOwnerWithGVKAndGeneration("elastic-job", types.UID("c4c33872-1713-4984-965d-744a913433ec"), testGVK, 1),
+					"job-elastic-job-9cef2c350f",
 					metav1.NamespaceDefault,
 				).
 					Finalizers(kueue.ResourceInUseFinalizerName).
@@ -440,7 +440,7 @@ func TestReconcileGenericJob(t *testing.T) {
 					ControllerReference(testGVK, "elastic-job", "c4c33872-1713-4984-965d-744a913433ec").
 					Annotations(map[string]string{
 						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-						kueue.WorkloadSliceNameAnnotation:    GetWorkloadNameForOwnerWithGVKAndGeneration("elastic-job", types.UID("c4c33872-1713-4984-965d-744a913433ec"), testGVK, 1),
+						kueue.WorkloadSliceNameAnnotation:    "job-elastic-job-9cef2c350f",
 					}).
 					Queue(testLocalQueueName).
 					PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
@@ -455,8 +455,8 @@ func TestReconcileGenericJob(t *testing.T) {
 					Obj(),
 			},
 			wantWorkloadNames: []string{
-				GetWorkloadNameForOwnerWithGVKAndGeneration("elastic-job", types.UID("c4c33872-1713-4984-965d-744a913433ec"), testGVK, 1),
-				GetWorkloadNameForOwnerWithGVKAndGeneration("elastic-job", types.UID("c4c33872-1713-4984-965d-744a913433ec"), testGVK, 3),
+				"job-elastic-job-9cef2c350f",
+				"job-elastic-job-9cef23aecd",
 			},
 		},
 		"propagate partial preemption annotations to workload": {
