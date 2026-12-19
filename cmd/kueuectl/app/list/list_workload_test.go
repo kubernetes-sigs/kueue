@@ -57,6 +57,11 @@ import (
 func TestWorkloadCmd(t *testing.T) {
 	testStartTime := time.Now()
 
+	type listRequest struct {
+		LabelSelector string
+		Continue      string
+	}
+
 	testCases := map[string]struct {
 		ns               string
 		apiResourceLists []*metav1.APIResourceList
@@ -72,6 +77,7 @@ func TestWorkloadCmd(t *testing.T) {
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
+		wantListRequests      []listRequest
 		wantAuxiliaryGetCalls map[string]int
 		wantOut               string
 		wantOutErr            string
@@ -1285,6 +1291,12 @@ wl1    job.batch   job-test   lq1          cq1            PENDING               
 				&kueue.WorkloadList{Continue: "page3"},
 				&kueue.WorkloadList{},
 			},
+			wantListRequests: []listRequest{
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page2"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page3"},
+				{LabelSelector: "app=foo"},
+			},
 			// Let the fake client apply the fallback selector to these Workloads.
 			objs: []runtime.Object{
 				utiltestingapi.MakeWorkload("owned", metav1.NamespaceDefault).
@@ -1709,6 +1721,19 @@ wl1                          lq1          cq1            PENDING                
 			gotOutErr := outErr.String()
 			if diff := cmp.Diff(tc.wantOutErr, gotOutErr); diff != "" {
 				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
+			}
+
+			if tc.wantListRequests != nil {
+				var gotListRequests []listRequest
+				for _, action := range clientset.Actions() {
+					if action.Matches("list", "workloads") {
+						opts := action.(kubetesting.ListActionImpl).GetListOptions()
+						gotListRequests = append(gotListRequests, listRequest{LabelSelector: opts.LabelSelector, Continue: opts.Continue})
+					}
+				}
+				if diff := cmp.Diff(tc.wantListRequests, gotListRequests); diff != "" {
+					t.Errorf("Unexpected Workload list requests (-want/+got)\n%s", diff)
+				}
 			}
 
 			if tc.wantAuxiliaryGetCalls != nil {
