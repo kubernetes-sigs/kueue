@@ -128,6 +128,51 @@ disabled while the baseline's longer-term variance is assessed.
 For this target, the summary is written to
 `artifacts/test-performance-multikueue/run-performance-multikueue/summary.yaml`.
 
+## Worker reconnect scenario
+
+A worker reconnect is routine: by default the API server ends MultiKueue's
+watches every 30 to 60 minutes. Each reconnect requeues the Workloads of that
+worker. This scenario measures how long new Workloads take to be admitted while
+that requeue runs.
+
+```bash
+make run-performance-multikueue-reconnect
+make test-performance-multikueue-reconnect
+```
+
+The second target also checks the result against
+[`configs/reconnect/expectations.yaml`](configs/reconnect/expectations.yaml)
+and retries once, like the baseline target. Both write the baseline artifacts
+plus `queue-depth.csv`.
+
+[`configs/reconnect/configuration.yaml`](configs/reconnect/configuration.yaml)
+adds a `reconnect` section. The runner first admits `workloadCount` Workloads,
+then creates probe Workloads:
+
+| Field | Meaning |
+|---|---|
+| `workerMinRequestTimeout` | `--min-request-timeout` of the worker API servers only, so the manager reconnects within minutes. Whole seconds, at least 1s. |
+| `probeInterval` | Interval between probe Workloads. |
+| `reconnects` | Probing continues until this many reconnects have been observed and their requeue has drained. The checker requires at least this many. |
+| `probesAfterReconnects` | After those reconnects, probing continues this long to measure latency after reconnects. |
+
+The scenario sets `workloadConcurrency: 1`, controller-runtime's default when
+`groupKindConcurrency` is unset. At the shipped value of 10, the requeue drains
+too fast for the scenario to detect a regression. For the same reason, its
+preload throughput and latency are not comparable with the baseline.
+
+`expectations.yaml` adds a `reconnect` section:
+
+| Field | Meaning |
+|---|---|
+| `maxDuringReconnectProbeAdmissionP90Ms` | Upper bound on the P90 admission latency of probes pending during a reconnect. |
+| `minDuringReconnectProbes` | Minimum number of such probes, so the P90 is meaningful. |
+
+The committed bounds come from local macOS runs, where probes during reconnects
+stayed near 40 ms P90 and reached about 3.4 s with the low priority reverted.
+Recalibrate from at least five runs on the dedicated CI worker before relying
+on them there.
+
 ## Worker-client configuration
 
 The runner uses the existing `clientConnection` support for worker clusters and
@@ -191,7 +236,8 @@ scenario settings and on stable CI capacity.
 The baseline pins the production garbage collection, worker-loss, and event-batch
 values used for calibration. Garbage collection can add traffic during sufficiently long runs.
 Worker-loss detection is not exercised: its 15-minute timeout exceeds the
-baseline's 10-minute safety bound. Failure and recovery scenarios are deferred.
+baseline's 10-minute safety bound. The reconnect scenario covers routine worker
+reconnects; worker failure and recovery scenarios are deferred.
 
 ## Reconcile concurrency
 
@@ -263,8 +309,8 @@ The raw runner remains observational. The dedicated periodic job in
 invokes `make test-performance-multikueue` every 12 hours and publishes
 `ARTIFACTS`. It applies the broad guardrails above with notifications disabled.
 Enable TestGrid alerting only after longer-term variance is shown to be stable.
-Worker disconnect/reconnect and dispatcher-specific scenarios remain follow-up
-work.
+The worker reconnect scenario is not part of a periodic job yet.
+Dispatcher-specific scenarios remain follow-up work.
 
 CPU and memory profiles are also deferred, and the current structure is what
 defers them: all four controller managers run in one process, so a process
