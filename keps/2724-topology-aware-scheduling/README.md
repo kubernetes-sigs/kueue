@@ -951,7 +951,7 @@ the rules is deactivated):
   or `kueue.x-k8s.io/podset-required-topology`
 - if `kueue.x-k8s.io/podset-slice-required-topology` is specified then
   `kueue.x-k8s.io/podset-slice-size` is also required (unless the Workload type
-  specified its own default. See [Slice size validation](#slice-size-validation))
+  specified its own default. See [Slice size validation](#podset-slice-size-validation))
 - the value of `kueue.x-k8s.io/podset-slice-size` has to be a numeric value greater or equal
   than 1. It has to evenly divide the size of a PodSet, unless the `TASPartialSlices`
   feature gate is enabled, in which case the trailing pods form one partial

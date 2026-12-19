@@ -81,5 +81,5 @@ StatefulSet 或其他受支持的作业类型。
 会指示兼容的 agent 使用 skills 索引。详细 runbook 随 skills 一起维护：
 
 - [`cmd/experimental/skills/README.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/README.md)
-- [`cmd/experimental/skills/kueue-lineage.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-lineage.md)
-- [`cmd/experimental/skills/kueue-who-preempted.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-who-preempted.md)
+- [`cmd/experimental/skills/kueue-lineage/SKILL.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-lineage/SKILL.md)
+- [`cmd/experimental/skills/kueue-who-preempted/SKILL.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-who-preempted/SKILL.md)

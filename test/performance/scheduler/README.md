@@ -1,6 +1,6 @@
 # Scalability test
 
-Is a test meant to detect regressions in the Kueue's overall scheduling capabilities. 
+Is a test meant to detect regressions in the Kueue's overall scheduling capabilities.
 
 # Components
 In order to achieve this the following components are used:
@@ -8,11 +8,11 @@ In order to achieve this the following components are used:
 ## Runner
 
 An application able to:
-- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](`./configs/baseline/generator.yaml`)
+- generate a set of Kueue specific objects based on a config following the schema of [generator.yaml](./configs/baseline/generator.yaml)
 - mimic the execution of the workloads
 - monitor the created object and generate execution statistics based on the received events
 
-Optionally it's able to run an instance of [minimalkueue](#MinimalKueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
+Optionally it's able to run an instance of [minimalkueue](#minimalkueue) in a dedicated [envtest](https://book.kubebuilder.io/reference/envtest.html) environment.
 
 ## MinimalKueue
 

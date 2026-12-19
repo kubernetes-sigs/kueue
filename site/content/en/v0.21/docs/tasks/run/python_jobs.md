@@ -24,7 +24,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 No manual `pip install` or virtual environment setup is needed — just run the scripts
 with `uv run`.
 
-You can either follow the [install instructions](https://github.com/kubernetes-sigs/kueue#installation) for Kueue, or use the install example, below.
+You can either follow the [install instructions](/v0.21/docs/getting-started/installation/) for Kueue, or use the install example, below.
 
 ## Kueue in Python
 
