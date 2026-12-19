@@ -109,6 +109,13 @@ func fairPreemptionStrategy(
 			return yieldAndRecord(t)
 		}
 
+		// Record whether a second Fair Sharing rule (LessThanInitialShare) is configured,
+		// so shrinkPass can fall back below the first strategy's shrinkLimit (or retry with
+		// whole-removal selection) when capped shrinks cannot fit.
+		if preemptionCtx.shrinkingPlan != nil {
+			preemptionCtx.shrinkingPlan.hasSecondFsStrategy = len(fsStrategies) > 1
+		}
+
 		revertSimulation := preemptionCtx.preemptorCQ.SimulateUsageAddition(preemptionCtx.workloadUsage)
 
 		retryCandidates, cont := iterateWithFirstFsStrategy(log, preemptionCtx, candidateWls, fsStrategies[0], func(t *Target) bool {
@@ -339,8 +346,14 @@ func iterateWithFirstFsStrategy(
 		strategyLog := newFsStrategyLog(log, candCQ, preemptorNewShare, targetOldShare)
 		for candCQ.HasWorkload() {
 			candWl := candCQ.PopWorkload()
-			targetNewShare := candCQ.ComputeTargetShareAfterRemoval(candWl.Usage())
-			passed := fsStrategy(preemptorNewShare, targetOldShare, targetNewShare)
+			targetNewShare, passed := evaluateFirstFsStrategyTarget(
+				preemptionCtx.shrinkingPlan,
+				candWl,
+				candCQ,
+				fsStrategy,
+				preemptorNewShare,
+				targetOldShare,
+			)
 			strategyLog.record(candWl, targetNewShare, passed)
 			if passed {
 				if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InCohortFairSharingReason, WorkloadCq: candCQ.GetTargetCq()}) {
@@ -356,6 +369,21 @@ func iterateWithFirstFsStrategy(
 		strategyLog.flush()
 	}
 	return retryCandidates, true
+}
+
+func evaluateFirstFsStrategyTarget(
+	shrinkingPlan *partialPlan,
+	candWl *workload.Info,
+	candCQ *fairsharing.TargetClusterQueue,
+	fsStrategy fairsharing.Strategy,
+	preemptorNewShare fairsharing.PreemptorNewShare,
+	targetOldShare fairsharing.TargetOldShare,
+) (fairsharing.TargetNewShare, bool) {
+	if shrinkingPlan != nil && !shrinkingPlan.disableFairShrink {
+		return shrinkingPlan.fairShrinkTarget(candWl, candCQ, fsStrategy, preemptorNewShare, targetOldShare)
+	}
+	targetNewShare := candCQ.ComputeTargetShareAfterRemoval(candWl.Usage())
+	return targetNewShare, fsStrategy(preemptorNewShare, targetOldShare, targetNewShare)
 }
 
 // iterateWithSecondFsStrategy returns preemption candidates in an order
