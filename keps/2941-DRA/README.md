@@ -2243,11 +2243,13 @@ it on with the check.
 Kueue matches Pods to Workloads by the rule topology uses for the Pods of released
 reservations: the Workload name on the Pod, the slice name of an elastic Job, the parent of
 a ConcurrentAdmission variant, and the owner of the Pod. Preemption gives back a claim only
-when all its Pods match the same admitted Workloads by an exact owner match. The slices of
-an elastic Job share the slice name and the owner, so preempting either slice gives the
-claim back. An exact owner match needs the Pod and the Workload to have the same owner.
-The Pods of a JobSet, a TrainJob or a RayJob are owned by a child object, a Job or a
-RayCluster, so preempting them gives back no devices.
+when all its Pods match the same admitted Workloads and have a controller. When the
+controller has the kind of an owner of the Workload, it must be that owner, so a Pod of an
+earlier Job that left the same Workload name does not match. The slices of an elastic Job
+share the slice name and the owner, so preempting either slice gives the claim back. The
+Pods of a JobSet, a TrainJob or a RayJob are controlled by a child object, a Job or a
+RayCluster, which has no owner of the Workload to compare with, so the Workload name on
+the Pod decides and preempting them gives their devices back.
 
 #### Device taints
 
@@ -2377,9 +2379,6 @@ scheduling pass only; the second pass, once quota is reserved, runs the check as
   `SchedulerLibraryDeepIntegration` allows, places Workloads without the check
 - a Workload that preemption only shrinks, with `PartialPreemption`, keeps all its devices,
   so shrinking it frees no devices for the preemptor
-- preempting a Workload whose Pods have a child object as their controller, such as a
-  JobSet, frees none of its devices in the simulation, so a preemptor that needs those
-  devices stays pending
 - when the Topology does not declare `kubernetes.io/hostname`, an assignment names domains,
   not nodes. Kueue still counts per node, and a PodSet group sees the devices that earlier
   groups of the same Workload took. But an admitted Workload, even one admitted earlier in
