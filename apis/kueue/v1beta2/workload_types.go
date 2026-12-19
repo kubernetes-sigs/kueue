@@ -711,6 +711,7 @@ type PreemptionGate struct {
 // WorkloadStatus defines the observed state of Workload
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.clusterName) || !has(self.clusterName) || oldSelf.clusterName == self.clusterName", message="clusterName is immutable once set"
 // +kubebuilder:validation:XValidation:rule="!has(self.clusterName) || (!has(self.nominatedClusterNames) || (has(self.nominatedClusterNames) && size(self.nominatedClusterNames) == 0))", message="clusterName and nominatedClusterNames are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.schedulingStats) || !has(oldSelf.schedulingStats.quotaReleaseCount) || (has(self.schedulingStats) && has(self.schedulingStats.quotaReleaseCount) && self.schedulingStats.quotaReleaseCount >= oldSelf.schedulingStats.quotaReleaseCount)", message="quotaReleaseCount cannot decrease or be cleared once set"
 type WorkloadStatus struct {
 	// conditions hold the latest available observations of the Workload
 	// current state.
@@ -827,6 +828,15 @@ type WorkloadStatus struct {
 }
 
 type SchedulingStats struct {
+	// quotaReleaseCount tracks how many times this Workload has released a quota
+	// reservation, including releases without eviction. An absent count is treated
+	// as zero. MultiKueue uses it with the Workload UID to distinguish successive
+	// reservations, even when they occur within the same second.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	QuotaReleaseCount *int64 `json:"quotaReleaseCount,omitempty"`
+
 	// evictions tracks eviction statistics by reason and underlyingCause.
 	//
 	// +optional

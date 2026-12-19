@@ -1485,6 +1485,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Active(false).
 					Condition(metav1.Condition{
@@ -1575,6 +1576,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Active(true).
 					Condition(metav1.Condition{
@@ -1665,6 +1667,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Active(false).
 					Condition(metav1.Condition{
@@ -1752,6 +1755,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Active(false).
 					Condition(metav1.Condition{
@@ -1848,6 +1852,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(120).
 					Active(false).
 					Condition(metav1.Condition{
@@ -1935,6 +1940,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(120).
 					Active(false).
 					Condition(metav1.Condition{
@@ -2010,6 +2016,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -2078,6 +2085,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -2158,6 +2166,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -2238,6 +2247,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -2318,6 +2328,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWorkloadWrapper.Clone().
+					QuotaReleaseCount(1).
 					PastAdmittedTime(1).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
