@@ -2886,19 +2886,16 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 
 func TestStopWatchersDuringWatchOpenIsNotAWatchFailure(t *testing.T) {
 	cases := map[string]struct {
-		kind          string
-		watcher       jobframework.MultiKueueWatcher
-		wantConnected bool
+		kind    string
+		watcher jobframework.MultiKueueWatcher
 	}{
-		"Workload watch keeps the worker disconnected": {
-			kind:          "Workload.kueue.x-k8s.io",
-			watcher:       &workloadKueueWatcher{},
-			wantConnected: false,
+		"Workload watch": {
+			kind:    "Workload.kueue.x-k8s.io",
+			watcher: &workloadKueueWatcher{},
 		},
-		"adapter watch keeps the worker connected": {
-			kind:          "batch/v1, Kind=Job",
-			watcher:       &testMultiKueueWatcher{emptyList: &batchv1.JobList{}},
-			wantConnected: true,
+		"adapter watch": {
+			kind:    "batch/v1, Kind=Job",
+			watcher: &testMultiKueueWatcher{emptyList: &batchv1.JobList{}},
 		},
 	}
 
@@ -2932,8 +2929,8 @@ func TestStopWatchersDuringWatchOpenIsNotAWatchFailure(t *testing.T) {
 			}
 			rc.StopWatchers()
 
-			if got := rc.connState.isConnected(); got != tc.wantConnected {
-				t.Errorf("connected = %v, want %v", got, tc.wantConnected)
+			if !rc.connState.isConnected() {
+				t.Error("stopping the watchers while the watch was opening disconnected the worker")
 			}
 			select {
 			case <-watchEndedCh:
@@ -2945,6 +2942,59 @@ func TestStopWatchersDuringWatchOpenIsNotAWatchFailure(t *testing.T) {
 				t.Errorf("unexpected failing adapter watches (-want/+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestFailedReconnectDuringWorkloadWatchOpenIsRetried(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.SecretLocationType, "worker1").
+		Generation(1).
+		Obj()
+	secret := makeTestSecret("worker1", testKubeconfig("invalid"))
+	c := getClientBuilder(ctx).
+		WithObjects(cluster, &secret).
+		WithStatusSubresource(&kueue.MultiKueueCluster{}).
+		Build()
+	reconciler := newClustersReconciler(c, TestNamespace, withEventRecorder(&utiltesting.EventRecorder{}))
+	reconciler.rootContext = ctx
+
+	watchStarted := make(chan struct{})
+	rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+		Watch: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+			close(watchStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}).Build())
+	rc.connState.markConnected()
+	watchLostAt := time.Now().Add(-time.Minute)
+	rc.connState.recordPendingDisconnect(watchLostAt)
+	reconciler.remoteClients["worker1"] = rc
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+	t.Cleanup(rc.StopWatchers)
+	rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, nil)()
+	select {
+	case <-watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch was not opened")
+	}
+
+	gotResult, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"})
+	if err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	if diff := cmp.Diff(reconcile.Result{RequeueAfter: 5 * time.Second}, gotResult); diff != "" {
+		t.Errorf("unexpected reconcile result (-want/+got):\n%s", diff)
+	}
+	if rc.connState.isConnected() {
+		t.Error("the worker is still connected after the reconnect failed")
+	}
+	if diff := cmp.Diff(&watchLostAt, rc.connState.lostSince()); diff != "" {
+		t.Errorf("unexpected time of the connection loss (-want/+got):\n%s", diff)
 	}
 }
 
