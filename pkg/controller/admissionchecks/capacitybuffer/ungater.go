@@ -18,6 +18,7 @@ package capacitybuffer
 
 import (
 	"context"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -38,6 +39,9 @@ import (
 type Ungater struct {
 	client      client.Client
 	roleTracker *roletracker.RoleTracker
+	// disabled is set once the CapacityBuffer controller runs, so the Ungater
+	// does not remove the gates that the controller adds.
+	disabled atomic.Bool
 }
 
 var _ reconcile.Reconciler = (*Ungater)(nil)
@@ -46,7 +50,15 @@ func NewUngater(c client.Client, roleTracker *roletracker.RoleTracker) *Ungater 
 	return &Ungater{client: c, roleTracker: roleTracker}
 }
 
+// disable stops the Ungater from removing gates.
+func (r *Ungater) disable() {
+	r.disabled.Store(true)
+}
+
 func (r *Ungater) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	if r.disabled.Load() {
+		return reconcile.Result{}, nil
+	}
 	pod := &corev1.Pod{}
 	if err := r.client.Get(ctx, req.NamespacedName, pod); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)

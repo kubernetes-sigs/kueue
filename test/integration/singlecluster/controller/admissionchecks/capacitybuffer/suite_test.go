@@ -97,14 +97,6 @@ func managerSetup(ctx context.Context, mgr manager.Manager) {
 	)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "controller", failedCtrl)
 
-	err = capacitybuffer.SetupIndexer(ctx, mgr.GetFieldIndexer())
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	reconciler, err := capacitybuffer.NewController(
-		mgr.GetClient(),
-		mgr.GetEventRecorder("kueue-capacity-buffer-controller"), nil)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	err = reconciler.SetupWithManager(mgr)
+	err = capacitybuffer.SetupWhenAPIServed(ctx, mgr, ginkgo.GinkgoLogr, nil)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
