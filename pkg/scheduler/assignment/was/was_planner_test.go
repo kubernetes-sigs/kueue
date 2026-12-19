@@ -36,7 +36,10 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -1192,6 +1195,146 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		kubefeatures.GenericWorkload:                 true,
+		kubefeatures.TopologyAwareWorkloadScheduling: true,
+		kubefeatures.CompositePodGroup:               true,
+	})
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.SchedulerLibraryDeepIntegration: true,
+	})
+
+	const rackLabel = "cloud.com/topology-rack"
+	cases := map[string]struct {
+		count         int
+		wantMode      flavorassigner.FlavorAssignmentMode
+		wantSameBlock bool
+	}{
+		"same rack name in different blocks does not provide combined capacity": {
+			count:    3,
+			wantMode: flavorassigner.NoFit,
+		},
+		"pods fitting in one rack are admitted": {
+			count:         2,
+			wantMode:      flavorassigner.Fit,
+			wantSameBlock: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			log := testr.New(t)
+			ctx := ctrllog.IntoContext(t.Context(), log)
+			simFactory, err := wascache.NewWASSimulatorFactory(ctx, nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).
+				NodeLabel("tas", testFlavor).TopologyName("topology").Obj())
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").
+				Levels(testBlockLabel, rackLabel, corev1.LabelHostname).Obj())
+			for _, node := range []struct {
+				name  string
+				block string
+			}{
+				{name: "node-1", block: "block-1"},
+				{name: "node-2", block: "block-1"},
+				{name: "node-3", block: "block-2"},
+				{name: "node-4", block: "block-2"},
+			} {
+				cache.TASCache().SyncNode(testingnode.MakeNode(node.name).
+					Label("tas", testFlavor).
+					Label(testBlockLabel, node.block).
+					Label(rackLabel, "rack-1").
+					Label(corev1.LabelHostname, node.name).
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("32"),
+					}).
+					Ready().
+					Obj())
+			}
+			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(testCQ).
+				ResourceGroup(cpuQuota(testFlavor, "20")).Obj()); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+
+			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
+					RequiredTopologyRequest(rackLabel).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj())
+			wl.ClusterQueue = testCQ
+			preemptor := preemption.New(
+				utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+				clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+			)
+			assigner := flavorassigner.New(
+				wl, snapshot.ClusterQueue(testCQ), snapshot.ResourceFlavors, false,
+				preemption.NewOracle(preemptor, snapshot), nil,
+				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+			)
+			assignment := assigner.AssignFlavors(ctx, log, nil)
+			if gotMode := assignment.RepresentativeMode(); gotMode != flavorassigner.Fit {
+				t.Fatalf("AssignFlavors() mode = %v, want %v", gotMode, flavorassigner.Fit)
+			}
+
+			plan := NewPlanner(wl, snapshot, preemptor).Plan(ctx, &assignment)
+			if plan.Error != nil {
+				t.Fatalf("Plan() unexpected error: %v", plan.Error)
+			}
+			if gotMode := plan.Assignment.RepresentativeMode(); gotMode != tc.wantMode {
+				t.Errorf("Plan() assignment mode = %v, want %v", gotMode, tc.wantMode)
+			}
+			if tc.wantSameBlock {
+				if len(plan.Assignment.PodSets) != 1 {
+					t.Fatalf("Plan() PodSet assignments = %d, want 1", len(plan.Assignment.PodSets))
+				}
+				topologyAssignment := plan.Assignment.PodSets[0].TopologyAssignment
+				if topologyAssignment == nil {
+					t.Fatal("Plan() TopologyAssignment is nil")
+				}
+				if diff := cmp.Diff([]string{corev1.LabelHostname}, topologyAssignment.Levels); diff != "" {
+					t.Errorf("Plan() TopologyAssignment levels mismatch (-want,+got):\n%s", diff)
+				}
+				nodeBlocks := map[string]string{
+					"node-1": "block-1",
+					"node-2": "block-1",
+					"node-3": "block-2",
+					"node-4": "block-2",
+				}
+				assignedBlock := ""
+				var assignedCount int32
+				for _, domain := range topologyAssignment.Domains {
+					if len(domain.Values) != 1 {
+						t.Fatalf("Plan() TopologyAssignment domain values = %v, want one hostname", domain.Values)
+					}
+					block := nodeBlocks[domain.Values[0]]
+					if block == "" {
+						t.Fatalf("Plan() assigned unexpected node %q", domain.Values[0])
+					}
+					if assignedBlock == "" {
+						assignedBlock = block
+					} else if block != assignedBlock {
+						t.Errorf("Plan() assigned nodes from different blocks: %v", topologyAssignment.Domains)
+					}
+					assignedCount += domain.Count
+				}
+				if assignedCount != int32(tc.count) {
+					t.Errorf("Plan() TopologyAssignment count = %d, want %d", assignedCount, tc.count)
+				}
+			}
+		})
+	}
+}
+
 func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 		features.SchedulerLibraryDeepIntegration: true,
@@ -1238,13 +1381,12 @@ func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 		t.Fatalf("Plan() unexpected error: %v", plan.Error)
 	}
 
-	// The PodSets of the group share a required topology, so they share one leaf PodGroup
-	// and no CompositePodGroup is needed.
+	// Hostname-level PodSets share one leaf PodGroup without ancestor CompositePodGroups.
 	if len(testSim.addedCPGs) != 0 {
-		t.Errorf("expected 0 CompositePodGroups added, got %d", len(testSim.addedCPGs))
+		t.Errorf("expected no CompositePodGroups added, got %d", len(testSim.addedCPGs))
 	}
 	if len(testSim.removedCPGs) != 0 {
-		t.Errorf("expected 0 CompositePodGroups removed, got %d", len(testSim.removedCPGs))
+		t.Errorf("expected no CompositePodGroups removed, got %d", len(testSim.removedCPGs))
 	}
 
 	// Verify PodGroup was added and cleaned up
@@ -1637,6 +1779,95 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 			if freeCapacityAfter := freeCapacity(t, snapshot); freeCapacityAfter != freeCapacityBefore {
 				t.Errorf("Plan() modified snapshot TAS free capacity: before %s, after %s", freeCapacityBefore, freeCapacityAfter)
+			}
+		})
+	}
+}
+
+func TestAssignedTopologyLevels(t *testing.T) {
+	log := testr.New(t)
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).TopologyName("main-topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testNoFitFlavor).TopologyName("other-topology").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("main-topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("other-topology").Levels("cloud.com/rack", corev1.LabelHostname).Obj())
+	if err := cache.AddClusterQueue(t.Context(), utiltestingapi.MakeClusterQueue(testCQ).
+		ResourceGroup(cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20")).Obj()); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+	snapshot, err := cache.Snapshot(t.Context())
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	mainLevels := []string{testBlockLabel, corev1.LabelHostname}
+	otherLevels := []string{"cloud.com/rack", corev1.LabelHostname}
+	cases := map[string]struct {
+		assignment *flavorassigner.Assignment
+		nilFlavor  kueue.ResourceFlavorReference
+		want       map[kueue.PodSetReference][][]string
+	}{
+		"nil TAS flavor is skipped": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: "nil-flavor"},
+				},
+			}}},
+			nilFlavor: "nil-flavor",
+			want:      map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {}},
+		},
+		"only the assigned flavor": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
+				},
+			}}},
+			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {mainLevels}},
+		},
+		"all flavors assigned to the PodSet": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
+					corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+				},
+			}}},
+			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {otherLevels, mainLevels}},
+		},
+		"topology levels isolated between PodSets": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: flavorassigner.ResourceAssignment{
+						corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
+						corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+					},
+				},
+				{
+					Name: "other",
+					Flavors: flavorassigner.ResourceAssignment{
+						corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+					},
+				},
+			}},
+			want: map[kueue.PodSetReference][][]string{
+				kueue.DefaultPodSetName: {otherLevels, mainLevels},
+				"other":                 {otherLevels},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cq := snapshot.ClusterQueue(testCQ)
+			if tc.nilFlavor != "" {
+				cq.TASFlavors[tc.nilFlavor] = nil
+				defer delete(cq.TASFlavors, tc.nilFlavor)
+			}
+			got := assignedTopologyLevels(tc.assignment, cq)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("assignedTopologyLevels mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
