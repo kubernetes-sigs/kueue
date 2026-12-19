@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -367,6 +368,48 @@ func TestReconcile(t *testing.T) {
 				cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
 				cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type })); diff != "" {
 				t.Errorf("unexpected controllers (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestClusterQueueAdmissionChecksChanged(t *testing.T) {
+	oldQueue := utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac1").Obj()
+	cases := map[string]struct {
+		queue *kueue.ClusterQueue
+		want  bool
+	}{
+		"quota change": {queue: utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac1").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("cpu", "2").Obj()).Obj()},
+		"retargeted": {queue: utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac2").Obj(), want: true},
+		"unlinked":   {queue: utiltestingapi.MakeClusterQueue("cq").Obj(), want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := clusterQueueAdmissionChecksChanged(event.UpdateEvent{ObjectOld: oldQueue, ObjectNew: tc.queue}); got != tc.want {
+				t.Errorf("clusterQueueAdmissionChecksChanged() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClusterQueueWatchIgnoresInvalidObjects(t *testing.T) {
+	queue := utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac1").Obj()
+	cases := map[string]client.Object{
+		"nil object":       nil,
+		"nil ClusterQueue": (*kueue.ClusterQueue)(nil),
+		"wrong type":       &kueue.AdmissionCheck{},
+	}
+	for name, obj := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := admissionChecksForClusterQueue(t.Context(), obj); len(got) != 0 {
+				t.Errorf("unexpected requests for invalid object: %v", got)
+			}
+			if clusterQueueAdmissionChecksChanged(event.UpdateEvent{ObjectOld: obj, ObjectNew: queue}) {
+				t.Error("accepted update with invalid old object")
+			}
+			if clusterQueueAdmissionChecksChanged(event.UpdateEvent{ObjectOld: queue, ObjectNew: obj}) {
+				t.Error("accepted update with invalid new object")
 			}
 		})
 	}
