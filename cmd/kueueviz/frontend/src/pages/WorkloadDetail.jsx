@@ -104,6 +104,43 @@ const WorkloadOutcome = ({ workload }) => {
   );
 };
 
+const podsReadyTimeoutCauses = new Map([
+  ["WaitForStart", "Not all pods became ready before the startup timeout."],
+  ["WaitForRecovery", "Pods did not recover readiness before the recovery timeout."],
+  ["WaitForScheduling", "Not all required pods were scheduled before the scheduling timeout."],
+]);
+
+const WorkloadEvictions = ({ evictions = [] }) => {
+  const recorded = evictions.filter(({ count }) => count > 0).sort((a, b) => b.count - a.count);
+  if (!recorded.length) return null;
+
+  const total = recorded.reduce((sum, { count }) => sum + count, 0);
+  return (
+    <Box component="section" aria-label="Recorded evictions" sx={{ mb: 2 }}>
+      <Typography variant="h6">
+        {total} recorded {total === 1 ? "eviction" : "evictions"}
+      </Typography>
+      <Box component="ul" sx={{ mt: 0.5, mb: 0.5, pl: 3 }}>
+        {recorded.map(({ count, reason, underlyingCause }) => {
+          const explanation =
+            reason === "PodsReadyTimeout" && podsReadyTimeoutCauses.get(underlyingCause);
+          return (
+            <li key={JSON.stringify([reason, underlyingCause])}>
+              {count} × {reason}
+              {underlyingCause && ` / ${underlyingCause}`}
+              {explanation && ` — ${explanation}`}
+            </li>
+          );
+        })}
+      </Box>
+      <Typography variant="body2" color="text.secondary">
+        These counts are grouped by cause. Individual eviction times are not recorded in these
+        statistics.
+      </Typography>
+    </Box>
+  );
+};
+
 const WorkloadDetail = () => {
   const { namespace, workloadName } = useParams();
   const workloadUrl = `/ws/workload/${namespace}/${workloadName}`;
@@ -134,6 +171,7 @@ const WorkloadDetail = () => {
         <ViewYamlButton resourceType="workload" resourceName={workloadName} namespace={namespace} />
       </Box>
       <WorkloadOutcome workload={workload} />
+      <WorkloadEvictions evictions={workload.status?.schedulingStats?.evictions} />
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
           <Typography variant="body1">
