@@ -22,7 +22,7 @@ This measurement is not accurate if the cluster quota is big enough to schedule 
 
 ### Prerequisites
 
-1. Deploy [Kueue](https://github.com/kubernetes-sigs/kueue/blob/main/docs/setup/install.md)
+1. Deploy [Kueue](https://kueue.sigs.k8s.io/docs/getting-started/installation/)
 2. Make sure you have `kubectl`, [jq](https://stedolan.github.io/jq/download/), [golang version](https://github.com/mikefarah/yq) of `yq` and `go`
 3. Checkout `Clusterloader2` framework: https://github.com/kubernetes/perf-tests and build `clusterloader` binary:
 

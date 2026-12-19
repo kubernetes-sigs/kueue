@@ -76,6 +76,7 @@ Priorities include integrating with Workload-Aware Scheduling (WAS) in kube-sche
 
 </details>
 
+<a id="installation"></a>
 ## Get started
 
 Kubernetes 1.35 or newer is recommended; older versions may work but aren't tested.
@@ -139,6 +140,7 @@ Browse [concepts](https://kueue.sigs.k8s.io/docs/concepts/), [task guides](https
 
 </details>
 
+<a id="community-discussion-contribution-and-support"></a>
 ## Community
 
 **Connect:** [WG Batch](https://github.com/kubernetes/community/tree/main/wg-batch) · [Slack](https://kubernetes.slack.com/messages/wg-batch) · [mailing list](https://groups.google.com/a/kubernetes.io/g/wg-batch) · [talks](https://kueue.sigs.k8s.io/community/talks_and_presentations/)<br>
