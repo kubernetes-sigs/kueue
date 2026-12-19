@@ -796,6 +796,51 @@ func TestValidateWorkload(t *testing.T) {
 				*utiltestingapi.MakePodSet("main", 1).SubGroupCount(new(int32(0))).Obj(),
 			).Obj(),
 		},
+		"should reject invalid Equal toleration value in podSetUpdate": {
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(podSetUpdatePath.Index(0).Child("tolerations").Index(0).Child("value"), nil, ""),
+			}.ToAggregate(),
+		},
+		"should reject invalid default-operator toleration value in podSetUpdate": {
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:   "gpu",
+										Value: "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(podSetUpdatePath.Index(0).Child("tolerations").Index(0).Child("value"), nil, ""),
+			}.ToAggregate(),
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -2167,6 +2212,148 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 					}).
 					Obj()).
 				Obj(),
+		},
+		"unchanged invalid toleration value in podSetUpdate is allowed on update": {
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+		},
+		"unchanged invalid toleration value in podSetUpdate is allowed across reordering": {
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+					*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+				).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+							{
+								Name: "ps2",
+							},
+						},
+					},
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+					*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+				).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps2",
+							},
+							{
+								Name: "ps1",
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+		},
+		"changing a grandfathered invalid toleration value in podSetUpdate is rejected": {
+			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "invalid value with spaces",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+			after: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				AdmissionChecks(
+					kueue.AdmissionCheckState{
+						Name: "check",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: kueue.DefaultPodSetName,
+								Tolerations: []corev1.Toleration{
+									{
+										Key:      "gpu",
+										Operator: corev1.TolerationOpEqual,
+										Value:    "another invalid value",
+									},
+								},
+							},
+						},
+					},
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("status", "admissionChecks").Index(0).Child("podSetUpdates").Index(0).Child("tolerations").Index(0).Child("value"),
+					nil,
+					"",
+				),
+			}.ToAggregate(),
 		},
 	}
 	for name, tc := range testCases {
