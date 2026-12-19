@@ -24,18 +24,26 @@ gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue())
 gomega.Expect(err).To(utiltesting.BeInvalidError())
 ```
 
-**Flag:** `BeInvalidError()` and a separate check of the error message, as two
-assertions or combined with `gomega.And` or `gomega.SatisfyAll`:
+**Flag:** `BeInvalidError()` or `BeForbiddenError()` and a separate check of
+the error message, as two assertions or combined with `gomega.And` or
+`gomega.SatisfyAll`:
 
 ```go
 gomega.Expect(err).To(utiltesting.BeInvalidError())
 gomega.Expect(err.Error()).To(gomega.ContainSubstring("field is immutable"))
+
+gomega.Expect(err).To(gomega.SatisfyAll(
+	utiltesting.BeForbiddenError(),
+	gomega.MatchError(gomega.ContainSubstring("field is immutable")),
+))
 ```
 
-**Ask:** Use `BeInvalidErrorWithMessage` from `test/util/behavioral/integration/`:
+**Ask:** Use `BeInvalidErrorWithMessage` or `BeForbiddenErrorWithMessage` from
+`test/util/behavioral/integration/`:
 
 ```go
-gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("field is immutable"))
+gomega.Expect(err).To(integration.BeInvalidErrorWithMessage("field is immutable"))
+gomega.Expect(err).To(integration.BeForbiddenErrorWithMessage("field is immutable"))
 ```
 
 Also ask to drop a `gomega.HaveOccurred()` assertion right before the matcher.
@@ -45,8 +53,11 @@ The matchers already fail on a nil error.
 
 - An assertion in a spec that the diff does not change. Do not ask to convert
   it in the same PR.
-- A message check on a Forbidden or NotFound error. There is no shared matcher
-  with a message for them.
+- A message check on a NotFound error. There is no shared matcher with a
+  message for it.
+- A check of more than one substring of the message. Each `*WithMessage`
+  matcher checks one substring.
 - An exact message check, for example `gomega.MatchError("...")` with the full
-  text. `BeInvalidErrorWithMessage` checks only a substring.
+  text. `BeInvalidErrorWithMessage` and `BeForbiddenErrorWithMessage` check
+  only a substring.
 - Unit tests that compare errors with `cmp.Diff` and `cmpopts.EquateErrors()`.
