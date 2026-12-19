@@ -53,6 +53,7 @@ func (r *Manager) EnsureWorkloadSlices(
 	jobPodSets []kueue.PodSet,
 	jobObject client.Object,
 	jobObjectGVK schema.GroupVersionKind,
+	templatesMatch func(*kueue.Workload) bool,
 ) (*kueue.Workload, bool, error) {
 	jobPodSetsCounts := workload.ExtractPodSetCounts(jobPodSets)
 
@@ -80,7 +81,8 @@ func (r *Manager) EnsureWorkloadSlices(
 
 	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 
-	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
+	// Only PodSet counts may change on a slice.
+	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) || !templatesMatch(wl) {
 		return nil, false, nil
 	}
 	if !jobPodSetsCounts.EqualTo(wlCounts) {

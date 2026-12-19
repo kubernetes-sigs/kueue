@@ -233,6 +233,7 @@ func TestComparePodSetSlices(t *testing.T) {
 		ignoreTopologyIndexLabels bool
 		ignoreContainerImages     bool
 		ignoreInitContainers      bool
+		ignoreCounts              bool
 		wantEquivalent            bool
 	}{
 		"different name": {
@@ -529,6 +530,38 @@ func TestComparePodSetSlices(t *testing.T) {
 			ignoreContainerImages: true,
 			wantEquivalent:        false,
 		},
+		"different count, ignore counts": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "500m").Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "500m").Obj()},
+			ignoreCounts:   true,
+			wantEquivalent: true,
+		},
+		"different min count, ignore counts": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "500m").SetMinimumCount(1).Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "500m").SetMinimumCount(3).Obj()},
+			ignoreCounts:   true,
+			wantEquivalent: true,
+		},
+		"different cpu request, ignore counts": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "500m").Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "1").Obj()},
+			ignoreCounts:   true,
+			wantEquivalent: false,
+		},
+		// PodSets() returns roles in a fixed order. A swapped order is a
+		// different pod set list, not a scale.
+		"reordered pod sets, ignore counts": {
+			a: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("executor", 3).Request(corev1.ResourceCPU, "500m").Obj(),
+				*utiltestingapi.MakePodSet("driver", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			b: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("driver", 1).Request(corev1.ResourceCPU, "1").Obj(),
+				*utiltestingapi.MakePodSet("executor", 2).Request(corev1.ResourceCPU, "500m").Obj(),
+			},
+			ignoreCounts:   true,
+			wantEquivalent: false,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -547,6 +580,9 @@ func TestComparePodSetSlices(t *testing.T) {
 			}
 			if tc.ignoreInitContainers {
 				options = append(options, WithIgnoreInitContainers())
+			}
+			if tc.ignoreCounts {
+				options = append(options, WithIgnoreCounts())
 			}
 			got := ComparePodSetSlices(tc.a, tc.b, options...)
 			if got != tc.wantEquivalent {
