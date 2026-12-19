@@ -530,6 +530,20 @@ func TestReportAndCleanupPreemptionTargetRecomputations(t *testing.T) {
 	expectFilteredMetricsCount(t, PreemptionTargetRecomputationsTotal, 0, "cluster_queue", "cluster_queue1")
 }
 
+func TestReportAndCleanupRefillStops(t *testing.T) {
+	ReportRefillStop("cluster_queue1", RefillStopReasonBudgetExhausted, nil, nil)
+	ReportRefillStop("cluster_queue1", RefillStopReasonNoFreeCapacity, nil, nil)
+	ReportRefillStop("cluster_queue1", RefillStopReasonQueueEmpty, nil, nil)
+
+	expectFilteredMetricsCount(t, RefillStopsTotal, 3, "cluster_queue", "cluster_queue1")
+	expectFilteredMetricsCount(t, RefillStopsTotal, 1, "cluster_queue", "cluster_queue1", "reason", string(RefillStopReasonBudgetExhausted))
+	expectFilteredMetricsCount(t, RefillStopsTotal, 1, "cluster_queue", "cluster_queue1", "reason", string(RefillStopReasonNoFreeCapacity))
+	expectFilteredMetricsCount(t, RefillStopsTotal, 1, "cluster_queue", "cluster_queue1", "reason", string(RefillStopReasonQueueEmpty))
+
+	ClearClusterQueueMetrics("cluster_queue1")
+	expectFilteredMetricsCount(t, RefillStopsTotal, 0, "cluster_queue", "cluster_queue1")
+}
+
 func TestReportAndCleanupTASNodeReplacements(t *testing.T) {
 	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultReplaced, nil, nil)
 	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultNoReplacement, nil, nil)
