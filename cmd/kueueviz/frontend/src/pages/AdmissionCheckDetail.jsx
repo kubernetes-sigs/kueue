@@ -39,7 +39,7 @@ const AdmissionCheckDetail = () => {
 
   if (error) return <ErrorMessage error={error} />;
 
-  if (!check || !check.name) {
+  if (!check || check.name !== admissionCheckName) {
     return (
       <Paper className="parentContainer">
         <Typography variant="h6">Loading...</Typography>

@@ -39,7 +39,7 @@ const TopologyDetail = () => {
 
   if (error) return <ErrorMessage error={error} />;
 
-  if (!topology || !topology.name) {
+  if (!topology || topology.name !== topologyName) {
     return (
       <Paper className="parentContainer">
         <Typography variant="h6">Loading...</Typography>

@@ -40,6 +40,16 @@ const renderCheck = (response) => {
 };
 
 describe("AdmissionCheckDetail", () => {
+  it("shows loading indicator while data belongs to another admission check", () => {
+    renderCheck({
+      data: { name: "other-check", spec: {}, status: { conditions: [] }, clusterQueues: [] },
+      error: null,
+    });
+
+    expect(screen.getByText("Loading...")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  });
+
   it("renders controller details, conditions, and cluster queues", () => {
     renderCheck({
       data: {

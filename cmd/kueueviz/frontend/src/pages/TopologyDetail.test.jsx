@@ -43,6 +43,16 @@ describe("TopologyDetail", () => {
     expect(screen.getByRole("progressbar")).toBeInTheDocument();
   });
 
+  it("shows loading indicator while data belongs to another topology", () => {
+    renderTopology({
+      data: { name: "other-topology", spec: { levels: [] }, flavors: [], omittedPanels: [] },
+      error: null,
+    });
+
+    expect(screen.getByText("Loading...")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  });
+
   it("shows error message when loading fails", () => {
     renderTopology({ data: null, error: "failed to load topology" });
 
