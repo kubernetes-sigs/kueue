@@ -472,6 +472,54 @@ func ValidateElasticJobSchedulingGates(rayClusterSpec *rayv1.RayClusterSpec, ray
 	return allErrors
 }
 
+// ValidateElasticJobSchedulingGatesUpdate rejects removing
+// kueue.ElasticJobSchedulingGate from templates that already carried it while
+// allowing unchanged omissions on legacy objects.
+func ValidateElasticJobSchedulingGatesUpdate(oldSpec, newSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	if oldSpec == nil || newSpec == nil {
+		return nil
+	}
+	var allErrors field.ErrorList
+	workloadSliceSchedulingGate := corev1.PodSchedulingGate{
+		Name: kueue.ElasticJobSchedulingGate,
+	}
+
+	oldWorkerGated := make(map[string]bool, len(oldSpec.WorkerGroupSpecs))
+	for index := range oldSpec.WorkerGroupSpecs {
+		wgs := &oldSpec.WorkerGroupSpecs[index]
+		if slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+			oldWorkerGated[wgs.GroupName] = true
+		}
+	}
+	for index := range newSpec.WorkerGroupSpecs {
+		wgs := &newSpec.WorkerGroupSpecs[index]
+		if oldWorkerGated[wgs.GroupName] && !slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+			allErrors = append(
+				allErrors,
+				field.Invalid(
+					rayClusterSpecPath.Child("workerGroupSpecs").Index(index).Child("template", "spec", "schedulingGates"),
+					wgs.Template.Spec.SchedulingGates,
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			)
+		}
+	}
+
+	if slices.Contains(oldSpec.HeadGroupSpec.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) &&
+		!slices.Contains(newSpec.HeadGroupSpec.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+		allErrors = append(
+			allErrors,
+			field.Invalid(
+				rayClusterSpecPath.Child("headGroupSpec", "template", "spec", "schedulingGates"),
+				newSpec.HeadGroupSpec.Template.Spec.SchedulingGates,
+				"an elastic job must have the ElasticJobSchedulingGate",
+			),
+		)
+	}
+
+	return allErrors
+}
+
 func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
 	var allErrors field.ErrorList
 

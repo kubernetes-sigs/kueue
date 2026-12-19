@@ -97,7 +97,7 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster) 
 	}
 
 	if IsAnElasticJob(obj) {
-		managed, err := w.integrationManager.ShouldManageJob(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+		managed, err := w.shouldGateElasticJob(ctx, obj)
 		if err != nil {
 			return err
 		}
@@ -107,6 +107,23 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster) 
 	}
 
 	return nil
+}
+
+func (w *RayClusterWebhook) shouldGateElasticJob(ctx context.Context, obj *rayv1.RayCluster) (bool, error) {
+	nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, obj.GetNamespace(), w.managedJobsNamespaceSelector)
+	if err != nil || !nsManaged {
+		return false, err
+	}
+	job := fromObject(obj)
+	managed, err := w.integrationManager.ShouldManageJob(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil || managed {
+		return managed, err
+	}
+	// Child RayClusters created from a Kueue-managed RayJob/RayService return
+	// managed=false from ShouldManageJob, but their templates still need the
+	// gate so they satisfy validation and get ungated from the parent's Workload.
+	ancestor, err := w.integrationManager.FindAncestorJobManagedByKueue(ctx, w.client, obj, w.manageJobsWithoutQueueName)
+	return ancestor != nil, err
 }
 
 // +kubebuilder:webhook:path=/validate-ray-io-v1-raycluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create;update,versions=v1,name=vraycluster.kb.io,admissionReviewVersions=v1
@@ -137,7 +154,13 @@ func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCl
 		specPath := field.NewPath("spec")
 
 		if IsAnElasticJob(job) {
-			allErrors = append(allErrors, ValidateElasticJobSchedulingGates(spec, specPath)...)
+			nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, job.GetNamespace(), w.managedJobsNamespaceSelector)
+			if err != nil {
+				return nil, err
+			}
+			if nsManaged {
+				allErrors = append(allErrors, ValidateElasticJobSchedulingGates(spec, specPath)...)
+			}
 		}
 		allErrors = append(allErrors, ValidateCreate(job, spec, specPath)...)
 	}

@@ -153,6 +153,12 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 	return false, nil
 }
 
+// NamespaceMatchesSelector returns true if the namespace matches the given selector.
+// If the selector is nil, all namespaces are considered matching.
+func NamespaceMatchesSelector(ctx context.Context, k8sClient client.Client, namespace string, selector labels.Selector) (bool, error) {
+	return namespaceMatchesSelector(ctx, k8sClient, namespace, selector)
+}
+
 // namespaceMatchesSelector returns true if the namespace matches the given selector.
 // If the selector is nil, all namespaces are considered matching.
 func namespaceMatchesSelector(ctx context.Context, k8sClient client.Client, namespace string, selector labels.Selector) (bool, error) {

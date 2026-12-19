@@ -180,10 +180,11 @@ func TestValidateCreate(t *testing.T) {
 	bigWorkerGroup := testingrayutil.MakeWorkerGroups(jobframework.MaxPodSets)
 
 	testcases := map[string]struct {
-		job          *rayv1.RayCluster
-		manageAll    bool
-		wantErr      error
-		featureGates map[featuregate.Feature]bool
+		job                          *rayv1.RayCluster
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		wantErr                      error
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"invalid unmanaged": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -708,6 +709,13 @@ func TestValidateCreate(t *testing.T) {
 					"partial preemption is not supported for worker groups with numOfHosts > 1"),
 			}.ToAggregate(),
 		},
+		"elastic cluster in excluded namespace without ElasticJobSchedulingGate is accepted": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			job: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 		"partial preemption annotations are not validated with the PartialPreemption gate disabled": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
 			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
@@ -722,8 +730,14 @@ func TestValidateCreate(t *testing.T) {
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			wh := &RayClusterWebhook{
-				manageJobsWithoutQueueName: tc.manageAll,
+				client:                       builder.Build(),
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warns, result := wh.ValidateCreate(ctx, tc.job)
@@ -732,6 +746,79 @@ func TestValidateCreate(t *testing.T) {
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warns); diff != "" {
 				t.Errorf("ValidateCreate() warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestDefaultChildRayClusterWithManagedAncestor(t *testing.T) {
+	im := jobframework.NewIntegrationManager()
+	if err := RegisterIntegration(im); err != nil {
+		t.Fatalf("RegisterIntegration() failed: %v", err)
+	}
+	t.Cleanup(im.EnableIntegrationsForTest(t, FrameworkName))
+
+	parent := testingrayutil.MakeCluster("parent-cluster", "ns").Queue("queue").Obj()
+	parent.UID = "parent-uid"
+	isController := true
+	ownerRef := metav1.OwnerReference{
+		APIVersion: rayv1.SchemeGroupVersion.String(),
+		Kind:       "RayCluster",
+		Name:       parent.Name,
+		UID:        parent.UID,
+		Controller: &isController,
+	}
+
+	testcases := map[string]struct {
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		wantGated                    bool
+	}{
+		"child of managed ancestor is gated when manageAll is true": {
+			manageAll: true,
+			wantGated: true,
+		},
+		"child of managed ancestor is gated when manageAll is false": {
+			manageAll: false,
+			wantGated: true,
+		},
+		"child of managed ancestor in excluded namespace is not gated": {
+			manageAll:                    true,
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			wantGated:                    false,
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder(rayv1.AddToScheme).WithObjects(utiltesting.MakeNamespace("ns"), parent.DeepCopy()).Build()
+			cqCache := schdcache.New(cli)
+			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+			wh := &RayClusterWebhook{
+				integrationManager:           im,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
+			}
+
+			child := testingrayutil.MakeCluster("child-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj()
+			child.OwnerReferences = []metav1.OwnerReference{ownerRef}
+
+			want := child.DeepCopy()
+			if tc.wantGated {
+				GateElasticJobTemplates(&want.Spec)
+			}
+
+			if err := wh.Default(ctx, child); err != nil {
+				t.Fatalf("unexpected Default() error: %v", err)
+			}
+			if diff := cmp.Diff(want, child); diff != "" {
+				t.Errorf("Default() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -137,6 +137,15 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	// (e.g. unsuspend or finalizer removal by Kueue) after an upgrade.
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
 		validationErrs = append(validationErrs, validateUpgradeStrategy(obj)...)
+		if raycluster.IsAnElasticJob(obj) {
+			nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, obj.GetNamespace(), w.managedJobsNamespaceSelector)
+			if err != nil {
+				return nil, err
+			}
+			if nsManaged {
+				validationErrs = append(validationErrs, raycluster.ValidateElasticJobSchedulingGates(&obj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterConfig"))...)
+			}
+		}
 	}
 	return nil, validationErrs.ToAggregate()
 }
@@ -151,9 +160,6 @@ func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RaySe
 
 		clusterSpec := &spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterConfig")
-		if raycluster.IsAnElasticJob(job) {
-			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGates(clusterSpec, clusterSpecPath)...)
-		}
 		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {
@@ -214,6 +220,15 @@ func (w *RayServiceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	if (w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != "") && raycluster.IsAnElasticJob(newObj) {
+		nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, newObj.GetNamespace(), w.managedJobsNamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		if nsManaged {
+			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGatesUpdate(&oldObj.Spec.RayClusterSpec, &newObj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterConfig"))...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 

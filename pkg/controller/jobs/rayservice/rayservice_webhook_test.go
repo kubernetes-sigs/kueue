@@ -159,10 +159,11 @@ func TestValidateCreate(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		service      *rayv1.RayService
-		manageAll    bool
-		featureGates map[featuregate.Feature]bool
-		wantErr      field.ErrorList
+		service                      *rayv1.RayService
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		featureGates                 map[featuregate.Feature]bool
+		wantErr                      field.ErrorList
 	}{
 		"valid rayservice": {
 			service: &rayv1.RayService{
@@ -351,6 +352,14 @@ func TestValidateCreate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{field.Forbidden(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), "")},
 		},
+		"elastic rayservice in excluded namespace without ElasticJobSchedulingGate is accepted": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			service: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+		},
 		"MultiKueue autoscaling with its feature gate enabled": {
 			service: testingrayservice.MakeService("rayservice", "ns").
 				Queue("queue").
@@ -370,8 +379,14 @@ func TestValidateCreate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			webhook := &RayServiceWebhook{
-				manageJobsWithoutQueueName: tc.manageAll,
+				client:                       builder.Build(),
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 			warns, err := webhook.ValidateCreate(t.Context(), tc.service)
 			if diff := cmp.Diff(tc.wantErr.ToAggregate(), err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
@@ -562,6 +577,17 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"legacy ungated elastic rayservice allows metadata-only update": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Label("app", "demo").
+				Obj(),
 		},
 		"removing ElasticJobSchedulingGate from elastic rayservice on update is rejected": {
 			oldService: testingrayservice.MakeService("rayservice", "ns").

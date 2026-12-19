@@ -229,10 +229,11 @@ func TestValidateCreate(t *testing.T) {
 	}
 
 	testcases := map[string]struct {
-		job          *rayv1.RayJob
-		manageAll    bool
-		wantErr      error
-		featureGates map[featuregate.Feature]bool
+		job                          *rayv1.RayJob
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		wantErr                      error
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"invalid unmanaged": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -836,6 +837,13 @@ func TestValidateCreate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"elastic job in excluded namespace without ElasticJobSchedulingGate is accepted": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			job: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 		"valid with prebuilt workload annotation, WorkloadIdentifierAnnotations enabled": {
 			job: testingrayutil.MakeJob("rayjob", "ns").
 				Queue("queue").
@@ -846,8 +854,14 @@ func TestValidateCreate(t *testing.T) {
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
+			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			wh := &RayJobWebhook{
-				manageJobsWithoutQueueName: tc.manageAll,
+				client:                       builder.Build(),
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
 			}
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
@@ -1087,6 +1101,17 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"legacy ungated elastic rayjob allows metadata-only update": {
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Label("app", "demo").
+				Obj(),
 		},
 		"changed wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected on update": {
 			oldJob: testingrayutil.MakeJob("job", "ns").

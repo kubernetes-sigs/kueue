@@ -124,6 +124,17 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
+	if obj.Spec.RayClusterSpec != nil && len(obj.Spec.ClusterSelector) == 0 &&
+		(w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "") &&
+		raycluster.IsAnElasticJob(obj) {
+		nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, obj.GetNamespace(), w.managedJobsNamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		if nsManaged {
+			validationErrs = append(validationErrs, raycluster.ValidateElasticJobSchedulingGates(obj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterSpec"))...)
+		}
+	}
 	if obj.Spec.RayClusterSpec != nil && obj.Spec.SubmissionMode == rayv1.K8sJobMode && obj.Spec.SubmitterPodTemplate != nil {
 		submitterMetaPath := field.NewPath("spec", "submitterPodTemplate", "metadata")
 		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, &obj.Spec.SubmitterPodTemplate.ObjectMeta)...)
@@ -168,9 +179,6 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 
 		clusterSpec := spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterSpec")
-		if raycluster.IsAnElasticJob(job) {
-			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGates(clusterSpec, clusterSpecPath)...)
-		}
 		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {
@@ -216,6 +224,17 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	if newObj.Spec.RayClusterSpec != nil && len(newObj.Spec.ClusterSelector) == 0 &&
+		(w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != "") &&
+		raycluster.IsAnElasticJob(newObj) {
+		nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, newObj.GetNamespace(), w.managedJobsNamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		if nsManaged {
+			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGatesUpdate(oldObj.Spec.RayClusterSpec, newObj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterSpec"))...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 
