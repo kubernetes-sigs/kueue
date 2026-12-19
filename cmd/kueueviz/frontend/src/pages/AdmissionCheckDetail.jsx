@@ -28,10 +28,10 @@ import {
   Box,
   Chip,
 } from "@mui/material";
-import useWebSocket from "./useWebSocket";
-import "./App.css";
-import ErrorMessage from "./ErrorMessage";
-import ViewYamlButton from "./ViewYamlButton";
+import useWebSocket from "../hooks/useWebSocket";
+import "../App.css";
+import ErrorMessage from "../components/ErrorMessage";
+import ViewYamlButton from "../components/ViewYamlButton";
 
 const AdmissionCheckDetail = () => {
   const { admissionCheckName } = useParams();

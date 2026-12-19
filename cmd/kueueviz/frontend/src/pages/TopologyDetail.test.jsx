@@ -19,10 +19,10 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, screen } from "@testing-library/react";
 import TopologyDetail from "./TopologyDetail";
-import { mockWebSocket, renderAtRoute } from "./testing/helpers";
+import { mockWebSocket, renderAtRoute } from "../testing/helpers";
 
-vi.mock("./useWebSocket", () => ({ default: vi.fn() }));
-vi.mock("./ViewYamlButton", () => ({
+vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
+vi.mock("../components/ViewYamlButton", () => ({
   default: ({ resourceType, resourceName }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
@@ -36,6 +36,19 @@ const renderTopology = (response) => {
 };
 
 describe("TopologyDetail", () => {
+  it("shows loading indicator while data is null", () => {
+    renderTopology({ data: null, error: null });
+
+    expect(screen.getByText("Loading...")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
+  });
+
+  it("shows error message when loading fails", () => {
+    renderTopology({ data: null, error: "failed to load topology" });
+
+    expect(screen.getByText("failed to load topology")).toBeInTheDocument();
+  });
+
   it("renders levels and linked flavors", () => {
     renderTopology({
       data: {

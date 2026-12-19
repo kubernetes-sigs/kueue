@@ -19,10 +19,10 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, screen, within } from "@testing-library/react";
 import AdmissionChecks from "./AdmissionChecks";
-import { mockWebSocket, renderWithRouter } from "./testing/helpers";
+import { mockWebSocket, renderWithRouter } from "../testing/helpers";
 
-vi.mock("./useWebSocket", () => ({ default: vi.fn() }));
-vi.mock("./ViewYamlButton", () => ({
+vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
+vi.mock("../components/ViewYamlButton", () => ({
   default: ({ resourceType, resourceName }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
