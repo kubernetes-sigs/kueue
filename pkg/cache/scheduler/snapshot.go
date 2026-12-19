@@ -37,11 +37,13 @@ import (
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
+	utilpriority "sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -752,14 +754,85 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	if name := wl.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
 		sliceRef = workload.NewReference(wl.Obj.Namespace, name)
 	}
-	selected := make(map[string]resources.Requests)
-	var podRefs []simulator.PodRef
-	for i := range s.residualTASPods {
-		pod := &s.residualTASPods[i]
-		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
-		if !pod.deleting && !pod.releasing && !owned {
+	var pods []tasPodUsageValue
+	for _, pod := range s.residualTASPods {
+		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(&pod)
+		if pod.deleting || pod.releasing || owned {
+			pods = append(pods, pod)
+		}
+	}
+	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
+	if err != nil {
+		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
+		return func() {}, false, false
+	}
+	if len(pods) == 0 {
+		return revertDevices, freedDevices, freedDevices
+	}
+	revert, found = s.simulateTASPodRemoval(ctx, log, pods, revertDevices, true)
+	return revert, found, false
+}
+
+// SimulateUnmanagedTASPodPreemption estimates placement if kube-scheduler can
+// preempt lower-priority Pods outside Kueue. The caller must restore the snapshot.
+func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log logr.Logger, wl *kueue.Workload, counts workload.PodSetsCounts, cl client.Client) (func(), bool) {
+	var pods []tasPodUsageValue
+	for _, pod := range s.residualTASPods {
+		if pod.unmanaged && !pod.deleting && !pod.releasing {
+			pods = append(pods, pod)
+		}
+	}
+	if len(pods) == 0 || cl == nil {
+		return func() {}, false
+	}
+
+	// A common cutoff ensures every Pod in a mixed-priority Workload could
+	// preempt any of the Pods we omit from the shared snapshot.
+	var lowest *int32
+	for _, ps := range wl.Spec.PodSets {
+		if counts[ps.Name] == 0 {
 			continue
 		}
+		spec := &ps.Template.Spec
+		if spec.SchedulerName != "" && spec.SchedulerName != corev1.DefaultSchedulerName {
+			return func() {}, false
+		}
+		pc, err := utilpriority.GetPodPriorityClass(ctx, cl, spec.PriorityClassName)
+		if err != nil {
+			log.V(3).Info("Could not resolve Pod priority for preemption simulation", "error", err)
+			return func() {}, false
+		}
+		defaultPriority, policy := constants.DefaultPriority, spec.PreemptionPolicy
+		if pc != nil {
+			defaultPriority = pc.Value
+			if policy == nil {
+				policy = pc.PreemptionPolicy
+			}
+		}
+		if ptr.Deref(policy, corev1.PreemptLowerPriority) == corev1.PreemptNever {
+			return func() {}, false
+		}
+		priority := ptr.Deref(spec.Priority, defaultPriority)
+		if lowest == nil || priority < *lowest {
+			lowest = &priority
+		}
+	}
+	if lowest == nil {
+		return func() {}, false
+	}
+	pods = slices.DeleteFunc(pods, func(pod tasPodUsageValue) bool { return pod.priority >= *lowest })
+	if len(pods) == 0 {
+		return func() {}, false
+	}
+	// Admission must book devices with these claims still allocated, so the
+	// simulation may only use devices that are already available.
+	return s.simulateTASPodRemoval(ctx, log, pods, func() {}, false)
+}
+
+func (s *Snapshot) simulateTASPodRemoval(ctx context.Context, log logr.Logger, pods []tasPodUsageValue, revertDevices func(), releasePodDevices bool) (func(), bool) {
+	selected := make(map[string]resources.Requests)
+	podRefs := make([]simulator.PodRef, 0, len(pods))
+	for _, pod := range pods {
 		if selected[pod.node] == nil {
 			selected[pod.node] = resources.NewRequests()
 		}
@@ -767,28 +840,19 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		selected[pod.node].Add(resources.OnePodRequest)
 		podRefs = append(podRefs, simulator.PodRef{Key: pod.podKey, UID: pod.podUID})
 	}
-	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
-	if err != nil {
-		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
-		return func() {}, false, false
-	}
-	if len(selected) == 0 {
-		return revertDevices, freedDevices, freedDevices
-	}
-
+	var err error
 	var revertSimPods func() error
 	if s.ShallowSimulator != nil {
 		revertSimPods, err = s.ShallowSimulator.PreemptPods(ctx, podRefs)
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()
-			return func() {}, false, false
+			return func() {}, false
 		}
 	}
 
-	// The device check also holds the devices of these Pods, so it releases them too.
 	var revertDRAPods func()
-	if s.DRAChecker != nil {
+	if releasePodDevices && s.DRAChecker != nil {
 		revertDRAPods = s.DRAChecker.PreemptPods(podRefs)
 	}
 
@@ -831,7 +895,7 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if needsFeasibilitySync {
 			s.forgetSimulatedFeasibility()
 		}
-	}, true, false
+	}, true
 }
 
 // releaseFreeingDevices gives back the devices whose claims are being deallocated, for

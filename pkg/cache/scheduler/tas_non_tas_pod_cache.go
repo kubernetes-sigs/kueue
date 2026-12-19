@@ -26,9 +26,11 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -86,6 +88,8 @@ type tasPodUsageValue struct {
 	ownerAPIVersion      string
 	deleting             bool
 	releasing            bool
+	priority             int32
+	unmanaged            bool
 }
 
 type releasedTASWorkload struct {
@@ -210,7 +214,7 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	}
 	n.markResidualTASPod(*value)
 	if oldNode != value.node || identityChanged ||
-		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet ||
+		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet || (!old.unmanaged && value.unmanaged) ||
 			old.nodeSelectorHostname != value.nodeSelectorHostname || requestsDecreased(old.usage, value.usage))) {
 		return oldNode
 	}
@@ -221,8 +225,10 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 	value := &tasPodUsageValue{
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
-		deleting: pod.DeletionTimestamp != nil,
-		podSet:   utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
+		deleting:  pod.DeletionTimestamp != nil,
+		priority:  ptr.Deref(pod.Spec.Priority, constants.DefaultPriority),
+		unmanaged: utiltas.IsUnmanagedTASPod(pod),
+		podSet:    utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
 		value.workload = workload.NewReference(pod.Namespace, name)
