@@ -649,6 +649,18 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 	current := wl.Clone().Name("current").
 		PodSets(*utiltestingapi.MakePodSet("workers", 5).Obj()).
 		Obj()
+	// The scale-up successor of "admitted" took over its pods, was then
+	// preempted (the job was suspended, so no pod is left), and now holds quota
+	// again while its ProvisioningRequest is pending.
+	requeuedSuccessor := wl.Clone().Name("requeued-successor").
+		Annotation(WorkloadSliceReplacementFor, "ns/admitted").
+		PodSets(*utiltestingapi.MakePodSet("workers", 5).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(5))},
+		).Obj(), now).
+		Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionFalse, Reason: "QuotaReserved"}).
+		SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+		Obj()
 
 	cases := map[string]struct {
 		existing   []client.Object
@@ -674,6 +686,10 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 		"the workload itself is not its own baseline": {
 			existing: []client.Object{admitted},
 			current:  admitted,
+		},
+		"a predecessor whose pods were stopped with the evicted successor is not a baseline": {
+			existing: []client.Object{admitted},
+			current:  requeuedSuccessor,
 		},
 		"no admitted predecessor": {
 			existing: []client.Object{pending},

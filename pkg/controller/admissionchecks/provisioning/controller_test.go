@@ -500,6 +500,70 @@ func TestPodSetUpdates(t *testing.T) {
 				},
 			},
 		},
+		"evicted workload that replaces another is merged without the replaced slice's counts": {
+			// The eviction stopped the job, so the request was created for all 5 pods, not for 3 more.
+			mergePolicy: new(kueue.IdenticalPodTemplates),
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					FinishedAt(now).
+					Obj(),
+			},
+			templates: []*corev1.PodTemplate{
+				utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
+					Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, TestNamespace+"/wl-prev").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadEvicted,
+					Status: metav1.ConditionFalse,
+					Reason: "QuotaReserved",
+				}).
+				Obj(),
+			request: utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet("ppt-wl-check1-1-ps1", 5).
+				ProvisioningClass("class1").
+				Obj(),
+			want: []kueue.PodSetUpdate{
+				{
+					Name: "ps1",
+					Annotations: map[string]string{
+						autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+						autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+					},
+				},
+				{
+					Name: "ps2",
+					Annotations: map[string]string{
+						autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+						autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+					},
+				},
+			},
+		},
 		"listing the slices fails for a workload that replaces another": {
 			mergePolicy: new(kueue.IdenticalPodTemplates),
 			listErr:     errListWorkloads,
@@ -5144,6 +5208,102 @@ func TestReconcile(t *testing.T) {
 					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
 					OwnerReference(workloadOwnerGVK, "wl", "").
 					PodSet("ppt-wl-check1-1-default", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				"ppt-wl-check1-1-default": utiltesting.MakePodTemplate("ppt-wl-check1-1-default", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					Containers(corev1.Container{
+						Name:  "c",
+						Image: placeholderImage,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse("1"),
+							},
+						},
+					}).
+					NodeSelector("f2l1", "v1").
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Namespace: TestNamespace, Name: "wl"},
+					EventType: corev1.EventTypeNormal,
+					Reason:    "ProvisioningRequestCreated",
+					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+				},
+			},
+		},
+		"elastic scale-up evicted after it replaced the previous slice requests every pod": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true,
+			},
+			// The eviction stopped the job, so the previous slice's pods are
+			// gone and the new request must cover all 3 pods, not the increment.
+			additionalWorkloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("default", 1).
+							Request(corev1.ResourceCPU, "1").
+							Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						kueue.PodSetAssignment{
+							Name:  "default",
+							Count: new(int32(1)),
+							Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+								corev1.ResourceCPU: "flv2",
+							},
+						},
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotations(map[string]string{
+					"kueue.x-k8s.io/workload-slice-replacement-for": TestNamespace + "/wl-prev",
+					workloadslicing.EnabledAnnotationKey:            workloadslicing.EnabledAnnotationValue,
+					kueue.WorkloadSliceNameAnnotation:               "chain",
+				}).
+				PodSets(
+					*utiltestingapi.MakePodSet("default", 3).
+						Request(corev1.ResourceCPU, "1").
+						Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					kueue.PodSetAssignment{
+						Name:  "default",
+						Count: new(int32(3)),
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+							corev1.ResourceCPU: "flv2",
+						},
+					},
+				).Obj(), now).
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadEvicted,
+					Status: metav1.ConditionFalse,
+					Reason: "QuotaReserved",
+				}).
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:  "check1",
+					State: kueue.CheckStatePending,
+				}, kueue.AdmissionCheckState{
+					Name:  "not-provisioning",
+					State: kueue.CheckStatePending,
+				}).Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-default", 3).
 					ProvisioningClass("class1").
 					WithParameter("p1", "v1").
 					Obj(),

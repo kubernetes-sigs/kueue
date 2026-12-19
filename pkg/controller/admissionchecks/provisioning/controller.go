@@ -1270,9 +1270,11 @@ func (c *Controller) previousSlicePodSetCounts(ctx context.Context, wl *kueue.Wo
 // the same lookup that checks they come from the slice wl replaces. It returns false
 // when that slice is no longer the latest admitted one, such as after it is deleted,
 // since merging again could then add PodSets that the request does not cover.
+// An evicted wl has no baseline, the same as when its request is created.
 func (c *Controller) requestBaseline(ctx context.Context, wl *kueue.Workload) (workload.PodSetsCounts, bool, error) {
 	replaced := workloadslicing.ReplacementForKey(wl)
-	if replaced == nil || !workloadslicing.IsEnabledForProvisioningRequests(wl) {
+	evicted := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted) != nil
+	if replaced == nil || evicted || !workloadslicing.IsEnabledForProvisioningRequests(wl) {
 		counts, err := c.previousSlicePodSetCounts(ctx, wl)
 		if err != nil {
 			return nil, false, err
