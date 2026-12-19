@@ -613,6 +613,8 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		findOpts := append([]schdcache.FindTopologyAssignmentsOption{schdcache.WithWorkloadInfo(a.wl)}, opts...)
 		result := assignment.FindTopologyAssignments(ctx, a.cq, tasRequests, findOpts...)
 		if failure := result.Failure(); failure != nil {
+			// There is at least one PodSet which does not fit. The simulated-empty search below
+			// records the placement failure when no flavor can host it even after preemption.
 			assignment.RecordPreemptionReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
 			assignment.ResolvePodSetFailure(
 				failure.PodSetName,
@@ -639,6 +641,7 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		if failure := result.Failure(); failure != nil {
 			// There is at least one PodSet which does not fit even if
 			// all workloads are preempted.
+			assignment.PlacementFailure = &PlacementFailure{PodSet: failure.PodSetName, Flavor: failure.Flavor}
 			psAssignment := assignment.PodSetAssignmentByName(failure.PodSetName)
 			if features.Enabled(features.UnadmittedWorkloadsObservability) {
 				psAssignment.MarkFlavorAttempt(failure.Flavor, NoFit, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
@@ -906,6 +909,23 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	triedFlavors := sets.New[kueue.ResourceFlavorReference]()
 	if !zeroCount {
 		triedFlavors = a.wl.FlavorScanState.TriedFlavorsForGroup(psIDs, resName, resourceGroup.Flavors)
+		// A flavor whose topology placement failed in this cycle is skipped the same way as
+		// one the quota scan already tried: the scan stopped on it before reaching the
+		// flavors behind it, so retrying it first would never get past it.
+		//
+		// The union is only taken when it leaves a flavor to evaluate. Skipping every
+		// flavor of the group would leave it with no flavor and no status, and an empty
+		// status reads as Fit: AssignFlavors would stop at that group, with the PodSets
+		// behind it missing from the assignment.
+		rejected := sets.New[kueue.ResourceFlavorReference]()
+		for _, psID := range psIDs {
+			for fName := range a.wl.PlacementRejected[a.wl.Obj.Spec.PodSets[psID].Name] {
+				rejected.Insert(fName)
+			}
+		}
+		if combined := triedFlavors.Union(rejected); !combined.HasAll(resourceGroup.Flavors...) {
+			triedFlavors = combined
+		}
 	}
 
 	// We will only check against the flavors' labels for the resource.
