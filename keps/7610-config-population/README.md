@@ -33,7 +33,7 @@ need for administrators to manually create a `LocalQueue` in each namespace.
 > [!NOTE]
 > This feature is implemented as a standalone experimental component named
 > `kueue-populator`, rather than a core API change as originally proposed. See
-> the [Design Pivot](#design-pivot) section for details. 
+> the [Current Implementation](#current-implementation-kueue-populator) section for details.
 
 ## Motivation
 

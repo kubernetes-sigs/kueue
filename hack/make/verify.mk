@@ -152,6 +152,7 @@ verify-checks: \
 	verify-fetch-prow-merged-coverage \
 	verify-image-build-test \
 	verify-issue-assignee-cap-test \
+	verify-markdown-links \
 	verify-shell-lint \
 	verify-helm-verify \
 	verify-helm-unit-test \
@@ -180,6 +181,11 @@ verify-checks: \
 # client-go/ files, because Make builds sibling prerequisites in parallel.
 # Giving the wrapper its own recipe body is the only way to enforce ordering
 # without recursive $(MAKE).
+
+define _markdown_links_recipe
+python3 $(PROJECT_DIR)/hack/testing/markdown-links/verify_test.py
+python3 $(PROJECT_DIR)/hack/testing/markdown-links/verify.py
+endef
 
 # Store in shell variable $(1) the tracked and untracked, non-ignored files
 # matching pathspecs $(2), one per line.
@@ -447,6 +453,10 @@ verify-ci-tools: ## Validate tool installation without network or containers.
 verify-image-build-test: ## Validate image builder lifetime and platform coverage without Docker.
 	python3 $(PROJECT_DIR)/hack/testing/image-build_test.py
 
+.PHONY: verify-markdown-links
+verify-markdown-links: verify-docs-prereqs verify-helm-prereqs ## Check repository Markdown links and inbound anchors after generation.
+	$(_markdown_links_recipe)
+
 .PHONY: verify-issue-assignee-cap-test
 verify-issue-assignee-cap-test: ## Validate issue assignee cap logic without network.
 	python3 $(PROJECT_DIR)/hack/testing/issue_assignee_cap_test.py
@@ -493,6 +503,10 @@ verify-ray-version: ## Verify the rayproject/ray tag is a plain X.Y.Z release
 	$(_ray_version_verify_recipe)
 
 # ---- Standalone targets (lightweight, for local use) ----------------------
+
+.PHONY: markdown-links
+markdown-links: ## Check repository Markdown links and inbound anchors.
+	$(_markdown_links_recipe)
 
 .PHONY: gomod-verify
 gomod-verify: ## Verify go.mod / go.sum are tidy and unchanged.
