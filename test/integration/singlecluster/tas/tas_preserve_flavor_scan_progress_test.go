@@ -26,7 +26,9 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -38,9 +40,9 @@ import (
 // ClusterQueue where every Workload runs at the same priority.
 const equalPriority = 100
 
-// These specs cover the FlavorFungibilityPreserveScanProgress gate end to end: a Workload whose TAS
-// placement fails on the flavor selected by quota must still reach another flavor of the
-// ResourceGroup and be admitted there.
+// These specs cover multi-flavor TAS fallback end to end (FlavorFungibilityPreserveScanProgress
+// and TASFlavorRetryOnPreemption): a Workload whose TAS placement fails on the flavor selected
+// by quota must still reach another flavor of the ResourceGroup and be admitted there.
 var _ = ginkgo.Describe("Topology Aware Scheduling preserving flavor scan progress", func() {
 	var (
 		ns           *corev1.Namespace
@@ -105,12 +107,11 @@ var _ = ginkgo.Describe("Topology Aware Scheduling preserving flavor scan progre
 		// Quota on each flavor exceeds what its single node can host, so flavor-1 keeps
 		// looking admissible to the quota-only flavor selection after its node is full.
 		//
-		// The ClusterQueue sets two preemption policies. Neither policy offers
-		// flavor-1 a way forward here: the two Workloads share a priority, so
-		// WithinClusterQueue: LowerPriority finds no victim in the ClusterQueue, and
-		// no other ClusterQueue in the Cohort is borrowing, so ReclaimWithinCohort
-		// has nothing to reclaim. That combination leaves a Workload pinned to one
-		// flavor.
+		// The ClusterQueue sets two preemption policies. For equal-priority Workloads,
+		// neither policy offers flavor-1 a way forward: WithinClusterQueue: LowerPriority
+		// finds no victim in the ClusterQueue, and no other ClusterQueue in the Cohort
+		// is borrowing, so ReclaimWithinCohort has nothing to reclaim. That combination
+		// leaves a Workload pinned to one flavor.
 		clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
 			Cohort("tas-cohort").
 			Preemption(kueue.ClusterQueuePreemption{
@@ -278,6 +279,62 @@ var _ = ginkgo.Describe("Topology Aware Scheduling preserving flavor scan progre
 			ta := utiltas.InternalFrom(pending.Status.Admission.PodSetAssignments[0].TopologyAssignment)
 			gomega.Expect(ta.Domains).To(gomega.HaveLen(1))
 			gomega.Expect(ta.Domains[0].Values).To(gomega.Equal([]string{"preserve-f1"}))
+		})
+	})
+
+	ginkgo.When("TASFlavorRetryOnPreemption is enabled", func() {
+		ginkgo.BeforeEach(func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFlavorRetryOnPreemption, true)
+		})
+
+		ginkgo.It("should admit the workload on the second flavor without preempting a lower-priority blocker", func() {
+			var blocker, pending *kueue.Workload
+
+			ginkgo.By("creating a lower-priority workload that occupies the whole node of the first flavor", func() {
+				blocker = utiltestingapi.MakeWorkload("blocker", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("worker", 1).
+						NodeSelector(map[string]string{"tas-flavor": "f1"}).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "2").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, blocker)
+			})
+
+			ginkgo.By("verifying the blocker is admitted on the first flavor", func() {
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, blocker)
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocker), blocker)).To(gomega.Succeed())
+				gomega.Expect(blocker.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]).To(
+					gomega.Equal(kueue.ResourceFlavorReference(tasFlavor1.Name)))
+			})
+
+			ginkgo.By("creating a higher-priority workload that needs a whole node and cannot fit on the first flavor without preemption", func() {
+				pending = utiltestingapi.MakeWorkload("pending", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Priority(100).
+					PodSets(*utiltestingapi.MakePodSet("worker", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "2").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, pending)
+			})
+
+			ginkgo.By("verifying pending is admitted on the second flavor and blocker is not preempted", func() {
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pending)
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)).To(gomega.Succeed())
+				gomega.Expect(pending.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]).To(
+					gomega.Equal(kueue.ResourceFlavorReference(tasFlavor2.Name)))
+				ta := utiltas.InternalFrom(pending.Status.Admission.PodSetAssignments[0].TopologyAssignment)
+				gomega.Expect(ta.Domains).To(gomega.HaveLen(1))
+				gomega.Expect(ta.Domains[0].Values).To(gomega.Equal([]string{"preserve-f2"}))
+
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocker), blocker)).To(gomega.Succeed())
+				gomega.Expect(blocker.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadAdmitted))
+				behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, blocker)
+			})
 		})
 	})
 })
