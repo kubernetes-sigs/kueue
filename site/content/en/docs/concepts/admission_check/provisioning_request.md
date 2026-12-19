@@ -20,10 +20,10 @@ Kueue's enhanced admission requires two sequential checks:
       - `BookingExpired=true`: CA stopped booking the capacity, it will scale down if there are no Pods running on it  
       - `CapacityRevoked=true`: CA revokes the capacity, if a Workload is running on it, it will be evicted
   
-    These conditions only affect non-admitted Workloads. Once admitted, they are ignored.
+    These conditions mainly affect non-admitted Workloads. Once a Workload is admitted, `BookingExpired=true` is ignored, but `CapacityRevoked=true` still deactivates the Workload.
 
     If the check is added to the ClusterQueue of an admitted Workload that uses a resource the check manages, Kueue sets it to `Ready` with "the workload was admitted before the check was added" and creates no ProvisioningRequest. If the Workload uses none of those resources, the check is `Ready` because no ProvisioningRequest is needed.
-    If the ProvisioningRequestConfig is deleted or changed, Kueue keeps the ProvisioningRequest of admitted Workloads and their checks stay `Ready`. The check still follows that request: `CapacityRevoked=true` sets it to `Rejected`, and the Workload is evicted. After a config change, `Failed=true` retries or rejects the check as configured in `retryStrategy`.
+    If the ProvisioningRequestConfig is deleted or changed, Kueue keeps the ProvisioningRequest of admitted Workloads and their checks stay `Ready`. The check still follows that request: `CapacityRevoked=true` sets it to `Rejected`, and the Workload is deactivated. After a config change, `Failed=true` retries or rejects the check as configured in `retryStrategy`.
 
 
 Let's understand this with a real-world usage - GPU Workload:
