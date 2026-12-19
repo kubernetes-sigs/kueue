@@ -276,11 +276,11 @@ func (o *WorkloadOptions) Run(ctx context.Context) error {
 	jobUID := o.forObject.GetUID()
 	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID))
 
-	firstPage, err := o.listWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
+	firstPage, err := o.nextWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
 	if err != nil {
 		return err
 	}
-	if len(firstPage.Items) == 0 && firstPage.Continue == "" {
+	if len(firstPage.Items) == 0 {
 		return o.listAndPrint(ctx, namespace, o.LabelSelector, &jobUID, nil)
 	}
 	return o.listAndPrint(ctx, namespace, jobUIDLabelSelector, nil, firstPage)
@@ -326,7 +326,7 @@ func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, la
 	page := firstPage
 	if page == nil {
 		var err error
-		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, ""); err != nil {
+		if page, err = o.nextWorkloadPage(ctx, namespace, labelSelector, ""); err != nil {
 			return err
 		}
 	}
@@ -340,20 +340,28 @@ func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, la
 			return nil
 		}
 		var err error
-		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, continueToken); err != nil {
+		if page, err = o.nextWorkloadPage(ctx, namespace, labelSelector, continueToken); err != nil {
 			return err
 		}
 	}
 }
 
-// listWorkloadPage lists one page of Workloads.
-func (o *WorkloadOptions) listWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
-	return o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, metav1.ListOptions{
+// nextWorkloadPage lists Workloads from continueToken, skipping empty pages
+// until a page has items or there are no more pages.
+func (o *WorkloadOptions) nextWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
+	opts := metav1.ListOptions{
 		LabelSelector: labelSelector,
 		FieldSelector: o.FieldSelector,
 		Limit:         o.Limit,
 		Continue:      continueToken,
-	})
+	}
+	for {
+		page, err := o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, opts)
+		if err != nil || len(page.Items) > 0 || page.Continue == "" {
+			return page, err
+		}
+		opts.Continue = page.Continue
+	}
 }
 
 // printWorkloadPage prints one page of Workloads and returns how many it

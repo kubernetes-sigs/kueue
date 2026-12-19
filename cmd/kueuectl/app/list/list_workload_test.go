@@ -57,6 +57,11 @@ import (
 func TestWorkloadCmd(t *testing.T) {
 	testStartTime := time.Now()
 
+	type listRequest struct {
+		LabelSelector string
+		Continue      string
+	}
+
 	testCases := map[string]struct {
 		ns               string
 		apiResourceLists []*metav1.APIResourceList
@@ -72,6 +77,7 @@ func TestWorkloadCmd(t *testing.T) {
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
+		wantListRequests      []listRequest
 		wantAuxiliaryGetCalls map[string]int
 		wantOut               string
 		wantOutErr            string
@@ -1274,6 +1280,39 @@ metadata: {}
 wl1    job.batch   job-test   lq1          cq1            PENDING                                   120m
 `,
 		},
+		"should fall back to owner references after all job uid pages are empty": {
+			args:        []string{"--for", "job.batch/job-test", "-l", "app=foo", "-o", "jsonpath={.items[*].metadata.name}"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{Name: "job-test", Namespace: metav1.NamespaceDefault, UID: "job-test-uid"},
+			},
+			listPages: []runtime.Object{
+				&kueue.WorkloadList{Continue: "page2"},
+				&kueue.WorkloadList{Continue: "page3"},
+				&kueue.WorkloadList{},
+			},
+			wantListRequests: []listRequest{
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page2"},
+				{LabelSelector: "app=foo," + constants.JobUIDLabel + "=job-test-uid", Continue: "page3"},
+				{LabelSelector: "app=foo"},
+			},
+			// Let the fake client apply the fallback selector to these Workloads.
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("owned", metav1.NamespaceDefault).
+					Label("app", "foo").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("other-app", metav1.NamespaceDefault).
+					Label("app", "bar").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "job-test-uid").
+					Obj(),
+				utiltestingapi.MakeWorkload("unrelated", metav1.NamespaceDefault).
+					Label("app", "foo").
+					Obj(),
+			},
+			wantOut: "owned",
+		},
 		"should list each workload once when the job uid search spans pages": {
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
@@ -1682,6 +1721,19 @@ wl1                          lq1          cq1            PENDING                
 			gotOutErr := outErr.String()
 			if diff := cmp.Diff(tc.wantOutErr, gotOutErr); diff != "" {
 				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
+			}
+
+			if tc.wantListRequests != nil {
+				var gotListRequests []listRequest
+				for _, action := range clientset.Actions() {
+					if action.Matches("list", "workloads") {
+						opts := action.(kubetesting.ListActionImpl).GetListOptions()
+						gotListRequests = append(gotListRequests, listRequest{LabelSelector: opts.LabelSelector, Continue: opts.Continue})
+					}
+				}
+				if diff := cmp.Diff(tc.wantListRequests, gotListRequests); diff != "" {
+					t.Errorf("Unexpected Workload list requests (-want/+got)\n%s", diff)
+				}
 			}
 
 			if tc.wantAuxiliaryGetCalls != nil {
