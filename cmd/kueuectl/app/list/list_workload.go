@@ -345,8 +345,8 @@ func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, la
 	}
 }
 
-// nextWorkloadPage skips empty pages until the server returns a match or
-// exhausts the selector. Only the latter should trigger the --for fallback.
+// nextWorkloadPage lists Workloads from continueToken, skipping empty pages
+// until a page has items or there are no more pages.
 func (o *WorkloadOptions) nextWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
 	opts := metav1.ListOptions{
 		LabelSelector: labelSelector,
