@@ -149,8 +149,18 @@ func readUIntFromStringBelowBound(value string, bound int) (*int, error) {
 }
 
 func GenerateRoleHash(podSpec *corev1.PodSpec) (string, error) {
+	return roleHash(RoleShape(podSpec))
+}
+
+// GenerateLegacyRoleHash computes the automatic role used before PodGroups
+// distinguished restartable init containers.
+func GenerateLegacyRoleHash(podSpec *corev1.PodSpec) (string, error) {
+	return roleHash(SpecShape(podSpec))
+}
+
+func roleHash(spec map[string]any) (string, error) {
 	shape := map[string]any{
-		"spec": SpecShape(podSpec),
+		"spec": spec,
 	}
 
 	shapeJSON, err := json.Marshal(shape)
@@ -162,9 +172,26 @@ func GenerateRoleHash(podSpec *corev1.PodSpec) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(shapeJSON))[:8], nil
 }
 
-func SpecShape(podSpec *corev1.PodSpec) (result map[string]any) {
+// RoleShape distinguishes sidecars for PodGroup role hashing and replacement
+// matching. Template validation checks effective requests separately, so it
+// must not treat an init container's restartPolicy as an immutable field.
+func RoleShape(podSpec *corev1.PodSpec) map[string]any {
+	initContainers := ContainersShape(podSpec.InitContainers)
+	for i, c := range podSpec.InitContainers {
+		if c.RestartPolicy != nil {
+			initContainers[i]["restartPolicy"] = *c.RestartPolicy
+		}
+	}
+	return specShape(podSpec, initContainers)
+}
+
+func SpecShape(podSpec *corev1.PodSpec) map[string]any {
+	return specShape(podSpec, ContainersShape(podSpec.InitContainers))
+}
+
+func specShape(podSpec *corev1.PodSpec, initContainers []map[string]any) map[string]any {
 	shape := map[string]any{
-		"initContainers":            ContainersShape(podSpec.InitContainers),
+		"initContainers":            initContainers,
 		"containers":                ContainersShape(podSpec.Containers),
 		"nodeSelector":              podSpec.NodeSelector,
 		"affinity":                  podSpec.Affinity,
