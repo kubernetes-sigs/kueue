@@ -145,6 +145,7 @@ verify-checks: \
 	verify-retry-test \
 	verify-commit-subjects \
 	verify-commit-subjects-test \
+	verify-go-toolchain-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -358,7 +359,7 @@ verify-artifacts: \
 
 .PHONY: verify-cli-artifacts
 # Build after Go generation, module verification, and Git-tag verification finish.
-verify-cli-artifacts: verify-go-prereqs gomod-verify verify-git-tag ## Verify CLI builds and packaging for all configured platforms.
+verify-cli-artifacts: verify-go-toolchain verify-go-prereqs gomod-verify verify-git-tag ## Verify CLI builds and packaging for all configured platforms.
 	$(_cli_artifacts_recipe)
 
 .PHONY: verify-ci-lint
@@ -414,6 +415,10 @@ verify-commit-subjects: ## Fail when a commit of the pull request under test has
 .PHONY: verify-commit-subjects-test
 verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
 	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
+
+.PHONY: verify-go-toolchain-test
+verify-go-toolchain-test: ## Validate auto-downloaded toolchain detection without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-go-toolchain_test.sh
 
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
