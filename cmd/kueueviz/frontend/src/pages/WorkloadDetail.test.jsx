@@ -311,6 +311,46 @@ describe("WorkloadDetail", () => {
     expect(summary.getByText(message)).toBeInTheDocument();
   });
 
+  it("keeps recorded evictions visible after readmission and completion, without retained events", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: {
+            conditions: [
+              { type: "Finished", status: "True", reason: "Succeeded" },
+              { type: "Evicted", status: "False", reason: "QuotaReserved" },
+            ],
+            requeueState: { count: 2 },
+            schedulingStats: {
+              evictions: [
+                { reason: "Preempted", underlyingCause: "", count: 1 },
+                { reason: "PodsReadyTimeout", underlyingCause: "WaitForStart", count: 10 },
+                { reason: "PodsReadyTimeout", underlyingCause: "WaitForRecovery", count: 2 },
+              ],
+            },
+          },
+        }),
+      },
+    });
+    expect(screen.getByRole("heading", { name: "Finished · Succeeded" })).toBeInTheDocument();
+    const history = within(screen.getByRole("region", { name: "Recorded evictions" }));
+    expect(history.getByRole("heading")).toHaveTextContent("13 recorded evictions");
+    const rows = history.getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent(
+      "10 × PodsReadyTimeout / WaitForStart — Not all pods became ready before the startup timeout."
+    );
+    expect(rows[1]).toHaveTextContent("2 × PodsReadyTimeout / WaitForRecovery");
+    expect(rows[2]).toHaveTextContent(/^1 × Preempted$/);
+    expect(screen.getByText(/No Kubernetes events are currently available/)).toBeInTheDocument();
+  });
+
+  it("does not infer eviction counts from requeues when the statistics are absent", () => {
+    renderPage({
+      workloadResponse: { data: workload({ status: { requeueState: { count: 10 } } }) },
+    });
+    expect(screen.queryByRole("region", { name: "Recorded evictions" })).not.toBeInTheDocument();
+  });
+
   it("identifies a summary condition from an earlier workload generation", () => {
     renderPage({
       workloadResponse: {
