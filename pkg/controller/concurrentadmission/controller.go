@@ -300,13 +300,6 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 	}
 
-	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
-		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
-		if err := r.client.Update(ctx, parent); err != nil {
-			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
-		}
-	}
-
 	for i := range variants {
 		v := &variants[i]
 		deleted, err := workload.Delete(ctx, r.client, v)
@@ -316,6 +309,13 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		if deleted {
 			r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
 				"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
+		}
+	}
+
+	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
+		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+		if err := r.client.Update(ctx, parent); err != nil {
+			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
 		}
 	}
 
