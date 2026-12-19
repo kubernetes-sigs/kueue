@@ -78,9 +78,9 @@ func makeCapacityBuffer(name, check, podSet string, created time.Time, condition
 		Namespace: testNamespace,
 		Labels: map[string]string{
 			constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
-			admissionCheckLabelKey:           check,
 			podSetLabelKey:                   podSet,
 		},
+		Annotations:       map[string]string{admissionCheckAnnotationKey: check},
 		CreationTimestamp: metav1.NewTime(created),
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion:         kueue.SchemeGroupVersion.String(),
@@ -91,6 +91,20 @@ func makeCapacityBuffer(name, check, podSet string, created time.Time, condition
 		}},
 		Status: autoscaling.CapacityBufferStatus{Conditions: conditions},
 	}
+}
+
+// withCheckLabel moves the check from the annotation to a label, as on buffers
+// created by Kueue v0.21.
+func withCheckLabel(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
+	cb.Labels[admissionCheckAnnotationKey] = cb.Annotations[admissionCheckAnnotationKey]
+	delete(cb.Annotations, admissionCheckAnnotationKey)
+	return cb
+}
+
+// withoutCheck drops the check annotation.
+func withoutCheck(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
+	delete(cb.Annotations, admissionCheckAnnotationKey)
+	return cb
 }
 
 // reservedAt sets when the workload reserved quota, which the timeout is measured from.
@@ -685,6 +699,28 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 			wantNoBuffers:    []string{CapacityBufferName("wl", "removed-check", "trainer")},
 		},
+		"matches a buffer created by v0.21 whose check is in a label": {
+			workload: baseWorkload.Clone().Obj(),
+			config:   gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				withCheckLabel(makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity))),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"deletes a buffer without a check annotation or label as stale": {
+			workload: baseWorkload.Clone().Obj(),
+			config:   gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+				withoutCheck(makeCapacityBuffer(CapacityBufferName("wl", "unknown-check", "trainer"), "unknown-check", "trainer", now)),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+			wantNoBuffers:    []string{CapacityBufferName("wl", "unknown-check", "trainer")},
+		},
 		"deletes the buffers when the workload is evicted": {
 			workload: baseWorkload.Clone().
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByAdmissionCheck}).
@@ -888,11 +924,27 @@ func TestReconcile(t *testing.T) {
 					if diff := cmp.Diff(wantSpec, cb.Spec); diff != "" {
 						t.Errorf("Unexpected spec for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
 					}
+					wantAnnotations := map[string]string{admissionCheckAnnotationKey: string(tc.wantCheck.Name)}
+					if diff := cmp.Diff(wantAnnotations, cb.Annotations); diff != "" {
+						t.Errorf("Unexpected annotations for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
+					}
+					if _, found := cb.Labels[admissionCheckAnnotationKey]; found {
+						t.Errorf("CapacityBuffer %q has the check in a label: %v", bufferName, cb.Labels)
+					}
 					gotTemplateRef := cb.Spec.PodTemplateRef.Name
 					pt := &corev1.PodTemplate{}
 					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: gotTemplateRef}, pt); err != nil {
 						t.Errorf("Getting PodTemplate %q: %v", gotTemplateRef, err)
 						continue
+					}
+					// A kept PodTemplate keeps its own metadata.
+					if tc.wantKeptTemplateUID == "" {
+						if diff := cmp.Diff(wantAnnotations, pt.Annotations); diff != "" {
+							t.Errorf("Unexpected annotations for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
+						}
+					}
+					if _, found := pt.Labels[admissionCheckAnnotationKey]; found {
+						t.Errorf("PodTemplate %q has the check in a label: %v", gotTemplateRef, pt.Labels)
 					}
 					if diff := cmp.Diff(tc.wantNodeSelector[bufferName], pt.Template.Spec.NodeSelector); diff != "" {
 						t.Errorf("Unexpected nodeSelector for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
