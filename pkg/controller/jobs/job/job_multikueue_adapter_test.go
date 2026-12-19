@@ -569,6 +569,33 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				ResourceVersion("2").
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				PrebuiltWorkloadLabel("test-workload").
+				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b22f7ae").
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj(),
+		},
+		"ElasticJob_RemoteOutOfSync_LegacyWorkloadName": {
+			localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
+				Condition(runningJobCondition).
+				Obj()).Build(),
+			key:          client.ObjectKeyFromObject(newJob().Obj()),
+			workloadName: "job-test-f53b2",
+			wantLocalJob: newJob().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Parallelism(22).
+				Condition(runningJobCondition).
+				Obj(),
+			wantRemoteJob: newJob().
+				ResourceVersion("2").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PrebuiltWorkloadLabel("test-workload").
 				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "job-test-f53b2").
 				Parallelism(22).
 				Condition(runningJobCondition).

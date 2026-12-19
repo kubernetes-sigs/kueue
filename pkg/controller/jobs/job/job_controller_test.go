@@ -3803,7 +3803,7 @@ func TestReconciler(t *testing.T) {
 						controllerconsts.JobUIDLabel: "test-uid",
 					}).
 					Obj(),
-				*utiltestingapi.MakeWorkload("job-job-2e122", "ns").
+				*utiltestingapi.MakeWorkload("job-job-2e122ceb64", "ns").
 					Finalizers(kueue.ResourceInUseFinalizerName).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
 					Queue(localQueueName).
@@ -3830,7 +3830,7 @@ func TestReconciler(t *testing.T) {
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "CreatedWorkload",
-					Message:   "Created Workload: ns/job-job-2e122",
+					Message:   "Created Workload: ns/job-job-2e122ceb64",
 				},
 			},
 		},
