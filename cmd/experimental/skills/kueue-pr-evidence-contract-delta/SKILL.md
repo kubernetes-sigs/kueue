@@ -36,16 +36,15 @@ Read each chosen item at the merge base and at the head. Keep a row only
 when the user-facing value differs. Choose from:
 
 - API and CRD. Fields, types, required markers, defaults, enums, bounds,
-  validation, CEL, printer columns, and the Configuration API. Read `apis/`
-  and `config/components/crd/bases/`.
+  validation, CEL, printer columns, short names (`spec.names.shortNames`),
+  and the Configuration API. Read `apis/` and `config/components/crd/bases/`.
 - Install config. The Helm CRD copy under `charts/kueue/templates/crd/`,
   plus controller flags and config files the PR edits.
 - Webhook admission messages.
 - Condition reasons, event reasons, and constants that users or other
   controllers match on.
-- Metrics. Name, help text, and labels, plus
-  `site/content/en/docs/reference/metrics.md`.
-- Feature gates. New gates, default flips, and gates that become locked.
+- Metrics. Name, help text, and labels.
+- Feature gates. New and removed gates, default flips, and gates that become locked.
 - Logs. V-level moves and key renames. A recognized reworded log line
   counts as one change.
 - `cmd/kueuectl/`. Flags, output columns, and error text.
@@ -55,9 +54,12 @@ Choose a surface only when the diff can affect it.
 ## How to compare
 
 Resolve the merge base as in
-[kueue-pr-evidence-common](../kueue-pr-evidence-common/SKILL.md). Read both
-sides with `git show <merge-base>:<path>` and `git show <head>:<path>`.
-No worktree is needed. Treat a rename as the same file.
+[kueue-pr-evidence-common](../kueue-pr-evidence-common/SKILL.md). Set
+`HEAD_REV` to the PR head and `BASE_PATH` and `HEAD_PATH` to the corresponding
+repository paths. Read both sides with `git show "${MERGE_BASE}:${BASE_PATH}"`
+and `git show "${HEAD_REV}:${HEAD_PATH}"`. No worktree is needed. Treat a
+rename as the same file, using its path at each revision. If a read fails,
+verify the revision and path before treating the file as absent on that side.
 
 Pair the same field path, metric, flag, gate, reason, or message. A
 reworded message you still recognize is one changed row. Otherwise record
@@ -79,11 +81,6 @@ For an API or CRD change, judge compatibility from the files:
 - A gate default flip changes behavior with no opt-in. A locked gate
   rejects the opposite `--feature-gates` value at startup.
 
-When metrics change, compare names and labels with
-`site/content/en/docs/reference/metrics.md` and note a mismatch. When CRDs
-change, note a Helm copy under `charts/kueue/templates/crd/` that differs
-from `config/components/crd/bases/`.
-
 ## Block shape
 
 One block, inside the 25 visible-line budget from the common skill. Show at
@@ -102,8 +99,8 @@ Visible part, in this order:
    manifests or clients. Each result is a static finding, or `unverified`.
 5. One ACTION REQUIRED line when a metric name, label, annotation, or log
    key is renamed or removed, a default changes, a gate default flips, a
-   gate is removed or locked, or a required field, removed field, flag, or
-   column forces a user change on upgrade.
+   gate is removed or locked, a short name is removed, or a required field,
+   removed field, flag, or column forces a user change on upgrade.
 6. One `Unchanged:` line listing surfaces you checked and found the same.
 
 Put file locations, and changed rows past the visible table, in
@@ -119,7 +116,7 @@ Shape only. Choose different rows for the PR in front of you.
 
 3 user-facing contract changes (CRD 1, Metric 1, Log 1).
 
-Runner: static · surfaces: Workload CRD, admission metric, job reconciler logs
+Runner: static · surfaces: Workload CRD, admission metric, job reconciler logs, feature gates, kueuectl flags, webhook messages
 
 | Surface | Change | Before (merge base) | After (head) |
 |---|---|---|---|
