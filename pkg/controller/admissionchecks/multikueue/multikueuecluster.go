@@ -723,6 +723,11 @@ func (l *watchLoop) run(ctx context.Context, watcher watch.Interface) {
 func (l *watchLoop) open(ctx context.Context) (watch.Interface, bool) {
 	watcher, err := l.rc.newWatcher(ctx, l.kind, l.w)
 	if err != nil {
+		if ctx.Err() != nil {
+			// StopWatchers cancelled the open, so the watch did not fail. Its caller
+			// reconnects, disconnects or removes the worker.
+			return nil, false
+		}
 		if l.isWorkload {
 			l.disconnectWorker(ctx)
 			return nil, false
