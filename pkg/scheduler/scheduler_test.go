@@ -11369,13 +11369,27 @@ func TestRequeueAndUpdate(t *testing.T) {
 	q1 := utiltestingapi.MakeLocalQueue("q1", "ns1").ClusterQueue(cq.Name).Obj()
 	w1 := utiltestingapi.MakeWorkload("w1", "ns1").Queue(kueue.LocalQueueName(q1.Name)).Obj()
 
+	warningEvent := func(reason, message string) utiltesting.EventRecord {
+		return utiltesting.EventRecord{
+			Key:       client.ObjectKeyFromObject(w1),
+			EventType: corev1.EventTypeWarning,
+			Reason:    reason,
+			Message:   message,
+		}
+	}
 	cases := map[string]struct {
-		wl                *kueue.Workload
-		e                 entry
-		wantWorkloads     map[kueue.ClusterQueueReference][]workload.Reference
-		wantInadmissible  map[kueue.ClusterQueueReference][]workload.Reference
-		wantStatus        kueue.WorkloadStatus
-		wantStatusUpdates int
+		wl                     *kueue.Workload
+		e                      entry
+		wantWorkloads          map[kueue.ClusterQueueReference][]workload.Reference
+		wantInadmissible       map[kueue.ClusterQueueReference][]workload.Reference
+		wantStatus             kueue.WorkloadStatus
+		wantStatusUpdates      int
+		wantEvents             []utiltesting.EventRecord
+		afterPop               *kueue.Workload
+		delayInformer          bool
+		retryMessage           string
+		failStatusWrites       bool
+		adjustInitialDiagnosis bool
 	}{
 		"workload didn't fit": {
 			e: entry{
@@ -11403,6 +11417,19 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 			wantStatusUpdates: 1,
+			wantEvents:        []utiltesting.EventRecord{warningEvent(kueue.WorkloadQuotaReservedReasonWaitingForQuota, "didn't fit")},
+		},
+		"spec changed before requeue": {
+			wl:               utiltestingapi.MakeWorkload("w1", "ns1").Queue("q1").UID("original").Generation(1).Obj(),
+			afterPop:         utiltestingapi.MakeWorkload("w1", "ns1").Queue("q1").UID("original").Generation(2).Request(corev1.ResourceCPU, "2").Obj(),
+			e:                entry{inadmissibleMsg: "didn't fit", quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota},
+			wantInadmissible: map[kueue.ClusterQueueReference][]workload.Reference{"cq": {workload.Key(w1)}},
+		},
+		"workload replaced before requeue": {
+			wl:               utiltestingapi.MakeWorkload("w1", "ns1").Queue("q1").UID("original").Generation(1).Obj(),
+			afterPop:         utiltestingapi.MakeWorkload("w1", "ns1").Queue("q1").UID("replacement").Generation(1).Obj(),
+			e:                entry{inadmissibleMsg: "didn't fit", quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota},
+			wantInadmissible: map[kueue.ClusterQueueReference][]workload.Reference{"cq": {workload.Key(w1)}},
 		},
 		"assumed": {
 			e: entry{
@@ -11449,6 +11476,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 			wantStatusUpdates: 1,
+			wantEvents:        []utiltesting.EventRecord{warningEvent(kueue.WorkloadQuotaReservedReasonWaitingForQuota, "cohort used in this cycle")},
 		},
 		"preemption gated": {
 			e: entry{
@@ -11483,6 +11511,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 			wantStatusUpdates: 1,
+			wantEvents:        []utiltesting.EventRecord{warningEvent(kueue.PreemptionGated, "preemption gated")},
 		},
 		"preemption gated while BlockedOnPreemptionGates is already set": {
 			wl: utiltestingapi.MakeWorkload("w1", "ns1").
@@ -11532,13 +11561,77 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 			wantStatusUpdates: 1,
+			wantEvents:        []utiltesting.EventRecord{warningEvent(kueue.PreemptionGated, "preemption gated")},
 		},
 	}
 
+	stale := cases["spec changed before requeue"]
+	stale.delayInformer = true
+	cases["spec change visible only on conflict retry"] = stale
+
+	noFit := cases["workload didn't fit"]
+	changedMessage := noFit
+	changedMessage.wl = utiltestingapi.MakeWorkload("w1", "ns1").
+		Queue(kueue.LocalQueueName(q1.Name)).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadQuotaReserved,
+			Status:  metav1.ConditionFalse,
+			Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+			Message: "different resources didn't fit",
+		}).Obj()
+	changedMessage.adjustInitialDiagnosis = true
+	cases["the pending message changes"] = changedMessage
+
+	changedReason := noFit
+	changedReason.wl = utiltestingapi.MakeWorkload("w1", "ns1").
+		Queue(kueue.LocalQueueName(q1.Name)).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadQuotaReserved,
+			Status:  metav1.ConditionFalse,
+			Reason:  kueue.PreemptionGated,
+			Message: noFit.e.inadmissibleMsg,
+		}).Obj()
+	cases["the pending reason changes"] = changedReason
+
+	delayed := noFit
+	delayed.delayInformer = true
+	cases["informer still has the old workload after a successful status write"] = delayed
+	delayed.retryMessage = "insufficient quota for %s (75% used)"
+	delayed.wantStatusUpdates = 2
+	delayed.wantStatus = *noFit.wantStatus.DeepCopy()
+	delayed.wantStatus.Conditions[0].Message = "insufficient quota for %s (75% used)"
+	delayed.wantEvents = []utiltesting.EventRecord{
+		warningEvent(kueue.WorkloadQuotaReservedReasonWaitingForQuota, "didn't fit"),
+		warningEvent(kueue.WorkloadQuotaReservedReasonWaitingForQuota, "insufficient quota for %s (75% used)"),
+	}
+	cases["pending message changes before the informer catches up"] = delayed
+
+	recovery := noFit
+	recovery.failStatusWrites = true
+	cases["failed status writes do not publish the pending event"] = recovery
+
+	gates := map[string]map[featuregate.Feature]bool{
+		"ssa/observability_disabled": {
+			features.WorkloadRequestUseMergePatch:     false,
+			features.UnadmittedWorkloadsObservability: false,
+		},
+		"ssa/observability_enabled": {
+			features.WorkloadRequestUseMergePatch:     false,
+			features.UnadmittedWorkloadsObservability: true,
+		},
+		"merge_patch/observability_disabled": {
+			features.WorkloadRequestUseMergePatch:     true,
+			features.UnadmittedWorkloadsObservability: false,
+		},
+		"merge_patch/observability_enabled": {
+			features.WorkloadRequestUseMergePatch:     true,
+			features.UnadmittedWorkloadsObservability: true,
+		},
+	}
 	for name, tc := range cases {
-		for _, unadmittedWorkloadsObservabilityEnabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/observability_%t", name, unadmittedWorkloadsObservabilityEnabled), func(t *testing.T) {
-				features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, unadmittedWorkloadsObservabilityEnabled)
+		for gateName, featureGates := range gates {
+			t.Run(name+"/"+gateName, func(t *testing.T) {
+				features.SetFeatureGatesDuringTest(t, featureGates)
 				ctx, _ := utiltesting.ContextWithLog(t)
 
 				updates := 0
@@ -11546,21 +11639,52 @@ func TestRequeueAndUpdate(t *testing.T) {
 				if tc.wl != nil {
 					wl = tc.wl
 				}
+				wl = wl.DeepCopy()
+				observabilityEnabled := featureGates[features.UnadmittedWorkloadsObservability]
+				if !observabilityEnabled && tc.adjustInitialDiagnosis {
+					wl.Status.Conditions = utiltesting.AdjustConditionsForDisabledObservabilityInScheduler(wl.Status.Conditions)
+				}
+				rejectStatusWrite := tc.failStatusWrites
+				writeErr := errors.New("injected status write failure")
 				objs := []client.Object{wl, q1, utiltesting.MakeNamespace("ns1")}
-				cl := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
-					SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-						updates++
-						return client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				cl := utiltesting.NewClientBuilder().
+					WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+					WithInterceptorFuncs(interceptor.Funcs{
+						SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+							if rejectStatusWrite {
+								return writeErr
+							}
+							err := client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+							if err == nil {
+								updates++
+							}
+							return err
+						},
+						SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+							if rejectStatusWrite {
+								return writeErr
+							}
+							err := utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResourceName, applyConf, opts...)
+							if err == nil {
+								updates++
+							}
+							return err
+						},
+					}).WithObjects(objs...).WithStatusSubresource(objs...).Build()
+				var cachedWorkload *kueue.Workload
+				cachedClient := interceptor.NewClient(cl, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if w, ok := obj.(*kueue.Workload); ok && cachedWorkload != nil && key == client.ObjectKeyFromObject(cachedWorkload) {
+							cachedWorkload.DeepCopyInto(w)
+							return nil
+						}
+						return c.Get(ctx, key, obj, opts...)
 					},
-					SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
-						updates++
-						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResourceName, applyConf, opts...)
-					},
-				}).WithObjects(objs...).WithStatusSubresource(objs...).Build()
+				})
 				recorder := &utiltesting.EventRecorder{}
-				cqCache := schdcache.New(cl)
-				qManager := qcache.NewManagerForUnitTests(cl, cqCache)
-				scheduler := New(qManager, cqCache, cl, recorder, WithPreemptionExpectations(preemptexpectations.New()))
+				cqCache := schdcache.New(cachedClient)
+				qManager := qcache.NewManagerForUnitTests(cachedClient, cqCache)
+				scheduler := New(qManager, cqCache, cachedClient, recorder, WithPreemptionExpectations(preemptexpectations.New()), WithAPIReader(cl))
 				if err := qManager.AddLocalQueue(ctx, q1); err != nil {
 					t.Fatalf("Inserting queue %s/%s in manager: %v", q1.Namespace, q1.Name, err)
 				}
@@ -11579,6 +11703,41 @@ func TestRequeueAndUpdate(t *testing.T) {
 					t.Fatalf("Failed getting heads in cluster queue")
 				}
 				tc.e.Head = wInfos[0]
+				if tc.afterPop != nil {
+					latest := tc.afterPop.DeepCopy()
+					if latest.UID != tc.e.Obj.UID {
+						if err := cl.Delete(ctx, tc.e.Obj.DeepCopy()); err != nil {
+							t.Fatal(err)
+						}
+						if err := cl.Create(ctx, latest); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						latest.ResourceVersion = tc.e.Obj.ResourceVersion
+						if err := cl.Update(ctx, latest); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if tc.failStatusWrites {
+					for range 2 {
+						scheduler.requeueAndUpdate(ctx, tc.e)
+						var persisted kueue.Workload
+						if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &persisted); err != nil {
+							t.Fatalf("Getting workload after a failed status write: %v", err)
+						}
+						if diff := cmp.Diff(wl.Status, persisted.Status); diff != "" {
+							t.Errorf("Unexpected status after a failed write (-want,+got):\n%s", diff)
+						}
+						if diff := cmp.Diff([]utiltesting.EventRecord(nil), recorder.RecordedEvents); diff != "" {
+							t.Errorf("Unexpected events after a failed write (-want,+got):\n%s", diff)
+						}
+					}
+					rejectStatusWrite = false
+				}
+				if tc.delayInformer {
+					cachedWorkload = tc.e.Obj.DeepCopy()
+				}
 				scheduler.requeueAndUpdate(ctx, tc.e)
 
 				qDump := qManager.Dump()
@@ -11591,14 +11750,26 @@ func TestRequeueAndUpdate(t *testing.T) {
 					t.Errorf("Unexpected elements in the inadmissible stage of the cluster queue (-want,+got):\n%s", diff)
 				}
 
+				wantStatus := *tc.wantStatus.DeepCopy()
+				wantEvents := slices.Clone(tc.wantEvents)
+				retryEntry := tc.e
+				if tc.retryMessage != "" {
+					retryEntry.inadmissibleMsg = tc.retryMessage
+					scheduler.requeueAndUpdate(ctx, retryEntry)
+				}
+				// Retrying an unchanged diagnosis should neither write status nor emit an event.
+				scheduler.requeueAndUpdate(ctx, retryEntry)
+
 				var updatedWl kueue.Workload
 				if err := cl.Get(ctx, client.ObjectKeyFromObject(w1), &updatedWl); err != nil {
 					t.Fatalf("Failed obtaining updated object: %v", err)
 				}
 
-				wantStatus := *tc.wantStatus.DeepCopy()
-				if !unadmittedWorkloadsObservabilityEnabled {
+				if !observabilityEnabled {
 					wantStatus.Conditions = utiltesting.AdjustConditionsForDisabledObservabilityInScheduler(wantStatus.Conditions)
+					for i := range wantEvents {
+						wantEvents[i].Reason = "Pending"
+					}
 				}
 
 				if diff := cmp.Diff(wantStatus, updatedWl.Status,
@@ -11608,8 +11779,9 @@ func TestRequeueAndUpdate(t *testing.T) {
 					})); diff != "" {
 					t.Errorf("Unexpected status after updating (-want,+got):\n%s", diff)
 				}
-				// Make sure a second call doesn't make unnecessary updates.
-				scheduler.requeueAndUpdate(ctx, tc.e)
+				if diff := cmp.Diff(wantEvents, recorder.RecordedEvents); diff != "" {
+					t.Errorf("Unexpected pending events (-want,+got):\n%s", diff)
+				}
 				if updates != tc.wantStatusUpdates {
 					t.Errorf("Observed %d status updates, want %d", updates, tc.wantStatusUpdates)
 				}
