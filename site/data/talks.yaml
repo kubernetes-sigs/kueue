@@ -473,3 +473,13 @@
   links:
     details: "https://sched.co/10F0V"
     video: "https://youtu.be/YwSZUdU3iRY"
+- title: "GPU Admission on Kueue: policy before the queue"
+  event: "justrunme.com"
+  date: 2026-11-02
+  type: "tutorial"
+  presenters:
+    - name: "Andrey Lesnikov"
+  description: "How a Kueue AdmissionCheck enforces GPU flavors, FinOps labels, registry allowlists, and soft quotas fail-closed before queueing, with an evidence envelope per decision."
+  links:
+    article: "https://justrunme.com/guides/gpu-admission-on-kueue/"
+    materials: "https://github.com/justrunme/gpu-admission-kueue"
