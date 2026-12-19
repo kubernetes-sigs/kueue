@@ -17,11 +17,7 @@ limitations under the License.
 import {
   Alert,
   CircularProgress,
-  FormControl,
-  InputLabel,
-  MenuItem,
   Paper,
-  Select,
   Table,
   TableBody,
   TableCell,
@@ -47,8 +43,13 @@ import {
 } from "../utils/workloadStatus";
 import { WorkloadConditionType } from "../constants/workloadConditions";
 
+import WorkloadFilters from "../components/WorkloadFilters";
+import { WorkloadTimeHeaders, WorkloadTimes } from "../components/WorkloadTimes";
+import { emptyFilters, selectWorkloads, workloadFilterOptions } from "../utils/workloadFilters";
+
 const Workloads = () => {
-  const [selectedNamespace, setSelectedNamespace] = useState("");
+  const [filters, setFilters] = useState(emptyFilters);
+  const selectedNamespace = filters.namespace;
 
   // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
@@ -67,15 +68,8 @@ const Workloads = () => {
 
   const error = workloadsError || namespacesError;
 
-  // Group workloads by namespace
-  const workloadsByNamespace = workloads.reduce((acc, workload) => {
-    const namespace = workload.metadata.namespace;
-    if (!acc[namespace]) {
-      acc[namespace] = [];
-    }
-    acc[namespace].push(workload);
-    return acc;
-  }, {});
+  const options = React.useMemo(() => workloadFilterOptions(workloads), [workloads]);
+  const rows = React.useMemo(() => selectWorkloads(workloads, filters), [workloads, filters]);
 
   return (
     <Paper className="parentContainer">
@@ -84,23 +78,12 @@ const Workloads = () => {
         Workloads
       </Typography>
 
-      {/* Namespace filter dropdown */}
-      <FormControl variant="outlined" style={{ minWidth: 200, marginBottom: "20px" }}>
-        <InputLabel id="namespace-select-label">Filter by Namespace</InputLabel>
-        <Select
-          labelId="namespace-select-label"
-          value={selectedNamespace}
-          onChange={(e) => setSelectedNamespace(e.target.value)}
-          label="Filter by Namespace"
-        >
-          <MenuItem value="">All Namespaces</MenuItem>
-          {namespaces.map((namespace) => (
-            <MenuItem key={namespace} value={namespace}>
-              {namespace}
-            </MenuItem>
-          ))}
-        </Select>
-      </FormControl>
+      <WorkloadFilters
+        filters={filters}
+        onChange={setFilters}
+        namespaces={namespaces}
+        options={options}
+      />
 
       {error ? (
         <ErrorMessage error={error} />
@@ -114,6 +97,8 @@ const Workloads = () => {
             ? "No workloads found in any namespace."
             : `No workloads found in namespace "${selectedNamespace}". Ready to monitor when workloads are submitted!`}
         </Alert>
+      ) : rows.length === 0 ? (
+        <Alert severity="info">No workloads match these filters.</Alert>
       ) : (
         <TableContainer component={Paper} className="tableContainerWithBorder">
           <Table>
@@ -121,7 +106,9 @@ const Workloads = () => {
               <TableRow>
                 <TableCell>Namespace</TableCell>
                 <TableCell>Name</TableCell>
-                <TableCell>Queue Name</TableCell>
+                <WorkloadTimeHeaders />
+                <TableCell>Local Queue</TableCell>
+                <TableCell>Admitted Cluster Queue</TableCell>
                 <TableCell>Status</TableCell>
                 <TableCell>Preempted</TableCell>
                 <TableCell>Preemption Reason</TableCell>
@@ -131,82 +118,88 @@ const Workloads = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {Object.entries(workloadsByNamespace).flatMap(([namespace, workloads]) =>
-                workloads.map((workload, index) => (
-                  <TableRow key={`${namespace}/${workload.metadata.name}`}>
-                    {index === 0 && <TableCell rowSpan={workloads.length}>{namespace}</TableCell>}
-                    <TableCell>
-                      <Tooltip
-                        title={
+              {rows.map((workload) => (
+                <TableRow key={`${workload.metadata.namespace}/${workload.metadata.name}`}>
+                  <TableCell>{workload.metadata.namespace}</TableCell>
+                  <TableCell>
+                    <Tooltip
+                      title={
+                        <div>
                           <div>
-                            <div>
-                              <strong>Pod Sets Count:</strong>{" "}
-                              {workload.spec?.podSets?.length ?? "N/A"}
-                            </div>
-                            <div>
-                              <strong>Pod Count:</strong> {podCount(workload) ?? "N/A"}
-                            </div>
-                            <div>
-                              <strong>
-                                Owner Reference:{" "}
-                                {workload.metadata?.ownerReferences?.[0]?.uid || "N/A"}
-                              </strong>
-                            </div>
-                            <div>
-                              API Version:{" "}
-                              {workload.metadata?.ownerReferences?.[0]?.apiVersion || "N/A"}
-                            </div>
-                            <div>
-                              Kind: {workload.metadata?.ownerReferences?.[0]?.kind || "N/A"}
-                            </div>
-                            <div>
-                              Name: {workload.metadata?.ownerReferences?.[0]?.name || "N/A"}
-                            </div>
+                            <strong>Pod Sets Count:</strong>{" "}
+                            {workload.spec?.podSets?.length ?? "N/A"}
                           </div>
-                        }
-                        arrow
-                      >
-                        <Link
-                          to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}
-                        >
-                          <span
-                            style={{
-                              cursor: "pointer",
-                              textDecoration: "underline",
-                              color: "blue",
-                            }}
-                          >
-                            {workload.metadata.name}
-                          </span>
-                        </Link>
-                      </Tooltip>
-                    </TableCell>
-                    <TableCell>
+                          <div>
+                            <strong>Pod Count:</strong> {podCount(workload) ?? "N/A"}
+                          </div>
+                          <div>
+                            <strong>
+                              Owner Reference:{" "}
+                              {workload.metadata?.ownerReferences?.[0]?.uid || "N/A"}
+                            </strong>
+                          </div>
+                          <div>
+                            API Version:{" "}
+                            {workload.metadata?.ownerReferences?.[0]?.apiVersion || "N/A"}
+                          </div>
+                          <div>Kind: {workload.metadata?.ownerReferences?.[0]?.kind || "N/A"}</div>
+                          <div>Name: {workload.metadata?.ownerReferences?.[0]?.name || "N/A"}</div>
+                        </div>
+                      }
+                      arrow
+                    >
                       <Link
-                        to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}
+                        to={`/workload/${workload.metadata.namespace}/${workload.metadata.name}`}
                       >
-                        {workload.spec.queueName}
+                        <span
+                          style={{
+                            cursor: "pointer",
+                            textDecoration: "underline",
+                            color: "blue",
+                          }}
+                        >
+                          {workload.metadata.name}
+                        </span>
                       </Link>
-                    </TableCell>
-                    <TableCell>{getWorkloadStatus(workload)}</TableCell>
-                    <TableCell>
-                      {hasTrueCondition(workload, WorkloadConditionType.Preempted) ? "Yes" : "No"}
-                    </TableCell>
-                    <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
-                    <TableCell>{workload.spec.priority}</TableCell>
-                    <TableCell>{workload.spec.priorityClassName}</TableCell>
-                    <TableCell align="right">
-                      <Box display="flex" justifyContent="flex-end">
-                        <ViewYamlButton
-                          resourceType="workload"
-                          resourceName={workload.metadata.name}
-                          namespace={workload.metadata.namespace}
-                        />
-                      </Box>
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
+                    </Tooltip>
+                  </TableCell>
+                  <WorkloadTimes workload={workload} />
+                  <TableCell>
+                    <Link
+                      to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}
+                    >
+                      {workload.spec.queueName}
+                    </Link>
+                  </TableCell>
+                  <TableCell>
+                    {workload.status?.admission?.clusterQueue ? (
+                      <Link to={`/cluster-queue/${workload.status.admission.clusterQueue}`}>
+                        {workload.status.admission.clusterQueue}
+                      </Link>
+                    ) : (
+                      "—"
+                    )}
+                  </TableCell>
+                  <TableCell>{getWorkloadStatus(workload)}</TableCell>
+                  <TableCell>
+                    {hasTrueCondition(workload, WorkloadConditionType.Preempted) ? "Yes" : "No"}
+                  </TableCell>
+                  <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
+                  <TableCell>{workload.spec.priority}</TableCell>
+                  <TableCell>
+                    {workload.spec.priorityClassRef?.name || workload.spec.priorityClassName}
+                  </TableCell>
+                  <TableCell align="right">
+                    <Box display="flex" justifyContent="flex-end">
+                      <ViewYamlButton
+                        resourceType="workload"
+                        resourceName={workload.metadata.name}
+                        namespace={workload.metadata.namespace}
+                      />
+                    </Box>
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
         </TableContainer>

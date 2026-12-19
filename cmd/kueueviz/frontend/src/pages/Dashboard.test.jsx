@@ -90,6 +90,7 @@ const payload = ({
       items: workloads,
       workloads_by_uid: byUid,
       pagination: { page, pageSize, totalCount },
+      filterOptions: { localQueues: ["lq"], clusterQueues: [] },
       finishedCount,
     },
   },
@@ -193,7 +194,7 @@ describe("Dashboard page", () => {
       },
     });
     const filter = screen.getByRole("combobox", { name: "Filter by namespace" });
-    expect(within(filter.closest("th")).getByRole("alert")).toHaveTextContent(
+    expect(within(filter.closest("form")).getByRole("alert")).toHaveTextContent(
       "namespace discovery failed"
     );
     expect(screen.getByRole("link", { name: "one" })).toBeVisible();
@@ -370,26 +371,27 @@ describe("Dashboard page", () => {
       expect(row.textContent).toContain("Not admitted: N/A");
     });
 
-    it("marks finished and unfinished workloads with different icons", () => {
+    it("shows the lifecycle status and earliest visible pod start", () => {
       renderDashboard(
         payload({
           workloads: [
             dashWorkload("ns-a", "done", {
               status: { conditions: [{ type: "Finished", status: "True" }] },
+              pods: [
+                { status: { startTime: "2026-02-02T10:20:00Z" } },
+                { status: { startTime: "2026-02-02T09:30:00Z" } },
+              ],
             }),
             dashWorkload("ns-a", "todo"),
           ],
         })
       );
-
-      const iconOf = (name) =>
-        screen
-          .getByRole("link", { name })
-          .closest("tr")
-          .querySelector(".status-column svg")
-          .getAttribute("data-testid");
-      expect(iconOf("done")).toBe("CheckCircleIcon");
-      expect(iconOf("todo")).toBe("AccessTimeIcon");
+      const done = screen.getByRole("link", { name: "done" }).closest("tr");
+      expect(within(done).getByText("Finished")).toBeVisible();
+      expect(done.querySelector("time")).toHaveAttribute("datetime", "2026-02-02T09:30:00.000Z");
+      expect(
+        within(screen.getByRole("link", { name: "todo" }).closest("tr")).getByText("Pending")
+      ).toBeVisible();
     });
   });
 
@@ -475,7 +477,7 @@ describe("Dashboard page", () => {
 
       fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
       expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-        "All",
+        "All namespaces",
         "ns-a",
         "ns-b",
       ]);
@@ -646,10 +648,27 @@ describe("Dashboard pagination", () => {
     expect(screen.queryByRole("button", { name: "Go to next page" })).not.toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Filter by namespace" })).toBe(filter);
     fireEvent.mouseDown(filter);
-    fireEvent.click(screen.getByRole("option", { name: "All" }));
+    fireEvent.click(screen.getByRole("option", { name: "All namespaces" }));
     expect(screen.getByRole("link", { name: "old-row" })).toBeVisible();
     expect(screen.getByText("Total Workloads").nextElementSibling).toHaveTextContent("51");
     expect(screen.queryByText("forbidden: cannot list workloads")).not.toBeInTheDocument();
+  });
+
+  it("searches from page zero while retaining namespace-wide summary totals", () => {
+    const filtered = payload({ totalCount: 1, workloads: [dashWorkload("ns-b", "result")] });
+    filtered.data.workloads.totalCount = 51;
+    renderDashboard(payload({ totalCount: 51 }), {
+      extra: {
+        "/ws/workloads/dashboard?page=1&pageSize=25": payload({ page: 1, totalCount: 51 }),
+        [DASHBOARD_URL + "&search=rayjob%2Ftrain"]: filtered,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Go to next page" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "rayjob/train" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.getByRole("link", { name: "result" })).toBeVisible();
+    expect(screen.getByText("Total Workloads").nextElementSibling).toHaveTextContent("51");
+    expect(screen.getByText("1–1 of 1")).toBeVisible();
   });
 
   it("resets the page when the namespace changes", () => {
