@@ -40,6 +40,7 @@ var (
 	headGroupSpecsPath   = field.NewPath("spec", "rayClusterSpec", "headGroupSpec")
 	headGroupMetaPath    = headGroupSpecsPath.Child("template", "metadata")
 	workerGroupSpecsPath = field.NewPath("spec", "rayClusterSpec", "workerGroupSpecs")
+	submitterMetaPath    = field.NewPath("spec", "submitterPodTemplate", "metadata")
 )
 
 type RayJobWebhook struct {
@@ -116,8 +117,12 @@ func (w *RayJobWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayJob) (
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
 	if obj.Spec.RayClusterSpec != nil && obj.Spec.SubmissionMode == rayv1.K8sJobMode && obj.Spec.SubmitterPodTemplate != nil {
-		submitterMetaPath := field.NewPath("spec", "submitterPodTemplate", "metadata")
 		validationErrs = append(validationErrs, jobframeworktas.ValidateElasticJobTopologyRequest(obj, submitterMetaPath, &obj.Spec.SubmitterPodTemplate.ObjectMeta)...)
+	}
+	job := fromObject(obj)
+	if !job.Skip(ctx) && obj.Spec.RayClusterSpec != nil && (w.manageJobsWithoutQueueName || jobframework.QueueName(job) != "") {
+		validationErrs = append(validationErrs, validateSubmitterPartialScaleUp(&obj.Spec)...)
+		validationErrs = append(validationErrs, raycluster.ValidatePartialScaleUp(obj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterSpec"))...)
 	}
 	return nil, validationErrs.ToAggregate()
 }
@@ -204,7 +209,42 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	wasManaged := !oldJob.Skip(ctx) && oldObj.Spec.RayClusterSpec != nil && (w.manageJobsWithoutQueueName || jobframework.QueueName(oldJob) != "")
+	isManaged := !newJob.Skip(ctx) && newObj.Spec.RayClusterSpec != nil && (w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != "")
+	if isManaged {
+		clusterSpecPath := field.NewPath("spec", "rayClusterSpec")
+		if !wasManaged {
+			allErrors = append(allErrors, validateSubmitterPartialScaleUp(&newObj.Spec)...)
+			allErrors = append(allErrors, raycluster.ValidatePartialScaleUp(newObj.Spec.RayClusterSpec, clusterSpecPath)...)
+		} else {
+			allErrors = append(allErrors, raycluster.ValidatePartialScaleUpOnUpdate(oldObj.Spec.RayClusterSpec, newObj.Spec.RayClusterSpec, clusterSpecPath)...)
+			allErrors = append(allErrors, validateSubmitterPartialScaleUpOnUpdate(&oldObj.Spec, &newObj.Spec)...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
+}
+
+func validateSubmitterPartialScaleUp(spec *rayv1.RayJobSpec) field.ErrorList {
+	if spec.SubmissionMode == rayv1.K8sJobMode && spec.SubmitterPodTemplate != nil {
+		return jobframework.ForbidPartialScaleUpMinStartCount(spec.SubmitterPodTemplate.Annotations, submitterMetaPath,
+			"partial scale-up is not supported for the submitter")
+	}
+	return nil
+}
+
+func validateSubmitterPartialScaleUpOnUpdate(oldSpec, newSpec *rayv1.RayJobSpec) field.ErrorList {
+	if newSpec.SubmissionMode != rayv1.K8sJobMode || newSpec.SubmitterPodTemplate == nil {
+		return nil
+	}
+	var oldSubmitterAnnotations map[string]string
+	if oldSpec.SubmitterPodTemplate != nil {
+		oldSubmitterAnnotations = oldSpec.SubmitterPodTemplate.Annotations
+	}
+	if oldSpec.SubmissionMode != rayv1.K8sJobMode ||
+		jobframework.PartialScaleUpMinStartCountChanged(oldSubmitterAnnotations, newSpec.SubmitterPodTemplate.Annotations) {
+		return validateSubmitterPartialScaleUp(newSpec)
+	}
+	return nil
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type
