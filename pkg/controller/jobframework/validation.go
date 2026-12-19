@@ -36,6 +36,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -112,12 +113,32 @@ func ValidateJobOnCreate(job GenericJob, maxTimeoutOnWorkload *metav1.Duration) 
 	return allErrs
 }
 
+// ShouldValidateRayOrSparkJob reports whether a Ray or Spark job gets Kueue's
+// own validation. A job with a queue name does. A job without one does only
+// with manageJobsWithoutQueueName and only in a namespace that
+// managedJobsNamespaceSelector matches, as the job reconciler manages nothing
+// outside those namespaces.
+func ShouldValidateRayOrSparkJob(ctx context.Context, k8sClient client.Client, job GenericJob,
+	manageJobsWithoutQueueName bool, managedJobsNamespaceSelector labels.Selector) (bool, error) {
+	if QueueName(job) != "" {
+		return true, nil
+	}
+	if !manageJobsWithoutQueueName {
+		return false, nil
+	}
+	return namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+}
+
 // ShouldValidateRayOrSparkJobOnUpdate reports whether an update must be validated.
 // Jobs that Kueue does not manage are never validated on update. A job that was
 // managed before the update is also validated, so removing its queue-name label
 // cannot leave it running unmanaged.
-func ShouldValidateRayOrSparkJobOnUpdate(oldJob, newJob GenericJob, manageJobsWithoutQueueName bool) bool {
-	return manageJobsWithoutQueueName || QueueName(newJob) != "" || QueueName(oldJob) != ""
+func ShouldValidateRayOrSparkJobOnUpdate(ctx context.Context, k8sClient client.Client, oldJob, newJob GenericJob,
+	manageJobsWithoutQueueName bool, managedJobsNamespaceSelector labels.Selector) (bool, error) {
+	if QueueName(oldJob) != "" {
+		return true, nil
+	}
+	return ShouldValidateRayOrSparkJob(ctx, k8sClient, newJob, manageJobsWithoutQueueName, managedJobsNamespaceSelector)
 }
 
 // ValidateJobOnUpdate encapsulates all GenericJob validations that must be performed on a Update operation

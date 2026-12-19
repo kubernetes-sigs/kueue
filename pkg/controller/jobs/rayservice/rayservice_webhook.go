@@ -138,7 +138,11 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, &obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
 	// Validated only on create so that existing RayServices remain updatable
 	// (e.g. unsuspend or finalizer removal by Kueue) after an upgrade.
-	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
+	validate, err := jobframework.ShouldValidateRayOrSparkJob(ctx, w.client, fromObject(obj), w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if validate {
 		validationErrs = append(validationErrs, validateUpgradeStrategy(obj)...)
 	}
 	return nil, validationErrs.ToAggregate()
@@ -153,7 +157,11 @@ func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RaySe
 	var allErrors field.ErrorList
 	kueueJob := (*RayService)(job)
 
-	if w.manageJobsWithoutQueueName || jobframework.QueueName(kueueJob) != "" {
+	validate, err := jobframework.ShouldValidateRayOrSparkJob(ctx, w.client, kueueJob, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if validate {
 		spec := &job.Spec
 		specPath := field.NewPath("spec")
 
@@ -208,7 +216,11 @@ func (w *RayServiceWebhook) validateTopologyRequest(ctx context.Context, rayServ
 func (w *RayServiceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv1.RayService) (admission.Warnings, error) {
 	oldJob := fromObject(oldObj)
 	newJob := fromObject(newObj)
-	if !jobframework.ShouldValidateRayOrSparkJobOnUpdate(oldJob, newJob, w.manageJobsWithoutQueueName) {
+	validate, err := jobframework.ShouldValidateRayOrSparkJobOnUpdate(ctx, w.client, oldJob, newJob, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if !validate {
 		return nil, nil
 	}
 	log := ctrl.LoggerFrom(ctx).WithName("rayservice-webhook")
