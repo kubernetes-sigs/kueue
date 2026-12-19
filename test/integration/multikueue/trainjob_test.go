@@ -81,6 +81,8 @@ var _ = ginkgo.Describe("MultiKueue TrainJob", ginkgo.Label("area:multikueue", "
 		behavioral.MustCreate(worker1TestCluster.ctx, worker1TestCluster.client, testCtr.DeepCopy())
 		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, testCtr)
 		behavioral.MustCreateWithRetry(managerTestCluster.ctx, managerTestCluster.client, trainJob)
+		trainJobKey := client.ObjectKeyFromObject(trainJob)
+		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, trainJobKey, trainJob)).To(gomega.Succeed())
 		wlLookupKey := types.NamespacedName{Name: workloadtrainjob.GetWorkloadNameForTrainJob(trainJob.Name, trainJob.UID), Namespace: f.managerNs.Name}
 		gomega.Eventually(func(g gomega.Gomega) {
 			createdWorkload := &kueue.Workload{}
@@ -152,6 +154,7 @@ var _ = ginkgo.Describe("MultiKueue TrainJob", ginkgo.Label("area:multikueue", "
 			Obj()
 		behavioral.MustCreateWithRetry(managerTestCluster.ctx, managerTestCluster.client, trainJob)
 		trainJobKey := client.ObjectKeyFromObject(trainJob)
+		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, trainJobKey, trainJob)).To(gomega.Succeed())
 		wlLookupKey := types.NamespacedName{Name: workloadtrainjob.GetWorkloadNameForTrainJob(trainJob.Name, trainJob.UID), Namespace: f.managerNs.Name}
 		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
 			utiltestingapi.MakePodSetAssignment("node").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
