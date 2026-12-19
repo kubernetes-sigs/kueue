@@ -11,12 +11,15 @@
     - [Story 2: Capacity discovered by an external controller](#story-2-capacity-discovered-by-an-external-controller)
     - [Story 3: Adjusting the discovered capacity before distributing as quota](#story-3-adjusting-the-discovered-capacity-before-distributing-as-quota)
     - [Story 4: Return to spec quota after the orchestrator stops](#story-4-return-to-spec-quota-after-the-orchestrator-stops)
+    - [Story 5: Critical queues keep their quota when the capacity drops](#story-5-critical-queues-keep-their-quota-when-the-capacity-drops)
   - [Notes](#notes)
     - [Relation to KEP-9988](#relation-to-kep-9988)
   - [Risks and Mitigations](#risks-and-mitigations)
     - [User confusion about effective quota](#user-confusion-about-effective-quota)
     - [Overcommitted quota after a capacity reduction](#overcommitted-quota-after-a-capacity-reduction)
     - [Quota above capacity after expiry](#quota-above-capacity-after-expiry)
+    - [Quota above capacity with excluded objects](#quota-above-capacity-with-excluded-objects)
+    - [An entry that matches no object has no effect](#an-entry-that-matches-no-object-has-no-effect)
     - [Upgrade and downgrade](#upgrade-and-downgrade)
 - [Design Details](#design-details)
   - [Overview](#overview)
@@ -35,6 +38,9 @@
   - [Proportional distribution and rounding](#proportional-distribution-and-rounding)
   - [Effective quota construction](#effective-quota-construction)
   - [Order of effective quota updates](#order-of-effective-quota-updates)
+  - [Excluded ClusterQueues and Cohorts](#excluded-clusterqueues-and-cohorts)
+    - [Validation](#validation)
+    - [Handling](#handling)
   - [Resource transformations and DRA resource mappings](#resource-transformations-and-dra-resource-mappings)
   - [Stale Effective Quota](#stale-effective-quota)
     - [Expiration with <code>expirationTime</code> (since v0.21)](#expiration-with-expirationtime-since-v021)
@@ -49,6 +55,7 @@
   - [Test Plan](#test-plan)
     - [Unit Tests](#unit-tests)
     - [Integration Tests](#integration-tests)
+    - [E2E Tests](#e2e-tests)
   - [Graduation Criteria](#graduation-criteria)
     - [Alpha](#alpha)
     - [Beta](#beta)
@@ -67,6 +74,11 @@
   - [Typed union of built-in providers](#typed-union-of-built-in-providers)
   - [CapacityProvider referencing namespaced config](#capacityprovider-referencing-namespaced-config)
   - [Nested ResourceCapacity for CapacitySnapshot](#nested-resourcecapacity-for-capacitysnapshot)
+  - [Mark excluded objects on the ClusterQueue or Cohort](#mark-excluded-objects-on-the-clusterqueue-or-cohort)
+  - [Exclude a Cohort without its subtree](#exclude-a-cohort-without-its-subtree)
+  - [Distribute the whole capacity to the objects that are not excluded](#distribute-the-whole-capacity-to-the-objects-that-are-not-excluded)
+  - [Write the spec quota as the effective quota of excluded objects](#write-the-spec-quota-as-the-effective-quota-of-excluded-objects)
+  - [Ignore the effective quota of another orchestrator on excluded objects](#ignore-the-effective-quota-of-another-orchestrator-on-excluded-objects)
 <!-- /toc -->
 
 ## Summary
@@ -110,6 +122,8 @@ capacity reported by its worker clusters.
 - Enable temporary quota overrides for users who reserve autoscaler capacity
   for a time window and want quota to increase automatically during that
   window.
+- Let administrators keep the configured quota of selected ClusterQueues and
+  Cohorts in a managed subtree.
 
 ### Non-Goals
 
@@ -193,6 +207,47 @@ of the capacity source should not change the quota, so the fallback should wait
 for a while instead of happening right away. I opt in and choose that wait with
 `effectiveQuotasTTLSeconds` on the DQO.
 
+#### Story 5: Critical queues keep their quota when the capacity drops
+
+As a cluster administrator, I run ClusterQueues for critical and for best-effort
+workloads in one Cohort, so that they can borrow from each other.
+The cluster has 20000 GPUs.
+The critical ClusterQueue has a nominal quota of 10000, and the other
+ClusterQueues have 10000 in total.
+When an outage reduces the capacity to 15000 GPUs, I want the critical
+ClusterQueue to keep 10000, and the other ClusterQueues to share the remaining
+5000.
+
+Currently, DQO reduces all quotas in the same proportion, so the critical
+ClusterQueue gets 7500.
+If I move the critical ClusterQueue out of the subtree, it keeps its quota, but
+it can no longer borrow from, or lend to, the other ClusterQueues.
+
+```yaml
+kind: DynamicQuotaOrchestrator
+apiVersion: kueue.x-k8s.io/v1alpha1
+metadata:
+  name: production-capacity
+spec:
+  capacityDiscovery:
+    providers:
+    - name: local-nodes
+  capacityDistribution:
+    subtreeRootQuotaRef:
+      kind: Cohort
+      name: production
+    excludedSubtreeRootQuotaRefs:
+    - kind: ClusterQueue
+      name: critical
+```
+
+The example needs the `DynamicQuotaOrchestration` feature gate, see
+[Enablement](#enablement).
+If the local-capacity controller of
+[KEP-10270](../10270-dqo-local-capacity-provider/README.md) serves the
+`local-nodes` CapacityProvider, the example also needs the
+`DQOLocalCapacityProvider` feature gate.
+
 ### Notes
 
 #### Relation to KEP-9988
@@ -254,6 +309,49 @@ provider last reported, Kueue can admit new workloads above that capacity.
   distribution, so during an outage only clearing `expirationTime` by hand helps.
 - set `spec.resourceGroups` to a quota that is safe to use without the orchestrator.
 
+#### Quota above capacity with excluded objects
+
+An excluded ClusterQueue or Cohort keeps its quota from `spec.resourceGroups`.
+The sum of the quotas in the subtree can be above the capacity in two cases:
+
+- The aggregated capacity is lower than the sum of the excluded quotas.
+- An administrator raises the quota of an excluded object.
+  The excluded object uses the new quota at once if it has no active effective
+  quota.
+  The other objects keep their last effective quota until the next
+  reconciliation of the DQO.
+  While DQO cannot distribute, they keep it until DQO distributes again or the
+  quota expires.
+
+Kueue can then admit workloads of the excluded ClusterQueues, or of other
+ClusterQueues that borrow from the excluded objects, above the capacity.
+
+**Mitigation tactics**:
+
+- exclude only the ClusterQueues and Cohorts whose quota is safe to keep during
+  an outage.
+- raise the quota of an excluded object only while the DQO reports
+  `Distributed=True`.
+  This condition can be stale, see
+  [Condition `Distributed`](#condition-distributed-phase-2-quota-distribution).
+  After the change, check that the sum of the quotas in the subtree is not
+  above the aggregated capacity.
+  If the sum stays above the capacity, lower the quota of the excluded object
+  again.
+
+#### An entry that matches no object has no effect
+
+An administrator can misspell an entry of `excludedSubtreeRootQuotaRefs`, set
+the wrong `kind`, or add the entry to a DQO that does not manage the object.
+A DQO then continues to distribute quota to the object that the administrator
+wanted to exclude.
+
+**Mitigation tactics**:
+
+- check the object after the DQO reports `Distributed=True`. An object that the
+  entry excludes has no `status.effectiveQuotas`. If `status.effectiveQuotas`
+  is set, its `orchestratorRef` names the orchestrator that manages the object.
+
 #### Upgrade and downgrade
 
 On upgrade, nothing expires. `effectiveQuotasTTLSeconds` is not set by default,
@@ -271,9 +369,20 @@ On downgrade, older Kueue versions ignore `expirationTime` and the
 `EffectiveQuotaActive` condition, so an expired effective quota becomes
 effective again.
 
+`excludedSubtreeRootQuotaRefs` is not set by default, so an upgrade does not
+change the distribution of existing DQOs.
+On downgrade, older Kueue versions ignore `excludedSubtreeRootQuotaRefs`, so
+DQO distributes quota to the excluded objects again.
+
 **Mitigation tactics**:
 
 - clear expired `status.effectiveQuotas` before downgrading.
+- if the excluded objects must keep the quota from `spec.resourceGroups`, make
+  sure before downgrading that no distributing DQO has them in its subtree.
+  To do this, move the objects, or remove `capacityDistribution` from each
+  such DQO.
+  Both leave existing `status.effectiveQuotas` in place, so afterwards remove
+  the `status.effectiveQuotas` that an excluded object still has.
 
 ## Design Details
 
@@ -286,7 +395,8 @@ DQO separates capacity discovery from quota distribution:
 2. A DQO aggregates contributions from the providers referenced in
    `spec.capacityDiscovery.providers` per `(ResourceFlavor, resource)` pair.
 3. If `capacityDistribution` is configured, the DQO computes proportional
-   effective quota for all ClusterQueues and Cohorts in the referenced subtree.
+   effective quota for all ClusterQueues and Cohorts in the referenced subtree
+   that are not excluded.
 4. The scheduler uses effective quota when evaluating workloads.
 
 ### Phase 1: Capacity Discovery
@@ -483,11 +593,36 @@ type CapacityDiscoveryProviderContribution struct {
     EffectiveCapacityMultiplier *resource.Quantity `json:"effectiveCapacityMultiplier,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.excludedSubtreeRootQuotaRefs) || !self.excludedSubtreeRootQuotaRefs.exists(e, e.kind == self.subtreeRootQuotaRef.kind && e.name == self.subtreeRootQuotaRef.name)",message="excludedSubtreeRootQuotaRefs must not contain subtreeRootQuotaRef"
+// +kubebuilder:validation:XValidation:rule="self.subtreeRootQuotaRef.kind != 'ClusterQueue' || !has(self.excludedSubtreeRootQuotaRefs) || size(self.excludedSubtreeRootQuotaRefs) == 0",message="excludedSubtreeRootQuotaRefs must be empty when subtreeRootQuotaRef.kind is ClusterQueue"
 type CapacityDistribution struct {
     // subtreeRootQuotaRef identifies the root of the quota subtree.
     //
     // +required
     SubtreeRootQuotaRef CapacityDistributionSubtreeRootRef `json:"subtreeRootQuotaRef"`
+
+    // excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
+    // subtree that keep the quota from spec.resourceGroups. An entry for a
+    // Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+    // DQO does not write status.effectiveQuotas of an excluded object, and
+    // removes the status.effectiveQuotas that it owns or can take over. DQO
+    // does not distribute while another orchestrator owns
+    // status.effectiveQuotas of an excluded object. For each flavor and
+    // resource, DQO subtracts the nominal quota of the excluded objects from
+    // the effective capacity, and distributes the rest to the other objects
+    // in the subtree. The other objects get zero when the excluded quota is
+    // higher than the effective capacity.
+    // An entry that matches no ClusterQueue or Cohort in the subtree has no
+    // effect. The list must not contain subtreeRootQuotaRef, and must be
+    // empty when subtreeRootQuotaRef is a ClusterQueue.
+    // When omitted or empty, no objects are excluded.
+    //
+    // +optional
+    // +listType=map
+    // +listMapKey=kind
+    // +listMapKey=name
+    // +kubebuilder:validation:MaxItems=64
+    ExcludedSubtreeRootQuotaRefs []CapacityDistributionSubtreeRootRef `json:"excludedSubtreeRootQuotaRefs,omitempty"`
 
     // effectiveQuotasTTLSeconds is how long, in seconds, the effective quota
     // written by this DQO stays valid without renewal. When set, DQO sets
@@ -635,11 +770,11 @@ Tracks whether effective quota was distributed across the subtree. **This condit
 
 | Status | Reason | Description |
 |---|---|---|
-| `True` | `QuotasDistributed` | Proportional distribution calculated and `status.effectiveQuotas` updated across all subtree ClusterQueues and Cohorts. |
-| `Unknown` | `DistributionIncomplete` | A ClusterQueue or Cohort effective-quota status update failed. Some participants may have new allocations while others retain old allocations; the controller retries reconciliation. This condition is recorded only if the DQO status update succeeds. |
+| `True` | `QuotasDistributed` | Proportional distribution calculated, `status.effectiveQuotas` updated on the ClusterQueues and Cohorts in the subtree that are not excluded, and removed from the excluded ones. |
+| `Unknown` | `DistributionIncomplete` | A ClusterQueue or Cohort effective-quota status update or removal failed. Some participants may have new allocations while others retain old allocations; the controller retries reconciliation. This condition is recorded only if the DQO status update succeeds. |
 | `False` | `EffectiveCapacityNotComputed` | Distribution skipped because Phase 1 discovery is not ready (`EffectiveCapacityComputed != True`). |
 | `False` | `ConflictingDynamicQuotaOrchestrator` | Deactivated by soft validation because an ancestor DQO has priority. |
-| `False` | `EffectiveQuotasConflict` | A target ClusterQueue or Cohort already has `status.effectiveQuotas.orchestratorRef` owned by a different orchestrator. |
+| `False` | `EffectiveQuotasConflict` | A ClusterQueue or Cohort in the subtree, excluded or not, already has `status.effectiveQuotas.orchestratorRef` owned by a different orchestrator. |
 | `False` | `Misconfigured` | The `ClusterQueue` or `Cohort` specified in `spec.capacityDistribution.subtreeRootQuotaRef` does not exist. |
 
 When a participant quota status write fails, the controller attempts to report
@@ -884,6 +1019,9 @@ For example, if the configured nominal quotas are `100` for `cq1` and `200` for
 `cq2`, and the aggregated capacity is `600`, the resulting effective quotas are
 `200` and `400`, respectively.
 
+Excluded ClusterQueues and Cohorts do not participate, see
+[Excluded ClusterQueues and Cohorts](#excluded-clusterqueues-and-cohorts).
+
 The ideal result may not be representable in the integral units, so 
 Kueue uses the largest-remainder method:
 - Compute every ideal allocation and round it down.
@@ -945,6 +1083,87 @@ continues with the remaining updates.
 DQO retries failed reconciliations by recomputing the distribution from the
 current state. Successful updates remain in effect.
 
+### Excluded ClusterQueues and Cohorts
+
+`spec.capacityDistribution.excludedSubtreeRootQuotaRefs` lists the ClusterQueues
+and Cohorts in the subtree that keep the quota from `spec.resourceGroups`.
+An entry for a Cohort also excludes all ClusterQueues and Cohorts below it.
+The excluded objects stay in the Cohort tree, so they borrow and lend as before.
+
+#### Validation
+
+Kueue rejects a DynamicQuotaOrchestrator whose `excludedSubtreeRootQuotaRefs`:
+- has more than 64 entries;
+- has two entries with the same `kind` and `name`;
+- contains `subtreeRootQuotaRef`; or
+- is not empty while `subtreeRootQuotaRef` is a ClusterQueue, because a
+  ClusterQueue has no objects below it.
+
+The field is mutable.
+Kueue accepts an entry that matches no ClusterQueue or Cohort in the subtree.
+Such an entry has no effect.
+No separate feature gate is added.
+
+#### Handling
+
+DQO does not write `status.effectiveQuotas` of an excluded ClusterQueue or
+Cohort.
+It applies the same ownership check to an excluded object as to the other
+objects in the subtree, see
+[Condition `Distributed`](#condition-distributed-phase-2-quota-distribution):
+- If the check passes, DQO removes `status.effectiveQuotas` of the excluded
+  object.
+  Examples are a quota that this DQO wrote before the object was excluded, and
+  a quota of a deactivated DQO with a lower root.
+- If the check fails, DQO reports `Distributed=False` with reason
+  `EffectiveQuotasConflict` and does not distribute.
+  For example, a controller that is not a DQO owns `status.effectiveQuotas` of
+  the excluded object.
+
+As a result, an excluded object uses the quota from `spec.resourceGroups` while
+`Distributed` is `True`.
+
+For each `(ResourceFlavor, resource)` pair of an orchestrated flavor, DQO
+subtracts the nominal quotas that the excluded objects have in
+`spec.resourceGroups` from the aggregated capacity.
+It distributes the rest to the other objects in the subtree, see
+[Proportional distribution and rounding](#proportional-distribution-and-rounding).
+If the excluded quotas are higher than the aggregated capacity, the other
+objects get zero.
+
+For example, the aggregated capacity is `15000`, and the nominal quotas are
+`10000` for `critical`, `6000` for `cq1` and `4000` for `cq2`.
+If `critical` is excluded, it keeps `10000`, and DQO distributes the remaining
+`5000` as `3000` to `cq1` and `2000` to `cq2`.
+
+When DQO removes `status.effectiveQuotas` of an excluded object, the quota of
+the object changes from the quota that Kueue uses now to the quota in
+`spec.resourceGroups`.
+DQO orders the removal by this change, see
+[Order of effective quota updates](#order-of-effective-quota-updates).
+After a failed update or removal with an increase, DQO defers the remaining
+quota changes and removals to the next reconciliation.
+If a removal fails, DQO reports `Distributed=Unknown` with reason
+`DistributionIncomplete` and retries.
+
+DQO removes `status.effectiveQuotas` only when it distributes.
+While `Distributed` is `False`, an excluded object keeps the
+`status.effectiveQuotas` that it has, see
+[Stale Effective Quota](#stale-effective-quota).
+
+When an administrator removes an entry, DQO distributes quota to the object
+again at the next reconciliation.
+
+When the `DynamicQuotaOrchestration` feature gate is disabled, the DQO
+controller does not run, so Kueue ignores the list.
+After the feature gate is enabled again, Kueue uses the `status.effectiveQuotas`
+that an excluded object still has, until DQO removes it or it expires.
+
+[Soft validation of overlapping orchestrators](#soft-validation-of-overlapping-orchestrators)
+does not consider the list.
+A DQO whose subtree root is excluded by a DQO with a higher root stays
+deactivated.
+
 ### Resource transformations and DRA resource mappings
 
 DQO does not apply resource transformations or DRA resource mappings during capacity aggregation or distribution.
@@ -985,9 +1204,9 @@ the alpha behavior for external controllers that do not set the field.
 
 When `spec.capacityDistribution.effectiveQuotasTTLSeconds` is set, the DQO sets
 `expirationTime` to `now + effectiveQuotasTTLSeconds` for every ClusterQueue and Cohort
-in its subtree, only when the distribution succeeds (`Distributed=True`, reason
-`QuotasDistributed`). In all scenarios listed above the DQO stops renewing, so
-the effective quota expires within the TTL.
+in its subtree that is not excluded, only when the distribution succeeds
+(`Distributed=True`, reason `QuotasDistributed`). In all scenarios listed above
+the DQO stops renewing, so the effective quota expires within the TTL.
 
 When the field is not set, the DQO does not set `expirationTime`, so the effective
 quota does not expire, as before this KEP. The field has no default, because falling
@@ -1013,7 +1232,8 @@ half of the TTL remains, or when the effective quota changes. It also rewrites
 a `expirationTime` further away than the TTL, so a shorter TTL applies at the next
 reconcile. Since DQO reconciles are event-driven, the DQO also requeues itself
 for the time when half of the TTL remains. This results in about two status
-writes per TTL for each ClusterQueue and Cohort in the subtree.
+writes per TTL for each ClusterQueue and Cohort in the subtree that is not
+excluded.
 
 #### Condition `EffectiveQuotaActive`
 
@@ -1092,9 +1312,14 @@ When `spec.capacityDistribution` is present, the controller:
 
 1. resolves the referenced quota subtree;
 2. aggregates capacity from the referenced providers;
-3. computes proportional quota for ClusterQueues and Cohorts in the subtree;
-4. writes `status.effectiveQuotas`, including an `orchestratorRef` to the DQO,
-   and `expirationTime` when `effectiveQuotasTTLSeconds` is set; and
+3. computes proportional quota for the ClusterQueues and Cohorts in the subtree
+   that are not excluded;
+4. writes their `status.effectiveQuotas`, including an `orchestratorRef` to the
+   DQO, and `expirationTime` when `effectiveQuotasTTLSeconds` is set, and
+   removes `status.effectiveQuotas` of the
+   [excluded ClusterQueues and Cohorts](#excluded-clusterqueues-and-cohorts),
+   in one sequence that follows the
+   [Order of effective quota updates](#order-of-effective-quota-updates); and
 5. updates the DQO status and conditions.
 
 ### Soft validation of overlapping orchestrators
@@ -1223,6 +1448,14 @@ Unit tests will cover:
   that only increase, then objects with mixed changes, then objects that only
   decrease or renew, each updated at most once; and after a failed update with
   an increase, no further quota change and only renewals of the current quotas
+- excluded ClusterQueues and Cohort subtrees: no update of
+  `status.effectiveQuotas`, the capacity that the other objects share, zero for
+  the other objects when the excluded quotas are higher than the capacity, and
+  entries that match no object
+- `status.effectiveQuotas` of excluded objects: the removal of a quota that the
+  DQO owns or can take over, the order of the removal among the other updates,
+  a failed removal, and `EffectiveQuotasConflict` when another orchestrator
+  owns the quota
 
 #### Integration Tests
 
@@ -1240,9 +1473,27 @@ Integration tests will cover:
   the DQO resumes distribution
 - Effective quota without `expirationTime` (external controller) not expiring
 - `effectiveQuotasTTLSeconds` not set by default, and its range of 60 to 604800
+- Excluded ClusterQueues and Cohort subtrees keeping the quota from
+  `spec.resourceGroups` when the capacity changes, and when an administrator
+  removes or adds an entry
+- Workloads of excluded ClusterQueues and of the other ClusterQueues borrowing
+  from each other
+- A DQO in an excluded subtree staying deactivated, and the DQO with the higher
+  root removing its `status.effectiveQuotas`
+- `EffectiveQuotasConflict` when another orchestrator owns
+  `status.effectiveQuotas` of an excluded object
+- Validation of `excludedSubtreeRootQuotaRefs`
 
 Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 `expirationTime` a few seconds ahead to stand in for the TTL passing.
+
+#### E2E Tests
+
+No e2e tests are planned for excluded ClusterQueues and Cohorts.
+The exclusion changes only the `status.effectiveQuotas` that DQO writes and
+removes.
+Integration tests cover DQO and the scheduler with a real API server, and the
+exclusion adds no dependency on the kubelet or on a Job controller.
 
 ### Graduation Criteria
 
@@ -1255,6 +1506,8 @@ Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 - Implement tests using the "external" `CapacityProvider` controller implemented for tests.
 - Implement opt-in expiration of effective quota using `expirationTime` and the
   `EffectiveQuotaActive` condition, see [Stale Effective Quota](#stale-effective-quota).
+- Support excluding ClusterQueues and Cohorts from the distribution, see
+  [Excluded ClusterQueues and Cohorts](#excluded-clusterqueues-and-cohorts).
 
 #### Beta
 
@@ -1277,6 +1530,9 @@ Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 - Re-evaluate the `EffectiveQuotaActive` reasons, `Issued` and `Renewed` or a
   single positive reason, based on user feedback.
 - Re-evaluate the idea for DQO scaling borrowing or lending limit.
+- Re-evaluate the exclusion API with user feedback: selecting objects by
+  labels, reporting entries that match no object, and letting another
+  orchestrator manage an excluded subtree.
 - Revisit and refine the condition types, reasons, and state transitions across `CapacityProvider` and `DynamicQuotaOrchestrator` (and evaluate introducing dedicated `ClusterQueue`/`Cohort` status conditions) based on operational feedback.
 
 #### Stable
@@ -1294,6 +1550,7 @@ Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 - 2026 Nov 06: Rename the condition to `EffectiveQuotaActive`, with reasons `Ready` and `Expired`, and set it to `True` also when `validUntil` is not set.
 - 2026 Nov 19: Rename `validUntil` to `expirationTime` and `effectiveQuotaTTLSeconds` to `effectiveQuotasTTLSeconds`, and replace the reason `Ready` with `Issued` and `Renewed`.
 - 2026 Dec 16: Describe the order of effective quota updates: increases before decreases.
+- 2026 Dec 16: Add `excludedSubtreeRootQuotaRefs` to exclude ClusterQueues and Cohorts from the distribution.
 
 ## Drawbacks
 
@@ -1436,3 +1693,59 @@ flavors:
 Since capacity providers are scraping the capacity information rather
 than quotas it seems preferred to use the k8s native model for representing
 capacities.
+
+### Mark excluded objects on the ClusterQueue or Cohort
+
+A label, an annotation, or a spec field of the ClusterQueue or Cohort could
+exclude the object, instead of a list in the DQO.
+
+**Reasons for deferring/rejecting**:
+
+This was not selected because an administrator configures the DQO to manage a
+subtree, and one list shows all exclusions.
+Kueue also does not validate a label or an annotation, and a spec field changes
+the beta ClusterQueue and Cohort APIs for an alpha feature.
+
+### Exclude a Cohort without its subtree
+
+An entry for a Cohort could exclude only the quota of the Cohort itself.
+
+**Reasons for deferring/rejecting**:
+
+This was not selected because `subtreeRootQuotaRef` already selects a Cohort
+with everything below it.
+With this alternative, an administrator has to list every object of a subtree,
+and update the list when a ClusterQueue is added.
+
+### Distribute the whole capacity to the objects that are not excluded
+
+DQO could ignore the excluded objects, and distribute the whole aggregated
+capacity to the other objects.
+
+**Reasons for deferring/rejecting**:
+
+This was not selected because the sum of the quotas in the subtree would always
+be above the aggregated capacity, by the quota of the excluded objects.
+
+### Write the spec quota as the effective quota of excluded objects
+
+DQO could keep writing `status.effectiveQuotas` of an excluded object, with the
+values from `spec.resourceGroups`.
+
+**Reasons for deferring/rejecting**:
+
+This was not selected because a change of `spec.resourceGroups` would apply only
+after DQO reconciles, and the object would still look managed by the DQO.
+
+### Ignore the effective quota of another orchestrator on excluded objects
+
+DQO could skip the ownership check for the excluded objects, and leave the
+`status.effectiveQuotas` of another orchestrator on them.
+
+**Reasons for deferring/rejecting**:
+
+This was not selected because Kueue uses that effective quota, while DQO
+subtracts the quota from `spec.resourceGroups`.
+The sum of the quotas in the subtree can then be above the aggregated capacity,
+and no condition reports it.
+Beta re-evaluates letting another orchestrator manage an excluded subtree.
