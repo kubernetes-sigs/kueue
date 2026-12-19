@@ -553,6 +553,15 @@ func TestReportAndCleanupReplacedWorkloadSlices(t *testing.T) {
 	expectFilteredMetricsCount(t, ReplacedWorkloadSlicesTotal, 0, "cluster_queue", "cluster_queue1")
 }
 
+func TestReportAndCleanupWorkloadSliceScaleUpRejected(t *testing.T) {
+	ReportWorkloadSliceScaleUpRejected("cluster_queue1", nil, nil)
+
+	expectFilteredMetricsCount(t, WorkloadSliceScaleUpRejectedTotal, 1, "cluster_queue", "cluster_queue1")
+
+	ClearClusterQueueMetrics("cluster_queue1")
+	expectFilteredMetricsCount(t, WorkloadSliceScaleUpRejectedTotal, 0, "cluster_queue", "cluster_queue1")
+}
+
 func TestClearClusterQueueGaugeMetricsOnlyClearsClusterQueueScopedGauges(t *testing.T) {
 	const cqName = "cq-gauge-only"
 

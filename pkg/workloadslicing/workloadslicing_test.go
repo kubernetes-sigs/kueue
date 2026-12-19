@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
@@ -923,6 +924,7 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 }
 
 func TestEnsureWorkloadSlices(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
 	fiveMinutesAgo := now.Add(-5 * time.Minute)
@@ -1391,6 +1393,8 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			wantCompatible: true,
 		},
 		"TwoWorkloads_OldWithReservedQuota_NewWithReplacementAnnotationAndQuota": {
+			// The predecessor was never admitted, so it owns no Pods: a replacement
+			// that holds quota supersedes it right away.
 			clnt: testWorkloadClientBuilder().WithObjects(
 				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
@@ -1423,6 +1427,42 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			wantFinishedWorkloads: map[string]string{
 				testJobObject.Name + "-1": kueue.WorkloadSliceReplaced,
 			},
+		},
+		//
+		"TwoWorkloads_OldAdmitted_NewWithReplacementAnnotationAndQuota": {
+			// The replacement only holds quota: it is still pending (admission checks
+			// or a delayed topology request) and can still be rejected, so the admitted
+			// predecessor is kept and nothing is finished until the replacement is admitted.
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
+				Obj(),
 		},
 		//
 		"MoreThanTwoWorkloadSlices": {
@@ -1598,20 +1638,26 @@ func TestNormalizeActiveSlices(t *testing.T) {
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
 
-	admitted := func(w *utiltestingapi.WorkloadWrapper) *utiltestingapi.WorkloadWrapper {
+	reserved := func(w *utiltestingapi.WorkloadWrapper) *utiltestingapi.WorkloadWrapper {
 		return w.ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
 			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj(),
 		).Obj(), now)
 	}
+	admitted := func(w *utiltestingapi.WorkloadWrapper) *utiltestingapi.WorkloadWrapper {
+		return reserved(w).AdmittedAt(true, now)
+	}
 
 	tests := map[string]struct {
-		partialScaleUp    bool
-		partialPreemption bool
-		workloads         []kueue.Workload
-		wantSurvivor      string
-		wantKeptAdmitted  string
-		wantDeleted       string
-		wantErr           error
+		replaceAtAdmissionOff bool
+		partialScaleUp        bool
+		partialPreemption     bool
+		jobCounts             workload.PodSetsCounts
+		workloads             []kueue.Workload
+		wantSurvivor          string
+		wantKeptAdmitted      string
+		wantDeleted           string
+		wantFinishedReason    map[string]string
+		wantErr               error
 	}{
 		"two admitted, keep newest": {
 			workloads: []kueue.Workload{
@@ -1794,10 +1840,120 @@ func TestNormalizeActiveSlices(t *testing.T) {
 			},
 			wantSurvivor: "wl-b",
 		},
+		// wl-b holds quota but waits for its admission checks; the admitted wl-a
+		// keeps the job running until wl-b is admitted.
+		"admitted + reserved replacement, keep both": {
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:     "wl-b",
+			wantKeptAdmitted: "wl-a",
+		},
+		// The job scaled again while wl-b waited for admission: wl-c replaces wl-b.
+		// Holding quota is enough to supersede wl-b, which never owned a Pod,
+		// while the admitted wl-a is kept until wl-c is admitted.
+		"admitted + reserved replacement + reserved replacement of it, finish the middle one": {
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-2 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now.Add(-time.Minute)).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-b").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:     "wl-c",
+			wantKeptAdmitted: "wl-a",
+		},
+		// The job scaled again while wl-b waited for admission: the new wl-c
+		// replaces the admitted wl-a directly, and wl-b is superseded.
+		"admitted + reserved replacement + newer replacement of the same slice, finish the older pending one": {
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-2 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now.Add(-time.Minute)).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			wantSurvivor:       "wl-c",
+			wantKeptAdmitted:   "wl-a",
+			wantFinishedReason: map[string]string{"wl-b": kueue.WorkloadSliceReplaced},
+		},
+		// Same, with both replacements created in the same second and sorted so
+		// the current one comes first: the job's size breaks the tie.
+		"admitted + two same-second replacements of it, keep the one sized like the job": {
+			jobCounts: workload.PodSetsCounts{kueue.DefaultPodSetName: 3},
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-2 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:       "wl-c",
+			wantKeptAdmitted:   "wl-a",
+			wantFinishedReason: map[string]string{"wl-b": kueue.WorkloadSliceReplaced},
+		},
+		// wl-b was finished when wl-c took its quota. While wl-c waits for
+		// admission the chain link to wl-a is carried over the gap: wl-a is kept
+		// and wl-c is the pending replacement.
+		"admitted + reserved head of a chain whose middle is gone, keep both": {
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-2 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*reserved(utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-b").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:     "wl-c",
+			wantKeptAdmitted: "wl-a",
+		},
+		// Same gap, once wl-c is admitted: the older admitted wl-a is finished as
+		// replaced although wl-c does not reference it directly.
+		"admitted + admitted head of a chain whose middle is gone, finish the older as replaced": {
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now.Add(-2 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*admitted(utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-b").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:       "wl-c",
+			wantFinishedReason: map[string]string{"wl-a": kueue.WorkloadSliceReplaced},
+		},
+		// wl-b and wl-c were created in the same second and the UID tie-break
+		// sorts the admitted replacement wl-c first. Its predecessor wl-b names
+		// the finished wl-a, so the fallback must not take wl-c, which links to
+		// wl-b, for wl-b's predecessor: that would finish wl-c instead of wl-b.
+		"admitted replacement sorted before its admitted predecessor whose own predecessor is gone, finish the predecessor": {
+			jobCounts: workload.PodSetsCounts{kueue.DefaultPodSetName: 3},
+			workloads: []kueue.Workload{
+				*admitted(utiltestingapi.MakeWorkload("wl-c", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-b").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+				*admitted(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
+			},
+			wantSurvivor:       "wl-c",
+			wantFinishedReason: map[string]string{"wl-b": kueue.WorkloadSliceReplaced},
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission:        !tc.replaceAtAdmissionOff,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: tc.partialScaleUp,
 				features.PartialPreemption:                                     tc.partialPreemption,
 			})
@@ -1814,7 +1970,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				WithObjects(objs...).
 				Build()
 
-			survivor, err := normalizeActiveSlices(ctx, clnt, fakeClock, tc.workloads)
+			survivor, err := normalizeActiveSlices(ctx, clnt, fakeClock, tc.workloads, tc.jobCounts, nil)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("normalizeActiveSlices() error (-want,+got):\n%s", diff)
 			}
@@ -1842,6 +1998,67 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				if !kept && !workload.IsFinished(wl) {
 					t.Errorf("workload %q should be finished but is not", wl.Name)
 				}
+				if want, ok := tc.wantFinishedReason[wl.Name]; ok {
+					if got := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished); got == nil || got.Reason != want {
+						t.Errorf("workload %q Finished reason = %v, want %q", wl.Name, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestReplacementChainHead(t *testing.T) {
+	origin := utiltestingapi.MakeWorkload("origin", "ns")
+	mid := utiltestingapi.MakeWorkload("mid", "ns").Annotation(WorkloadSliceReplacementFor, "ns/origin")
+	last := utiltestingapi.MakeWorkload("last", "ns").Annotation(WorkloadSliceReplacementFor, "ns/mid")
+	other := utiltestingapi.MakeWorkload("other", "ns")
+
+	tests := map[string]struct {
+		workloads []kueue.Workload
+		wantHead  string
+		wantErr   bool
+	}{
+		"single slice":                      {workloads: []kueue.Workload{*origin.Obj()}, wantHead: "origin"},
+		"admitted + its replacement":        {workloads: []kueue.Workload{*origin.Obj(), *mid.Obj()}, wantHead: "mid"},
+		"three-link chain":                  {workloads: []kueue.Workload{*origin.Obj(), *mid.Obj(), *last.Obj()}, wantHead: "last"},
+		"head referencing a finished slice": {workloads: []kueue.Workload{*last.Obj()}, wantHead: "last"},
+		// The job scaled again while mid waits for admission: the new slice
+		// replaces the admitted origin, and mid is superseded.
+		"admitted origin + pending replacement": {
+			workloads: []kueue.Workload{
+				*origin.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj(),
+				*mid.Obj(),
+			},
+			wantHead: "origin",
+		},
+		"admitted origin + evicted pending replacement": {
+			workloads: []kueue.Workload{
+				*origin.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj(),
+				*mid.Clone().EvictedAt(time.Now()).Obj(),
+			},
+			wantHead: "origin",
+		},
+		// Both admitted (the predecessor is not finished yet) and created in the
+		// same second, with the replacement sorted first.
+		"admitted replacement sorted before its admitted predecessor": {
+			workloads: []kueue.Workload{
+				*mid.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj(),
+				*origin.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj(),
+			},
+			wantHead: "mid",
+		},
+		"two unrelated slices": {workloads: []kueue.Workload{*origin.Obj(), *other.Obj()}, wantErr: true},
+		"fork":                 {workloads: []kueue.Workload{*origin.Obj(), *mid.Obj(), *other.Clone().Annotation(WorkloadSliceReplacementFor, "ns/origin").Obj()}, wantErr: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			head, err := ReplacementChainHead(tc.workloads)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ReplacementChainHead() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if err == nil && head.Name != tc.wantHead {
+				t.Errorf("ReplacementChainHead() = %q, want %q", head.Name, tc.wantHead)
 			}
 		})
 	}
@@ -1850,9 +2067,9 @@ func TestNormalizeActiveSlices(t *testing.T) {
 func TestFinishReplacedWorkloadSlices(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	admission := utiltestingapi.MakeAdmission("cq").Obj()
-	old := utiltestingapi.MakeWorkload("old", "ns").
+	old := utiltestingapi.MakeWorkload("old", "ns").Creation(now.Add(-time.Minute)).
 		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
-	pending := utiltestingapi.MakeWorkload("new", "ns").
+	pending := utiltestingapi.MakeWorkload("new", "ns").Creation(now).
 		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
 		Annotation(WorkloadSliceReplacementFor, "ns/old")
 	admitted := pending.Clone().ReserveQuotaAt(admission, now).AdmittedAt(true, now)
@@ -1861,16 +2078,35 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		workloads    []*kueue.Workload
-		wantFinished []string
+		replaceAtAdmissionOff bool
+		workloads             []*kueue.Workload
+		wantFinished          []string
 	}{
 		"single slice": {workloads: []*kueue.Workload{old.Obj()}},
 		"admitted replacement finishes the predecessor": {
 			workloads:    []*kueue.Workload{old.Obj(), admitted.Obj()},
 			wantFinished: []string{"old"},
 		},
-		"quota reservation is sufficient before full admission": {
-			workloads:    []*kueue.Workload{old.Obj(), pending.Clone().ReserveQuotaAt(admission, now).Obj()},
+		"quota reservation alone is not sufficient before full admission": {
+			workloads: []*kueue.Workload{old.Obj(), pending.Clone().ReserveQuotaAt(admission, now).Obj()},
+		},
+		"quota reservation finishes the predecessor with the gate disabled": {
+			replaceAtAdmissionOff: true,
+			workloads:             []*kueue.Workload{old.Obj(), pending.Clone().ReserveQuotaAt(admission, now).Obj()},
+			wantFinished:          []string{"old"},
+		},
+		"admitted head whose middle link is gone finishes the admitted ancestor": {
+			workloads:    []*kueue.Workload{old.Obj(), admitted.Clone().Name("last").Annotation(WorkloadSliceReplacementFor, "ns/mid").Obj()},
+			wantFinished: []string{"old"},
+		},
+		"reserved head whose middle link is gone keeps the admitted ancestor": {
+			workloads: []*kueue.Workload{old.Obj(), pending.Clone().Name("last").Annotation(WorkloadSliceReplacementFor, "ns/mid").ReserveQuotaAt(admission, now).Obj()},
+		},
+		"quota reservation supersedes a predecessor that was never admitted": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("old", "ns").ReserveQuotaAt(admission, now).Obj(),
+				pending.Clone().ReserveQuotaAt(admission, now).Obj(),
+			},
 			wantFinished: []string{"old"},
 		},
 		"every replaced slice in a chain is finished": {
@@ -1885,8 +2121,16 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 		"pending replacement retains the predecessor": {
 			workloads: []*kueue.Workload{old.Obj(), pending.Obj()},
 		},
-		"evicted replacement is not evidence": {
-			workloads: []*kueue.Workload{old.Obj(), admitted.Clone().EvictedAt(now).Obj()},
+		"admitted replacement evicted afterwards still retires the predecessor": {
+			workloads:    []*kueue.Workload{old.Obj(), admitted.Clone().EvictedAt(now).Obj()},
+			wantFinished: []string{"old"},
+		},
+		"evicted replacement is not evidence with the gate disabled": {
+			replaceAtAdmissionOff: true,
+			workloads:             []*kueue.Workload{old.Obj(), admitted.Clone().EvictedAt(now).Obj()},
+		},
+		"replacement evicted before admission is not evidence": {
+			workloads: []*kueue.Workload{old.Obj(), pending.Clone().ReserveQuotaAt(admission, now).EvictedAt(now).Obj()},
 		},
 		"finished replacement is not evidence": {
 			workloads: []*kueue.Workload{old.Obj(), admitted.Clone().Condition(finished(kueue.WorkloadFinishedReasonFailed)).Obj()},
@@ -1897,6 +2141,7 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, !tc.replaceAtAdmissionOff)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			var objects []client.Object
 			for _, wl := range tc.workloads {
@@ -2206,6 +2451,413 @@ func TestFindLatestActiveWorkload(t *testing.T) {
 			}
 			if gotName != tc.want {
 				t.Errorf("FindLatestActiveWorkload() = %q, want %q", gotName, tc.want)
+			}
+		})
+	}
+}
+
+func scaleUpReplacementFixtures(now time.Time) (predecessor, replacement *utiltestingapi.WorkloadWrapper) {
+	admission := utiltestingapi.MakeAdmission("cq").PodSets(
+		utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj(),
+	).Obj()
+	predecessor = utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").Creation(now.Add(-time.Minute)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	replacement = utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").Creation(now).
+		Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+		ReserveQuotaAt(admission, now)
+	return predecessor, replacement
+}
+
+func evictedBy(w *utiltestingapi.WorkloadWrapper, reason string, now time.Time) *utiltestingapi.WorkloadWrapper {
+	return w.Condition(metav1.Condition{
+		Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(now),
+		Reason: reason, Message: "evicted by test",
+	})
+}
+
+// A scale-up replacement that is deactivated before admission (its admission
+// check was rejected) must leave the admitted predecessor running and must not
+// be recreated for the same size.
+func TestRejectedScaleUpReplacement(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	fakeClock := testingclock.NewFakeClock(now)
+	predecessor, rejected := scaleUpReplacementFixtures(now)
+	rejected = evictedBy(rejected.Active(false), kueue.WorkloadDeactivated+"DueToAdmissionCheck", now).
+		Finalizers(kueue.ResourceInUseFinalizerName)
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+	four := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()}
+
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), rejected.Obj()).Build()
+	var rejectedReported []string
+	manager := Manager{Client: clnt, Clock: fakeClock}
+	ensure := func(podSets []kueue.PodSet) *kueue.Workload {
+		t.Helper()
+		workloads, err := FindNotFinishedWorkloads(ctx, clnt, testJobObject, testJobGVK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(workloads) > 1 {
+			// Exercise the callback the Manager wires in EnsureWorkloadSlices.
+			if _, err := normalizeActiveSlices(ctx, clnt, fakeClock, workloads, nil, func(r *kueue.Workload) { rejectedReported = append(rejectedReported, r.Name) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wl, compatible, err := manager.EnsureWorkloadSlices(ctx, podSets, testJobObject, testJobGVK)
+		if err != nil || !compatible {
+			t.Fatalf("EnsureWorkloadSlices() = %v, %t, want compatible", err, compatible)
+		}
+		return wl
+	}
+
+	// Reconcile with the job still asking for 3: the rejected replacement is
+	// finished, the predecessor is kept, and no new slice is requested.
+	if wl := ensure(three); wl == nil || wl.Name != predecessor.Obj().Name {
+		t.Fatalf("EnsureWorkloadSlices() returned %v, want the admitted predecessor", wl)
+	}
+	if diff := cmp.Diff([]string{rejected.Obj().Name}, rejectedReported); diff != "" {
+		t.Errorf("rejected replacements reported (-want,+got):\n%s", diff)
+	}
+	got := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); err != nil {
+		t.Fatal(err)
+	}
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadFinished); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != WorkloadSliceScaleUpRejected {
+		t.Fatalf("rejected replacement should be finished with %s, got %v", WorkloadSliceScaleUpRejected, cond)
+	}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor.Obj()), got); err != nil || !workload.IsAdmitted(got) || workload.IsFinished(got) {
+		t.Fatalf("predecessor must stay admitted, err=%v admitted=%t finished=%t", err, workload.IsAdmitted(got), workload.IsFinished(got))
+	}
+
+	// Still asking for 3 on later reconciles: the finished replacement is the
+	// record of the rejection; hold, do not create a replacement.
+	for range 2 {
+		if wl := ensure(three); wl == nil || wl.Name != predecessor.Obj().Name {
+			t.Fatalf("EnsureWorkloadSlices() = %v, want the predecessor to be held", wl)
+		}
+	}
+	if diff := cmp.Diff([]string{rejected.Obj().Name}, rejectedReported); diff != "" {
+		t.Errorf("rejection must be reported once (-want,+got):\n%s", diff)
+	}
+	// The hold removes Kueue's finalizer from the record, so deleting it
+	// completes at once instead of leaving the name taken.
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); err != nil {
+		t.Fatal(err)
+	}
+	if controllerutil.ContainsFinalizer(got, kueue.ResourceInUseFinalizerName) {
+		t.Fatalf("the hold must remove %s from the rejected replacement, got finalizers %v", kueue.ResourceInUseFinalizerName, got.Finalizers)
+	}
+
+	// Asking for a different size requests a new slice.
+	if wl := ensure(four); wl != nil {
+		t.Fatalf("EnsureWorkloadSlices() = %v, want a new slice to be created", wl)
+	}
+
+	// Deleting the finished replacement lifts the hold for its size.
+	if err := clnt.Delete(ctx, rejected.Obj()); err != nil {
+		t.Fatal(err)
+	}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); !apierrors.IsNotFound(err) {
+		t.Fatalf("rejected replacement should be gone after Delete, err=%v", err)
+	}
+	if wl := ensure(three); wl != nil {
+		t.Fatalf("EnsureWorkloadSlices() = %v, want a new slice once the rejected one is gone", wl)
+	}
+}
+
+// A record that is being deleted but still carries a finalizer keeps the hold
+// (its name is still taken) and has the finalizer removed by the hold.
+func TestRejectedScaleUpReplacement_RecordBeingDeleted(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	predecessor, rejected := scaleUpReplacementFixtures(now)
+	record := rejected.
+		Condition(metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: WorkloadSliceScaleUpRejected, LastTransitionTime: metav1.NewTime(now)}).
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		DeletionTimestamp(now)
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), record.Obj()).Build()
+	manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
+	wl, compatible, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+	if err != nil || !compatible {
+		t.Fatalf("EnsureWorkloadSlices() = %v, %t, want compatible", err, compatible)
+	}
+	if wl == nil || wl.Name != predecessor.Obj().Name {
+		t.Fatalf("EnsureWorkloadSlices() = %v, want the predecessor held while the record is being deleted", wl)
+	}
+	// Removing the last finalizer completes the deletion.
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(record.Obj()), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("record should be gone once the hold removed its finalizer, err=%v", err)
+	}
+	wl, _, err = manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+	if err != nil || wl != nil {
+		t.Fatalf("EnsureWorkloadSlices() = %v, %v, want a new slice once the record is gone", wl, err)
+	}
+}
+
+// With the gate disabled a replacement that holds quota retires its
+// predecessor, so an evicted one is returned to stop the job, as before.
+func TestRejectedScaleUpReplacement_GateDisabled(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, false)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	predecessor, rejected := scaleUpReplacementFixtures(now)
+	rejected = evictedBy(rejected.Active(false), kueue.WorkloadDeactivated+"DueToAdmissionCheck", now)
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), rejected.Obj()).Build()
+	manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
+	wl, compatible, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+	if err != nil || !compatible {
+		t.Fatalf("EnsureWorkloadSlices() = %v, %t, want compatible", err, compatible)
+	}
+	if wl == nil || wl.Name != rejected.Obj().Name {
+		t.Fatalf("EnsureWorkloadSlices() returned %v, want the evicted replacement", wl)
+	}
+	got := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); err != nil || workload.IsFinished(got) {
+		t.Fatalf("replacement must not be finished with the gate off, err=%v", err)
+	}
+}
+
+// If finishing the rejected replacement fails, the next reconcile sees the
+// same deactivated replacement, finishes it and holds the rejected size.
+func TestRejectedScaleUpReplacement_InterruptedFinish(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	fakeClock := testingclock.NewFakeClock(now)
+	predecessor, rejected := scaleUpReplacementFixtures(now)
+	rejected = evictedBy(rejected.Active(false), kueue.WorkloadDeactivated+"DueToAdmissionCheck", now)
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+
+	errFinish := errors.New("finish failed")
+	failFinish := true
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), rejected.Obj()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// Status patches are server-side applies; fail the one that finishes the replacement.
+			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				if target, _, err := utiltesting.ConvertApplyConfigToObject(obj); err == nil && failFinish && target.GetName() == rejected.Obj().Name {
+					return errFinish
+				}
+				return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if failFinish && obj.GetName() == rejected.Obj().Name {
+					return errFinish
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	manager := Manager{Client: clnt, Clock: fakeClock}
+
+	if _, _, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK); !errors.Is(err, errFinish) {
+		t.Fatalf("EnsureWorkloadSlices() error = %v, want %v", err, errFinish)
+	}
+	got := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); err != nil || workload.IsFinished(got) {
+		t.Fatalf("rejected replacement must not be finished yet, err=%v", err)
+	}
+
+	failFinish = false
+	wl, _, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+	if err != nil || wl == nil || wl.Name != predecessor.Obj().Name {
+		t.Fatalf("EnsureWorkloadSlices() = %v, %v, want the predecessor to be held", wl, err)
+	}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(rejected.Obj()), got); err != nil || !workload.IsFinished(got) {
+		t.Fatalf("rejected replacement should be finished on retry, err=%v finished=%t", err, workload.IsFinished(got))
+	}
+}
+
+// An admitted replacement evicted before the slice it replaced was finished
+// still retires it: the predecessor is finished before the evicted replacement
+// is handed to the job reconciler, which stops the job and releases its quota.
+func TestAdmittedReplacementEvictedBeforePredecessorFinished(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	predecessor, replacement := scaleUpReplacementFixtures(now)
+	replacement = evictedBy(replacement.AdmittedAt(true, now), kueue.WorkloadEvictedByPreemption, now)
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), replacement.Obj()).Build()
+	manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
+	wl, compatible, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+	if err != nil || !compatible {
+		t.Fatalf("EnsureWorkloadSlices() = %v, %t, want compatible", err, compatible)
+	}
+	if wl == nil || wl.Name != replacement.Obj().Name {
+		t.Fatalf("EnsureWorkloadSlices() returned %v, want the evicted admitted replacement so the job is stopped", wl)
+	}
+	got := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor.Obj()), got); err != nil {
+		t.Fatal(err)
+	}
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadFinished); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != kueue.WorkloadSliceReplaced {
+		t.Fatalf("predecessor should be finished with %s, got %v", kueue.WorkloadSliceReplaced, cond)
+	}
+}
+
+// A scale-up replacement evicted by a retried admission check before admission
+// is kept pending with its reservation released; the admitted predecessor is
+// returned so the job is not stopped, and no second replacement is created.
+func TestRetriedScaleUpReplacement(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	fakeClock := testingclock.NewFakeClock(now)
+	predecessor, retrying := scaleUpReplacementFixtures(now)
+	retrying = evictedBy(retrying, kueue.WorkloadEvictedByAdmissionCheck, now).
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "prov", State: kueue.CheckStatePending, RetryCount: new(int32(1))})
+	three := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()}
+
+	clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), retrying.Obj()).Build()
+	manager := Manager{Client: clnt, Clock: fakeClock}
+
+	for i := range 2 {
+		wl, compatible, err := manager.EnsureWorkloadSlices(ctx, three, testJobObject, testJobGVK)
+		if err != nil || !compatible {
+			t.Fatalf("reconcile %d: EnsureWorkloadSlices() = %v, %t, want compatible", i, err, compatible)
+		}
+		if wl == nil || wl.Name != predecessor.Obj().Name {
+			t.Fatalf("reconcile %d: EnsureWorkloadSlices() returned %v, want the admitted predecessor", i, wl)
+		}
+	}
+	got := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(retrying.Obj()), got); err != nil {
+		t.Fatal(err)
+	}
+	if workload.IsFinished(got) {
+		t.Fatal("retrying replacement must not be finished")
+	}
+	if workload.HasQuotaReservation(got) {
+		t.Fatal("retrying replacement should have its quota reservation released")
+	}
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadRequeued); cond == nil || cond.Reason != kueue.WorkloadEvictedByAdmissionCheck {
+		t.Fatalf("retrying replacement should carry the Requeued condition from the eviction, got %v", cond)
+	}
+	if diff := cmp.Diff(retrying.Obj().Status.AdmissionChecks, got.Status.AdmissionChecks, cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime")); diff != "" {
+		t.Errorf("admission check state must be preserved (-want,+got):\n%s", diff)
+	}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor.Obj()), got); err != nil || !workload.IsAdmitted(got) || workload.IsFinished(got) {
+		t.Fatalf("predecessor must stay admitted, err=%v admitted=%t finished=%t", err, workload.IsAdmitted(got), workload.IsFinished(got))
+	}
+}
+
+func TestRejectedScaleUpOf(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	three := workload.PodSetsCounts{kueue.DefaultPodSetName: 3}
+	record := func(name, replaces, finishedReason string, count int) kueue.Workload {
+		w := utiltestingapi.MakeWorkload(name, testJobObject.Namespace).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, count).Request(corev1.ResourceCPU, "1").Obj())
+		if replaces != "" {
+			w = w.Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, replaces)))
+		}
+		if finishedReason != "" {
+			w = w.Condition(metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: finishedReason, LastTransitionTime: metav1.NewTime(now)})
+		}
+		return *w.Obj()
+	}
+	admitted := record("wl-1", "", "", 1)
+	tests := map[string]struct {
+		gate      bool
+		workloads []kueue.Workload
+		want      string
+	}{
+		"gate disabled": {
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-1", WorkloadSliceScaleUpRejected, 3)},
+		},
+		"rejected replacement of the admitted slice for the same size": {
+			gate:      true,
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-1", WorkloadSliceScaleUpRejected, 3)},
+			want:      "wl-2",
+		},
+		"different size": {
+			gate:      true,
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-1", WorkloadSliceScaleUpRejected, 4)},
+		},
+		"replaces another slice": {
+			gate:      true,
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-0", WorkloadSliceScaleUpRejected, 3)},
+		},
+		"finished for another reason": {
+			gate:      true,
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-1", kueue.WorkloadSliceReplaced, 3)},
+		},
+		"not finished": {
+			gate:      true,
+			workloads: []kueue.Workload{admitted, record("wl-2", "wl-1", "", 3)},
+		},
+		// The name is taken until the object is gone; keep holding.
+		"being deleted still holds": {
+			gate: true,
+			workloads: func() []kueue.Workload {
+				deleting := record("wl-2", "wl-1", WorkloadSliceScaleUpRejected, 3)
+				deleting.DeletionTimestamp = new(metav1.NewTime(now))
+				deleting.Finalizers = []string{kueue.ResourceInUseFinalizerName}
+				return []kueue.Workload{admitted, deleting}
+			}(),
+			want: "wl-2",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, tc.gate)
+			var got string
+			if wl := RejectedScaleUpOf(&admitted, three, tc.workloads); wl != nil {
+				got = wl.Name
+			}
+			if got != tc.want {
+				t.Errorf("RejectedScaleUpOf() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatPodSetCounts(t *testing.T) {
+	if got, want := formatPodSetCounts(workload.PodSetsCounts{"workers": 3, "head": 1}), "head=1,workers=3"; got != want {
+		t.Errorf("formatPodSetCounts() = %q, want %q", got, want)
+	}
+}
+
+func TestReplacementSupersedes(t *testing.T) {
+	now := time.Now()
+	wl := func() *utiltestingapi.WorkloadWrapper { return utiltestingapi.MakeWorkload("wl", "ns") }
+	reserved := func() *utiltestingapi.WorkloadWrapper {
+		return wl().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	}
+	admitted := reserved().AdmittedAt(true, now).Obj()
+	tests := map[string]struct {
+		gate        bool
+		replacement *kueue.Workload
+		predecessor *kueue.Workload
+		want        bool
+	}{
+		"gate off: quota reservation is enough":                {replacement: reserved().Obj(), predecessor: admitted, want: true},
+		"gate off: evicted":                                    {replacement: reserved().EvictedAt(now).Obj(), predecessor: admitted},
+		"no quota":                                             {gate: true, replacement: wl().Obj(), predecessor: admitted},
+		"finished":                                             {gate: true, replacement: reserved().AdmittedAt(true, now).FinishedAt(now).Obj(), predecessor: admitted},
+		"quota only, admitted predecessor":                     {gate: true, replacement: reserved().Obj(), predecessor: admitted},
+		"quota only, unknown predecessor":                      {gate: true, replacement: reserved().Obj()},
+		"quota only, predecessor never admitted":               {gate: true, replacement: reserved().Obj(), predecessor: reserved().Obj(), want: true},
+		"evicted before admission, never-admitted predecessor": {gate: true, replacement: reserved().EvictedAt(now).Obj(), predecessor: reserved().Obj()},
+		"admitted":               {gate: true, replacement: admitted, predecessor: admitted, want: true},
+		"admitted, then evicted": {gate: true, replacement: reserved().AdmittedAt(true, now).EvictedAt(now).Obj(), predecessor: admitted, want: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, tc.gate)
+			if got := ReplacementSupersedes(tc.replacement, tc.predecessor); got != tc.want {
+				t.Errorf("ReplacementSupersedes() = %t, want %t", got, tc.want)
 			}
 		})
 	}

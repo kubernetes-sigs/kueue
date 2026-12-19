@@ -3188,6 +3188,7 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 	ginkgo.When("An elastic Job scales up while a ProvisioningRequest admission check is enabled", func() {
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesForProvisioningRequests, true)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
 		})
 
 		ginkgo.It("Should replace an in-flight request and size the next request from admitted capacity", framework.SlowSpec, func() {
@@ -3315,6 +3316,9 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
+			// The origin is still admitted (a replacement retires it only once
+			// admitted), so the final slice replaces the origin directly and the
+			// in-flight intermediate is superseded.
 			var replacementKey types.NamespacedName
 			ginkgo.By("awaiting the final replacement slice and its admitted-capacity snapshot", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
@@ -3323,7 +3327,7 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 					for i := range workloads.Items {
 						wl := &workloads.Items[i]
 						replaced := workloadslicing.ReplacementForKey(wl)
-						if replaced == nil || *replaced != workload.Reference(intermediateKey.String()) {
+						if wl.Name == intermediateKey.Name || replaced == nil || *replaced != workload.Reference(originKey.String()) {
 							continue
 						}
 						replacementKey = client.ObjectKeyFromObject(wl)
