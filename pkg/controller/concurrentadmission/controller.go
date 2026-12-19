@@ -285,8 +285,9 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 // parent (reusing the same transfer used in syncAdmissionStatus) so an
 // already-running workload isn't needlessly interrupted. The parent is only
 // evicted if it is admitted without any admitted variant backing that
-// admission. All variants are then deleted and the parent label is
-// removed so this reconciler stops tracking it.
+// admission. All variants are then deleted (non-admitted variants before any
+// admitted variant) and the parent label is removed so this reconciler stops
+// tracking it.
 func (r *variantReconciler) cleanupParentAndVariants(
 	ctx context.Context,
 	log logr.Logger,
@@ -296,19 +297,42 @@ func (r *variantReconciler) cleanupParentAndVariants(
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
-		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+	// Skip admission sync when retrying parent label removal after all variants
+	// were already deleted so an admitted parent is not evicted for missing variants.
+	retryingLabelRemoval := len(variants) == 0 && workload.IsAdmitted(parent) && !workload.IsFinished(parent) && !hasRemovedAdmissionFlavor(parent, flavorOrder)
+	if !retryingLabelRemoval {
+		if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
+			return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+		}
 	}
 
-	for i := range variants {
-		v := &variants[i]
+	deleteVariant := func(v *kueue.Workload) error {
 		deleted, err := workload.Delete(ctx, r.client, v)
 		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
+			return fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
 		}
 		if deleted {
 			r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
 				"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
+		}
+		return nil
+	}
+
+	// Delete non-admitted variants first and the admitted variant last so that if
+	// deleting another variant fails, the admitted variant still exists on retry.
+	admittedVariant := getAdmittedVariant(variants)
+	for i := range variants {
+		v := &variants[i]
+		if v == admittedVariant {
+			continue
+		}
+		if err := deleteVariant(v); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if admittedVariant != nil {
+		if err := deleteVariant(admittedVariant); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
