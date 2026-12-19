@@ -122,6 +122,8 @@ entry has these fields:
   can use. Kueue tries them for each pod set in the `resourceGroup` order. The
   first flavor identifies the Variant. Put the flavor that the Variants race
   for first, then the shared flavors.
+- `createDelaySeconds` sets how long to wait before trying this Variant.
+  Omit it or set it to zero to start immediately.
 
 The list order sets the preference for the migration: the first Variant is the
 most preferred. Also, keep these rules in mind:
@@ -199,6 +201,35 @@ spec:
 
 The `ClusterQueue` must also cover `memory`, because the KubeRay submitter Pod
 requests memory.
+
+### Giving a reservation a head start
+
+For a ClusterQueue with reserved and on-demand flavors in one resource group,
+this policy lets only the reservation Variant pursue a Workload for its
+first hour. The clock starts when the parent Workload is created.
+
+```yaml
+spec:
+  concurrentAdmissionPolicy:
+    migration:
+      mode: TryPreferredFlavors
+    explicitVariants:
+    - name: reservation
+      allowedResourceFlavors: [reserved-p4de]
+    - name: on-demand
+      allowedResourceFlavors: [on-demand-g7]
+      createDelaySeconds: 3600
+```
+
+If reserved quota becomes available after 30 minutes, the reservation Variant
+can admit the Workload then. While the parent waits, the on-demand Variant
+cannot reserve quota or start admission checks until the hour is up. At that
+point it can try even if nothing in the cluster has changed. Both Variants
+still need quota and must pass their admission checks.
+
+A controller restart preserves the deadline. Preemption by another Workload
+starts a new delay; migration between sibling Variants does not. The delay
+does not change flavor preference or the configured migration policy.
 
 ## Parent and Variant Workloads
 

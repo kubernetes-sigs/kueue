@@ -1375,6 +1375,16 @@ Put the flavor that the Variants race for first, then the shared flavors.
 allowedResourceFlavors can be up to 32.</p>
 </td>
 </tr>
+<tr><td><code>createDelaySeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>createDelaySeconds is the time to wait after the parent Workload is created
+before this Variant can reserve quota or start admission checks. Preemption
+by another Workload restarts the delay; flavor migration does not.
+If omitted or zero, the Variant is eligible immediately.</p>
+</td>
+</tr>
 </tbody>
 </table>
 
@@ -4230,6 +4240,15 @@ Requires enabling the TASFailedNodeReplacement feature gate.</p>
 <td>
    <p>preemptionGates is a list of states of gates governing whether the workload
 can trigger preemptions.</p>
+</td>
+</tr>
+<tr><td><code>lastVariantPreemptionTime</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>lastVariantPreemptionTime is the most recent time a Variant was preempted
+by another Workload. Concurrent Admission records it on the parent when
+explicit Variants have creation delays, so their delays survive restarts.</p>
 </td>
 </tr>
 </tbody>

@@ -37,6 +37,11 @@ type ConcurrentAdmissionExplicitVariantApplyConfiguration struct {
 	// Put the flavor that the Variants race for first, then the shared flavors.
 	// allowedResourceFlavors can be up to 32.
 	AllowedResourceFlavors []kueuev1beta2.ResourceFlavorReference `json:"allowedResourceFlavors,omitempty"`
+	// createDelaySeconds is the time to wait after the parent Workload is created
+	// before this Variant can reserve quota or start admission checks. Preemption
+	// by another Workload restarts the delay; flavor migration does not.
+	// If omitted or zero, the Variant is eligible immediately.
+	CreateDelaySeconds *int32 `json:"createDelaySeconds,omitempty"`
 }
 
 // ConcurrentAdmissionExplicitVariantApplyConfiguration constructs a declarative configuration of the ConcurrentAdmissionExplicitVariant type for use with
@@ -60,5 +65,13 @@ func (b *ConcurrentAdmissionExplicitVariantApplyConfiguration) WithAllowedResour
 	for i := range values {
 		b.AllowedResourceFlavors = append(b.AllowedResourceFlavors, values[i])
 	}
+	return b
+}
+
+// WithCreateDelaySeconds sets the CreateDelaySeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CreateDelaySeconds field is set to the value of the last call.
+func (b *ConcurrentAdmissionExplicitVariantApplyConfiguration) WithCreateDelaySeconds(value int32) *ConcurrentAdmissionExplicitVariantApplyConfiguration {
+	b.CreateDelaySeconds = &value
 	return b
 }

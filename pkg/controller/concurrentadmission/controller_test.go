@@ -3618,7 +3618,7 @@ func TestCreateVariantsAlreadyExists(t *testing.T) {
 	r := &variantReconciler{client: cl, recorder: &utiltesting.EventRecorder{}}
 
 	// Empty variants slice so hasVariantWithFlavor is false and Create is attempted.
-	err := r.createVariants(t.Context(), parent, nil, spotVariants)
+	err := r.createVariants(t.Context(), parent, nil, spotVariants, nil)
 	if err != nil {
 		t.Fatalf("createVariants() with a pre-existing variant should be a no-op, got error: %v", err)
 	}

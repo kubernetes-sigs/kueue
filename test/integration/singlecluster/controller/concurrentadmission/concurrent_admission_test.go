@@ -743,6 +743,9 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				AdmissionCheckStrategy(
 					*utiltestingapi.MakeAdmissionCheckStrategyRule(kueue.AdmissionCheckReference(ac.Name), kueue.ResourceFlavorReference(flavorProvReq.Name)).Obj(),
 				).Obj()
+		})
+
+		ginkgo.JustBeforeEach(func() {
 			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
 
 			lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
@@ -755,6 +758,33 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorProvReq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorReservation, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+		})
+
+		ginkgo.When("the provisioning Variant has a creation delay", func() {
+			ginkgo.BeforeEach(func() {
+				cq.Spec.ConcurrentAdmissionPolicy.ExplicitVariants = []kueue.ConcurrentAdmissionExplicitVariant{
+					{Name: "reservation", AllowedResourceFlavors: []kueue.ResourceFlavorReference{"reservation"}},
+					{Name: "fallback", AllowedResourceFlavors: []kueue.ResourceFlavorReference{"provreq-flavor"}, CreateDelaySeconds: new(int32(2))},
+				}
+			})
+
+			ginkgo.It("starts the fallback admission check only after the creation deadline", func() {
+				parent := utiltestingapi.MakeWorkload("waiting", ns.Name).ParentVariant().
+					Queue(kueue.LocalQueueName(lq.Name)).Request(corev1.ResourceCPU, "1").Obj()
+				behavioral.MustCreate(ctx, k8sClient, parent)
+				deadline := parent.CreationTimestamp.Add(2 * time.Second)
+				gomega.Eventually(func(g gomega.Gomega) {
+					list := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					fallback := getVariantByFlavor(list, parent.Name, flavorProvReq.Name)
+					g.Expect(fallback).NotTo(gomega.BeNil())
+					g.Expect(fallback.CreationTimestamp.Time).To(gomega.BeTemporally(">=", deadline))
+					g.Expect(workload.HasQuotaReservation(fallback)).To(gomega.BeTrue())
+					g.Expect(fallback.Status.AdmissionChecks).To(gomega.ContainElement(gomega.BeComparableTo(
+						kueue.AdmissionCheckState{Name: kueue.AdmissionCheckReference(ac.Name), State: kueue.CheckStatePending},
+						ignoreVolatileCheckFields)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 		})
 
 		ginkgo.It("releases stale variant quota and only admits the updated parent with sufficient quota", func() {
