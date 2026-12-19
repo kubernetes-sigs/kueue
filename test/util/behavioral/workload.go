@@ -376,7 +376,10 @@ func ExpectWorkloadsToBeFrozen(ctx context.Context, k8sClient client.Client, cq 
 			g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 			msg := fmt.Sprintf("ClusterQueue %s is inactive", cq)
-			if cond != nil && cond.Status == metav1.ConditionFalse && (cond.Reason == kueue.WorkloadInadmissible || cond.Reason == kueue.WorkloadQuotaReservedReasonSuspended) && cond.Message == msg {
+			if cond != nil && cond.Status == metav1.ConditionFalse && cond.Message == msg &&
+				(cond.Reason == kueue.WorkloadInadmissible ||
+					cond.Reason == kueue.WorkloadQuotaReservedReasonSuspended ||
+					cond.Reason == kueue.WorkloadQuotaReservedReasonMisconfigured) {
 				frozen = append(frozen, wlKey)
 			}
 			wlObjects[i] = wl
