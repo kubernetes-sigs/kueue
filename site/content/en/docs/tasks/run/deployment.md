@@ -102,7 +102,52 @@ you can consider reserving the quota only for the serving workloads by the Clust
 The `lendingLimit` allows you to rapidly scale out the critical serving workload.
 For more `lendingLimit` details, please see the [ClusterQueue page](docs/concepts/cluster_queue#lendinglimit).
 
-### d. Limitations
+### d. Pause while Pods wait for quota
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+Kueue holds the Pods of a Deployment back with the `kueue.x-k8s.io/admission`
+scheduling gate until quota is available. While any Pod is gated, the Deployment
+controller counts down `spec.progressDeadlineSeconds` (default 10 minutes) and
+marks the Deployment `Progressing=False/ProgressDeadlineExceeded`, which rollout
+tooling reads as a failed rollout.
+
+The `DeploymentParentSuspension` [feature gate](/docs/getting-started/installation/#feature-gates-for-alpha-and-beta-features)
+(default off) makes Kueue pause such a Deployment (`spec.paused=true`) while any
+of its Pods is scheduling-gated, so the quota wait reports as
+`DeploymentPaused` instead of a failed rollout. The pause is marked with the
+`kueue.x-k8s.io/paused-by-kueue` annotation on the Deployment and reported by
+`PausedByKueue` / `UnpausedByKueue` events. When the last gated Pod is admitted,
+Kueue removes the pause automatically.
+
+The pause interacts with the rest of the system as follows:
+
+- **Real failures still surface.** If any Pod of the Deployment is failing —
+  its phase is `Failed`, or a container is in `CrashLoopBackOff`,
+  `ImagePullBackOff`, `CreateContainerError`, `CreateContainerConfigError`, or
+  `RunContainerError` — Kueue lifts the pause so `ProgressDeadlineSeconds` can
+  report the failure as before. Once the failing Pod recovers while sibling
+  Pods are still gated, Kueue re-establishes the pause.
+  Transient signals (an `Unschedulable` pod under node pressure, a first
+  `ErrImagePull` attempt) do not lift the pause: they either resolve or
+  escalate to one of the failing states above.
+- **User pauses win.** Kueue never pauses a Deployment you paused yourself,
+  and never unpauses it either. The reverse does not hold: while gated Pods
+  are waiting for quota, setting `spec.paused=false` is undone on the next
+  reconcile, because the quota-wait protection re-establishes itself. To
+  leave the Kueue-managed state, either edit the pod template (see below) or
+  scale the Deployment to zero, which removes all Pods and lifts the pause.
+- **Template edits are not held back.** Editing `spec.template` while the
+  Deployment is Kueue-paused unpause it (`UnpausedByTemplateDrift` event), so
+  the rollout proceeds; the new Pods are gated again and the Deployment is
+  re-paused if they wait for quota.
+- **Disabling the feature gate cleans up.** After turning
+  `DeploymentParentSuspension` off, Kueue lifts every pause it owns on the next
+  reconcile of the Deployment's Pods, and the pre-feature behavior —
+  `ProgressDeadlineExceeded` after `progressDeadlineSeconds` of quota wait —
+  returns. No pause is left behind without an owner.
+
+### e. Limitations
 
 - The scope for Deployments is implied by the pod integration's namespace selector. There's no independent control for deployments.
 
