@@ -1169,22 +1169,15 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					g.Expect(time.Now()).To(gomega.BeTemporally("<", createdPod.DeletionTimestamp.Time))
 					g.Expect(wl.Status.Admission).NotTo(gomega.BeNil())
+					g.Expect(wl.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadQuotaReserved))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				// Time passing alone does not enqueue the PodGroup; a Pod update triggers the check.
+				ginkgo.By("waiting for quota to be released after the deletion deadline")
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(time.Now()).To(gomega.BeTemporally(">", createdPod.DeletionTimestamp.Time))
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, podKey, createdPod)).To(gomega.Succeed())
-					if createdPod.Annotations == nil {
-						createdPod.Annotations = make(map[string]string)
-					}
-					createdPod.Annotations["test.example.com/recheck"] = "after-deadline"
-					g.Expect(k8sClient.Update(ctx, createdPod)).To(gomega.Succeed())
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 					g.Expect(wl.Status.Admission).To(gomega.BeNil())
