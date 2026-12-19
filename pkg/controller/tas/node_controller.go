@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -49,7 +50,6 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -178,25 +178,27 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		readyCondition = utiltas.GetNodeCondition(node, corev1.NodeReady)
 	}
 
-	affectedWorkloads, err := r.getWorkloadsOnNodeFromTASAssignment(ctx, req.Name)
+	tasWorkloads, err := r.getWorkloadsOnNodeFromTASAssignment(ctx, req.Name)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	affectedWorkloads := sets.New[types.NamespacedName]()
+	for i := range tasWorkloads {
+		affectedWorkloads.Insert(client.ObjectKeyFromObject(&tasWorkloads[i]))
+	}
 
-	if !nodeExists {
-		log.V(3).Info("Node not found. Marking as failed immediately")
+	if !nodeExists || readyCondition == nil {
+		if !nodeExists {
+			log.V(3).Info("Node not found. Marking as failed immediately")
+		} else {
+			log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
+		}
 		if features.Enabled(features.TASReplaceNodeOnPodTermination) && features.Enabled(features.TASKeepNodeWithSucceededPods) {
-			affectedWorkloads, err = r.withoutCompletedWorkloads(ctx, req.Name, affectedWorkloads)
+			affectedWorkloads, err = r.withoutCompletedWorkloads(ctx, req.Name, tasWorkloads)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 		}
-		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		return ctrl.Result{}, err
-	}
-
-	if readyCondition == nil {
-		log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
 		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
 		return ctrl.Result{}, err
 	}
@@ -335,25 +337,21 @@ func groupPodsByWorkload(pods []corev1.Pod) map[types.NamespacedName][]*corev1.P
 	return result
 }
 
-// withoutCompletedWorkloads returns the workloads that still need the deleted node,
-// leaving out those whose pod indexes assigned to the node have all completed.
-// The Node object is gone, so the pods are found by their hostname nodeSelector.
-func (r *nodeReconciler) withoutCompletedWorkloads(ctx context.Context, hostname string, workloads sets.Set[types.NamespacedName]) (sets.Set[types.NamespacedName], error) {
+// withoutCompletedWorkloads returns the keys of the workloads that still need the
+// failed node, leaving out those whose pod indexes assigned to the node have all
+// completed. The Node object is gone or not reporting readiness, so the pods are
+// found by their hostname nodeSelector.
+func (r *nodeReconciler) withoutCompletedWorkloads(ctx context.Context, hostname string, workloads []kueue.Workload) (sets.Set[types.NamespacedName], error) {
 	podsByWorkload, err := r.listPodsAssignedByNodeSelector(ctx, hostname)
 	if err != nil {
 		return nil, err
 	}
-	result := workloads.Clone()
-	for wlKey := range workloads {
-		var wl kueue.Workload
-		if err := r.client.Get(ctx, wlKey, &wl); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return nil, err
-		}
-		if allAssignedPodsSucceeded(&wl, hostname, podsByWorkload[wlKey]) {
-			result.Delete(wlKey)
+	result := sets.New[types.NamespacedName]()
+	for i := range workloads {
+		wl := &workloads[i]
+		wlKey := client.ObjectKeyFromObject(wl)
+		if !allAssignedPodsSucceeded(wl, hostname, podsByWorkload[wlKey]) {
+			result.Insert(wlKey)
 		}
 	}
 	return result, nil
@@ -386,18 +384,12 @@ func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
 }
 
 // getWorkloadsOnNodeFromTASAssignment gets all workloads that have the given node assigned in TAS topology assignment
-func (r *nodeReconciler) getWorkloadsOnNodeFromTASAssignment(ctx context.Context, nodeName string) (sets.Set[types.NamespacedName], error) {
+func (r *nodeReconciler) getWorkloadsOnNodeFromTASAssignment(ctx context.Context, nodeName string) ([]kueue.Workload, error) {
 	var workloadsOnNode kueue.WorkloadList
 	if err := r.client.List(ctx, &workloadsOnNode, client.MatchingFields{indexer.AdmittedWorkloadNodesKey: nodeName}); err != nil {
 		return nil, fmt.Errorf("failed to list workloads: %w", err)
 	}
-	tasWorkloadsOnNode := sets.New[types.NamespacedName]()
-	for i := range workloadsOnNode.Items {
-		wl := &workloadsOnNode.Items[i]
-		tasWorkloadsOnNode.Insert(types.NamespacedName{Name: wl.Name, Namespace: wl.Namespace})
-	}
-
-	return tasWorkloadsOnNode, nil
+	return workloadsOnNode.Items, nil
 }
 
 func (r *nodeReconciler) getWorkloadStatus(
@@ -537,18 +529,30 @@ type podIndex struct {
 // Pods created for the same index), and only one success counts. When a Pod's
 // index cannot be determined, the node is conservatively treated as still needed.
 //
+// Only Pods scheduled since the current quota reservation count. A Pod that
+// succeeded before the workload was evicted and admitted again does not fill a
+// slot of the current TopologyAssignment, so it must not keep the node.
+//
 // hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment,
 // and pods are the workload's Pods whose nodeSelector assigns them to that hostname.
 func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev1.Pod) bool {
 	if wl.Status.Admission == nil {
 		return false
 	}
-	succeeded := make(map[podIndex]bool)
+	quotaReserved := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if quotaReserved == nil || quotaReserved.Status != metav1.ConditionTrue {
+		return false
+	}
+	indexes := sets.New[podIndex]()
+	succeeded := sets.New[podIndex]()
 	for _, pod := range pods {
 		// A Pod that is still running needs the node, even when another Pod of the
 		// same index has succeeded.
 		if isProgressingPod(pod) {
 			return false
+		}
+		if !scheduledSince(pod, quotaReserved.LastTransitionTime.Time) {
+			continue
 		}
 		// For example, a JobSet that can restart recreates its Jobs together with
 		// their succeeded Pods, and a serving workload replaces its succeeded Pods.
@@ -559,13 +563,16 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		if !ok {
 			return false
 		}
-		succeeded[key] = succeeded[key] || pod.Status.Phase == corev1.PodSucceeded
+		indexes.Insert(key)
+		if pod.Status.Phase == corev1.PodSucceeded {
+			succeeded.Insert(key)
+		}
+	}
+	if !succeeded.Equal(indexes) {
+		return false
 	}
 	completedCount := make(map[kueue.PodSetReference]int32)
-	for key, hasSuccess := range succeeded {
-		if !hasSuccess {
-			return false
-		}
+	for key := range succeeded {
 		completedCount[key.podSet]++
 	}
 	for i := range wl.Status.Admission.PodSetAssignments {
@@ -578,10 +585,24 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 	return true
 }
 
+// scheduledSince reports whether the Pod was bound to a node at or after t.
+// The API server sets the PodScheduled condition when it binds the Pod, so the
+// time is comparable with the Workload's conditions. Timestamps have a
+// granularity of one second, so a Pod bound in the same second as t counts.
+func scheduledSince(pod *corev1.Pod, t time.Time) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue {
+			return !cond.LastTransitionTime.Time.Before(t)
+		}
+	}
+	return false
+}
+
 // podIndexKey returns the pod index of the pod within its PodSet.
 // It returns false when the index cannot be determined.
 func podIndexKey(wl *kueue.Workload, pod *corev1.Pod) (podIndex, bool) {
-	psName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+	psName := utilpod.PodSetName(pod)
 	ps := utilpodset.FindPodSetByName(wl.Spec.PodSets, psName)
 	if ps == nil {
 		return podIndex{}, false
