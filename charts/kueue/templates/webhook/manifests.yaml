@@ -396,6 +396,10 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
+    {{- with (dig "podMatchConditions" nil (.Values.integrationWebhooks | default dict)) }}
+    matchConditions:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     rules:
       - apiGroups:
           - ""
@@ -1163,6 +1167,10 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
+    {{- with (dig "podMatchConditions" nil (.Values.integrationWebhooks | default dict)) }}
+    matchConditions:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     rules:
       - apiGroups:
           - ""

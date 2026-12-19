@@ -5,6 +5,34 @@
     "enableKueueViz": {
       "type": "boolean"
     },
+    "integrationWebhooks": {
+      "type": ["object", "null"],
+      "properties": {
+        "objectSelector": {
+          "type": ["object", "null"]
+        },
+        "podMatchConditions": {
+          "type": ["array", "null"],
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expression": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["name", "expression"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "managerConfig": {
       "type": "object",
       "description": "Optional mode selects yaml or structured. Null inputs are treated as absent. When mode is omitted, a supplied controllerManagerConfigYaml takes precedence, including an empty string; otherwise, structuredOverrides merges with chart defaults.",
