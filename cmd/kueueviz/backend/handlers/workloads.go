@@ -25,7 +25,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -127,26 +128,74 @@ func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workload
 	return res, nil
 }
 
+// EventInvolvedObjectUIDField indexes Events by the object they refer to.
+const EventInvolvedObjectUIDField = "involvedObject.uid"
+
+// IndexEventByInvolvedObjectUID returns the UID of the object referenced by the Event.
+func IndexEventByInvolvedObjectUID(obj ctrlclient.Object) []string {
+	return []string{string(obj.(*corev1.Event).InvolvedObject.UID)}
+}
+
 func (h *Handlers) WorkloadEventsWebSocketHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		namespace := c.Param("namespace")
 		workloadName := c.Param("workload_name")
+		identity, _ := middleware.IdentityFromContext(c)
+		// A Workload can be recreated under the same name before its first Event arrives.
+		gvks := h.gvksWithAuthorizedSecondaryWatches(c, identity, []schema.GroupVersionKind{EventsGVK()},
+			secondaryWatch{gvk: WorkloadsGVK(), gvr: WorkloadsGVR()},
+		)
 
-		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
+		h.webSocketHandler(func(ctx context.Context) (any, error) {
 			return h.fetchWorkloadEvents(ctx, namespace, workloadName)
-		}, EventsGVK())(c)
+		}, gvks, workloadEventFilter(namespace, workloadName))(c)
 	}
 }
 
-func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadName string) (any, error) {
-	el := &corev1.EventList{}
-	err := h.client.List(ctx, el, &ctrlclient.ListOptions{
-		Namespace:     namespace,
-		FieldSelector: fields.OneTermEqualSelector("involvedObject.name", workloadName),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
+func workloadEventFilter(namespace, name string) informerFilter {
+	target := cache.NewObjectName(namespace, name)
+	return func(gvk schema.GroupVersionKind, oldObj, obj any) bool {
+		if gvk == EventsGVK() {
+			return eventMayReferToWorkload(obj, target) || (oldObj != nil && eventMayReferToWorkload(oldObj, target))
+		}
+		// Only a change of identity can affect the Event lookup. An informer
+		// can report a delete followed by a create as a single update.
+		if oldObj != nil && oldObj.(*kueue.Workload).UID == obj.(*kueue.Workload).UID {
+			return false
+		}
+		key, err := cache.DeletionHandlingObjectToName(obj)
+		return err == nil && key == target
+	}
+}
+
+// Match the reference by name here. A viewer without a Workload watch may
+// first learn of a new UID from the replacement's first Event.
+func eventMayReferToWorkload(obj any, target cache.ObjectName) bool {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		if tombstone.Obj == nil {
+			// The Event key alone only tells us the namespace.
+			key, err := cache.ParseObjectName(tombstone.Key)
+			return err == nil && key.Namespace == target.Namespace
+		}
+		obj = tombstone.Obj
+	}
+	event := obj.(*corev1.Event)
+	ref := event.InvolvedObject
+	return event.Namespace == target.Namespace && ref.Name == target.Name && ref.Kind == WorkloadsGVK().Kind
+}
+
+func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadName string) ([]corev1.Event, error) {
+	wl := &kueue.Workload{}
+	if err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: workloadName}, wl); err != nil {
+		if apierrors.IsNotFound(err) {
+			return []corev1.Event{}, nil
+		}
+		return nil, fmt.Errorf("error fetching workload %s: %w", workloadName, err)
 	}
 
+	el := &corev1.EventList{}
+	if err := h.client.List(ctx, el, ctrlclient.InNamespace(namespace), ctrlclient.MatchingFields{EventInvolvedObjectUIDField: string(wl.UID)}); err != nil {
+		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
+	}
 	return el.Items, nil
 }

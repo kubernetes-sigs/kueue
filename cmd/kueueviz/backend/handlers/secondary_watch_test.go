@@ -37,6 +37,26 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	endpoints := map[string]secondaryWatchEndpoint{
+		"workload events": {
+			path:       "/ws/workload/ns-1/wl-1/events",
+			primary:    EventsGVK(),
+			liveObject: makeWorkloadObj("ns-1", "wl-1", "lq-1"),
+			secondary: []secondaryWatch{
+				{gvk: WorkloadsGVK(), gvr: WorkloadsGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
+				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
+				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+			},
+		},
 		"workloads dashboard": {
 			path:    "/ws/workloads/dashboard",
 			primary: WorkloadsGVK(),
@@ -194,6 +214,7 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 					wantRegistered: wantRegistered,
 					wantClose:      scenario.authErr,
 					wantLiveUpdate: !scenario.denySecondary && !scenario.authErr,
+					liveObject:     endpoint.liveObject,
 				})
 			})
 		}
@@ -305,6 +326,7 @@ func TestWebSocketRoutesRejectUnauthenticatedRequests(t *testing.T) {
 type secondaryWatchEndpoint struct {
 	path           string
 	primary        schema.GroupVersionKind
+	liveObject     any
 	secondary      []secondaryWatch
 	wantCalls      []authorizationv1.ResourceAttributes
 	wantErrorCalls []authorizationv1.ResourceAttributes
@@ -334,6 +356,7 @@ type secondaryWatchCase struct {
 	wantRegistered []schema.GroupVersionKind
 	wantClose      bool
 	wantLiveUpdate bool
+	liveObject     any
 }
 
 func runSecondaryWatchCase(t *testing.T, tc secondaryWatchCase) {
@@ -390,7 +413,10 @@ func runSecondaryWatchCase(t *testing.T, tc secondaryWatchCase) {
 		waitUntil(t, testTimeout, testPollInterval, func() bool {
 			return informer.AddEventHandlerCallCount() == 1
 		}, "secondary informer handler was not registered")
-		informer.triggerAdd("changed")
+		if tc.liveObject == nil {
+			tc.liveObject = "changed"
+		}
+		informer.triggerAdd(tc.liveObject)
 		readTextMessage(t, conn)
 	} else if len(tc.wantRegistered) > 0 {
 		primary := informers[tc.wantRegistered[0]]

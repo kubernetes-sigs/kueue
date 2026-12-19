@@ -32,8 +32,8 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"kueueviz/handlers"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -97,13 +97,8 @@ func createK8sClient(ctx context.Context) (dynamic.Interface, manager.Manager, k
 		return nil, nil, nil, fmt.Errorf("failed to create controller-runtime manager: %w", err)
 	}
 
-	err = mngr.GetFieldIndexer().IndexField(ctx, &corev1.Event{}, "involvedObject.name", func(object client.Object) []string {
-		event, _ := object.(*corev1.Event)
-		return []string{event.InvolvedObject.Name}
-	})
-
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to index events by involvedObject.name: %w", err)
+	if err := mngr.GetFieldIndexer().IndexField(ctx, &corev1.Event{}, handlers.EventInvolvedObjectUIDField, handlers.IndexEventByInvolvedObjectUID); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to index events by %s: %w", handlers.EventInvolvedObjectUIDField, err)
 	}
 
 	return dynamicClient, mngr, clientset, nil
