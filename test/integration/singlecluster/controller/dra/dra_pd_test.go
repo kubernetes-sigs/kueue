@@ -336,7 +336,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices Integration", func() {
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("Should keep counter-based workload at DRAResourcesUnresolved on a MultiKueue ClusterQueue when no matching ResourceSlices exist", framework.SlowSpec, func() {
+		ginkgo.It("Should mark counter-based workload as Misconfigured on a MultiKueue ClusterQueue", framework.SlowSpec, func() {
 			ginkgo.By("Creating an active MultiKueue AdmissionCheck and ClusterQueue")
 			ac := utiltestingapi.MakeAdmissionCheck("pd-mk-ac").
 				ControllerName(kueue.MultiKueueControllerName).
@@ -383,7 +383,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices Integration", func() {
 			}
 			behavioral.MustCreate(ctx, k8sClient, wl)
 
-			ginkgo.By("Verifying counter-based workload stays inadmissible at DRAResourcesUnresolved")
+			ginkgo.By("Verifying counter-based workload is marked Misconfigured")
 			gomega.Eventually(func(g gomega.Gomega) {
 				var updatedWl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
@@ -391,7 +391,9 @@ var _ = ginkgo.Describe("DRA Partitionable Devices Integration", func() {
 				g.Expect(updatedWl.Status.Conditions).To(gomega.ContainElement(gomega.And(
 					gomega.HaveField("Type", kueue.WorkloadQuotaReserved),
 					gomega.HaveField("Status", metav1.ConditionFalse),
-					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
+					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonMisconfigured),
+					gomega.HaveField("Message", gomega.ContainSubstring("KueueDRAIntegrationPartitionableDevices")),
+					gomega.HaveField("Message", gomega.ContainSubstring("mig.example.com")),
 				)))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
