@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -89,7 +90,7 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 			ownerUID:  "uid",
 			ownerGVK:  gvk,
 			extra:     "1",
-			want:      "job-name-2514c",
+			want:      "job-name-2514c3980c",
 		},
 		"long owner name truncated (ShortWorkloadNames=false)": {
 			featureGates: map[featuregate.Feature]bool{
@@ -110,6 +111,26 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 			ownerGVK:  gvk,
 			extra:     "",
 			want:      "job-marketing-campaign-autumn-2024-region-north-america-d-218b8",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=false)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: false,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-3ce7ea1ae0",
+		},
+		"long owner name truncated with extra (ShortWorkloadNames=true)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: true,
+			},
+			ownerName: "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-marketing-campaign-autumn-2024-region-north-amer-3ce7ea1ae0",
 		},
 		"long owner name truncated at a dot (ShortWorkloadNames=false)": {
 			featureGates: map[featuregate.Feature]bool{
@@ -152,10 +173,10 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 					t.Errorf("GenerateWorkloadNameWithExtra() = %q, want prefix %q", got, tc.wantPrefix)
 				}
 			}
-			// Name should have prefix + "-" + 5-char hash
-			prefix := GenerateWorkloadNamePrefix(tc.ownerName, tc.ownerUID, tc.ownerGVK)
-			if len(got) != len(prefix)+1+hashLength {
-				t.Errorf("GenerateWorkloadNameWithExtra() length = %d, want %d (prefix=%d + 1 + hash=%d)", len(got), len(prefix)+1+hashLength, len(prefix), hashLength)
+			hashLen := hashLengthForExtra(tc.extra)
+			prefix := utilstrings.TruncateNamePrefix(workloadNamePrefix(tc.ownerName, tc.ownerGVK), maxPrefixLength(hashLen))
+			if len(got) != len(prefix)+1+hashLen {
+				t.Errorf("GenerateWorkloadNameWithExtra() length = %d, want %d (prefix=%d + 1 + hash=%d)", len(got), len(prefix)+1+hashLen, len(prefix), hashLen)
 			}
 		})
 	}
@@ -245,6 +266,15 @@ func TestGenerateWorkloadNameWithGeneration(t *testing.T) {
 			uid2:        "uid-123",
 			generation2: 1,
 			wantEqual:   true,
+		},
+		"generations colliding in 5-char prefix produce different names": {
+			ownerName1:  "elastic-job",
+			uid1:        "c4c33872-1713-4984-965d-744a913433ec",
+			generation1: 1,
+			ownerName2:  "elastic-job",
+			uid2:        "c4c33872-1713-4984-965d-744a913433ec",
+			generation2: 3,
+			wantEqual:   false,
 		},
 	}
 
@@ -345,7 +375,7 @@ func TestGetWorkloadNameForVariant(t *testing.T) {
 				t.Errorf("GetWorkloadNameForVariant() = %q is not a valid name: %v", got, errs)
 			}
 			parentPrefix := getWorkloadBaseName(tc.parentName)
-			prefixWithFlavor := utilstrings.TruncateNamePrefix(fmt.Sprintf("%s-variant-%s", parentPrefix, tc.flavor), maxPrefixLength())
+			prefixWithFlavor := utilstrings.TruncateNamePrefix(fmt.Sprintf("%s-variant-%s", parentPrefix, tc.flavor), maxPrefixLength(hashLength))
 			wantLength := len(prefixWithFlavor) + 1 + hashLength
 			if len(got) != wantLength {
 				t.Errorf("GetWorkloadNameForVariant() length = %d, want %d", len(got), wantLength)
@@ -404,4 +434,127 @@ func TestGetWorkloadNameForVariant(t *testing.T) {
 			t.Errorf("total names should be different because hashes differ, got %q for both", name1)
 		}
 	})
+}
+
+func TestGenerateWorkloadNamePrefix(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+	longName := "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept"
+
+	cases := map[string]struct {
+		shortWorkloadNames bool
+		ownerName          string
+	}{
+		"short owner name (ShortWorkloadNames=false)": {
+			shortWorkloadNames: false,
+			ownerName:          "my-job",
+		},
+		"short owner name (ShortWorkloadNames=true)": {
+			shortWorkloadNames: true,
+			ownerName:          "my-job",
+		},
+		"long owner name (ShortWorkloadNames=false)": {
+			shortWorkloadNames: false,
+			ownerName:          longName,
+		},
+		"long owner name (ShortWorkloadNames=true)": {
+			shortWorkloadNames: true,
+			ownerName:          longName,
+		},
+		"long owner name with dot near boundary (ShortWorkloadNames=true)": {
+			shortWorkloadNames: true,
+			ownerName:          strings.Repeat("a", 47) + ".bcdefg",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ShortWorkloadNames, tc.shortWorkloadNames)
+
+			uid := types.UID("uid-123")
+			prefix := GenerateWorkloadNamePrefix(tc.ownerName, uid, gvk)
+			ordinaryName := GetWorkloadNameForOwnerWithGVK(tc.ownerName, uid, gvk)
+			sliceName := GenerateWorkloadNameWithExtra(tc.ownerName, uid, gvk, "1")
+			legacySliceName := generateWorkloadNameWithHash(workloadNamePrefix(tc.ownerName, gvk), tc.ownerName, uid, gvk, "1", hashLength)
+
+			for kind, wlName := range map[string]string{
+				"ordinary":     ordinaryName,
+				"slice":        sliceName,
+				"legacy slice": legacySliceName,
+			} {
+				if !strings.HasPrefix(wlName, prefix) {
+					t.Errorf("%s workload name %q does not have common prefix %q", kind, wlName, prefix)
+				}
+			}
+		})
+	}
+}
+
+func TestMatchesWorkloadSliceName(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+	longName := "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept"
+
+	cases := map[string]struct {
+		shortWorkloadNames bool
+		ownerName          string
+		extra              string
+		observed           string
+		want               bool
+	}{
+		"matches current 10-char slice name": {
+			ownerName: "my-job",
+			extra:     "3",
+			observed:  "job-my-job-c338cff1ab",
+			want:      true,
+		},
+		"matches legacy 5-char slice name": {
+			ownerName: "my-job",
+			extra:     "3",
+			observed:  "job-my-job-c338c",
+			want:      true,
+		},
+		"matches current 10-char slice name for long owner name (ShortWorkloadNames=true)": {
+			shortWorkloadNames: true,
+			ownerName:          longName,
+			extra:              "3",
+			observed:           "job-marketing-campaign-autumn-2024-region-north-amer-348dfb59cf",
+			want:               true,
+		},
+		"matches legacy 5-char slice name for long owner name (ShortWorkloadNames=true)": {
+			shortWorkloadNames: true,
+			ownerName:          longName,
+			extra:              "3",
+			observed:           "job-marketing-campaign-autumn-2024-region-north-america-d-348df",
+			want:               true,
+		},
+		"rejects stale generation current slice name": {
+			ownerName: "my-job",
+			extra:     "3",
+			observed:  "job-my-job-da75ee7a4f",
+			want:      false,
+		},
+		"rejects stale generation legacy slice name": {
+			ownerName: "my-job",
+			extra:     "3",
+			observed:  "job-my-job-da75e",
+			want:      false,
+		},
+		"empty extra matches 5-char name": {
+			ownerName: "my-job",
+			extra:     "",
+			observed:  "job-my-job-cd350",
+			want:      true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ShortWorkloadNames, tc.shortWorkloadNames)
+
+			owner := &metav1.ObjectMeta{Name: tc.ownerName, UID: "uid-123"}
+			got := MatchesWorkloadSliceName(tc.observed, owner, gvk, tc.extra)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("MatchesWorkloadSliceName() mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
 }

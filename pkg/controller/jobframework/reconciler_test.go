@@ -280,7 +280,7 @@ func TestReconcileGenericJob(t *testing.T) {
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 			podSets:           basePodSets,
-			workloadCreateErr: apierrors.NewAlreadyExists(kueue.Resource("workloads"), "job-test-job-3991b"),
+			workloadCreateErr: apierrors.NewAlreadyExists(kueue.Resource("workloads"), "job-test-job-3991bf2dcc"),
 			wantWorkloads:     []kueue.Workload{},
 			wantEvents:        []utiltesting.EventRecord{},
 		},
@@ -368,10 +368,10 @@ func TestReconcileGenericJob(t *testing.T) {
 				Obj(),
 			podSets: basePodSets,
 			wantWorkloads: []kueue.Workload{
-				*baseWl.Clone().Name("job-test-job-3991b").
+				*baseWl.Clone().Name("job-test-job-3991bf2dcc").
 					Annotations(map[string]string{
 						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991bf2dcc",
 					}).
 					Obj(),
 			},
@@ -410,6 +410,46 @@ func TestReconcileGenericJob(t *testing.T) {
 			wantWorkloadNames: []string{
 				"job-test-job-prev",
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
+			},
+		},
+		"elastic job scale-up produces distinct workload slice name for generations colliding in 5-char prefix": {
+			req: types.NamespacedName{Name: "elastic-job", Namespace: metav1.NamespaceDefault},
+			job: testingjob.MakeJob("elastic-job", metav1.NamespaceDefault).
+				UID("c4c33872-1713-4984-965d-744a913433ec").
+				Generation(3).
+				Queue(testLocalQueueName).
+				Suspend(false).
+				Parallelism(2).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: []kueue.PodSet{*utiltestingapi.MakePodSet("main", 2).Obj()},
+			objs: []client.Object{
+				utiltestingapi.MakeWorkload(
+					"job-elastic-job-9cef2c350f",
+					metav1.NamespaceDefault,
+				).
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Label(constants.JobUIDLabel, "c4c33872-1713-4984-965d-744a913433ec").
+					ControllerReference(testGVK, "elastic-job", "c4c33872-1713-4984-965d-744a913433ec").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-elastic-job-9cef2c350f",
+					}).
+					Queue(testLocalQueueName).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+					Priority(0).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("default-cq").
+							PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Obj()).
+							Obj(),
+						reservedAt,
+					).
+					AdmittedAt(true, reservedAt).
+					Obj(),
+			},
+			wantWorkloadNames: []string{
+				"job-elastic-job-9cef2c350f",
+				"job-elastic-job-9cef23aecd",
 			},
 		},
 		"update workload to match job (one existing workload)": {
@@ -615,10 +655,10 @@ func TestReconcileGenericJob(t *testing.T) {
 				Obj(),
 			podSets: basePodSets,
 			wantWorkloads: []kueue.Workload{
-				*baseWl.Clone().Name("job-test-job-3991b").
+				*baseWl.Clone().Name("job-test-job-3991bf2dcc").
 					Annotations(map[string]string{
 						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991bf2dcc",
 					}).
 					Obj(),
 			},
@@ -1349,11 +1389,11 @@ func TestReconcileGenericJob(t *testing.T) {
 			}
 
 			if tc.wantWorkloadNames != nil {
-				gotNames := sets.New[string]()
+				gotNames := make([]string, len(wls.Items))
 				for i := range wls.Items {
-					gotNames.Insert(wls.Items[i].Name)
+					gotNames[i] = wls.Items[i].Name
 				}
-				if diff := cmp.Diff(sets.New(tc.wantWorkloadNames...), gotNames); diff != "" {
+				if diff := cmp.Diff(tc.wantWorkloadNames, gotNames, cmpopts.SortSlices(strings.Compare)); diff != "" {
 					t.Errorf("Workload names mismatch (-want +got):\n%s", diff)
 				}
 			} else if diff := cmp.Diff(tc.wantWorkloads, wls.Items, cmpopts.IgnoreFields(corev1.ResourceRequirements{}, "Requests")); diff != "" {

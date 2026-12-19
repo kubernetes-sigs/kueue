@@ -356,9 +356,10 @@ func (a *adapter[PtrT, T]) needElasticSync(ctx context.Context, workloadName str
 	// finalizes the old one. If this reconcile still observes the old slice
 	// (workloadName) while the local object's replicas have already grown, the
 	// observed state is stale and must not be propagated to the worker cluster.
-	newWorkloadName := jobframework.GenerateWorkloadNameWithExtra(
-		localJob.GetName(), localJob.GetUID(), a.gvk, a.elastic.WorkloadNameExtraPart(localJob))
-	if totalReplicas(oldCounts) < totalReplicas(newCounts) && workloadName != newWorkloadName {
+	extra := a.elastic.WorkloadNameExtraPart(localJob)
+	if totalReplicas(oldCounts) < totalReplicas(newCounts) && !jobframework.MatchesWorkloadSliceName(workloadName, localJob, a.gvk, extra) {
+		newWorkloadName := jobframework.GenerateWorkloadNameWithExtra(
+			localJob.GetName(), localJob.GetUID(), a.gvk, extra)
 		ctrl.LoggerFrom(ctx).V(3).Info("Skipping stale ElasticWorkload sync",
 			"observedWorkload", klog.KRef(localJob.GetNamespace(), workloadName), "currentWorkload", klog.KRef(localJob.GetNamespace(), newWorkloadName))
 		return false

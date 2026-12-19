@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -31,7 +32,11 @@ import (
 )
 
 const (
-	hashLength                = 5
+	hashLength = 5
+	// extraHashLength is used when an extra discriminator (such as Job generation
+	// for elastic workload slices) is hashed, reducing collision probability across
+	// slice revisions while keeping workload names deterministic.
+	extraHashLength           = 10
 	longMaxWorkloadNameLength = 253
 	// shortMaxWorkloadNameLength is set to 63 to comply with Kubernetes label value length constraints.
 	// Kubernetes label values must be 63 characters or less per the Kubernetes specification.
@@ -50,8 +55,15 @@ func maxWorkloadNameLength() int {
 }
 
 // maxPrefixLength calculates the maximum length of the workload name prefix, subtracting the hash length and separator.
-func maxPrefixLength() int {
-	return maxWorkloadNameLength() - 1 - hashLength
+func maxPrefixLength(hashLen int) int {
+	return maxWorkloadNameLength() - 1 - hashLen
+}
+
+func hashLengthForExtra(extra string) int {
+	if extra != "" {
+		return extraHashLength
+	}
+	return hashLength
 }
 
 func GetWorkloadNameForOwnerWithGVK(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {
@@ -63,11 +75,20 @@ func GetWorkloadNameForVariant(parentName string, ownerUID types.UID, ownerGVK s
 	prefix := getWorkloadBaseName(parentName)
 	prefixWithFlavor := fmt.Sprintf("%s-variant-%s", prefix, flavor)
 	// get unique hash - parentName has already hash that includes Job's GVK so it won't colide in case different kinds of Job have the same name
-	return generateWorkloadNameWithHash(prefixWithFlavor, parentName, ownerUID, ownerGVK, flavor)
+	return generateWorkloadNameWithHash(prefixWithFlavor, parentName, ownerUID, ownerGVK, flavor, hashLength)
 }
 
+func workloadNamePrefix(ownerName string, gvk schema.GroupVersionKind) string {
+	return strings.ToLower(gvk.Kind) + "-" + ownerName
+}
+
+// GenerateWorkloadNamePrefix returns a prefix shared by ordinary
+// Workloads and both workload slice naming formats.
 func GenerateWorkloadNamePrefix(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {
-	return utilstrings.TruncateNamePrefix(strings.ToLower(ownerGVK.Kind)+"-"+ownerName, maxPrefixLength())
+	return utilstrings.TruncateNamePrefix(
+		workloadNamePrefix(ownerName, ownerGVK),
+		maxPrefixLength(max(hashLength, extraHashLength)),
+	)
 }
 
 func GetWorkloadNameForOwnerWithGVKAndGeneration(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, generation int64) string {
@@ -76,15 +97,37 @@ func GetWorkloadNameForOwnerWithGVKAndGeneration(ownerName string, ownerUID type
 }
 
 func GenerateWorkloadNameWithExtra(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string) string {
-	prefixedName := GenerateWorkloadNamePrefix(ownerName, ownerUID, ownerGVK)
-	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra)
+	prefixedName := workloadNamePrefix(ownerName, ownerGVK)
+	return generateWorkloadNameWithHash(prefixedName, ownerName, ownerUID, ownerGVK, extra, hashLengthForExtra(extra))
 }
 
-func generateWorkloadNameWithHash(prefix string, ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string) string {
+// MatchesWorkloadSliceName reports whether the observed name matches
+// the current or legacy naming scheme for the given workload slice.
+func MatchesWorkloadSliceName(
+	observed string,
+	owner metav1.Object,
+	gvk schema.GroupVersionKind,
+	extra string,
+) bool {
+	name, uid := owner.GetName(), owner.GetUID()
+	prefix := workloadNamePrefix(name, gvk)
+
+	matches := func(hashLen int) bool {
+		return observed == generateWorkloadNameWithHash(
+			prefix, name, uid, gvk, extra, hashLen)
+	}
+
+	// TODO(#21171): Revisit legacy name support once v0.21 is out of support,
+	// all supported versions generate 10-character hashes, and outstanding legacy
+	// slices no longer require synchronization.
+	return (extra != "" && matches(extraHashLength)) || matches(hashLength)
+}
+
+func generateWorkloadNameWithHash(prefix string, ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, extra string, hashLen int) string {
 	return fmt.Sprintf(
 		"%s-%s",
-		utilstrings.TruncateNamePrefix(prefix, maxPrefixLength()),
-		getHash(ownerName, ownerUID, ownerGVK, extra)[:hashLength],
+		utilstrings.TruncateNamePrefix(prefix, maxPrefixLength(hashLen)),
+		getHash(ownerName, ownerUID, ownerGVK, extra)[:hashLen],
 	)
 }
 
