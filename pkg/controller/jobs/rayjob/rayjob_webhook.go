@@ -42,6 +42,13 @@ var (
 	workerGroupSpecsPath = field.NewPath("spec", "rayClusterSpec", "workerGroupSpecs")
 )
 
+const (
+	clusterNotDeletedMsg = "a kueue managed job should delete the cluster after finishing: set shutdownAfterJobFinishes to true, " +
+		"or set deletionStrategy.deletionRules that delete the cluster on every terminal state"
+	incompleteDeletionRulesMsg = "a kueue managed job should delete the cluster after finishing: deletionRules must delete the cluster " +
+		"(DeleteCluster or DeleteSelf) on jobStatus SUCCEEDED, FAILED and STOPPED, and on jobDeploymentStatus Failed"
+)
+
 type RayJobWebhook struct {
 	integrationManager           *jobframework.IntegrationManager
 	client                       client.Client
@@ -152,10 +159,7 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 		}
 		// len(spec.ClusterSelector)==0 && spec.RayClusterSpec != nil -> valid + perform additional validation
 
-		// Should always delete the cluster after the job has ended, otherwise it will continue to the queue's resources.
-		if !spec.ShutdownAfterJobFinishes {
-			allErrors = append(allErrors, field.Invalid(specPath.Child("shutdownAfterJobFinishes"), spec.ShutdownAfterJobFinishes, "a kueue managed job should delete the cluster after finishing"))
-		}
+		allErrors = append(allErrors, validateClusterDeletedAfterJobFinishes(spec, specPath)...)
 
 		clusterSpec := spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterSpec")
@@ -176,6 +180,52 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 	}
 
 	return allErrors, nil
+}
+
+// validateClusterDeletedAfterJobFinishes checks that the RayCluster is deleted
+// once the job ends, through shutdownAfterJobFinishes or through deletion
+// rules, so that it does not keep running after Kueue releases the quota.
+// KubeRay forbids setting both.
+func validateClusterDeletedAfterJobFinishes(spec *rayv1.RayJobSpec, specPath *field.Path) field.ErrorList {
+	if spec.ShutdownAfterJobFinishes {
+		return nil
+	}
+	if spec.DeletionStrategy == nil || len(spec.DeletionStrategy.DeletionRules) == 0 {
+		return field.ErrorList{field.Invalid(specPath.Child("shutdownAfterJobFinishes"), spec.ShutdownAfterJobFinishes, clusterNotDeletedMsg)}
+	}
+	if !deletionRulesGuaranteeClusterCleanup(spec.DeletionStrategy.DeletionRules) {
+		return field.ErrorList{field.Invalid(specPath.Child("deletionStrategy", "deletionRules"), spec.DeletionStrategy.DeletionRules, incompleteDeletionRulesMsg)}
+	}
+	return nil
+}
+
+// deletionRulesGuaranteeClusterCleanup reports whether DeleteCluster or
+// DeleteSelf rules cover every terminal state of the RayJob. A jobDeploymentStatus
+// Failed rule is needed because a RayJob can fail without a terminal jobStatus,
+// for example when activeDeadlineSeconds is exceeded. DeleteWorkers does not
+// count, because the head Pod keeps running.
+//
+// TODO(#18504): use the KubeRay helper for this check once Kueue depends on a
+// KubeRay release that has it. KubeRay v1.8.0 rejects STOPPED rules and
+// suspended RayJobs with shutdownAfterJobFinishes set to false.
+func deletionRulesGuaranteeClusterCleanup(rules []rayv1.DeletionRule) bool {
+	coveredJobStatuses := map[rayv1.JobStatus]bool{}
+	coveredJobDeploymentStatuses := map[rayv1.JobDeploymentStatus]bool{}
+	for _, rule := range rules {
+		if rule.Policy != rayv1.DeleteCluster && rule.Policy != rayv1.DeleteSelf {
+			continue
+		}
+		if rule.Condition.JobStatus != nil {
+			coveredJobStatuses[*rule.Condition.JobStatus] = true
+		}
+		if rule.Condition.JobDeploymentStatus != nil {
+			coveredJobDeploymentStatuses[*rule.Condition.JobDeploymentStatus] = true
+		}
+	}
+	return coveredJobStatuses[rayv1.JobStatusSucceeded] &&
+		coveredJobStatuses[rayv1.JobStatusFailed] &&
+		coveredJobStatuses[rayv1.JobStatusStopped] &&
+		coveredJobDeploymentStatuses[rayv1.JobDeploymentStatusFailed]
 }
 
 func (w *RayJobWebhook) validateTopologyRequest(ctx context.Context, rayJob *rayv1.RayJob) (field.ErrorList, error) {
