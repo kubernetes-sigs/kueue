@@ -18,5 +18,6 @@ export const WorkloadConditionType = Object.freeze({
   Admitted: "Admitted",
   QuotaReserved: "QuotaReserved",
   Finished: "Finished",
+  Evicted: "Evicted",
   Preempted: "Preempted",
 });

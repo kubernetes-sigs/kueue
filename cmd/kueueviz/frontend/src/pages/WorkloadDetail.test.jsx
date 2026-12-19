@@ -25,11 +25,14 @@ vi.mock("../hooks/useWebSocket", () => ({
   default: vi.fn(),
 }));
 
-import WorkloadDetail, {
-  compareEvents,
-  formatEventTimestamp,
-  getEventTimestamp,
-} from "./WorkloadDetail";
+vi.mock("../components/ViewYamlButton", () => ({
+  default: ({ resourceType, resourceName, namespace }) => (
+    <span>{`yaml:${resourceType}:${namespace}/${resourceName}`}</span>
+  ),
+}));
+
+import WorkloadDetail from "./WorkloadDetail";
+import { compareEvents, formatEventTimestamp, getEventTimestamp } from "../utils/events";
 
 afterEach(cleanup);
 
@@ -192,6 +195,7 @@ describe("WorkloadDetail", () => {
     renderPage();
 
     expect(screen.getByRole("heading", { name: "Workload Detail: ns-1/wl-1" })).toBeInTheDocument();
+    expect(screen.getByText("yaml:workload:ns-1/wl-1")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "lq-1" })).toHaveAttribute(
       "href",
       "/local-queue/ns-1/lq-1"
@@ -229,11 +233,204 @@ describe("WorkloadDetail", () => {
     expect(screen.getByText("API Version: N/A")).toBeInTheDocument();
   });
 
-  it("renders an empty event table when there are no events", () => {
+  it("explains a finished workload even when its pods are still marked ready and its events expired", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: {
+            conditions: [
+              { type: "PodsReady", status: "True", reason: "Started" },
+              { type: "Admitted", status: "True", reason: "Admitted" },
+              {
+                type: "Finished",
+                status: "True",
+                reason: "Succeeded",
+                message: "Job finished successfully.",
+                lastTransitionTime: "2026-01-03T10:20:30Z",
+              },
+            ],
+          },
+        }),
+        error: null,
+      },
+    });
+
+    const summary = within(screen.getByRole("region", { name: "Workload status" }));
+    expect(summary.getByRole("heading")).toHaveTextContent("Finished · Succeeded");
+    expect(summary.getByText("Job finished successfully.")).toBeInTheDocument();
+    expect(summary.getByText("Last transition: 2026-01-03@10:20:30 UTC")).toBeInTheDocument();
+    expect(screen.getByText(/Older events may have expired/)).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      [
+        {
+          type: "QuotaReserved",
+          status: "False",
+          reason: "WaitingForQuota",
+          message: "Waiting for CPU.",
+        },
+      ],
+      "Pending · WaitingForQuota",
+      "Waiting for CPU.",
+    ],
+    [
+      [
+        { type: "QuotaReserved", status: "True" },
+        {
+          type: "Admitted",
+          status: "False",
+          reason: "UnsatisfiedAdmissionChecks",
+          message: "Waiting for checks.",
+        },
+      ],
+      "QuotaReserved · UnsatisfiedAdmissionChecks",
+      "Waiting for checks.",
+    ],
+    [
+      [
+        {
+          type: "Evicted",
+          status: "True",
+          reason: "Preempted",
+          message: "Preempted by another workload.",
+        },
+        { type: "Admitted", status: "False", reason: "NoReservation" },
+      ],
+      "Evicted · Preempted",
+      "Preempted by another workload.",
+    ],
+  ])("explains the current admission or eviction condition: %s", (conditions, heading, message) => {
+    renderPage({ workloadResponse: { data: workload({ status: { conditions } }), error: null } });
+    const summary = within(screen.getByRole("region", { name: "Workload status" }));
+    expect(summary.getByRole("heading")).toHaveTextContent(heading);
+    expect(summary.getByText(message)).toBeInTheDocument();
+  });
+
+  it("keeps recorded evictions visible after readmission and completion, without retained events", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: {
+            conditions: [
+              { type: "Finished", status: "True", reason: "Succeeded" },
+              { type: "Evicted", status: "False", reason: "QuotaReserved" },
+            ],
+            requeueState: { count: 2 },
+            schedulingStats: {
+              evictions: [
+                { reason: "Preempted", underlyingCause: "", count: 1 },
+                { reason: "PodsReadyTimeout", underlyingCause: "WaitForStart", count: 10 },
+                { reason: "PodsReadyTimeout", underlyingCause: "WaitForRecovery", count: 2 },
+              ],
+            },
+          },
+        }),
+      },
+    });
+    expect(screen.getByRole("heading", { name: "Finished · Succeeded" })).toBeInTheDocument();
+    const history = within(screen.getByRole("region", { name: "Recorded evictions" }));
+    expect(history.getByRole("heading")).toHaveTextContent("13 recorded evictions");
+    const rows = history.getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent(
+      "10 × PodsReadyTimeout / WaitForStart — Not all pods became ready before the startup timeout."
+    );
+    expect(rows[1]).toHaveTextContent("2 × PodsReadyTimeout / WaitForRecovery");
+    expect(rows[2]).toHaveTextContent(/^1 × Preempted$/);
+    expect(screen.getByText(/No Kubernetes events are currently available/)).toBeInTheDocument();
+  });
+
+  it("does not infer eviction counts from requeues when the statistics are absent", () => {
+    renderPage({
+      workloadResponse: { data: workload({ status: { requeueState: { count: 10 } } }) },
+    });
+    expect(screen.queryByRole("region", { name: "Recorded evictions" })).not.toBeInTheDocument();
+  });
+
+  it("identifies a summary condition from an earlier workload generation", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          metadata: { generation: 2 },
+          status: { conditions: [{ type: "Admitted", status: "True", observedGeneration: 1 }] },
+        }),
+        error: null,
+      },
+    });
+    expect(
+      screen.getByText("Reported for generation 1; current generation is 2.")
+    ).toBeInTheDocument();
+  });
+
+  it("pairs each reserved quantity with its flavor and matches requested counts by pod set name", () => {
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          spec: {
+            podSets: [
+              { name: "head", count: 1 },
+              { name: "workers", count: 5 },
+            ],
+          },
+          status: {
+            admission: {
+              clusterQueue: "training",
+              podSetAssignments: [
+                {
+                  name: "workers",
+                  count: 2,
+                  resourceUsage: { cpu: "3", "nvidia.com/gpu": "2" },
+                  flavors: { "nvidia.com/gpu": "accelerated", cpu: "standard" },
+                },
+                { name: "head", resourceUsage: { cpu: "1200m" } },
+              ],
+            },
+          },
+        }),
+        error: null,
+      },
+    });
+
+    expect(screen.getByRole("link", { name: "training" })).toHaveAttribute(
+      "href",
+      "/cluster-queue/training"
+    );
+    const table = within(screen.getByRole("table", { name: "Quota at admission by pod set" }));
+    const workers = within(table.getByRole("row", { name: /^workers/ }));
+    expect(
+      workers
+        .getAllByRole("cell")
+        .slice(0, 2)
+        .map((cell) => cell.textContent)
+    ).toEqual(["5", "2"]);
+    expect(workers.getByRole("link", { name: "standard" }).parentElement).toHaveTextContent(
+      "cpu: 3 · standard"
+    );
+    expect(workers.getByRole("link", { name: "accelerated" }).parentElement).toHaveTextContent(
+      "nvidia.com/gpu: 2 · accelerated"
+    );
+    const head = within(table.getByRole("row", { name: /^head/ }));
+    expect(head.getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+      "1",
+      "1",
+      "cpu: 1200m",
+    ]);
+  });
+
+  it("explains when quota and events are absent", () => {
     renderPage();
 
-    expect(screen.getByRole("heading", { name: "Events" })).toBeInTheDocument();
-    expect(screen.getAllByRole("row")).toHaveLength(1);
+    expect(screen.getByText("No quota reservation is recorded.")).toBeInTheDocument();
+    expect(screen.getByText(/No Kubernetes events are currently available/)).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("waits for the first event list before reporting that events are absent", () => {
+    renderPage({ eventsResponse: { data: null, error: null } });
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading events");
+    expect(screen.queryByText(/Older events may have expired/)).not.toBeInTheDocument();
   });
 
   it("renders events newest first with a UTC timestamp", () => {
@@ -268,6 +465,7 @@ describe("WorkloadDetail", () => {
     renderPage({ eventsResponse: { data: null, error: "events failed" } });
 
     expect(screen.getByText("events failed")).toBeInTheDocument();
+    expect(screen.queryByText(/Older events may have expired/)).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Workload Detail: ns-1/wl-1" })).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
