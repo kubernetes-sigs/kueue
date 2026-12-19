@@ -1397,6 +1397,11 @@ func (c *interceptedCache) hasWatch(kind string) bool {
 var _ = ginkgo.Describe("MultiKueue CapacityProvider feature gate", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
 	const cqTypeName = "*v1beta2.ClusterQueue"
 
+	ginkgo.BeforeEach(func() {
+		// The metrics controller can watch ClusterQueues independently of CapacityProvider.
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueMetricForClusterByStatus, false)
+	})
+
 	ginkgo.When("Feature gate disabled", func() {
 		ginkgo.It("Should not watch manager-side ClusterQueues", func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DQOMultiKueueCapacityProvider, false)
