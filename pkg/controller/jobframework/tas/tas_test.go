@@ -19,6 +19,7 @@ package tas
 import (
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -29,6 +30,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestPodSetTopologyRequestBuilder(t *testing.T) {
@@ -377,6 +379,66 @@ func TestDefaultPodIndexOffsetForPodSetGroup(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantMeta, tc.meta); len(diff) != 0 {
 				t.Errorf("Unexpected metadata (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNeedsTopologyCheck(t *testing.T) {
+	now := time.Now()
+	group := utiltestingapi.MakeWorkload("workload", "namespace").Group()
+	admission := utiltestingapi.MakeAdmission("cluster-queue").Obj()
+	reserved := group.Clone().ReserveQuotaAt(admission, now)
+
+	testCases := map[string]struct {
+		workload *kueue.Workload
+		want     bool
+	}{
+		"pending without quota reservation": {
+			workload: group.Obj(),
+			want:     true,
+		},
+		"admission without quota reservation": {
+			workload: group.Clone().Admission(admission).Obj(),
+		},
+		"quota reserved with a pending admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStatePending}).Obj(),
+			want:     true,
+		},
+		"quota reserved without admission checks": {
+			workload: reserved.Obj(),
+		},
+		"admitted": {
+			workload: reserved.Clone().
+				AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateReady}).
+				AdmittedAt(true, now).Obj(),
+		},
+		"evicted": {
+			workload: group.Clone().EvictedAt(now).Obj(),
+		},
+		"retrying admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateRetry}).Obj(),
+		},
+		"rejected admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateRejected}).Obj(),
+		},
+		"not a group workload": {
+			workload: utiltestingapi.MakeWorkload("workload", "namespace").Obj(),
+		},
+		"deleting": {
+			workload: group.Clone().DeletionTimestamp(now).Obj(),
+		},
+		"inactive": {
+			workload: group.Clone().Active(false).Obj(),
+		},
+		"finished": {
+			workload: group.Clone().FinishedAt(now).Obj(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if got := NeedsTopologyCheck(tc.workload); got != tc.want {
+				t.Errorf("NeedsTopologyCheck() = %t, want %t", got, tc.want)
 			}
 		})
 	}
