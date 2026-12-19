@@ -150,7 +150,7 @@ var _ = ginkgo.Describe("MultiKueue TrainJob", ginkgo.Label("area:multikueue", "
 			ManagedBy(kueue.MultiKueueControllerName).
 			Queue(f.managerLq.Name).
 			Obj()
-		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, trainJob)
+		behavioral.MustCreateWithRetry(managerTestCluster.ctx, managerTestCluster.client, trainJob)
 		trainJobKey := client.ObjectKeyFromObject(trainJob)
 		wlLookupKey := types.NamespacedName{Name: workloadtrainjob.GetWorkloadNameForTrainJob(trainJob.Name, trainJob.UID), Namespace: f.managerNs.Name}
 		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
