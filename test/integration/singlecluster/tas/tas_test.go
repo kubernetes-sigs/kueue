@@ -5609,6 +5609,11 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						behavioral.MustCreate(ctx, k8sClient, pod)
 
 						pod.Status.Phase = corev1.PodRunning
+						pod.Status.Conditions = []corev1.PodCondition{{
+							Type:               corev1.PodScheduled,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.Now(),
+						}}
 						gomega.Expect(k8sClient.Status().Update(ctx, pod)).Should(gomega.Succeed())
 					})
 
