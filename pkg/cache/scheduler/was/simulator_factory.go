@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
+	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
@@ -65,6 +66,7 @@ func newWASSimulatorFactory(
 	ctx context.Context,
 	restConfig *rest.Config,
 	cfg *schedulerconfig.KubeSchedulerConfiguration,
+	extraRegistry frameworkruntime.Registry,
 	opts ...schedLibSimulator.SimulatorOption,
 ) (*wasSimulatorFactory, error) {
 	if restConfig == nil {
@@ -80,6 +82,11 @@ func newWASSimulatorFactory(
 	// TODO(#13534): when DRA plugins are enabled, give them the real cluster state,
 	// e.g. through a real-client informer factory or schedLibSimulator.WithSharedDRAManager.
 	informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(), 0)
+	registry, err := topologyNodeRegistry(extraRegistry)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, schedLibSimulator.WithOutOfTreeRegistry(registry))
 	schedSim, err := schedLibSimulator.NewSchedulingSimulator(withWASLogger(ctx), cfg, roClient, informerFactory, opts...)
 	if err != nil {
 		return nil, err
@@ -116,6 +123,7 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 		withNodeUnschedulable().
 		withTaintToleration().
 		withNodeAffinity().
+		withTopologyNodes().
 		withNodePorts().
 		withGangScheduling().
 		withNodeResourcesFit(schedulerconfig.LeastAllocated).
@@ -134,7 +142,7 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 // NewWASSimulatorFactory creates the scheduler-library backed simulator factory.
 // A nil restConfig means there is no API server to talk to, e.g. in unit tests.
 func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (simulator.Factory, error) {
-	factory, err := newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig())
+	factory, err := newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig(), nil)
 	if err != nil {
 		return nil, err
 	}

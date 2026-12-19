@@ -441,6 +441,12 @@ func (s *TASFlavorSnapshot) NodeLabels() map[string]string {
 	return s.nodeLabels
 }
 
+// NodeToDomain returns the tree's node-to-leaf map. The map is shared with
+// the tree and must not be mutated. A node that is not in it has no leaf.
+func (s *TASFlavorSnapshot) NodeToDomain() map[string]utiltas.TopologyDomainID {
+	return s.nodeToDomain
+}
+
 // Tolerations returns the flavor's tolerations.
 func (s *TASFlavorSnapshot) Tolerations() []corev1.Toleration {
 	return s.tolerations
