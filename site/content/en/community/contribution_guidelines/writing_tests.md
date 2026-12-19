@@ -124,9 +124,14 @@ that needs a real API server (envtest).
   Kueue's cache or controllers have seen it. Wait on a signal, such as a
   condition, a metric, or a `*AndWaitForActive` helper. For example, after
   `behavioral.ExpectWorkloadsToBeAdmitted`, also wait for
-  `behavioral.ExpectPendingWorkloadsMetric` before you update a Node, so that
-  the Workload is in Kueue's cache. Wait the same way before a `Consistently`
-  block or a single check of an outcome.
+  `behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric` before you update a
+  Node, since Kueue updates that metric when it adds an admitted Workload to
+  its cache.
+  The metric counts admitted Workloads per ClusterQueue.
+  When the next step depends on one specific Workload, check for its key in
+  `schedulerCache.Snapshot(ctx)`, as the TAS suite does.
+  Wait the same way before a `Consistently` block or a single check of an
+  outcome.
 
 - Use `Consistently` when a result should stay unchanged over time. Prefer
   a single assertion (for example, on a counter metric) when checking the
