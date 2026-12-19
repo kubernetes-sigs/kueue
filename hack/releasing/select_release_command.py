@@ -46,7 +46,12 @@ COMMANDS = (
     "unpin-release-issue",
 )
 
-COMMAND_LINE_RE = re.compile(rf"^/({'|'.join(COMMANDS)})[ \t]*$")
+CHECK_PROVENANCE_OPTION = "--check-provenance"
+
+# /wait-for-images is the only command that takes an option.
+COMMAND_LINE_RE = re.compile(
+    rf"^/((?:{'|'.join(COMMANDS)})|wait-for-images[ \t]+{CHECK_PROVENANCE_OPTION})[ \t]*$"
+)
 TITLE_RE = re.compile(r"^(?:📦 )?Release (v([0-9]+)\.([0-9]+)\.[0-9]+)$")
 PROCESSED_MARKER_RE = re.compile(r"<!--\s*processed:(\d+)\s*-->")
 PROCESSED_SECTION_START = "<!-- processed-commands-start -->"
@@ -56,12 +61,15 @@ CHANGELOG_END = "<!-- release-changelog-end -->"
 
 
 def parse_commands(comment_body: str) -> list[str]:
-    """Return all standalone release commands in comment_body in order."""
+    """Return all standalone release commands in comment_body in order.
+
+    A command given with an option is returned as "<command> <option>".
+    """
     commands: list[str] = []
     for line in comment_body.replace("\r", "").splitlines():
         match = COMMAND_LINE_RE.match(line)
         if match:
-            commands.append(match.group(1))
+            commands.append(" ".join(match.group(1).split()))
     return commands
 
 
@@ -330,7 +338,7 @@ def select_and_prepare(
             outputs["actor"] = actor
         return 1, outputs, updated_body
 
-    command = commands[0]
+    command, _, option = commands[0].partition(" ")
 
     try:
         version, branch = parse_release_version(issue_title)
@@ -344,6 +352,7 @@ def select_and_prepare(
     changelog = extract_changelog(issue_body)
     outputs = {
         "command": command,
+        "check_provenance": "true" if option == CHECK_PROVENANCE_OPTION else "false",
         "version": version,
         "branch": branch,
         "changelog": changelog,
