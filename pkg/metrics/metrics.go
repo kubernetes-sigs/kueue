@@ -45,6 +45,8 @@ type LocalQueueReference struct {
 
 type PreemptionTargetRecomputationResult string
 
+type AssignmentRecomputationReason string
+
 type TASNodeReplacementResult string
 
 const (
@@ -53,6 +55,10 @@ const (
 
 	PendingStatusActive       = "active"
 	PendingStatusInadmissible = "inadmissible"
+
+	AssignmentRecomputationReasonNoTAS                        AssignmentRecomputationReason = "NoTAS"
+	AssignmentRecomputationReasonOverlappingPreemptionTargets AssignmentRecomputationReason = "OverlappingPreemptionTargets"
+	AssignmentRecomputationReasonPreemptionLimitsExceeded     AssignmentRecomputationReason = "PreemptionLimitsExceeded"
 
 	// PreemptionTargetRecomputationResultNewTargets is recorded when the
 	// recomputation selects non-overlapping preemption targets.
@@ -153,6 +159,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `new_targets`, `deferred_fit`, or `skipped`",replica_role="one of `leader`, `follower`, or `standalone`"
 	PreemptionTargetRecomputationsTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",before_mode="nominated assignment mode, either `Fit` or `Preempt`",after_mode="final assignment mode after recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",reason="one of `NoTAS`, `OverlappingPreemptionTargets`, or `PreemptionLimitsExceeded`",replica_role="one of `leader`, `follower`, or `standalone`"
+	SchedulingAssignmentRecomputationsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `replaced`, `no_replacement`, or `multiple_node_failures`",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -537,6 +547,19 @@ The label 'result' can have the following values:
 - 'skipped' means recomputation produced neither a deferred fit nor a fit with non-overlapping targets, including cases where overlap is removed but the workload still fails the fit check.
 Globally configured custom ClusterQueue labels are also appended to the base labels.`,
 		}, append([]string{"cluster_queue", "result", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
+	SchedulingAssignmentRecomputationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "scheduling_assignment_recomputations_total",
+			Help: `The total number of completed assignment recomputations within a scheduling cycle, by assignment mode before and after recomputation and triggering reason.
+The reason 'NoTAS' indicates that the nominated topology assignment no longer fits; 'OverlappingPreemptionTargets' indicates that preemption targets overlap with those selected earlier in the cycle; 'PreemptionLimitsExceeded' indicates that the planned preemption targets exceed remaining preemption limits.
+Each completed recomputation is counted once, including when the mode is unchanged. Attempts that return a planner error are excluded because they have no final assignment mode.
+When multiple reasons apply, precedence follows the scheduler: 'OverlappingPreemptionTargets', then 'PreemptionLimitsExceeded', then 'NoTAS'.
+The after_mode includes any DeferredFit adjustment and does not imply that the workload was admitted.
+Globally configured custom ClusterQueue labels are also appended to the base labels.`,
+		}, append([]string{"cluster_queue", "before_mode", "after_mode", "reason", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 
 	TASNodeReplacementsTotal = prometheus.NewCounterVec(
@@ -1513,6 +1536,7 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ReplacedWorkloadSlicesTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	SchedulingAssignmentRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ExcessPodsDeletedTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	// Histogram vec, not cleared by gauge cleanup above.
 	WorkloadEvictionLatencySeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
@@ -1837,6 +1861,18 @@ func ReportPreemptionTargetRecomputation(cqName kueue.ClusterQueueReference, res
 	PreemptionTargetRecomputationsTotal.WithLabelValues(labels...).Inc()
 }
 
+// ReportAssignmentRecomputation records the mode transition of a completed in-cycle recomputation.
+func ReportAssignmentRecomputation(
+	cqName kueue.ClusterQueueReference,
+	beforeMode, afterMode string,
+	reason AssignmentRecomputationReason,
+	customLabelValues []string,
+	tracker *roletracker.RoleTracker,
+) {
+	labels := append([]string{string(cqName), beforeMode, afterMode, string(reason), roletracker.GetRole(tracker)}, customLabelValues...)
+	SchedulingAssignmentRecomputationsTotal.WithLabelValues(labels...).Inc()
+}
+
 // ReportTASNodeReplacement increments the counter for a TAS failed node
 // replacement outcome. The result must be one of TASNodeReplacementResultReplaced,
 // TASNodeReplacementResultNoReplacement, or TASNodeReplacementResultMultipleNodeFailures.
@@ -1922,6 +1958,7 @@ func Register() {
 		MultiKueueWorkloadNominationRounds,
 		AdmissionCyclePreemptionSkips,
 		PreemptionTargetRecomputationsTotal,
+		SchedulingAssignmentRecomputationsTotal,
 		TASNodeReplacementsTotal,
 		PendingWorkloads,
 		PendingSchedulingHashes,
