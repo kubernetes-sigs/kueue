@@ -3618,6 +3618,7 @@ func TestVariantCleanupRetryAfterFailedDelete(t *testing.T) {
 	wantParentAfterFailure := utiltestingapi.MakeWorkload("wl-12345", "default").
 		Queue("lq-no-policy").
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Annotation(cleanupAdmissionPreservedAnnotation, "true").
 		Request(corev1.ResourceCPU, "1").
 		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
 		Condition(metav1.Condition{
@@ -3648,6 +3649,7 @@ func TestVariantCleanupRetryAfterFailedDelete(t *testing.T) {
 
 	wantParentAfterRetry := wantParentAfterFailure.DeepCopy()
 	delete(wantParentAfterRetry.Labels, constants.ConcurrentAdmissionParentLabelKey)
+	delete(wantParentAfterRetry.Annotations, cleanupAdmissionPreservedAnnotation)
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
 		t.Fatal(err)
 	}
@@ -3865,6 +3867,7 @@ func TestVariantCleanupRetryAfterFailedParentLabelUpdate(t *testing.T) {
 	wantParentAfterFailure := utiltestingapi.MakeWorkload("wl-12345", "default").
 		Queue("lq-no-policy").
 		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Annotation(cleanupAdmissionPreservedAnnotation, "true").
 		Request(corev1.ResourceCPU, "1").
 		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
 		Condition(metav1.Condition{
@@ -3895,6 +3898,7 @@ func TestVariantCleanupRetryAfterFailedParentLabelUpdate(t *testing.T) {
 
 	wantParentAfterRetry := wantParentAfterFailure.DeepCopy()
 	delete(wantParentAfterRetry.Labels, constants.ConcurrentAdmissionParentLabelKey)
+	delete(wantParentAfterRetry.Annotations, cleanupAdmissionPreservedAnnotation)
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
 		t.Fatal(err)
 	}
@@ -4015,5 +4019,164 @@ func TestVariantCleanupRetryWithTerminatingVariant(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts); diff != "" {
 		t.Fatalf("unexpected parent after retry with terminating variant (-want,+got):\n%s", diff)
+	}
+}
+
+func TestVariantCleanupExternallyEmptiedVariantsEvictsParent(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	fakeNow := time.Now().Truncate(time.Second)
+
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Obj()).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		UID("wl-12345-uid").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Obj()
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lq, parent).
+		WithStatusSubresource(cq, lq, parent).
+		Build()
+
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+	r := &variantReconciler{
+		logName:     ConcurrentAdmissionController,
+		client:      cl,
+		queues:      qManager,
+		roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
+		clock:       testingclock.NewFakeClock(fakeNow),
+		recorder:    &utiltesting.EventRecorder{},
+	}
+
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile() error = %v, want nil", err)
+	}
+
+	wantParent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadEvicted,
+			Status:  metav1.ConditionTrue,
+			Reason:  "ConcurrentAdmissionDisabled",
+			Message: "ConcurrentAdmission is no longer enabled for this ClusterQueue",
+		}).
+		Obj()
+
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts); diff != "" {
+		t.Fatalf("unexpected parent after externally emptied variants cleanup (-want,+got):\n%s", diff)
+	}
+}
+
+func TestVariantCleanupRetryPreservesExistingEvictionReason(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	fakeNow := time.Now().Truncate(time.Second)
+
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Obj()).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		UID("wl-12345-uid").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "spot", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Obj()
+	variant := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+		Queue("lq-no-policy").
+		UID("wl-variant-spot-uid").
+		AllowedFlavors("spot").
+		Request(corev1.ResourceCPU, "1").
+		PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "wl-12345-uid").
+		SimpleReserveQuota("cq-no-policy", "spot", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Obj()
+
+	updateErr := apierrors.NewConflict(kueue.Resource("workloads"), parent.Name, errors.New("transient parent update conflict"))
+	failedOnce := false
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lq, parent, variant).
+		WithStatusSubresource(cq, lq, parent, variant).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if obj.GetName() == parent.Name && !failedOnce {
+					failedOnce = true
+					return updateErr
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+	r := &variantReconciler{
+		logName:     ConcurrentAdmissionController,
+		client:      cl,
+		queues:      qManager,
+		roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
+		clock:       testingclock.NewFakeClock(fakeNow),
+		recorder:    &utiltesting.EventRecorder{},
+	}
+
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+	if _, err := r.Reconcile(t.Context(), req); !errors.Is(err, updateErr) {
+		t.Fatalf("first Reconcile() error = %v, want %v", err, updateErr)
+	}
+
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(variant), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("variant workload should have been deleted before parent label update, got error: %v", err)
+	}
+
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("second Reconcile() error = %v, want nil", err)
+	}
+
+	wantParent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "spot", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadEvicted,
+			Status:  metav1.ConditionTrue,
+			Reason:  "ConcurrentAdmission",
+			Message: "The admitted flavor is no longer in the ClusterQueue",
+		}).
+		Obj()
+
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts); diff != "" {
+		t.Fatalf("unexpected parent after retry (-want,+got):\n%s", diff)
 	}
 }

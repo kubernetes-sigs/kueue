@@ -69,6 +69,12 @@ const (
 	ReasonPreemptionUngatedVariant = "PreemptionUngatedVariant"
 
 	preemptionTimeout = 5 * time.Minute
+
+	// cleanupAdmissionPreservedAnnotation marks a Parent Workload whose live
+	// admitted Variant is about to be deleted by cleanupParentAndVariants so a
+	// subsequent label-removal retry does not mistake the empty Variant family
+	// for lost admission.
+	cleanupAdmissionPreservedAnnotation = "kueue.x-k8s.io/concurrent-admission-cleanup-preserved"
 )
 
 type variantReconciler struct {
@@ -237,6 +243,13 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	if !parent.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	if _, ok := parent.Annotations[cleanupAdmissionPreservedAnnotation]; ok {
+		base := parent.DeepCopy()
+		delete(parent.Annotations, cleanupAdmissionPreservedAnnotation)
+		if err := r.client.Patch(ctx, parent, client.MergeFrom(base)); err != nil {
+			return ctrl.Result{}, fmt.Errorf("clearing cleanup annotation: %w", err)
+		}
+	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
 	if err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil {
@@ -301,7 +314,8 @@ func (r *variantReconciler) cleanupParentAndVariants(
 	// variants were already deleted (ignoring terminating variants held by
 	// external finalizers) so an admitted parent is not evicted for missing variants.
 	hasLiveVariant := slices.ContainsFunc(variants, func(v kueue.Workload) bool { return v.DeletionTimestamp.IsZero() })
-	retryingLabelRemoval := !hasLiveVariant && workload.IsAdmitted(parent) && !workload.IsFinished(parent) && !hasRemovedAdmissionFlavor(parent, flavorOrder)
+	hasCleanupPreserved := parent.Annotations[cleanupAdmissionPreservedAnnotation] == "true"
+	retryingLabelRemoval := hasCleanupPreserved && !hasLiveVariant && workload.IsAdmitted(parent) && !workload.IsFinished(parent) && !hasRemovedAdmissionFlavor(parent, flavorOrder)
 	if !retryingLabelRemoval {
 		if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
 			return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
@@ -333,13 +347,28 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		}
 	}
 	if admittedVariant != nil {
+		if admittedVariant.DeletionTimestamp.IsZero() &&
+			!hasCleanupPreserved &&
+			workload.IsAdmitted(parent) &&
+			!workload.IsEvicted(parent) &&
+			!workload.IsFinished(parent) &&
+			!hasRemovedAdmissionFlavor(parent, flavorOrder) {
+			base := parent.DeepCopy()
+			metav1.SetMetaDataAnnotation(&parent.ObjectMeta, cleanupAdmissionPreservedAnnotation, "true")
+			if err := r.client.Patch(ctx, parent, client.MergeFrom(base)); err != nil {
+				return ctrl.Result{}, fmt.Errorf("recording cleanup progress: %w", err)
+			}
+		}
 		if err := deleteVariant(admittedVariant); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
-	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
+	_, hasParentLabel := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]
+	_, hasCleanupAnnotation := parent.Annotations[cleanupAdmissionPreservedAnnotation]
+	if hasParentLabel || hasCleanupAnnotation {
 		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+		delete(parent.Annotations, cleanupAdmissionPreservedAnnotation)
 		if err := r.client.Update(ctx, parent); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
 		}
@@ -490,6 +519,7 @@ func generateVariant(parent *kueue.Workload, flavor kueue.ResourceFlavorReferenc
 	variant.Spec.PreemptionGates = slices.Clone(variant.Spec.PreemptionGates)
 	workload.EnsurePreemptionGateOnSpec(variant, controllerconsts.ConcurrentAdmissionPreemptionGate)
 	delete(variant.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+	delete(variant.Annotations, cleanupAdmissionPreservedAnnotation)
 	metav1.SetMetaDataAnnotation(&variant.ObjectMeta, controllerconsts.WorkloadAllowedResourceFlavorAnnotation, string(flavor))
 	return variant
 }
@@ -798,6 +828,10 @@ func (r *variantReconciler) syncAdmissionStatus(
 	admittedVariant := getAdmittedVariant(variants)
 	switch {
 	case admittedVariant == nil && workload.IsAdmitted(parent):
+		// Preserve an existing eviction while waiting for the parent to release quota.
+		if workload.IsEvicted(parent) {
+			return nil
+		}
 		var evicted bool
 		err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
 			evicted = workload.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
