@@ -530,6 +530,42 @@ func TestSyncAdmittedCondition(t *testing.T) {
 	}
 }
 
+func TestNotReadyOtherChecks(t *testing.T) {
+	cases := map[string]struct {
+		checks []kueue.AdmissionCheckState
+		want   []kueue.AdmissionCheckReference
+	}{
+		"no admission checks": {},
+		"only the MultiKueue check, Pending": {
+			checks: []kueue.AdmissionCheckState{{Name: "mk", State: kueue.CheckStatePending}},
+		},
+		"another check Ready": {
+			checks: []kueue.AdmissionCheckState{
+				{Name: "mk", State: kueue.CheckStatePending},
+				{Name: "prov", State: kueue.CheckStateReady},
+			},
+		},
+		"other checks Pending, Retry, Rejected and Ready": {
+			checks: []kueue.AdmissionCheckState{
+				{Name: "mk", State: kueue.CheckStatePending},
+				{Name: "pending", State: kueue.CheckStatePending},
+				{Name: "retry", State: kueue.CheckStateRetry},
+				{Name: "rejected", State: kueue.CheckStateRejected},
+				{Name: "ready", State: kueue.CheckStateReady},
+			},
+			want: []kueue.AdmissionCheckReference{"pending", "retry", "rejected"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionChecks(tc.checks...).Obj()
+			if diff := cmp.Diff(tc.want, NotReadyOtherChecks(wl, "mk")); diff != "" {
+				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestGetMaxRetryTime(t *testing.T) {
 	baseTime := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
 
