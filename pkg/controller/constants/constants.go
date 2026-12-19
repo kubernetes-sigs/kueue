@@ -94,6 +94,11 @@ const (
 	// The label is used with ConcurrentAdmission feature.
 	ConcurrentAdmissionParentLabelKey = "kueue.x-k8s.io/concurrent-admission-parent"
 
+	// ConcurrentAdmissionHandoffAnnotation is set on a Parent Workload by the ConcurrentAdmission
+	// cleanup after it promoted an admitted Variant's admission onto the Parent. It lets a retried
+	// cleanup tell that handoff apart from a Parent that never had an admitted Variant.
+	ConcurrentAdmissionHandoffAnnotation = "kueue.x-k8s.io/concurrent-admission-handoff"
+
 	// WaitForPodsReadyAnnotation is the annotation key on any Kueue-managed resource that sets
 	// per-workload timeout and recoveryTimeout, overriding those values at cluster-wide WaitForPodsReady.
 	// The value is a JSON containing timeout in seconds and recoveryTimeout in seconds.
