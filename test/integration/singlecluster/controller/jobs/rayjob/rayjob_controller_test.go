@@ -45,6 +45,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingrayjob "sigs.k8s.io/kueue/pkg/util/testingjobs/rayjob"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -854,4 +855,138 @@ var _ = ginkgo.Describe("Job controller with preemption enabled", func() {
 		gomega.Expect(createdWorkload.Status.Conditions).
 			ShouldNot(utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished))
 	})
+})
+
+var _ = ginkgo.Describe("Job controller with Concurrent Admission", ginkgo.Label("job:ray", "area:jobs"), func() {
+	const gpu corev1.ResourceName = "example.com/gpu"
+	gpuTaint := corev1.Taint{Key: "gpu", Value: "true", Effect: corev1.TaintEffectNoSchedule}
+	gpuToleration := corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule}
+	var (
+		ns                                *corev1.Namespace
+		flavorCPU, flavorGPUA, flavorGPUB *kueue.ResourceFlavor
+		cq                                *kueue.ClusterQueue
+		lq                                *kueue.LocalQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConcurrentAdmission, true)
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup())
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "concurrent-")
+
+		// Only the GPU workers tolerate the taint of the GPU flavors.
+		flavorCPU = utiltestingapi.MakeResourceFlavor("cpu-flavor").NodeLabel(instanceKey, "cpu-flavor").Obj()
+		flavorGPUA = utiltestingapi.MakeResourceFlavor("gpu-a").NodeLabel(instanceKey, "gpu-a").Taint(gpuTaint).Obj()
+		flavorGPUB = utiltestingapi.MakeResourceFlavor("gpu-b").NodeLabel(instanceKey, "gpu-b").Taint(gpuTaint).Obj()
+		behavioral.MustCreate(ctx, k8sClient, flavorCPU)
+		behavioral.MustCreate(ctx, k8sClient, flavorGPUA)
+		behavioral.MustCreate(ctx, k8sClient, flavorGPUB)
+	})
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorGPUB, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorGPUA, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorCPU, true)
+		metrics.ClearClusterQueueMetrics(kueue.ClusterQueueReference(cq.Name))
+	})
+
+	// wantFlavors maps each PodSet to its flavor. The node label of each flavor has
+	// the flavor name as its value. If wantFlavors is nil, the RayJob stays suspended.
+	ginkgo.DescribeTable("Should place the head and the GPU workers on different flavors only with explicit Variants",
+		func(explicitVariants, cpuWorkers bool, wantFlavors map[string]string) {
+			// gpu-b has no GPU quota, so only one Variant can fit.
+			cqWrapper := utiltestingapi.MakeClusterQueue("cq").
+				ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(flavorCPU.Name).Resource(corev1.ResourceCPU, "10").Resource(corev1.ResourceMemory, "10Gi").Resource(gpu, "0").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(flavorGPUA.Name).Resource(corev1.ResourceCPU, "10").Resource(corev1.ResourceMemory, "10Gi").Resource(gpu, "4").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(flavorGPUB.Name).Resource(corev1.ResourceCPU, "10").Resource(corev1.ResourceMemory, "10Gi").Resource(gpu, "0").Obj(),
+				)
+			if explicitVariants {
+				cqWrapper.ExplicitVariant("b", kueue.ResourceFlavorReference(flavorGPUB.Name), kueue.ResourceFlavorReference(flavorCPU.Name)).
+					ExplicitVariant("a", kueue.ResourceFlavorReference(flavorGPUA.Name), kueue.ResourceFlavorReference(flavorCPU.Name))
+			}
+			cq = cqWrapper.Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+			lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			jobWrapper := testingrayjob.MakeJob(jobName, ns.Name).Queue(lq.Name).
+				RequestHead(corev1.ResourceCPU, "1").
+				RequestWorkerGroup(corev1.ResourceCPU, "1")
+			if cpuWorkers {
+				cpuGroup := *jobWrapper.Spec.RayClusterSpec.WorkerGroupSpecs[0].DeepCopy()
+				cpuGroup.GroupName = "cpu-workers"
+				jobWrapper.WithWorkerGroups(jobWrapper.Spec.RayClusterSpec.WorkerGroupSpecs[0], cpuGroup)
+			}
+			job := jobWrapper.RequestWorkerGroup(gpu, "1").Obj()
+			job.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Spec.Tolerations = []corev1.Toleration{gpuToleration}
+			behavioral.MustCreate(ctx, k8sClient, job)
+			setInitStatus(job.Name, job.Namespace)
+
+			createdJob := &rayv1.RayJob{}
+			if wantFlavors == nil {
+				ginkgo.By("Checking that no Variant can admit the RayJob")
+				gomega.Eventually(func(g gomega.Gomega) {
+					workloads := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					g.Expect(behavioral.FindConcurrentAdmissionVariants(workloads.Items)).To(gomega.HaveLen(3), "one Variant for each flavor")
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Consistently(func(g gomega.Gomega) {
+					workloads := &kueue.WorkloadList{}
+					g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+					for _, wl := range workloads.Items {
+						g.Expect(workload.HasQuotaReservation(&wl)).To(gomega.BeFalse(), "workload %s", wl.Name)
+					}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).To(gomega.Succeed())
+					g.Expect(createdJob.Spec.Suspend).To(gomega.BeTrue())
+				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				return
+			}
+
+			ginkgo.By("Checking the flavor of each PodSet in the admission of the Parent Workload")
+			gomega.Eventually(func(g gomega.Gomega) {
+				workloads := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				parent := behavioral.FindConcurrentAdmissionParent(workloads.Items)
+				g.Expect(parent).NotTo(gomega.BeNil())
+				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
+				// One ResourceGroup covers all resources, so the CPU flavor is the flavor of the PodSet.
+				gotFlavors := make(map[string]string)
+				for _, psa := range parent.Status.Admission.PodSetAssignments {
+					gotFlavors[string(psa.Name)] = string(psa.Flavors[corev1.ResourceCPU])
+				}
+				g.Expect(gotFlavors).To(gomega.Equal(wantFlavors))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that the RayJob starts with the node selectors of the flavors")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).To(gomega.Succeed())
+				g.Expect(createdJob.Spec.Suspend).To(gomega.BeFalse())
+				gotNodeSelectors := map[string]string{
+					"head":      createdJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.NodeSelector[instanceKey],
+					"submitter": createdJob.Spec.SubmitterPodTemplate.Spec.NodeSelector[instanceKey],
+				}
+				for _, wg := range createdJob.Spec.RayClusterSpec.WorkerGroupSpecs {
+					gotNodeSelectors[wg.GroupName] = wg.Template.Spec.NodeSelector[instanceKey]
+				}
+				g.Expect(gotNodeSelectors).To(gomega.Equal(wantFlavors))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		},
+		ginkgo.Entry("CPU head and GPU workers", true, false, map[string]string{
+			"head":            "cpu-flavor",
+			"submitter":       "cpu-flavor",
+			"workers-group-0": "gpu-a",
+		}),
+		ginkgo.Entry("CPU head, CPU workers and GPU workers", true, true, map[string]string{
+			"head":            "cpu-flavor",
+			"submitter":       "cpu-flavor",
+			"workers-group-0": "gpu-a",
+			"cpu-workers":     "cpu-flavor",
+		}),
+		// One Variant for each flavor: the head cannot use a GPU flavor and
+		// the GPU workers cannot use cpu-flavor.
+		ginkgo.Entry("CPU head and GPU workers without explicit Variants", false, false, nil),
+	)
 })
