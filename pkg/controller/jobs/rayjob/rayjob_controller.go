@@ -54,12 +54,13 @@ const (
 
 func RegisterIntegration(m *jobframework.IntegrationManager) error {
 	return m.RegisterIntegration(FrameworkName, jobframework.IntegrationCallbacks{
-		SetupIndexes:  SetupIndexes,
-		NewJob:        newJob,
-		NewReconciler: NewReconciler,
-		SetupWebhook:  SetupRayJobWebhook,
-		JobType:       &rayv1.RayJob{},
-		AddToScheme:   rayv1.AddToScheme,
+		NewAdditionalReconcilers: []jobframework.ReconcilerFactory{newPlacementReconciler},
+		SetupIndexes:             SetupIndexes,
+		NewJob:                   newJob,
+		NewReconciler:            NewReconciler,
+		SetupWebhook:             SetupRayJobWebhook,
+		JobType:                  &rayv1.RayJob{},
+		AddToScheme:              rayv1.AddToScheme,
 		MultiKueueAdapter: ray.NewMKAdapter(copyJobSpec, copyJobStatus, getEmptyList, gvk, getManagedBy, setManagedBy,
 			ray.WithElasticReplicaSync(elasticRuntimeSync()),
 			ray.WithTerminalStatusSync(func(job *rayv1.RayJob) bool {
@@ -74,6 +75,7 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 // +kubebuilder:rbac:groups=ray.io,resources=rayjobs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=ray.io,resources=rayjobs/finalizers,verbs=get;update
 // +kubebuilder:rbac:groups=ray.io,resources=rayclusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/finalizers,verbs=update
