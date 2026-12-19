@@ -608,12 +608,14 @@ func assignGatedPodsToDomains(
 	psReq *kueue.PodSetTopologyRequest,
 	offset int32,
 	lendFreeCapacity bool) ([]podWithDomain, error) {
-	rankToDomainID := rankToDomainID(psa.TopologyAssignment)
-	rankToPod, ok, err := readRanksIfAvailable(log, psa, pods, psReq, offset, rankToDomainID, lendFreeCapacity)
+	if psReq == nil || psReq.PodIndexLabel == nil {
+		return assignGatedPodsToDomainsGreedy(log, psa, pods), nil
+	}
+	rankToPod, rankToDomainID, err := readRankMappingsIfAvailable(log, psa, pods, psReq, offset, lendFreeCapacity)
 	if err != nil {
 		return nil, err
 	}
-	if ok {
+	if rankToPod != nil {
 		if lendFreeCapacity {
 			return assignGatedPodsToDomainsByRanksLendingFreeCapacity(log, psa, pods, rankToPod, rankToDomainID), nil
 		}
@@ -741,25 +743,21 @@ func assignGatedPodsToDomainsGreedy(
 	return toUngate
 }
 
-// readRanksIfAvailable returns false when the pods cannot be placed by their ranks.
+// readRankMappingsIfAvailable returns nil mappings when the pods cannot be placed by their ranks.
 // With lendFreeCapacity, neither a pod whose rank has no domain in the topology
 // assignment nor an ungated pod outside its rank's domain makes the whole PodSet
 // fall back to greedy assignment.
-func readRanksIfAvailable(log logr.Logger,
+func readRankMappingsIfAvailable(log logr.Logger,
 	psa *kueue.PodSetAssignment,
 	pods []*corev1.Pod,
 	psReq *kueue.PodSetTopologyRequest,
 	offset int32,
-	rankToDomainID []utiltas.TopologyDomainID,
-	lendFreeCapacity bool) (map[int]*corev1.Pod, bool, error) {
-	if psReq == nil || psReq.PodIndexLabel == nil {
-		return nil, false, nil
-	}
+	lendFreeCapacity bool) (map[int]*corev1.Pod, []utiltas.TopologyDomainID, error) {
 	result, err := utiltasranks.ReadRanksForLabels(psa, pods, psReq, offset)
 	if err != nil {
 		switch {
 		case errors.Is(err, utiltasranks.ErrParseOffsetAnnotation):
-			return nil, false, err
+			return nil, nil, err
 		case errors.Is(err, utilpod.ErrLabelNotFound):
 			log.V(5).Info("pods missing index label for rank ordering", "error", err)
 		case errors.Is(err, utiltasranks.ErrInvalidSubGroupCount):
@@ -767,20 +765,21 @@ func readRanksIfAvailable(log logr.Logger,
 		default:
 			log.Error(err, "failed to read rank information from pods")
 		}
-		return nil, false, nil
+		return nil, nil, nil
 	}
 
+	domainIDsByRank := rankToDomainID(psa.TopologyAssignment)
 	for rank, pod := range result {
-		if lendFreeCapacity && rank >= len(rankToDomainID) {
+		if lendFreeCapacity && rank >= len(domainIDsByRank) {
 			continue
 		}
-		if rank >= int(*psa.Count) || rank >= len(rankToDomainID) {
+		if rank >= int(*psa.Count) || rank >= len(domainIDsByRank) {
 			// The assignment can cover fewer pods than the PodSet count (e.g. a slice size
 			// that does not evenly divide it), and an Indexed Job with completions above
 			// parallelism creates pods at ranks above the count.
 			log.V(3).Info("pod rank is out of range for the assigned topology domains, falling back to greedy assignment",
-				"pod", klog.KObj(pod), "rank", rank, "podSetCount", *psa.Count, "assignedPodCount", len(rankToDomainID))
-			return nil, false, nil
+				"pod", klog.KObj(pod), "rank", rank, "podSetCount", *psa.Count, "assignedPodCount", len(domainIDsByRank))
+			return nil, nil, nil
 		}
 		// Lending ungates a pod into another rank's domain when its own domain is full,
 		// and it counts free capacity from where the ungated pods run, so it does not
@@ -788,7 +787,7 @@ func readRanksIfAvailable(log logr.Logger,
 		if lendFreeCapacity || utilpod.HasGate(pod, kueue.TopologySchedulingGate) {
 			continue
 		}
-		expectedDomainID := rankToDomainID[rank]
+		expectedDomainID := domainIDsByRank[rank]
 		levelKeys := psa.TopologyAssignment.Levels
 		podLevelValues := utiltas.LevelValues(levelKeys, pod.Spec.NodeSelector)
 		podDomainID := utiltas.DomainID(podLevelValues)
@@ -796,11 +795,11 @@ func readRanksIfAvailable(log logr.Logger,
 		if expectedDomainID != podDomainID {
 			log.V(3).
 				Info("There is a mismatch for a running pod between the domain expected based on the rank-based ordering, and the actual node selectors", "pod", klog.KObj(pod), "rank", rank, "expectedDomainID", expectedDomainID, "actualDomainID", podDomainID)
-			return nil, false, nil
+			return nil, nil, nil
 		}
 	}
 
-	return result, true, nil
+	return result, domainIDsByRank, nil
 }
 
 func rankToDomainID(ta *kueue.TopologyAssignment) []utiltas.TopologyDomainID {
@@ -811,8 +810,9 @@ func rankToDomainID(ta *kueue.TopologyAssignment) []utiltas.TopologyDomainID {
 	rankToDomainID := make([]utiltas.TopologyDomainID, totalPodCount)
 	index := int32(0)
 	for domain := range utiltas.InternalSeqFrom(ta) {
+		domainID := utiltas.DomainID(domain.Values)
 		for s := range domain.Count {
-			rankToDomainID[index+s] = utiltas.DomainID(domain.Values)
+			rankToDomainID[index+s] = domainID
 		}
 		index += domain.Count
 	}
