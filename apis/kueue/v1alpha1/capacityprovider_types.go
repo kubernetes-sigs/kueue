@@ -98,6 +98,13 @@ type CapacityProviderStatus struct {
 }
 
 type CapacityProviderNormalizedCapacity struct {
+	// nodeListResourceVersion is the opaque resource version of the Node list
+	// used by the built-in local capacity provider to compute these flavors.
+	// An unset value means this capacity has no verifiable Node snapshot.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	NodeListResourceVersion *string `json:"nodeListResourceVersion,omitempty"`
+
 	// flavors reports capacity for each flavor and resource.
 	// The list must contain at least one flavor.
 	// It should contain the same flavors as spec.orchestratedFlavors.

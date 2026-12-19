@@ -990,6 +990,63 @@ func TestClusterQueueEffectiveQuotasPastInt64(t *testing.T) {
 	}
 }
 
+func TestClusterQueueLocalCapacityObservation(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.DynamicQuotaOrchestration: true,
+		features.DQOLocalCapacityProvider:  true,
+		features.NonTASNodeFailureRecovery: true,
+	})
+	const name = "cq-local-observation"
+	ctx, log := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+	quota := &kueue.EffectiveQuotaStatus{
+		OrchestratorRef: kueue.EffectiveQuotaStatusOrchestratorRef{Name: "dqo"},
+		LocalCapacityObservation: &kueue.LocalCapacityObservation{
+			ProviderUID:             "local-provider",
+			NodeListResourceVersion: "100",
+		},
+	}
+	cq := utiltestingapi.MakeClusterQueue(name).EffectiveQuotaStatus(quota).Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("AddClusterQueue() = %v", err)
+	}
+	oldSnapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot() = %v", err)
+	}
+
+	updated := cq.DeepCopy()
+	updated.Status.EffectiveQuotas.LocalCapacityObservation.NodeListResourceVersion = "101"
+	if err := cache.UpdateClusterQueue(log, updated); err != nil {
+		t.Fatalf("UpdateClusterQueue() = %v", err)
+	}
+	newSnapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot() = %v", err)
+	}
+	if diff := cmp.Diff(quota.LocalCapacityObservation, oldSnapshot.ClusterQueue(name).LocalCapacityObservation); diff != "" {
+		t.Errorf("Previous snapshot observation (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(updated.Status.EffectiveQuotas.LocalCapacityObservation, newSnapshot.ClusterQueue(name).LocalCapacityObservation); diff != "" {
+		t.Errorf("Updated snapshot observation (-want,+got):\n%s", diff)
+	}
+
+	inactive := updated.DeepCopy()
+	inactive.Status.Conditions = append(inactive.Status.Conditions, metav1.Condition{
+		Type: kueue.EffectiveQuotaActive, Status: metav1.ConditionFalse,
+	})
+	if err := cache.UpdateClusterQueue(log, inactive); err != nil {
+		t.Fatalf("UpdateClusterQueue() = %v", err)
+	}
+	fallbackSnapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot() = %v", err)
+	}
+	if got := fallbackSnapshot.ClusterQueue(name).LocalCapacityObservation; got != nil {
+		t.Errorf("Observation with inactive effective quota = %+v, want nil", got)
+	}
+}
+
 func TestClusterQueueLabels(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
 	const cqName = "cq"

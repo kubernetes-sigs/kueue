@@ -47,6 +47,9 @@ type WorkloadStatusApplyConfiguration struct {
 	// requeueState holds the re-queue state
 	// when a workload meets Eviction with PodsReadyTimeout reason.
 	RequeueState *RequeueStateApplyConfiguration `json:"requeueState,omitempty"`
+	// nodeFailureRecovery records the node that caused an early eviction
+	// until the scheduler reserves quota for the workload again.
+	NodeFailureRecovery *NodeFailureRecoveryStatusApplyConfiguration `json:"nodeFailureRecovery,omitempty"`
 	// reclaimablePods keeps track of the number pods within a podset for which
 	// the resource reservation is no longer needed.
 	ReclaimablePods []ReclaimablePodApplyConfiguration `json:"reclaimablePods,omitempty"`
@@ -117,6 +120,14 @@ func (b *WorkloadStatusApplyConfiguration) WithAdmission(value *AdmissionApplyCo
 // If called multiple times, the RequeueState field is set to the value of the last call.
 func (b *WorkloadStatusApplyConfiguration) WithRequeueState(value *RequeueStateApplyConfiguration) *WorkloadStatusApplyConfiguration {
 	b.RequeueState = value
+	return b
+}
+
+// WithNodeFailureRecovery sets the NodeFailureRecovery field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NodeFailureRecovery field is set to the value of the last call.
+func (b *WorkloadStatusApplyConfiguration) WithNodeFailureRecovery(value *NodeFailureRecoveryStatusApplyConfiguration) *WorkloadStatusApplyConfiguration {
+	b.NodeFailureRecovery = value
 	return b
 }
 

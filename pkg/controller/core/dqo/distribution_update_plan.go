@@ -94,6 +94,7 @@ func planEffectiveQuotasUpdates(
 	targetClusterQueues []kueue.ClusterQueue,
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
+	observation *kueue.LocalCapacityObservation,
 ) []updatePlan {
 	updates := make([]updatePlan, 0, len(targetClusterQueues)+len(targetCohorts))
 	add := func(
@@ -102,13 +103,18 @@ func planEffectiveQuotasUpdates(
 		specResourceGroups []kueue.ResourceGroup,
 		currentResourceGroups []kueue.ResourceGroup,
 	) {
+		participantID := getParticipantID(kind, obj.GetName())
 		final := buildEffectiveQuotas(
 			orchestratorName,
 			kind,
 			specResourceGroups,
 			allocatedQuantities,
-			getParticipantID(kind, obj.GetName()),
+			participantID,
 		)
+		if cq, ok := obj.(*kueue.ClusterQueue); ok && observation != nil && cq.Spec.CohortName == "" &&
+			allQuotasAllocated(specResourceGroups, allocatedQuantities, participantID) {
+			final.LocalCapacityObservation = observation
+		}
 		updates = append(updates, planEffectiveQuotasUpdate(obj, kind, currentResourceGroups, final))
 	}
 	for i := range targetClusterQueues {

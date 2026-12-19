@@ -619,6 +619,7 @@ func (c *Cache) snapshotClusterQueue(
 		AdmissionChecks:               utilmaps.DeepCopySets(cq.AdmissionChecks),
 		ResourceNode:                  cq.resourceNode.Clone(),
 		ConcurrentAdmissionPolicy:     cq.ConcurrentAdmissionPolicy,
+		LocalCapacityObservation:      cq.localCapacityObservation.DeepCopy(),
 		TASFlavors:                    make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot),
 		tasOnly:                       cq.isTASOnly(),
 		flavorsForProvReqACs:          cq.flavorsWithProvReqAdmissionCheck(),

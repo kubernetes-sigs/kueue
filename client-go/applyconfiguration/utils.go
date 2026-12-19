@@ -174,6 +174,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.FlavorUsageApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("KubeConfig"):
 		return &kueuev1beta2.KubeConfigApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("LocalCapacityObservation"):
+		return &kueuev1beta2.LocalCapacityObservationApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("LocalQueue"):
 		return &kueuev1beta2.LocalQueueApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("LocalQueueAdmissionFairSharingStatus"):
@@ -198,6 +200,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.MultiKueueConfigApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("MultiKueueConfigSpec"):
 		return &kueuev1beta2.MultiKueueConfigSpecApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("NodeFailureRecoveryStatus"):
+		return &kueuev1beta2.NodeFailureRecoveryStatusApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodSet"):
 		return &kueuev1beta2.PodSetApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodSetAssignment"):

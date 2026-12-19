@@ -860,6 +860,11 @@ func (in *WaitForPodsReady) DeepCopyInto(out *WaitForPodsReady) {
 		*out = new(v1.Duration)
 		**out = **in
 	}
+	if in.NodeFailureRecoveryGracePeriod != nil {
+		in, out := &in.NodeFailureRecoveryGracePeriod, &out.NodeFailureRecoveryGracePeriod
+		*out = new(v1.Duration)
+		**out = **in
+	}
 	if in.UnscheduledTimeout != nil {
 		in, out := &in.UnscheduledTimeout, &out.UnscheduledTimeout
 		*out = new(v1.Duration)

@@ -31,6 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/core/localcapacity"
+	"sigs.k8s.io/kueue/pkg/features"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 )
 
@@ -59,8 +62,11 @@ func providerNotReadyMessage(cp *kueuealpha.CapacityProvider) string {
 }
 
 // reconcileDiscovery performs Phase 1 reconciliation: aggregates normalized capacities across referenced CapacityProviders.
-func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueuealpha.DynamicQuotaOrchestrator) error {
+func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueuealpha.DynamicQuotaOrchestrator) (*kueue.LocalCapacityObservation, error) {
 	aggregatedCapacity := make(map[kueuealpha.ResourceFlavorReference]corev1.ResourceList)
+	var observation *kueue.LocalCapacityObservation
+	observeLocalCapacity := features.Enabled(features.NonTASNodeFailureRecovery) &&
+		len(orchestrator.Spec.CapacityDiscovery.Providers) == 1
 
 	for _, providerContribution := range orchestrator.Spec.CapacityDiscovery.Providers {
 		var capacityProvider kueuealpha.CapacityProvider
@@ -73,9 +79,9 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 					fmt.Sprintf("CapacityProvider %q not found", providerContribution.Name),
 				)
 				orchestrator.Status.EffectiveCapacity = nil
-				return nil
+				return nil, nil
 			}
-			return err
+			return nil, err
 		}
 
 		if message := providerNotReadyMessage(&capacityProvider); message != "" {
@@ -86,10 +92,19 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 				message,
 			)
 			orchestrator.Status.EffectiveCapacity = nil
-			return nil
+			return nil, nil
 		}
 
-		aggregateProviderCapacity(capacityProvider.Status.Capacity, capacityProvider.Spec.OrchestratedFlavors, providerContribution.EffectiveCapacityMultiplier, aggregatedCapacity)
+		capacity := capacityProvider.Status.Capacity
+		aggregateProviderCapacity(capacity, capacityProvider.Spec.OrchestratedFlavors, providerContribution.EffectiveCapacityMultiplier, aggregatedCapacity)
+		if observeLocalCapacity && capacityProvider.Spec.ControllerName == localcapacity.ControllerName &&
+			capacityProvider.UID != "" && capacity != nil && capacity.NodeListResourceVersion != nil &&
+			*capacity.NodeListResourceVersion != "" {
+			observation = &kueue.LocalCapacityObservation{
+				ProviderUID:             string(capacityProvider.UID),
+				NodeListResourceVersion: *capacity.NodeListResourceVersion,
+			}
+		}
 	}
 
 	if len(aggregatedCapacity) > maxEffectiveCapacityFlavors {
@@ -101,7 +116,7 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 				len(aggregatedCapacity), maxEffectiveCapacityFlavors),
 		)
 		orchestrator.Status.EffectiveCapacity = nil
-		return nil
+		return nil, nil
 	}
 
 	effectiveCapacityFlavors := make([]kueuealpha.EffectiveCapacityFlavor, 0, len(aggregatedCapacity))
@@ -115,7 +130,7 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 					flavorName, n, maxEffectiveCapacityResourcesPerFlavor),
 			)
 			orchestrator.Status.EffectiveCapacity = nil
-			return nil
+			return nil, nil
 		}
 		effectiveCapacityFlavors = append(effectiveCapacityFlavors, kueuealpha.EffectiveCapacityFlavor{
 			Name:      flavorName,
@@ -127,7 +142,7 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 		Flavors: effectiveCapacityFlavors,
 	}
 	r.setDiscoveryCondition(orchestrator, metav1.ConditionTrue, kueuealpha.DynamicQuotaOrchestratorReasonComputed, "Aggregated capacity successfully computed")
-	return nil
+	return observation, nil
 }
 
 // aggregateProviderCapacity scales and adds flavor resource quantities from a single CapacityProvider into the running aggregated total,

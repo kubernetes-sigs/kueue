@@ -208,6 +208,9 @@ func waitForPodsReady(cfg *configapi.WaitForPodsReady) *waitForPodsReadyConfig {
 		timeout: cfg.Timeout.Duration,
 	}
 	result.recoveryTimeout = waitforpodsready.RecoveryTimeout(cfg)
+	if cfg.NodeFailureRecoveryGracePeriod != nil {
+		result.nodeFailureRecoveryGracePeriod = cfg.NodeFailureRecoveryGracePeriod.Duration
+	}
 	if waitforpodsready.PodsScheduledTrackingEnabled(cfg) {
 		result.unscheduledTimeout = &cfg.UnscheduledTimeout.Duration
 	}

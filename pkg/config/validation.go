@@ -315,6 +315,21 @@ func validateWaitForPodsReady(c *configapi.Configuration) field.ErrorList {
 		allErrs = append(allErrs, field.Forbidden(waitForPodsReadyPath.Child("unscheduledTimeout"),
 			"requires the WaitForPodsReadyUnscheduledTimeout feature gate"))
 	}
+	if c.WaitForPodsReady != nil && c.WaitForPodsReady.NodeFailureRecoveryGracePeriod != nil {
+		grace := c.WaitForPodsReady.NodeFailureRecoveryGracePeriod
+		path := waitForPodsReadyPath.Child("nodeFailureRecoveryGracePeriod")
+		recoveryTimeout := waitforpodsready.RecoveryTimeout(c.WaitForPodsReady)
+		switch {
+		case !features.Enabled(features.NonTASNodeFailureRecovery):
+			allErrs = append(allErrs, field.Forbidden(path, "requires the NonTASNodeFailureRecovery feature gate"))
+		case !waitforpodsready.Enabled(c.WaitForPodsReady):
+			allErrs = append(allErrs, field.Forbidden(path, "requires WaitForPodsReady"))
+		case grace.Duration <= 0:
+			allErrs = append(allErrs, field.Invalid(path, grace, "must be greater than 0"))
+		case recoveryTimeout == nil || grace.Duration >= *recoveryTimeout:
+			allErrs = append(allErrs, field.Invalid(path, grace, "must be shorter than the recovery timeout"))
+		}
+	}
 	if !waitforpodsready.Enabled(c.WaitForPodsReady) {
 		return allErrs
 	}

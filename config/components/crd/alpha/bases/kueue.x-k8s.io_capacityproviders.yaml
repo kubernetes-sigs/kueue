@@ -158,6 +158,13 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  nodeListResourceVersion:
+                    description: |-
+                      nodeListResourceVersion is the opaque resource version of the Node list
+                      used by the built-in local capacity provider to compute these flavors.
+                      An unset value means this capacity has no verifiable Node snapshot.
+                    maxLength: 128
+                    type: string
                 required:
                 - flavors
                 type: object

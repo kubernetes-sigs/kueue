@@ -745,6 +745,11 @@ type WorkloadStatus struct {
 	// +optional
 	RequeueState *RequeueState `json:"requeueState,omitempty"`
 
+	// nodeFailureRecovery records the node that caused an early eviction
+	// until the scheduler reserves quota for the workload again.
+	// +optional
+	NodeFailureRecovery *NodeFailureRecoveryStatus `json:"nodeFailureRecovery,omitempty"`
+
 	// reclaimablePods keeps track of the number pods within a podset for which
 	// the resource reservation is no longer needed.
 	// +optional
@@ -872,6 +877,28 @@ type UnhealthyNode struct {
 	Name string `json:"name"`
 }
 
+// NodeFailureRecoveryStatus carries the failed node across early eviction and readmission.
+type NodeFailureRecoveryStatus struct {
+	// nodeName identifies the failed node.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName,omitempty"`
+	// nodeUID identifies the failed node instance.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	NodeUID string `json:"nodeUID,omitempty"`
+	// failedSince identifies the Ready transition for this failure.
+	// +required
+	FailedSince metav1.Time `json:"failedSince,omitempty,omitzero"`
+	// recoveryDeadline is the deadline at which the ordinary recovery
+	// timeout would have allowed the workload to requeue.
+	// +required
+	RecoveryDeadline metav1.Time `json:"recoveryDeadline,omitempty,omitzero"`
+}
+
+// RequeueState records the delay and retry count after an eviction.
 type RequeueState struct {
 	// count records the number of times a workload has been re-queued
 	// When a deactivated (`.spec.activate`=`false`) workload is reactivated (`.spec.activate`=`true`),
