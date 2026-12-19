@@ -1292,6 +1292,10 @@ func TestReconcile(t *testing.T) {
 		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
 		Obj()
 	requestOwnedTemplate1.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+	requestOwnedTemplate2 := baseTemplate2.Clone().
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
+		Obj()
+	requestOwnedTemplate2.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 
 	apiDefaultedTemplate1 := identicalTemplate1.DeepCopy()
 	apiDefaultedTemplate2 := identicalTemplate2.DeepCopy()
@@ -2258,6 +2262,70 @@ func TestReconcile(t *testing.T) {
 			configs:   []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests:  []autoscaling.ProvisioningRequest{},
 			templates: []corev1.PodTemplate{*identicalForeignOwnedTemplate1},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: baseRequest.DeepCopy(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				baseTemplate1.Name: baseTemplate1.Clone().
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+				baseTemplate2.Name: baseTemplate2.Clone().
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+			},
+			wantPodTemplateOwnershipUpdates: []string{
+				baseTemplate1.Name,
+				baseTemplate2.Name,
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "ProvisioningRequestCreated",
+					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+				},
+			},
+		},
+		"pre-existing identical PodTemplate owned by own ProvisioningRequest is not replaced": {
+			// Simulates cache lag: ProvisioningRequest exists on the API server (Create returns
+			// AlreadyExists) but is not in cache yet, while its matching PodTemplates are visible.
+			interceptorFuncsCreate: func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*autoscaling.ProvisioningRequest); ok {
+					return errProvisioningRequestExists
+				}
+				return client.Create(ctx, obj, opts...)
+			},
+			workload:           baseWorkload.DeepCopy(),
+			checks:             []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:            []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:            []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests:           []autoscaling.ProvisioningRequest{},
+			templates:          []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy(), *requestOwnedTemplate2.DeepCopy()},
+			wantReconcileError: errProvisioningRequestExists,
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.DeepCopy(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				baseTemplate1.Name: requestOwnedTemplate1.DeepCopy(),
+				baseTemplate2.Name: requestOwnedTemplate2.DeepCopy(),
+			},
+			templateCmpOptions:              tmplCmpOptionsWithRestartPolicy,
+			wantPodTemplateOwnershipUpdates: []string{},
+		},
+		"pre-existing identical PodTemplate owned by another ProvisioningRequest is replaced": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{},
+			templates: []corev1.PodTemplate{
+				*baseTemplate1.Clone().
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "other-pr", "other-uid").
+					Obj(),
+			},
 			wantWorkloads: map[string]*kueue.Workload{
 				baseWorkload.GetName(): baseWorkload.DeepCopy(),
 			},
