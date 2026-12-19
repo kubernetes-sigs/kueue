@@ -111,6 +111,7 @@ var (
 	errClusterProfileGateDisabled = errors.New("MultiKueueClusterProfile feature gate is disabled")
 	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
 	errBearerTokenFileNotAllowed  = errors.New("bearerTokenFile is not allowed")
+	errUntrustedServerEndpoint    = errors.New("untrusted server endpoint")
 	errKubeConfigPathEmpty        = errors.New("kubeconfig path must not be empty")
 	errStatusUpdateFailed         = errors.New("failed to update MultiKueueCluster status")
 
@@ -1547,7 +1548,7 @@ func validateRestConfig(restConfig *rest.Config, opts validateRestConfigOptions)
 	}
 	// lowercase the host to allow FQDN with uppercase letters
 	if !isValidHostname(strings.ToLower(restConfig.Host)) {
-		return errors.New("untrusted server endpoint")
+		return errUntrustedServerEndpoint
 	}
 	if restConfig.Username != "" || restConfig.Password != "" {
 		return errors.New("basic auth is not allowed")
@@ -1566,10 +1567,7 @@ func isValidHostname(server string) bool {
 	if err != nil {
 		return false
 	}
-	host, _, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		host = u.Host // If no port is present
-	}
+	host := u.Hostname()
 	// Check if host is a valid IP
 	if net.ParseIP(host) != nil {
 		return true

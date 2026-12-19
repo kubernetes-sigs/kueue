@@ -1923,6 +1923,99 @@ func TestValidateKubeconfig(t *testing.T) {
 	}
 }
 
+func TestValidateRestConfig(t *testing.T) {
+	cases := map[string]struct {
+		cfg     *rest.Config
+		wantErr error
+	}{
+		"ipv6 loopback without port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]",
+			},
+		},
+		"ipv6 address without port": {
+			cfg: &rest.Config{
+				Host: "https://[2001:db8::1]",
+			},
+		},
+		"ipv6 with port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]:6443",
+			},
+		},
+		"ipv4 without port": {
+			cfg: &rest.Config{
+				Host: "https://10.10.10.10",
+			},
+		},
+		"ipv4 with port": {
+			cfg: &rest.Config{
+				Host: "https://10.10.10.10:6443",
+			},
+		},
+		"dns hostname without port": {
+			cfg: &rest.Config{
+				Host: "https://api.worker.example.com",
+			},
+		},
+		"dns hostname with port": {
+			cfg: &rest.Config{
+				Host: "https://api.worker.example.com:6443",
+			},
+		},
+		"uppercase dns hostname": {
+			cfg: &rest.Config{
+				Host: "https://API.Worker.Example.COM:6443",
+			},
+		},
+		"malformed ipv6 unclosed bracket": {
+			cfg: &rest.Config{
+				Host: "https://[::1",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"unbracketed ipv6": {
+			cfg: &rest.Config{
+				Host: "https://::1",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"ipv6 with invalid port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]:notaport",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"empty host": {
+			cfg: &rest.Config{
+				Host: "https://",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"empty string": {
+			cfg: &rest.Config{
+				Host: "",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"invalid dns hostname": {
+			cfg: &rest.Config{
+				Host: "https://invalid_host.example.com",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := validateRestConfig(tc.cfg, validateRestConfigOptions{})
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClustersReconcilerEventFilters(t *testing.T) {
 	baseCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
 		KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).Obj()
