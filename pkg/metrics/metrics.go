@@ -395,6 +395,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	ClusterQueueResourceLendingLimit *prometheus.GaugeVec
 
 	// +metricsdoc:group=optional_clusterqueue_resources
+	// +metricsdoc:labels=cohort="the name of the Cohort",cluster_queue="the name of the ClusterQueue",flavor="the resource flavor name",resource="the resource name",replica_role="one of `leader`, `follower`, or `standalone`"
+	ClusterQueueLendableUnusedQuota *prometheus.GaugeVec
+
+	// +metricsdoc:group=optional_clusterqueue_resources
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",cohort="the name of the Cohort",replica_role="one of `leader`, `follower`, or `standalone`"
 	ClusterQueueWeightedShare *prometheus.GaugeVec
 
@@ -405,6 +409,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=cohort
 	// +metricsdoc:labels=cohort="the name of the Cohort",flavor="the resource flavor name",resource="the resource name",replica_role="one of `leader`, `follower`, or `standalone`"
 	CohortSubtreeQuota *prometheus.GaugeVec
+
+	// +metricsdoc:group=cohort
+	// +metricsdoc:labels=cohort="the name of the Cohort",flavor="the resource flavor name",resource="the resource name",replica_role="one of `leader`, `follower`, or `standalone`"
+	CohortLendableUnusedQuota *prometheus.GaugeVec
 
 	// +metricsdoc:group=cohort
 	// +metricsdoc:labels=cohort="the name of the Cohort",priority_class="the priority class name",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -1143,6 +1151,15 @@ admission penalties, divided by the LocalQueue's fair sharing weight`,
 	)
 	trackGaugeVec(ClusterQueueResourceLendingLimit, gaugeCleanupScopeClusterQueueResource)
 
+	ClusterQueueLendableUnusedQuota = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "cluster_queue_lendable_unused_quota",
+			Help:      `Reports the ClusterQueue's unused quota that it can lend to its cohort, per flavor-resource pair: nominal quota minus quota reservations, capped by the lending limit. Quota that other ClusterQueues already borrow is not subtracted; see kueue_cohort_lendable_unused_quota. Reports 0 for ClusterQueues that are inactive (pending/stopped/terminating) or have no cohort.`,
+		}, append([]string{"cohort", "cluster_queue", "flavor", "resource", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+	trackGaugeVec(ClusterQueueLendableUnusedQuota, gaugeCleanupScopeClusterQueueResource)
+
 	ClusterQueueWeightedShare = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
@@ -1177,6 +1194,15 @@ If the Cohort has a weight of zero and is borrowing, this will return NaN.`,
 		}, append([]string{"cohort", "flavor", "resource", "replica_role"}, cohortMetricLabels...),
 	)
 	trackGaugeVec(CohortSubtreeQuota, gaugeCleanupScopeCohort)
+
+	CohortLendableUnusedQuota = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "cohort_lendable_unused_quota",
+			Help:      `Reports the unused quota that the Cohort can lend, per flavor-resource pair: the quota shared within its subtree minus the quota reservations charged against it, capped by the Cohort's lending limit. For a Cohort without a parent, this is the unused quota its ClusterQueues can still borrow, excluding inactive (pending/stopped/terminating) ClusterQueues as lenders. For inactive ClusterQueues, only reservations above nominal quota count. Quota left in ancestor Cohorts is not included. Series is absent when the value is zero.`,
+		}, append([]string{"cohort", "flavor", "resource", "replica_role"}, cohortMetricLabels...),
+	)
+	trackGaugeVec(CohortLendableUnusedQuota, gaugeCleanupScopeCohort)
 
 	CohortSubtreeAdmittedWorkloadsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -1619,6 +1645,18 @@ func ReportClusterQueueQuotas(cohort kueue.CohortReference, queue, flavor, resou
 	ClusterQueueResourceLendingLimit.WithLabelValues(labels...).Set(lending)
 }
 
+func ReportClusterQueueLendableUnusedQuota(
+	cohort kueue.CohortReference,
+	queue, flavor,
+	resource string,
+	lendable float64,
+	customLabelValues []string,
+	tracker *roletracker.RoleTracker,
+) {
+	labels := append([]string{string(cohort), queue, flavor, resource, roletracker.GetRole(tracker)}, customLabelValues...)
+	ClusterQueueLendableUnusedQuota.WithLabelValues(labels...).Set(lendable)
+}
+
 func ReportCohortSubtreeQuota(
 	cohort kueue.CohortReference,
 	flavor kueue.ResourceFlavorReference,
@@ -1636,6 +1674,18 @@ func ReportCohortSubtreeAdmittedWorkload(cohort kueue.CohortReference, priorityC
 	CohortSubtreeAdmittedWorkloadsTotal.WithLabelValues(labels...).Inc()
 }
 
+func ReportCohortLendableUnusedQuota(
+	cohort kueue.CohortReference,
+	flavor kueue.ResourceFlavorReference,
+	resource corev1.ResourceName,
+	lendable float64,
+	customLabelValues []string,
+	tracker *roletracker.RoleTracker,
+) {
+	labels := append([]string{string(cohort), string(flavor), string(resource), roletracker.GetRole(tracker)}, customLabelValues...)
+	CohortLendableUnusedQuota.WithLabelValues(labels...).Set(lendable)
+}
+
 func cohortPartialMatchLabels(cohort kueue.CohortReference, flavor, resource string) prometheus.Labels {
 	lbls := prometheus.Labels{"cohort": string(cohort)}
 	if len(flavor) != 0 {
@@ -1650,6 +1700,11 @@ func cohortPartialMatchLabels(cohort kueue.CohortReference, flavor, resource str
 func ClearCohortSubtreeQuota(cohort kueue.CohortReference, flavor kueue.ResourceFlavorReference, resource corev1.ResourceName) {
 	lbls := cohortPartialMatchLabels(cohort, string(flavor), string(resource))
 	CohortSubtreeQuota.DeletePartialMatch(lbls)
+}
+
+func ClearCohortLendableUnusedQuota(cohort kueue.CohortReference, flavor kueue.ResourceFlavorReference, resource corev1.ResourceName) {
+	lbls := cohortPartialMatchLabels(cohort, string(flavor), string(resource))
+	CohortLendableUnusedQuota.DeletePartialMatch(lbls)
 }
 
 func ReportCohortSubtreeResourceReservations(
@@ -1882,6 +1937,7 @@ func ClearClusterQueueResourceQuotas(cqName, flavor, resource string) {
 	ClusterQueueResourceNominalQuota.DeletePartialMatch(lbls)
 	ClusterQueueResourceBorrowingLimit.DeletePartialMatch(lbls)
 	ClusterQueueResourceLendingLimit.DeletePartialMatch(lbls)
+	ClusterQueueLendableUnusedQuota.DeletePartialMatch(lbls)
 }
 
 func ClearClusterQueueResourceUsage(cqName, flavor, resource string) {
@@ -1953,11 +2009,13 @@ func Register() {
 		ClusterQueueResourceNominalQuota,
 		ClusterQueueResourceBorrowingLimit,
 		ClusterQueueResourceLendingLimit,
+		ClusterQueueLendableUnusedQuota,
 		ClusterQueueWeightedShare,
 		ClusterQueueInfo,
 		CohortInfo,
 		CohortWeightedShare,
 		CohortSubtreeQuota,
+		CohortLendableUnusedQuota,
 		CohortSubtreeAdmittedWorkloadsTotal,
 		CohortSubtreeResourceReservations,
 		CohortSubtreeAdmittedActiveWorkloads,

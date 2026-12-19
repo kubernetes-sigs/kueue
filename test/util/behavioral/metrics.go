@@ -405,6 +405,18 @@ func ExpectCQResourceReservations(cq *kueue.ClusterQueue, flavor, resource strin
 	expectGaugeMetric(metrics.ClusterQueueResourceReservations, lvs, gomega.Equal(value))
 }
 
+func ExpectCQLendableUnusedQuota(cq *kueue.ClusterQueue, flavor, resource string, value float64) {
+	ginkgo.GinkgoHelper()
+	lvs := []string{string(cq.Spec.CohortName), cq.Name, flavor, resource, roletracker.RoleStandalone}
+	expectCollectedGaugeMetric(metrics.ClusterQueueLendableUnusedQuota, lvs, gomega.Equal(value))
+}
+
+func ExpectCohortLendableUnusedQuota(cohortName, flavor, resource string, value float64, customLabels ...string) {
+	ginkgo.GinkgoHelper()
+	lvs := append([]string{cohortName, flavor, resource, roletracker.RoleStandalone}, customLabels...)
+	expectCollectedGaugeMetric(metrics.CohortLendableUnusedQuota, lvs, gomega.Equal(value))
+}
+
 func ExpectCQResourcePendingMetric(cq *kueue.ClusterQueue, resource string, matcher gomegatypes.GomegaMatcher) {
 	ginkgo.GinkgoHelper()
 	lvs := []string{cq.Name, resource, roletracker.RoleStandalone}

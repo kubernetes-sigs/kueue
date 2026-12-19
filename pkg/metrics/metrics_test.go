@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -326,6 +327,30 @@ func TestReportAndCleanupClusterQueueUsage(t *testing.T) {
 
 	expectFilteredMetricsCount(t, ClusterQueueResourceUsage, 1, "cluster_queue", "queue")
 	expectFilteredMetricsCount(t, ClusterQueueResourceUsage, 0, "cluster_queue", "queue", "flavor", "flavor", "resource", "res2")
+}
+
+func TestReportAndCleanupClusterQueueLendableUnusedQuota(t *testing.T) {
+	ReportClusterQueueLendableUnusedQuota("cohort", "queue", "flavor", "res", 5, nil, nil)
+	ReportClusterQueueLendableUnusedQuota("cohort", "queue", "flavor2", "res", 3, nil, nil)
+
+	expectFilteredMetricsCount(t, ClusterQueueLendableUnusedQuota, 2, "cluster_queue", "queue")
+
+	ClearClusterQueueResourceMetrics("queue")
+
+	expectFilteredMetricsCount(t, ClusterQueueLendableUnusedQuota, 0, "cluster_queue", "queue")
+}
+
+func TestReportAndCleanupCohortLendableUnusedQuota(t *testing.T) {
+	ReportCohortLendableUnusedQuota("cohort", "flavor", corev1.ResourceCPU, 7, nil, nil)
+	ReportCohortLendableUnusedQuota("cohort", "flavor2", corev1.ResourceCPU, 2, nil, nil)
+
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 2, "cohort", "cohort")
+
+	ClearCohortLendableUnusedQuota("cohort", "flavor2", corev1.ResourceCPU)
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 1, "cohort", "cohort")
+
+	ClearCohortMetrics("cohort")
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 0, "cohort", "cohort")
 }
 
 func TestReportMultiKueueWorkloadDispatched(t *testing.T) {
