@@ -196,6 +196,8 @@ func TestNodeFailureReconciler(t *testing.T) {
 	// label, which can differ from the Node name.
 	nodeObjectName := "node-object-name"
 	nodeWithDifferentName := testingnode.MakeNode(nodeObjectName).Label(corev1.LabelHostname, nodeName)
+	workloadWithTwoNodesAndUnhealthyNode := workloadWithTwoNodes.DeepCopy()
+	workloadWithTwoNodesAndUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName2}}
 	workloadWithTwoNodesAndQueue := workloadWithTwoNodes.DeepCopy()
 	workloadWithTwoNodesAndQueue.Spec.QueueName = "lq"
 	cqKind := configapi.SourceKindClusterQueue
@@ -440,6 +442,24 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+		},
+		"Node Deleted, TASFailedNodeReplacement feature gate off - not marked as unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			initObjs: []client.Object{
+				baseWorkload.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+		},
+		"Node Deleted, another node already unhealthy, TASFailedNodeReplacement feature gate off - not evicted": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			initObjs: []client.Object{
+				workloadWithTwoNodesAndUnhealthyNode.DeepCopy(),
+				basePod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName2}},
 		},
 		"Node Deleted, late pod exists for reassigned workload -> UnhealthyNodes not polluted": {
 			initObjs: []client.Object{
@@ -1501,8 +1521,9 @@ func TestGetWorkloadStatus(t *testing.T) {
 
 func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 	cases := map[string]struct {
-		pod  *corev1.Pod
-		want []string
+		featureGates map[featuregate.Feature]bool
+		pod          *corev1.Pod
+		want         []string
 	}{
 		"pending pod queues the hostname from its nodeSelector": {
 			pod: testingpod.MakePod("pending", "ns").
@@ -1543,9 +1564,27 @@ func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 				StatusPhase(corev1.PodPending).
 				Obj(),
 		},
+		"TASFailedNodeReplacement feature gate off: pending pod queues nothing": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			pod: testingpod.MakePod("pending", "ns").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				NodeSelector(corev1.LabelHostname, "x1").
+				StatusPhase(corev1.PodPending).
+				Obj(),
+		},
+		"TASFailedNodeReplacement feature gate off: terminated pod queues nothing": {
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacement: false},
+			pod: testingpod.MakePod("failed", "ns").
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				NodeSelector(corev1.LabelHostname, "x1").
+				NodeName("node-x1").
+				StatusPhase(corev1.PodFailed).
+				Obj(),
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			q := &recordingQueue{TypedRateLimitingInterface: workqueue.NewTypedRateLimitingQueue(
 				workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())}
