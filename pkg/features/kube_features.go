@@ -1041,6 +1041,15 @@ const (
 	// workload tolerates downscaling.
 	PartialPreemption featuregate.Feature = "PartialPreemption"
 
+	// owner: @zhengchenyu
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/975
+	//
+	// PartialPreemptionPriorityOrder makes partial preemption take from the victims of one
+	// preemption band before it touches the next: it shrinks the victims of a band, then
+	// evicts them, instead of shrinking every victim before it evicts any. This keeps a more
+	// appealing victim from giving capacity while a less appealing one still could.
+	PartialPreemptionPriorityOrder featuregate.Feature = "PartialPreemptionPriorityOrder"
+
 	// owner: @jigisha620
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
 	//
@@ -1171,6 +1180,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
+	PartialPreemptionPriorityOrder:                      {PartialPreemption},
 }
 
 // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
@@ -1683,6 +1693,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	PartialPreemption: {
+		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	PartialPreemptionPriorityOrder: {
 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
 	},
 

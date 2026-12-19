@@ -659,3 +659,117 @@ func TestBuildBuckets(t *testing.T) {
 		})
 	}
 }
+
+// TestCacheIteratorBands covers how the bucket cursors and the segments of the
+// cache-backed iterator split the candidates into bands. The band rule itself is
+// covered by TestIterBands, over a plain segmentCursor.
+func TestCacheIteratorBands(t *testing.T) {
+	cases := map[string]struct {
+		segments [numSegments][]*bucket
+		want     [][]string
+	}{
+		"a priority change inside a bucket starts a new band": {
+			segments: func() [numSegments][]*bucket {
+				var s [numSegments][]*bucket
+				s[0] = []*bucket{segmentBucket([]*workload.Info{
+					candidateInfo(t, "a", preemptorCQName, 1),
+					candidateInfo(t, "b", preemptorCQName, 2),
+					candidateInfo(t, "c", preemptorCQName, 2),
+				}, false)}
+				return s
+			}(),
+			want: [][]string{{"a"}, {"b", "c"}},
+		},
+		"a later segment starts a new band with the same priority": {
+			segments: func() [numSegments][]*bucket {
+				var s [numSegments][]*bucket
+				s[0] = []*bucket{segmentBucket([]*workload.Info{candidateInfo(t, "a", preemptorCQName, 1)}, false)}
+				s[3] = []*bucket{segmentBucket([]*workload.Info{candidateInfo(t, "b", preemptorCQName, 1)}, false)}
+				return s
+			}(),
+			want: [][]string{{"a"}, {"b"}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			it := &cacheCandidateIterator{
+				segments:               tc.segments,
+				cmp:                    byName,
+				hierarchicalReclaimCtx: preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyNever, nil),
+			}
+			var flat []string
+			for _, band := range collectBands(it, it.hierarchicalReclaimCtx.Log, false) {
+				flat = append(flat, band...)
+			}
+			it.Reset()
+			if got := drainIter(it, false); !slices.Equal(flat, got) {
+				t.Errorf("banded candidates = %v, want the Next order %v", flat, got)
+			}
+			it.Reset()
+			if got := collectBands(it, it.hierarchicalReclaimCtx.Log, false); !slices.EqualFunc(got, tc.want, slices.Equal) {
+				t.Errorf("bands = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// flatCandidate returns a candidate of the preemptor ClusterQueue in the segment.
+func flatCandidate(t *testing.T, name string, priority int32, segment int) *candidateElem {
+	t.Helper()
+	return &candidateElem{
+		wl:                candidateInfo(t, name, preemptorCQName, priority),
+		preemptionVariant: WithinCQ,
+		segment:           segment,
+	}
+}
+
+// TestCandidateIteratorBands covers how the segments of the flat iterator split
+// the candidates into bands. TestCacheIteratorBands covers the same for the
+// cache-backed iterator, whose fixtures are per-segment bucket lists, so the two
+// are kept apart.
+func TestCandidateIteratorBands(t *testing.T) {
+	cases := map[string]struct {
+		candidates []*candidateElem
+		want       [][]string
+	}{
+		"a priority change inside a segment starts a new band": {
+			candidates: []*candidateElem{
+				flatCandidate(t, "a", 1, 0),
+				flatCandidate(t, "b", 2, 0),
+				flatCandidate(t, "c", 2, 0),
+			},
+			want: [][]string{{"a"}, {"b", "c"}},
+		},
+		"a later segment starts a new band with the same priority": {
+			candidates: []*candidateElem{
+				flatCandidate(t, "a", 1, 0),
+				flatCandidate(t, "b", 1, 3),
+			},
+			want: [][]string{{"a"}, {"b"}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			it := &candidateIterator{
+				candidates:             tc.candidates,
+				hierarchicalReclaimCtx: preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyNever, nil),
+			}
+			it.Reset()
+			wantFlat := drainIter(it, false)
+
+			it.Reset()
+			var flat []string
+			for _, band := range collectBands(it, it.hierarchicalReclaimCtx.Log, false) {
+				flat = append(flat, band...)
+			}
+			if !slices.Equal(flat, wantFlat) {
+				t.Errorf("banded candidates = %v, want the Next order %v", flat, wantFlat)
+			}
+
+			it.Reset()
+			if got := collectBands(it, it.hierarchicalReclaimCtx.Log, false); !slices.EqualFunc(got, tc.want, slices.Equal) {
+				t.Errorf("bands = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
