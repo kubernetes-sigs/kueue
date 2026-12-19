@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -338,6 +339,96 @@ func TestMultiKueueAdapter(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWorkerJobSets, gotWorkerJobSets.Items, objCheckOpts...); diff != "" {
 					t.Errorf("unexpected worker's jobsets (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	baseJobSet := utiltestingjobset.MakeJobSet("jobset1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName)
+	deletingJobSet := baseJobSet.Clone().
+		JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 1}).
+		Obj()
+	deletingJobSet.Finalizers = []string{"test/finalizer"}
+	deletingJobSet.DeletionTimestamp = &metav1.Time{Time: now}
+
+	cases := map[string]struct {
+		localJobSet *jobsetapi.JobSet
+		wantJobSet  *jobsetapi.JobSet
+		wantPatches int
+	}{
+		"JobSet with active status copied from remote": {
+			localJobSet: baseJobSet.Clone().Suspend(true).
+				JobsStatus(
+					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1},
+					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+				).Obj(),
+			wantJobSet: baseJobSet.Clone().Suspend(true).
+				JobsStatus(
+					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 0, Ready: 1, Failed: 1},
+					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+				).Obj(),
+			wantPatches: 1,
+		},
+		"nothing to reset": {
+			localJobSet: baseJobSet.Clone().Suspend(true).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Ready: 1, Succeeded: 1}).Obj(),
+			wantJobSet: baseJobSet.Clone().Suspend(true).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Ready: 1, Succeeded: 1}).Obj(),
+		},
+		"finished JobSet": {
+			localJobSet: baseJobSet.Clone().
+				Condition(metav1.Condition{Type: string(jobsetapi.JobSetCompleted), Status: metav1.ConditionTrue}).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 1}).Obj(),
+			wantJobSet: baseJobSet.Clone().
+				Condition(metav1.Condition{Type: string(jobsetapi.JobSetCompleted), Status: metav1.ConditionTrue}).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 1}).Obj(),
+		},
+		"JobSet being deleted": {
+			localJobSet: deletingJobSet.DeepCopy(),
+			wantJobSet:  deletingJobSet.DeepCopy(),
+		},
+		"JobSet not managed by MultiKueue": {
+			localJobSet: baseJobSet.Clone().ManagedBy("other-controller").
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 1}).Obj(),
+			wantJobSet: baseJobSet.Clone().ManagedBy("other-controller").
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 1}).Obj(),
+		},
+		"missing JobSet": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithStatusSubresource(&jobsetapi.JobSet{})
+			if tc.localJobSet != nil {
+				builder = builder.WithObjects(tc.localJobSet)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "jobset1", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantJobSet == nil {
+				return
+			}
+			gotJobSet := &jobsetapi.JobSet{}
+			if err := localClient.Get(ctx, key, gotJobSet); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantJobSet.Status, gotJobSet.Status, cmpopts.EquateEmpty(), cmpopts.EquateApproxTime(time.Second)); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
