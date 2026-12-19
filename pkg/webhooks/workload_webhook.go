@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -290,8 +291,12 @@ func validateAdmissionChecks(obj, oldObj *kueue.Workload, basePath *field.Path) 
 	var allErrs field.ErrorList
 	for i := range obj.Status.AdmissionChecks {
 		acs := &obj.Status.AdmissionChecks[i]
+		var oldacs *kueue.AdmissionCheckState
+		if oldObj != nil {
+			oldacs = admissioncheck.FindAdmissionCheck(oldObj.Status.AdmissionChecks, acs.Name)
+		}
 		psuPath := basePath.Index(i).Child("podSetUpdates")
-		allErrs = append(allErrs, validatePodSetUpdates(acs, obj, psuPath)...)
+		allErrs = append(allErrs, validatePodSetUpdates(oldacs, acs, obj, psuPath)...)
 		allErrs = append(allErrs, validateUniquePodSetUpdates(acs, oldObj, psuPath)...)
 	}
 	return allErrs
@@ -323,15 +328,51 @@ func validateUniquePodSetUpdates(acs *kueue.AdmissionCheckState, oldObj *kueue.W
 	return allErrs
 }
 
-func validatePodSetUpdates(acs *kueue.AdmissionCheckState, obj *kueue.Workload, basePath *field.Path) field.ErrorList {
+func validatePodSetUpdates(oldacs, acs *kueue.AdmissionCheckState, obj *kueue.Workload, basePath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 
 	knowPodSets := sets.New(utilslices.Map(obj.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference {
 		return ps.Name
 	})...)
-
+	type psuTracker struct {
+		used bool
+		psu  *kueue.PodSetUpdate
+	}
+	var oldTrackers []psuTracker
+	if oldacs != nil {
+		for i := range oldacs.PodSetUpdates {
+			oldTrackers = append(oldTrackers, psuTracker{used: false, psu: &oldacs.PodSetUpdates[i]})
+		}
+	}
 	for i := range acs.PodSetUpdates {
 		psu := &acs.PodSetUpdates[i]
+		var oldpsu *kueue.PodSetUpdate
+		if oldacs != nil {
+			found := false
+			for j := range oldTrackers {
+				if oldTrackers[j].used {
+					continue
+				}
+				if reflect.DeepEqual(oldTrackers[j].psu, psu) {
+					oldpsu = oldTrackers[j].psu
+					oldTrackers[j].used = true
+					found = true
+					break
+				}
+			}
+			if !found {
+				for j := range oldTrackers {
+					if oldTrackers[j].used {
+						continue
+					}
+					if oldTrackers[j].psu.Name == psu.Name {
+						oldpsu = oldTrackers[j].psu
+						oldTrackers[j].used = true
+						break
+					}
+				}
+			}
+		}
 		psuPath := basePath.Index(i)
 		if !knowPodSets.Has(psu.Name) {
 			allErrs = append(allErrs, field.NotSupported(psuPath.Child("name"), psu.Name, sets.List(knowPodSets)))
@@ -340,6 +381,9 @@ func validatePodSetUpdates(acs *kueue.AdmissionCheckState, obj *kueue.Workload, 
 		allErrs = append(allErrs, apivalidation.ValidateAnnotations(psu.Annotations, psuPath.Child("annotations"))...)
 		allErrs = append(allErrs, metav1validation.ValidateLabels(psu.NodeSelector, psuPath.Child("nodeSelector"))...)
 		allErrs = append(allErrs, metav1validation.ValidateLabels(psu.Labels, psuPath.Child("labels"))...)
+		if oldpsu == nil || !equality.Semantic.DeepEqual(oldpsu.Tolerations, psu.Tolerations) {
+			allErrs = append(allErrs, validateTolerationValues(psu.Tolerations, psuPath.Child("tolerations"))...)
+		}
 	}
 	return allErrs
 }

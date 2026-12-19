@@ -521,7 +521,60 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 					Obj(),
 				utiltesting.BeInvalidError()),
 		)
+		ginkgo.DescribeTable("Should reject invalid values on status update",
+			func(w func() *kueue.Workload, matcher1 gomegatypes.GomegaMatcher, matcher2 gomegatypes.GomegaMatcher) {
+				tempW := w()
+				gomega.Expect(k8sClient.Create(ctx, tempW)).Should(matcher1)
+				err := k8sClient.Status().Update(ctx, tempW)
+				gomega.Expect(err).Should(matcher2)
+			},
+			ginkgo.Entry("invalid Equal toleration value in PodSetUpdate",
+				func() *kueue.Workload {
+					return utiltestingapi.MakeWorkload(workloadName, ns.Name).
+						AdmissionChecks(kueue.AdmissionCheckState{
+							Name:  "dummy-check",
+							State: kueue.CheckStateReady,
+							PodSetUpdates: []kueue.PodSetUpdate{
+								{
+									Name: kueue.DefaultPodSetName,
+									Tolerations: []corev1.Toleration{
+										{
+											Key:      "gpu",
+											Operator: corev1.TolerationOpEqual,
+											Value:    "invalid value with spaces",
+										},
+									},
+								},
+							},
+						}).
+						Obj()
+				},
+				gomega.Succeed(),
+				gomega.MatchError(gomega.ContainSubstring("tolerations[0].value"))),
 
+			ginkgo.Entry("invalid omitted-operator toleration value in PodSetUpdate",
+				func() *kueue.Workload {
+					return utiltestingapi.MakeWorkload(workloadName, ns.Name).
+						AdmissionChecks(kueue.AdmissionCheckState{
+							Name:  "dummy-check",
+							State: kueue.CheckStateReady,
+							PodSetUpdates: []kueue.PodSetUpdate{
+								{
+									Name: kueue.DefaultPodSetName,
+									Tolerations: []corev1.Toleration{
+										{
+											Key:   "gpu",
+											Value: "invalid value with spaces",
+										},
+									},
+								},
+							},
+						}).
+						Obj()
+				},
+				gomega.Succeed(),
+				gomega.MatchError(gomega.ContainSubstring("tolerations[0].value"))),
+		)
 		ginkgo.DescribeTable("Should have valid values when setting AdmissionCheckState", func(w func() *kueue.Workload, acs kueue.AdmissionCheckState) {
 			wl := w()
 			behavioral.MustCreate(ctx, k8sClient, wl)
