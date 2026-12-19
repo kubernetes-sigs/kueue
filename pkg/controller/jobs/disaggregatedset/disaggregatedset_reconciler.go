@@ -328,13 +328,17 @@ func (r *Reconciler) updateWorkload(ctx context.Context, ds *disaggregatedsetv1.
 	}
 
 	var waitForPodsReadyEvent jobframework.WaitForPodsReadyEvent
+	var waitForPodsReadyErr error
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 		var waitForPodsReadyUpdated bool
-		waitForPodsReadyUpdated, waitForPodsReadyEvent = jobframework.SyncWaitForPodsReady(ctx, ds, wl)
+		waitForPodsReadyUpdated, waitForPodsReadyEvent, waitForPodsReadyErr = jobframework.SyncWaitForPodsReady(ctx, ds, wl)
 		shouldUpdate = shouldUpdate || waitForPodsReadyUpdated
 	}
 
 	if !shouldUpdate {
+		if waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
+			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, ds, wl, waitForPodsReadyEvent, waitForPodsReadyErr)
+		}
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {
@@ -351,7 +355,7 @@ func (r *Reconciler) updateWorkload(ctx context.Context, ds *disaggregatedsetv1.
 		jobframework.RecordAdmissionGatedByUpdateEvent(r.record, ds)
 	}
 	if waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
-		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, ds, wl, waitForPodsReadyEvent)
+		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, ds, wl, waitForPodsReadyEvent, waitForPodsReadyErr)
 	}
 	return nil
 }
