@@ -18,10 +18,8 @@ package raycluster
 
 import (
 	"context"
-	"slices"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -29,15 +27,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/features"
-	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
-	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 var (
@@ -101,15 +96,8 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster) 
 		return err
 	}
 
-	if isAnElasticJob(obj) {
-		// Ensure that the PodSchedulingGate is present in the RayCluster's pod Templates for its Head and all its Workers
-		utilpod.GateTemplate(&job.Spec.HeadGroupSpec.Template, kueue.ElasticJobSchedulingGate)
-
-		for index := range job.Spec.WorkerGroupSpecs {
-			wgs := &job.Spec.WorkerGroupSpecs[index]
-
-			utilpod.GateTemplate(&wgs.Template, kueue.ElasticJobSchedulingGate)
-		}
+	if IsAnElasticJob(obj) {
+		GateElasticJobTemplates(&job.Spec)
 	}
 
 	return nil
@@ -134,11 +122,6 @@ func (w *RayClusterWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayCl
 	return nil, validationErrs.ToAggregate()
 }
 
-// returns whether the RayCluster is an elastic job or not
-func isAnElasticJob(job *rayv1.RayCluster) bool {
-	return features.Enabled(features.ElasticJobsViaWorkloadSlices) && workloadslicing.Enabled(job.GetObjectMeta())
-}
-
 func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCluster, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
 	var allErrors field.ErrorList
 	kueueJob := (*RayCluster)(job)
@@ -147,8 +130,8 @@ func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCl
 		spec := &job.Spec
 		specPath := field.NewPath("spec")
 
-		if isAnElasticJob(job) {
-			allErrors = append(allErrors, validateElasticJob(job)...)
+		if IsAnElasticJob(job) {
+			allErrors = append(allErrors, ValidateElasticJobSchedulingGates(spec, specPath)...)
 		}
 		allErrors = append(allErrors, ValidateCreate(job, spec, specPath)...)
 	}
@@ -163,44 +146,6 @@ func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCl
 	}
 
 	return allErrors, nil
-}
-
-func validateElasticJob(job *rayv1.RayCluster) field.ErrorList {
-	allErrors := field.ErrorList{}
-
-	specPath := field.NewPath("spec")
-
-	workloadSliceSchedulingGate := corev1.PodSchedulingGate{
-		Name: kueue.ElasticJobSchedulingGate,
-	}
-
-	for index := range job.Spec.WorkerGroupSpecs {
-		wgs := &job.Spec.WorkerGroupSpecs[index]
-
-		if !slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
-			allErrors = append(
-				allErrors,
-				field.Invalid(
-					specPath.Child("workerGroupSpecs").Index(index).Child("template").Child("spec").Child("schedulingGates"),
-					wgs.Template.Spec.SchedulingGates,
-					"an elastic job must have the ElasticJobSchedulingGate",
-				),
-			)
-		}
-	}
-
-	if !slices.Contains(job.Spec.HeadGroupSpec.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
-		allErrors = append(
-			allErrors,
-			field.Invalid(
-				specPath.Child("headGroupSpec").Child("template").Child("spec").Child("schedulingGates"),
-				job.Spec.HeadGroupSpec.Template.Spec.SchedulingGates,
-				"an elastic job must have the ElasticJobSchedulingGate",
-			),
-		)
-	}
-
-	return allErrors
 }
 
 func (w *RayClusterWebhook) validateTopologyRequest(ctx context.Context, rayJob *RayCluster) (field.ErrorList, error) {

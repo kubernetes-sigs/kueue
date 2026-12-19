@@ -96,6 +96,9 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
+	if obj.Spec.RayClusterSpec != nil && raycluster.IsAnElasticJob(obj) {
+		raycluster.GateElasticJobTemplates(obj.Spec.RayClusterSpec)
+	}
 	return nil
 }
 
@@ -159,6 +162,9 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, job *rayv1.RayJob, m
 
 		clusterSpec := spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterSpec")
+		if raycluster.IsAnElasticJob(job) {
+			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGates(clusterSpec, clusterSpecPath)...)
+		}
 		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {

@@ -29,13 +29,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
 	"sigs.k8s.io/kueue/pkg/features"
-	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -106,15 +104,8 @@ func (w *RayServiceWebhook) Default(ctx context.Context, obj *rayv1.RayService) 
 		return err
 	}
 
-	if isAnElasticJob(obj) {
-		// Ensure that the PodSchedulingGate is present in the RayService's pod Templates for its Head and all its Workers
-		utilpod.GateTemplate(&job.Spec.RayClusterSpec.HeadGroupSpec.Template, kueue.ElasticJobSchedulingGate)
-
-		for index := range job.Spec.RayClusterSpec.WorkerGroupSpecs {
-			wgs := &job.Spec.RayClusterSpec.WorkerGroupSpecs[index]
-
-			utilpod.GateTemplate(&wgs.Template, kueue.ElasticJobSchedulingGate)
-		}
+	if raycluster.IsAnElasticJob(obj) {
+		raycluster.GateElasticJobTemplates(&obj.Spec.RayClusterSpec)
 	}
 
 	return nil
@@ -144,11 +135,6 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	return nil, validationErrs.ToAggregate()
 }
 
-// returns whether the RayService is an elastic job or not
-func isAnElasticJob(job *rayv1.RayService) bool {
-	return features.Enabled(features.ElasticJobsViaWorkloadSlices) && workloadslicing.Enabled(job.GetObjectMeta())
-}
-
 func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RayService, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
 	var allErrors field.ErrorList
 	kueueJob := (*RayService)(job)
@@ -159,6 +145,9 @@ func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RaySe
 
 		clusterSpec := &spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterConfig")
+		if raycluster.IsAnElasticJob(job) {
+			allErrors = append(allErrors, raycluster.ValidateElasticJobSchedulingGates(clusterSpec, clusterSpecPath)...)
+		}
 		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {
@@ -186,7 +175,7 @@ func validateUpgradeStrategy(job *rayv1.RayService) field.ErrorList {
 	if strategy != nil && strategy.Type != nil && *strategy.Type == rayv1.RayServiceUpgradeNone {
 		return nil
 	}
-	if isAnElasticJob(job) {
+	if raycluster.IsAnElasticJob(job) {
 		return nil
 	}
 	return field.ErrorList{field.Forbidden(

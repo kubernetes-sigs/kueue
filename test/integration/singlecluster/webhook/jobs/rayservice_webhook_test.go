@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/rayservice"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -103,6 +104,20 @@ var _ = ginkgo.Describe("RayService Webhook", func() {
 					Obj()
 
 				behavioral.MustCreate(ctx, k8sClient, service)
+
+				lookupKey := types.NamespacedName{Name: service.Name, Namespace: service.Namespace}
+				createdService := &rayv1.RayService{}
+				gomega.Expect(k8sClient.Get(ctx, lookupKey, createdService)).Should(gomega.Succeed())
+				gate := corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}
+				gomega.Expect(createdService.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates).Should(gomega.ContainElement(gate))
+				for _, wgs := range createdService.Spec.RayClusterSpec.WorkerGroupSpecs {
+					gomega.Expect(wgs.Template.Spec.SchedulingGates).Should(gomega.ContainElement(gate))
+				}
+
+				createdService.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates = nil
+				err := k8sClient.Update(ctx, createdService)
+				gomega.Expect(err).Should(gomega.HaveOccurred())
+				gomega.Expect(err).Should(utiltesting.BeForbiddenError())
 			})
 		})
 	})

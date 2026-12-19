@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/util/equality"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -419,6 +420,56 @@ func RestorePodSetsInfo(ctx context.Context, rayClusterSpec *rayv1.RayClusterSpe
 	}
 
 	return changed
+}
+
+// IsAnElasticJob reports whether a Ray object uses workload slicing.
+func IsAnElasticJob(obj metav1.Object) bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlices) && workloadslicing.Enabled(obj)
+}
+
+// GateElasticJobTemplates ensures the elastic job scheduling gate is present
+// on the head and worker pod templates in rayClusterSpec.
+func GateElasticJobTemplates(rayClusterSpec *rayv1.RayClusterSpec) {
+	utilpod.GateTemplate(&rayClusterSpec.HeadGroupSpec.Template, kueue.ElasticJobSchedulingGate)
+	for index := range rayClusterSpec.WorkerGroupSpecs {
+		utilpod.GateTemplate(&rayClusterSpec.WorkerGroupSpecs[index].Template, kueue.ElasticJobSchedulingGate)
+	}
+}
+
+// ValidateElasticJobSchedulingGates validates that the head and worker pod
+// templates contain kueue.ElasticJobSchedulingGate.
+func ValidateElasticJobSchedulingGates(rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	var allErrors field.ErrorList
+	workloadSliceSchedulingGate := corev1.PodSchedulingGate{
+		Name: kueue.ElasticJobSchedulingGate,
+	}
+
+	for index := range rayClusterSpec.WorkerGroupSpecs {
+		wgs := &rayClusterSpec.WorkerGroupSpecs[index]
+		if !slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+			allErrors = append(
+				allErrors,
+				field.Invalid(
+					rayClusterSpecPath.Child("workerGroupSpecs").Index(index).Child("template", "spec", "schedulingGates"),
+					wgs.Template.Spec.SchedulingGates,
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			)
+		}
+	}
+
+	if !slices.Contains(rayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+		allErrors = append(
+			allErrors,
+			field.Invalid(
+				rayClusterSpecPath.Child("headGroupSpec", "template", "spec", "schedulingGates"),
+				rayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates,
+				"an elastic job must have the ElasticJobSchedulingGate",
+			),
+		)
+	}
+
+	return allErrors
 }
 
 func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {

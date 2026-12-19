@@ -315,3 +315,14 @@ func (j *ServiceWrapper) StatusConditions(c metav1.Condition) *ServiceWrapper {
 	j.Status.Conditions = append(j.Status.Conditions, c)
 	return j
 }
+
+// SchedulingGate adds a scheduling gate to the head group and every worker group template.
+func (j *ServiceWrapper) SchedulingGate(name string) *ServiceWrapper {
+	gate := corev1.PodSchedulingGate{Name: name}
+	j.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates = append(j.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates, gate)
+	for i := range j.Spec.RayClusterSpec.WorkerGroupSpecs {
+		wgs := &j.Spec.RayClusterSpec.WorkerGroupSpecs[i]
+		wgs.Template.Spec.SchedulingGates = append(wgs.Template.Spec.SchedulingGates, gate)
+	}
+	return j
+}

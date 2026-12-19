@@ -378,3 +378,17 @@ func (j *JobWrapper) RayStartParam(rayType rayv1.RayNodeType, key, value string)
 	}
 	return j
 }
+
+// SchedulingGate adds a scheduling gate to the head group and every worker group template when RayClusterSpec is present.
+func (j *JobWrapper) SchedulingGate(name string) *JobWrapper {
+	if j.Spec.RayClusterSpec == nil {
+		return j
+	}
+	gate := corev1.PodSchedulingGate{Name: name}
+	j.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates = append(j.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates, gate)
+	for i := range j.Spec.RayClusterSpec.WorkerGroupSpecs {
+		wgs := &j.Spec.RayClusterSpec.WorkerGroupSpecs[i]
+		wgs.Template.Spec.SchedulingGates = append(wgs.Template.Spec.SchedulingGates, gate)
+	}
+	return j
+}

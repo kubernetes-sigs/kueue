@@ -161,5 +161,28 @@ var _ = ginkgo.Describe("RayJob Webhook", func() {
 			gomega.Expect(err).Should(gomega.HaveOccurred())
 			gomega.Expect(err).Should(utiltesting.BeForbiddenError())
 		})
+
+		ginkgo.It("should inject ElasticJobSchedulingGate on elastic RayJob creation and reject gate removal", func() {
+			job := testingjob.MakeJob("rayjob-elastic", ns.Name).
+				Queue("queue-name").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			lookupKey := types.NamespacedName{Name: job.Name, Namespace: job.Namespace}
+			createdJob := &rayv1.RayJob{}
+			gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			gomega.Expect(createdJob.Spec.RayClusterSpec).ShouldNot(gomega.BeNil())
+			gate := corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}
+			gomega.Expect(createdJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates).Should(gomega.ContainElement(gate))
+			for _, wgs := range createdJob.Spec.RayClusterSpec.WorkerGroupSpecs {
+				gomega.Expect(wgs.Template.Spec.SchedulingGates).Should(gomega.ContainElement(gate))
+			}
+
+			createdJob.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates = nil
+			err := k8sClient.Update(ctx, createdJob)
+			gomega.Expect(err).Should(gomega.HaveOccurred())
+			gomega.Expect(err).Should(utiltesting.BeForbiddenError())
+		})
 	})
 })
