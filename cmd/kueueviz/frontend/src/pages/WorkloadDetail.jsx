@@ -17,6 +17,7 @@ limitations under the License.
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import {
+  Box,
   Typography,
   Paper,
   CircularProgress,
@@ -31,7 +32,10 @@ import {
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
-import { podCount } from "../utils/workloadStatus";
+import ViewYamlButton from "../components/ViewYamlButton";
+import WorkloadQuota from "../components/WorkloadQuota";
+import { WorkloadConditionType } from "../constants/workloadConditions";
+import { getWorkloadStatus, podCount } from "../utils/workloadStatus";
 
 export const formatEventTimestamp = (timestamp) => {
   if (!timestamp) return "N/A";
@@ -60,6 +64,46 @@ export const compareEvents = (a, b) => {
   );
 };
 
+const WorkloadOutcome = ({ workload }) => {
+  const status = getWorkloadStatus(workload);
+  const conditions = workload.status?.conditions ?? [];
+  const find = (type, value) => conditions.find((c) => c.type === type && c.status === value);
+  let condition = find(status, "True");
+  if (status === "Pending") {
+    condition =
+      find(WorkloadConditionType.Evicted, "True") ??
+      find(WorkloadConditionType.QuotaReserved, "False") ??
+      find(WorkloadConditionType.Admitted, "False");
+  } else if (status === WorkloadConditionType.QuotaReserved) {
+    condition = find(WorkloadConditionType.Admitted, "False") ?? condition;
+  }
+  const label = condition?.type === WorkloadConditionType.Evicted ? condition.type : status;
+  const stale =
+    condition?.observedGeneration > 0 &&
+    condition.observedGeneration < workload.metadata?.generation;
+
+  return (
+    <Box sx={{ mb: 2 }} aria-label="Workload status" component="section">
+      <Typography variant="h6">
+        {label}
+        {condition?.reason && condition.reason !== label && ` · ${condition.reason}`}
+      </Typography>
+      {condition?.message && <Typography>{condition.message}</Typography>}
+      {condition?.lastTransitionTime && (
+        <Typography variant="body2" color="text.secondary">
+          Last transition: {formatEventTimestamp(condition.lastTransitionTime)}
+        </Typography>
+      )}
+      {stale && (
+        <Typography variant="body2" color="text.secondary">
+          Reported for generation {condition.observedGeneration}; current generation is{" "}
+          {workload.metadata.generation}.
+        </Typography>
+      )}
+    </Box>
+  );
+};
+
 const WorkloadDetail = () => {
   const { namespace, workloadName } = useParams();
   const workloadUrl = `/ws/workload/${namespace}/${workloadName}`;
@@ -68,7 +112,7 @@ const WorkloadDetail = () => {
   const { data: workload, error: workloadError } = useWebSocket(workloadUrl);
   const { data: eventData, error: eventError } = useWebSocket(eventsUrl);
 
-  const [events, setEvents] = useState([]);
+  const [events, setEvents] = useState(null);
 
   useEffect(() => {
     if (eventData && Array.isArray(eventData)) {
@@ -81,9 +125,13 @@ const WorkloadDetail = () => {
 
   return (
     <Paper style={{ padding: "16px", marginTop: "20px", alignContent: "left", alignItems: "left" }}>
-      <Typography variant="h4" gutterBottom>
-        Workload Detail: {namespace}/{workloadName}
-      </Typography>
+      <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1, mb: 1 }}>
+        <Typography variant="h4" sx={{ flex: "1 1 auto", overflowWrap: "anywhere" }}>
+          Workload Detail: {namespace}/{workloadName}
+        </Typography>
+        <ViewYamlButton resourceType="workload" resourceName={workloadName} namespace={namespace} />
+      </Box>
+      <WorkloadOutcome workload={workload} />
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
           <Typography variant="body1">
@@ -134,12 +182,23 @@ const WorkloadDetail = () => {
         </Grid>
       </Grid>
 
+      <WorkloadQuota workload={workload} />
+
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Events
       </Typography>
 
       {eventError ? (
         <Typography color="error">{eventError}</Typography>
+      ) : events === null ? (
+        <Typography color="text.secondary" role="status">
+          Loading events…
+        </Typography>
+      ) : events.length === 0 ? (
+        <Typography color="text.secondary">
+          No Kubernetes events are currently available for this workload. Older events may have
+          expired.
+        </Typography>
       ) : (
         <TableContainer component={Paper}>
           <Table>
