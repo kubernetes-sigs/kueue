@@ -569,7 +569,7 @@ func resolveAndCompileDeviceClass(
 // the class selectors to pre-filter devices before evaluating the request's own
 // CEL selectors. This avoids running CEL against devices that belong to
 // unrelated drivers or classes.
-// If the requests cannot all get distinct matching devices, it returns field
+// If matching devices cannot satisfy all requests, it returns field
 // errors that keep the workload from reserving quota for pods that cannot be
 // scheduled.
 func validateCELSelectorsAgainstDevices(
