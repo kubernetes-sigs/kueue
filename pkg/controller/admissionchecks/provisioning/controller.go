@@ -837,10 +837,12 @@ func (c *Controller) syncCheckState(
 	// The request kept for the check of an admitted workload still reports
 	// revoked capacity when its config is missing or no longer needs a request.
 	keptForAdmitted := isSettledCheckOfAdmittedWorkload(wl, checkState.Name)
-	revokedForAdmitted := keptForAdmitted && pr != nil && isCapacityRevoked(pr)
+	if keptForAdmitted && pr != nil && isCapacityRevoked(pr) {
+		return rejectRevokedCheck(wl, checkState, pr), nil
+	}
 	if prc == nil {
 		if keptForAdmitted {
-			return revokedForAdmitted && rejectRevokedCheck(wl, checkState, pr), nil
+			return false, nil
 		}
 		// the check is not active
 		updated := updateCheckState(checkState, kueue.CheckStatePending)
@@ -852,9 +854,6 @@ func (c *Controller) syncCheckState(
 		return false, err
 	}
 	if !reqNeeded {
-		if revokedForAdmitted {
-			return rejectRevokedCheck(wl, checkState, pr), nil
-		}
 		if !updateCheckState(checkState, kueue.CheckStateReady) {
 			return false, nil
 		}
