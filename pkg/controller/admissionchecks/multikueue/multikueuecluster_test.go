@@ -1923,6 +1923,117 @@ func TestValidateKubeconfig(t *testing.T) {
 	}
 }
 
+func TestValidateRestConfig(t *testing.T) {
+	cases := map[string]struct {
+		cfg        *rest.Config
+		wantErrMsg string
+	}{
+		"nil rest config": {
+			cfg:        nil,
+			wantErrMsg: "rest config is nil",
+		},
+		"valid ipv6 host without port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]",
+			},
+		},
+		"valid ipv6 host with port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]:6443",
+			},
+		},
+		"invalid hostname": {
+			cfg: &rest.Config{
+				Host: "https://invalid_host.example.com",
+			},
+			wantErrMsg: "untrusted server endpoint",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := validateRestConfig(tc.cfg, validateRestConfigOptions{})
+			if tc.wantErrMsg != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrMsg) {
+					t.Fatalf("unexpected error: got %v, want substring %q", err, tc.wantErrMsg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsValidHostname(t *testing.T) {
+	cases := map[string]struct {
+		server string
+		want   bool
+	}{
+		"ipv6 loopback without port": {
+			server: "https://[::1]",
+			want:   true,
+		},
+		"ipv6 address without port": {
+			server: "https://[2001:db8::1]",
+			want:   true,
+		},
+		"ipv6 with port": {
+			server: "https://[::1]:6443",
+			want:   true,
+		},
+		"ipv4 without port": {
+			server: "https://10.10.10.10",
+			want:   true,
+		},
+		"ipv4 with port": {
+			server: "https://10.10.10.10:6443",
+			want:   true,
+		},
+		"dns hostname without port": {
+			server: "https://api.worker.example.com",
+			want:   true,
+		},
+		"dns hostname with port": {
+			server: "https://api.worker.example.com:6443",
+			want:   true,
+		},
+		"malformed ipv6 unclosed bracket": {
+			server: "https://[::1",
+			want:   false,
+		},
+		"unbracketed ipv6": {
+			server: "https://::1",
+			want:   false,
+		},
+		"ipv6 with invalid port": {
+			server: "https://[::1]:notaport",
+			want:   false,
+		},
+		"empty host": {
+			server: "https://",
+			want:   false,
+		},
+		"empty string": {
+			server: "",
+			want:   false,
+		},
+		"invalid dns hostname": {
+			server: "https://invalid_host.example.com",
+			want:   false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := isValidHostname(tc.server); got != tc.want {
+				t.Fatalf("isValidHostname(%q) = %v, want %v", tc.server, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClustersReconcilerEventFilters(t *testing.T) {
 	baseCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
 		KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).Obj()

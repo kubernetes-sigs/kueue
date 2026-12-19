@@ -1539,6 +1539,9 @@ type validateRestConfigOptions struct {
 }
 
 func validateRestConfig(restConfig *rest.Config, opts validateRestConfigOptions) error {
+	if restConfig == nil {
+		return errors.New("rest config is nil")
+	}
 	// Block dangerous auth mechanisms
 	// BearerTokenFile is not allowed.
 	// Instead BearerToken is allowed due to service account tokens usage.
@@ -1566,10 +1569,7 @@ func isValidHostname(server string) bool {
 	if err != nil {
 		return false
 	}
-	host, _, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		host = u.Host // If no port is present
-	}
+	host := u.Hostname()
 	// Check if host is a valid IP
 	if net.ParseIP(host) != nil {
 		return true
