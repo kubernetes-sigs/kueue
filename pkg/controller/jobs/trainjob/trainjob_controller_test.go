@@ -120,10 +120,8 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			Template: &kftrainerapi.JobTemplatePatch{
 				Spec: &kftrainerapi.JobSpecPatch{
 					Template: &kftrainerapi.PodTemplatePatch{
-						Metadata: &metav1.ObjectMeta{Annotations: map[string]string{
-							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-						}},
-						Spec: &kftrainerapi.PodSpecPatch{Tolerations: tolerations},
+						Metadata: &metav1.ObjectMeta{},
+						Spec:     &kftrainerapi.PodSpecPatch{Tolerations: tolerations},
 					},
 				},
 			},
@@ -249,7 +247,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 						EmptyMetadata().
 						ReplicatedJobs(
 							testingtrainjob.MakeReplicatedJobPatch("node").
-								PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 								PodAnnotation("test-annotation", "test").
 								PodLabel(constants.PodSetLabel, "node").
 								PodLabel("test-label", "label").
@@ -309,7 +306,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 						EmptyMetadata().
 						ReplicatedJobs(
 							testingtrainjob.MakeReplicatedJobPatch("node").
-								PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 								PodAnnotation("test-annotation", "test").
 								PodLabel(constants.PodSetLabel, "node").
 								PodLabel("test-label", "label").
@@ -461,16 +457,13 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 								Template: &kftrainerapi.JobTemplatePatch{
 									Spec: &kftrainerapi.JobSpecPatch{
 										Template: &kftrainerapi.PodTemplatePatch{
-											Metadata: &metav1.ObjectMeta{Annotations: map[string]string{
-												kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
-											}},
-											Spec: &kftrainerapi.PodSpecPatch{},
+											Metadata: &metav1.ObjectMeta{},
+											Spec:     &kftrainerapi.PodSpecPatch{},
 										},
 									},
 								},
 							},
 							testingtrainjob.MakeReplicatedJobPatch("node").
-								PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 								PodAnnotation("test-annotation", "new-value").
 								PodLabel(constants.PodSetLabel, "node").
 								NodeSelector("new-selector", "value").

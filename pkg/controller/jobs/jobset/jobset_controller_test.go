@@ -368,6 +368,7 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 	}
 	testCases := map[string]struct {
 		gateDisabled       bool
+		notTAS             bool
 		maxRestarts        int32
 		completions        int32
 		templateAnnotation map[string]string
@@ -394,6 +395,9 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 		"does not set Keep when the feature gate is disabled": {
 			gateDisabled: true,
 		},
+		"does not set Keep when the PodSet does not use TAS": {
+			notTAS: true,
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -412,10 +416,14 @@ func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
 				t.Fatalf("PodSets() unexpected error: %v", err)
 			}
 			original := podset.FromPodSet(&podSets[0])
+			runInfo := podset.PodSetInfo{Name: "job1"}
+			if !tc.notTAS {
+				runInfo.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}
+			}
 
 			// The second round covers an eviction followed by a re-admission.
 			for range 2 {
-				if err := kJobSet.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{{Name: "job1"}}); err != nil {
+				if err := kJobSet.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{runInfo}); err != nil {
 					t.Fatalf("RunWithPodSetsInfo() unexpected error: %v", err)
 				}
 				template := &js.Spec.ReplicatedJobs[0].Template.Spec.Template

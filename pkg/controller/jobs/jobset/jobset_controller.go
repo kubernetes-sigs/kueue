@@ -176,7 +176,7 @@ func (j *JobSet) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSet
 			return err
 		}
 		jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&template.ObjectMeta)
-		jobframeworktas.DefaultFailedNodeWithSucceededPods(&template.ObjectMeta, j.NeverReplacesSucceededPods(&j.Spec.ReplicatedJobs[index]))
+		jobframeworktas.DefaultFailedNodeWithSucceededPods(&template.ObjectMeta, info.SchedulingGates, j.NeverReplacesSucceededPods(&j.Spec.ReplicatedJobs[index]))
 	}
 	return nil
 }

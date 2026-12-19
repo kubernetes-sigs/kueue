@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -149,11 +151,12 @@ func DefaultPodIndexOffsetForPodSetGroup(meta *metav1.ObjectMeta) {
 
 // DefaultFailedNodeWithSucceededPods sets PodSetFailedNodeWithSucceededPodsAnnotation
 // to Keep on a job's Pod template when the job never runs a Pod in the place of a
-// succeeded one, unless the user already set the annotation.
+// succeeded one, unless the user already set the annotation. Only PodSets that
+// TAS schedules, which carry the TopologySchedulingGate in gates, get the value.
 // Integrations call it when they start an admitted job, so the value follows the
 // job's spec at each admission. Stopping the job restores the original template.
-func DefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
-	if !NeedsDefaultFailedNodeWithSucceededPods(meta, keep) {
+func DefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, gates []corev1.PodSchedulingGate, keep bool) {
+	if !NeedsDefaultFailedNodeWithSucceededPods(meta, gates, keep) {
 		return
 	}
 	if meta.Annotations == nil {
@@ -173,8 +176,15 @@ func RunsAllCompletionsAtOnce(spec *batchv1.JobSpec) bool {
 // NeedsDefaultFailedNodeWithSucceededPods reports whether
 // DefaultFailedNodeWithSucceededPods sets the annotation on a Pod template with
 // this metadata.
-func NeedsDefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) bool {
-	if !keep || !features.Enabled(features.TopologyAwareScheduling) || !features.Enabled(features.TASKeepNodeWithSucceededPods) {
+func NeedsDefaultFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, gates []corev1.PodSchedulingGate, keep bool) bool {
+	if !keep ||
+		!features.Enabled(features.TopologyAwareScheduling) ||
+		!features.Enabled(features.TASFailedNodeReplacement) ||
+		!features.Enabled(features.TASReplaceNodeOnPodTermination) ||
+		!features.Enabled(features.TASKeepNodeWithSucceededPods) {
+		return false
+	}
+	if !slices.Contains(gates, corev1.PodSchedulingGate{Name: kueue.TopologySchedulingGate}) {
 		return false
 	}
 	_, found := meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation]
