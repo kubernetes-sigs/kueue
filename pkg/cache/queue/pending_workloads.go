@@ -406,10 +406,14 @@ func (p *PendingWorkloads) Pending() (int, int) {
 
 // PendingBreakdown returns LabelValsTrackers for active and inadmissible
 // pending workloads, keyed by workload custom label values.
+// With Workload custom labels, it counts each Parent once, in one state only, under the label values of the Parent Workload, like Pending does.
+// Without them it counts every pending workload, and the metrics report Pending() instead.
 func (p *PendingWorkloads) PendingBreakdown() (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
 	p.RLock()
 	defer p.RUnlock()
-	return p.pendingActive(), p.pendingInadmissible()
+	active, inadmissible := p.pendingActive(), p.pendingInadmissible()
+	p.variantParents.replaceVariants(active, inadmissible)
+	return active, inadmissible
 }
 
 // pendingActive returns the number of active pending workloads,
