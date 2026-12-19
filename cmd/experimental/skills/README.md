@@ -7,6 +7,7 @@
 | [kueue-pr-issue-workflow](kueue-pr-issue-workflow/SKILL.md) | "open a pull request", "open an issue", "what template, labels, or title should I use", "before the PR is ready for review", "release note", "useful notes", PR/issue contribution workflow |
 | [kueue-test-writing](kueue-test-writing/SKILL.md) | "write a test", "add a regression test", adding or changing a unit, integration, or e2e test |
 | [kueue-who-preempted](kueue-who-preempted/SKILL.md) | "who preempted my workload", "why was my workload evicted", "what kicked out my job", preemption investigation |
+| [kueue-why-pending](kueue-why-pending/SKILL.md) | "why is my workload pending", "why is my job not starting", "why isn't my job admitted", "my job is stuck in the queue", pending/admission investigation |
 | [kueue-lineage](kueue-lineage/SKILL.md) | "what pods are running for my workload", "trace workload to pods", "show me the jobs for this workload", lineage/ownership questions |
 | [kueue-flake-debugger](kueue-flake-debugger/SKILL.md) | "debug a flake", "investigate test failure", "test timed out", "CI flake" |
 | [kueue-release-notes](kueue-release-notes/SKILL.md) | Review or propose a concise PR release note focused on the user-observable change. |
@@ -40,6 +41,8 @@
 @kueue-who-preempted/SKILL.md
 
 @kueue-lineage/SKILL.md
+
+@kueue-why-pending/SKILL.md
 
 @kueue-flake-debugger/SKILL.md
 
