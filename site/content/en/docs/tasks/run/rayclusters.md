@@ -123,6 +123,63 @@ spec:
   [kuberay-project/kuberay#5434](https://github.com/kuberay-project/kuberay/issues/5434)
   tracks a fix for this and enabling the setting by default.
 
+### f. Partial preemption
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+With [partial preemption](/docs/concepts/preemption/partial_preemption), Kueue can reclaim quota from a running
+RayCluster by evicting workers of one worker group, instead of suspending the RayCluster.
+The head Pod and the other worker groups keep running.
+
+To use partial preemption:
+
+1. Activate the `PartialPreemption` feature gate.
+2. Annotate the RayCluster as an [elastic](/docs/concepts/elastic_workload) job that opts in to partial preemption:
+
+   ```yaml
+   metadata:
+     annotations:
+       kueue.x-k8s.io/elastic-job: "true"
+       kueue.x-k8s.io/partial-preemption: "true"
+   ```
+3. On the Pod template of the worker group that Kueue can shrink, set the lowest number of workers to keep:
+
+   ```yaml
+   spec:
+     workerGroupSpecs:
+     - groupName: workers
+       template:
+         metadata:
+           annotations:
+             kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "1"
+   ```
+
+Kueue first evicts the workers that are not scheduled yet, then the workers with the lowest
+[Pod deletion cost](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost),
+then the newest workers. KubeRay recreates the evicted workers, and the new Pods stay `SchedulingGated`
+until Kueue admits them again.
+
+An evicted worker loses the tasks that are still running when it stops. With Ray 2.57 or later, a worker
+that receives `SIGTERM` stops taking new work and drains for up to `RAY_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S`,
+which is 30 seconds by default. Set `terminationGracePeriodSeconds` of the worker Pods above that timeout.
+
+If the RayCluster uses the Ray autoscaler, the autoscaler treats a replacement worker that waits for quota
+as a pending worker:
+
+- With the `RAY_AUTOSCALER_PENDING_NODE_IDLE_TIMEOUT_S` setting from the
+  [recommended autoscaler settings](#e-recommended-autoscaler-settings), the autoscaler removes the
+  replacement workers that no resource demand needs.
+- With autoscaler v2, the autoscaler removes a replacement worker that does not start within
+  `RAY_AUTOSCALER_RECONCILE_ALLOCATE_STATUS_TIMEOUT_S`, which is one hour by default, and lowers the
+  number of replicas of the worker group. If workers that are still needed can wait longer for quota,
+  raise that timeout in `spec.autoscalerOptions.env`.
+
+Partial preemption of a RayCluster has the following limitations:
+
+- You cannot set the annotation on the head group, or on a worker group with `numOfHosts` greater than 1.
+- Kueue shrinks one worker group. If more than one worker group is above its minimum when Kueue preempts
+  the RayCluster, Kueue evicts the whole RayCluster.
+
 ## Example RayCluster
 
 The RayCluster looks like the following:
