@@ -38,6 +38,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 func Test_GetResourceRequests(t *testing.T) {
@@ -65,9 +66,10 @@ func Test_GetResourceRequests(t *testing.T) {
 		featureGates    map[featuregate.Feature]bool
 		skipDeviceCheck bool
 		// excluded lists the DeviceClasses from resources.excludeDeviceClassNames.
-		excluded []corev1.ResourceName
-		want     map[kueue.PodSetReference]corev1.ResourceList
-		wantErr  field.ErrorList
+		excluded        []corev1.ResourceName
+		want            map[kueue.PodSetReference]corev1.ResourceList
+		wantDRARequests []workload.DRADeviceRequest
+		wantErr         field.ErrorList
 	}{
 		"An Exactly request on a logical resource named cpu is charged in whole units": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
@@ -1988,6 +1990,14 @@ func Test_GetResourceRequests(t *testing.T) {
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
+			wantDRARequests: []workload.DRADeviceRequest{
+				{
+					PodSet:          "main",
+					DeviceClass:     "test-deviceclass-1",
+					LogicalResource: "res-1",
+					CountPerPod:     2,
+				},
+			},
 		},
 		"CEL selectors with nonexistent DeviceClass returns error": {
 			extraObjects: []runtime.Object{
@@ -2446,7 +2456,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			testMapper.SetExcludedDeviceClasses(tc.excluded)
 			sliceCache := NewResourceSliceCache(baseClient)
-			got, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, tc.workload, tc.skipDeviceCheck)
+			got, gotReqs, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, tc.workload, tc.skipDeviceCheck)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Errorf("GetResourceRequestsForResourceClaimTemplates() error mismatch (-want +got):\n%s", diff)
 			}
@@ -2454,6 +2464,11 @@ func Test_GetResourceRequests(t *testing.T) {
 			if err == nil {
 				if diff := cmp.Diff(tc.want, got, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("GetResourceRequestsForResourceClaimTemplates() result mismatch (-want +got):\n%s", diff)
+				}
+				if tc.wantDRARequests != nil {
+					if diff := cmp.Diff(tc.wantDRARequests, gotReqs, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("GetResourceRequestsForResourceClaimTemplates() dra requests mismatch (-want +got):\n%s", diff)
+					}
 				}
 			}
 		})
