@@ -23,7 +23,9 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,6 +42,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/util/equality"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 var (
@@ -239,8 +242,68 @@ func (j *RayJob) Finished(ctx context.Context) (message string, success, finishe
 	return message, success, finished
 }
 
-func (j *RayJob) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	return j.Status.RayClusterStatus.State == rayv1.Ready
+func (j *RayJob) PodsReady(ctx context.Context, _ client.Client, options ...jobframework.PodsReadyOption) bool {
+	status := j.Status.RayClusterStatus
+	if !features.Enabled(features.RayJobPodsReadyFromConditions) {
+		return status.State == rayv1.Ready
+	}
+	// KubeRay never clears the deprecated state field after a worker is lost,
+	// so derive readiness from the condition and the replica counts instead.
+	headReady := apimeta.FindStatusCondition(status.Conditions, string(rayv1.HeadPodReady))
+	if headReady == nil {
+		// KubeRay before v1.3.0 does not publish HeadPodReady. Keep the legacy
+		// signal for those versions, otherwise every healthy RayJob on an older
+		// operator would look unready and become a candidate for eviction.
+		return status.State == rayv1.Ready
+	}
+	if headReady.Status != metav1.ConditionTrue {
+		return false
+	}
+	// A RayJob cannot make progress without its workers, so the head being
+	// ready is not enough.
+	if rayutils.IsAutoscalingEnabled(j.Spec.RayClusterSpec) {
+		// A Kueue-managed RayJob can autoscale only as an elastic job. Its
+		// workers must match what the latest admitted Workload slice granted,
+		// so a worker lost after a scale-up is noticed.
+		if target, ok := j.grantedWorkerTarget(jobframework.PodsReadyWorkload(options...)); ok {
+			return status.ReadyWorkerReplicas >= target
+		}
+		// Without an admitted Workload, compare against the floor the cluster
+		// must keep: while scaling up, the autoscaler raises
+		// DesiredWorkerReplicas above the count that is already running.
+		return status.ReadyWorkerReplicas >= status.MinWorkerReplicas
+	}
+	return status.ReadyWorkerReplicas >= status.DesiredWorkerReplicas
+}
+
+// grantedWorkerTarget returns how many worker pods an elastic RayJob must have
+// ready: the count the admitted Workload granted across its worker groups, after
+// any partial preemption, and no more than KubeRay currently wants. A pending
+// scale-up slice does not raise the granted count, so a healthy scale-up is not
+// treated as a lost worker; the cap at DesiredWorkerReplicas does the same for a
+// scale-down that the Workload does not reflect yet. Both counts are in pods
+// (replicas times numOfHosts). It reports false when the Workload is missing,
+// not admitted, or does not cover every worker group.
+func (j *RayJob) grantedWorkerTarget(wl *kueue.Workload) (int32, bool) {
+	if wl == nil || !jobframework.WorkloadSliceEnabled(j) || !workload.IsAdmitted(wl) || j.Spec.RayClusterSpec == nil {
+		return 0, false
+	}
+	granted := workload.ExtractGrantedPodSetCounts(wl)
+	var target int32
+	for i := range j.Spec.RayClusterSpec.WorkerGroupSpecs {
+		name := kueue.NewPodSetReference(j.Spec.RayClusterSpec.WorkerGroupSpecs[i].GroupName)
+		count, ok := granted[name]
+		if !ok {
+			return 0, false
+		}
+		if features.Enabled(features.PartialPreemption) {
+			if retained, ok := workload.PreemptionRetainedCount(wl, name); ok {
+				count = min(count, retained)
+			}
+		}
+		target += count
+	}
+	return min(target, j.Status.RayClusterStatus.DesiredWorkerReplicas), true
 }
 
 func (j *RayJob) GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error) {
