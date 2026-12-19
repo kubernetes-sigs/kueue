@@ -137,6 +137,8 @@ func requeueWorkloadsCQWithRetry(ctx context.Context, m *Manager, clusterQueueNa
 		log := ctrl.LoggerFrom(ctx)
 		log.V(3).Info("Moved workloads", "clusterQueue", klog.KRef("", string(cq.name)), "count", moved)
 		reportPendingWorkloads(m, cq.name)
+	}
+	if moved > 0 || cq.hasQueuedWorkloads() {
 		m.Broadcast()
 	}
 	return moved, retry
@@ -168,8 +170,9 @@ func requeueWorkloadsCohortWithRetry(ctx context.Context, m *Manager, rootCohort
 	moved, retry := requeueWorkloadsCohortSubtreeWithRetry(ctx, m, cohort, newNamespaceLookup(ctx, m.client))
 	if moved > 0 {
 		log.V(3).Info("Moved inadmissible workloads in tree", "rootCohort", klog.KRef("", string(cohort.Name)), "count", moved)
-		m.Broadcast()
 	}
+	// Notifications also release StrictFIFO heads retained in the active heap.
+	m.Broadcast()
 	return moved, retry
 }
 
@@ -207,6 +210,7 @@ func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, l
 	defer c.rwm.Unlock()
 	log := ctrl.LoggerFrom(ctx)
 	c.queueInadmissibleCycle = c.popCycle
+	c.noFitRetry = nil
 	// Clear bulk-move scheduling hashes so re-queued workloads are re-evaluated fresh.
 	c.hashToBulkMoveReason = make(map[workload.EquivalenceHash]QuotaReservedReason)
 	if c.workloads.inadmissible.empty() {
@@ -241,6 +245,26 @@ func queueInadmissibleWorkloadsWithRetry(ctx context.Context, c *ClusterQueue, l
 		"workloadsMoved", moved,
 		"workloadsNotMoved", c.workloads.inadmissible.len())
 	return moved, retry
+}
+
+// invalidateNoFitRetries reports whether it released any retained head in the borrowing tree.
+// The caller holds the Manager lock, which also protects the hierarchy edges.
+func invalidateNoFitRetries(cq *ClusterQueue) bool {
+	if !cq.HasParent() || hierarchy.HasCycle(cq.Parent()) {
+		return cq.invalidateNoFitRetry()
+	}
+	return invalidateNoFitRetriesInSubtree(cq.Parent().getRootUnsafe())
+}
+
+func invalidateNoFitRetriesInSubtree(cohort *cohort) bool {
+	var releasedHead bool
+	for _, cq := range cohort.ChildCQs() {
+		releasedHead = cq.invalidateNoFitRetry() || releasedHead
+	}
+	for _, child := range cohort.ChildCohorts() {
+		releasedHead = invalidateNoFitRetriesInSubtree(child) || releasedHead
+	}
+	return releasedHead
 }
 
 // NotifyRetryInadmissible requests that inadmissible workloads
