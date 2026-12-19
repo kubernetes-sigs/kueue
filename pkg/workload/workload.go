@@ -1058,7 +1058,7 @@ func QuotaReservedWaitTime(wl *kueue.Workload, clock clock.Clock) time.Duration 
 // in the specified ClusterQueue and updates the Workload status accordingly.
 //
 // Effects:
-//   - Sets w.Status.Admission to the provided admission.
+//   - Sets w.Status.Admission and clears the pending resource requests.
 //   - Adds or updates a Condition of type kueue.WorkloadQuotaReserved with
 //     Status=True, Reason="QuotaReserved", Message="Quota reserved in ClusterQueue <name>",
 //     and ObservedGeneration set to w.Generation. The message is truncated via
@@ -1078,6 +1078,11 @@ func SetQuotaReservation(w *kueue.Workload, admission *kueue.Admission, clock cl
 		ObservedGeneration: w.Generation,
 		LastTransitionTime: metav1.NewTime(clock.Now()),
 	})
+
+	if len(w.Status.ResourceRequests) > 0 {
+		w.Status.ResourceRequests = nil
+		changed = true
+	}
 
 	if resetActiveCondition(&w.Status.Conditions, w.Generation, kueue.WorkloadEvicted, reason, clock) {
 		changed = true
