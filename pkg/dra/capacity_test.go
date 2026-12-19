@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -28,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
@@ -373,9 +376,134 @@ func BenchmarkDetermineCapacityResourcesForWorkload(b *testing.B) {
 
 			ctx := b.Context()
 			for b.Loop() {
-				if _, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl); len(errs) > 0 {
+				if _, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl, false); len(errs) > 0 {
 					b.Fatalf("DetermineCapacityResourcesForWorkload failed: %v", errs)
 				}
+			}
+		})
+	}
+}
+
+func TestDetermineCapacityResourcesForWorkload_SkipDeviceCheck(t *testing.T) {
+	const (
+		namespace       = "default"
+		deviceClassName = "vgpu.example.com"
+		templateName    = "vgpu-template"
+		quotaResource   = corev1.ResourceName("gpu-mem")
+		validExpr       = "device.driver == 'gpu.example.com'"
+		invalidCELExpr  = "device.driver =="
+	)
+
+	buildMapper := func(deviceSelectorExpr string) *ResourceMapper {
+		t.Helper()
+		mapper := NewResourceMapper()
+		err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+			Name:             quotaResource,
+			DeviceClassNames: []corev1.ResourceName{deviceClassName},
+			Sources: []configapi.DeviceClassSourceConfig{{
+				Capacity: &configapi.DeviceClassCapacitySource{
+					Name:   "memory",
+					Driver: "gpu.example.com",
+					DeviceSelector: resourcev1.DeviceSelector{
+						CEL: &resourcev1.CELDeviceSelector{Expression: deviceSelectorExpr},
+					},
+				},
+			}},
+		}})
+		if err != nil {
+			t.Fatalf("PopulateFromConfiguration failed: %v", err)
+		}
+		return mapper
+	}
+
+	tests := map[string]struct {
+		count              int64
+		capacityRequests   map[string]string
+		requestExpr        string
+		deviceSelectorExpr string
+		skipDeviceCheck    bool
+		want               map[kueue.PodSetReference]corev1.ResourceList
+		wantErrField       string
+	}{
+		"explicit capacity request is charged when skipDeviceCheck is true": {
+			count:              2,
+			capacityRequests:   map[string]string{"memory": "8Gi"},
+			requestExpr:        validExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {
+					quotaResource: resource.MustParse("16Gi"),
+				},
+			},
+		},
+		"missing explicit capacity request returns empty charges when skipDeviceCheck is true": {
+			count:              1,
+			requestExpr:        validExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    true,
+			want:               map[kueue.PodSetReference]corev1.ResourceList{},
+		},
+		"fails without DeviceClass when skipDeviceCheck is false": {
+			count:              1,
+			capacityRequests:   map[string]string{"memory": "8Gi"},
+			requestExpr:        validExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    false,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0]",
+		},
+		"invalid request CEL selector fails when skipDeviceCheck is true": {
+			count:              1,
+			capacityRequests:   map[string]string{"memory": "8Gi"},
+			requestExpr:        invalidCELExpr,
+			deviceSelectorExpr: validExpr,
+			skipDeviceCheck:    true,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0].exactly.selectors[0].cel.expression",
+		},
+		"invalid capacity source deviceSelector CEL fails when skipDeviceCheck is true": {
+			count:              1,
+			capacityRequests:   map[string]string{"memory": "8Gi"},
+			requestExpr:        validExpr,
+			deviceSelectorExpr: invalidCELExpr,
+			skipDeviceCheck:    true,
+			wantErrField:       "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0][0].cel.expression",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			tmplBuilder := utiltesting.MakeResourceClaimTemplate(templateName, namespace).
+				DeviceRequest("vgpu-req", deviceClassName, tc.count)
+			if tc.requestExpr != "" {
+				tmplBuilder = tmplBuilder.WithCELSelectors(tc.requestExpr)
+			}
+			if tc.capacityRequests != nil {
+				tmplBuilder = tmplBuilder.WithCapacityRequests(tc.capacityRequests)
+			}
+			wl := utiltestingapi.MakeWorkload("wl", namespace).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("vgpu", templateName).
+					Obj()).
+				Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(tmplBuilder.Obj()).Build()
+			mapper := buildMapper(tc.deviceSelectorExpr)
+
+			got, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl, tc.skipDeviceCheck)
+			if tc.wantErrField != "" {
+				if len(errs) == 0 {
+					t.Fatalf("expected error at field %q, got nil", tc.wantErrField)
+				}
+				if errs[0].Field != tc.wantErrField {
+					t.Errorf("error field = %q, want %q (errs: %v)", errs[0].Field, tc.wantErrField, errs)
+				}
+				return
+			}
+			if len(errs) > 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if diff := cmp.Diff(tc.want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("DetermineCapacityResourcesForWorkload() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
