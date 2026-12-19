@@ -1451,9 +1451,11 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			},
 			podSetsInfo: []podset.PodSetInfo{
 				{
+					Name:         headGroupPodSetName,
 					NodeSelector: map[string]string{},
 				},
 				{
+					Name:         "workers",
 					NodeSelector: map[string]string{},
 				},
 			},
@@ -1501,8 +1503,8 @@ func TestRestorePodSetsInfo(t *testing.T) {
 				},
 			},
 			podSetsInfo: []podset.PodSetInfo{
-				{},
-				{},
+				{Name: headGroupPodSetName},
+				{Name: "workers"},
 			},
 			wantChanged: false,
 			wantSpec: &rayv1.RayClusterSpec{
@@ -1579,6 +1581,184 @@ func TestRestorePodSetsInfo(t *testing.T) {
 						Template: corev1.PodTemplateSpec{
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{Name: "worker2"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		"reordered worker groups restore each group by name": {
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{"example.com/group": "head", "kueue.x-k8s.io/workload": "wl"},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "head"}},
+						},
+					},
+				},
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{
+						GroupName: "group-b",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "b", "kueue.x-k8s.io/workload": "wl"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-b"}},
+							},
+						},
+					},
+					{
+						GroupName: "group-a",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "a", "kueue.x-k8s.io/workload": "wl"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-a"}},
+							},
+						},
+					},
+				},
+			},
+			podSetsInfo: []podset.PodSetInfo{
+				{
+					Name:        headGroupPodSetName,
+					Annotations: map[string]string{"example.com/group": "head"},
+				},
+				{
+					Name:        "group-a",
+					Annotations: map[string]string{"example.com/group": "a"},
+				},
+				{
+					Name:        "group-b",
+					Annotations: map[string]string{"example.com/group": "b"},
+				},
+			},
+			wantChanged: true,
+			wantSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{"example.com/group": "head"},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "head"}},
+						},
+					},
+				},
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{
+						GroupName: "group-b",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "b"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-b"}},
+							},
+						},
+					},
+					{
+						GroupName: "group-a",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "a"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-a"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		"unmatched worker group name is skipped": {
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{"example.com/group": "head", "kueue.x-k8s.io/workload": "wl"},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "head"}},
+						},
+					},
+				},
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{
+						GroupName: "group-a",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "a", "kueue.x-k8s.io/workload": "wl"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-a"}},
+							},
+						},
+					},
+					{
+						GroupName: "group-b",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "b", "kueue.x-k8s.io/workload": "wl"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-b"}},
+							},
+						},
+					},
+				},
+			},
+			podSetsInfo: []podset.PodSetInfo{
+				{
+					Name:        headGroupPodSetName,
+					Annotations: map[string]string{"example.com/group": "head"},
+				},
+				{
+					Name:        "group-a",
+					Annotations: map[string]string{"example.com/group": "a"},
+				},
+				{
+					Name:        "group-c",
+					Annotations: map[string]string{"example.com/group": "c"},
+				},
+			},
+			wantChanged: true,
+			wantSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: rayv1.HeadGroupSpec{
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Annotations: map[string]string{"example.com/group": "head"},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "head"}},
+						},
+					},
+				},
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{
+						GroupName: "group-a",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "a"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-a"}},
+							},
+						},
+					},
+					{
+						GroupName: "group-b",
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Annotations: map[string]string{"example.com/group": "b", "kueue.x-k8s.io/workload": "wl"},
+							},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{{Name: "worker-b"}},
 							},
 						},
 					},

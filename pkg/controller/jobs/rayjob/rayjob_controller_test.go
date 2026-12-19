@@ -1023,10 +1023,32 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{}},
 		)
 
+	wantRestoredK8sJobModeJob := baseJob.Clone().
+		WithSubmissionMode(rayv1.K8sJobMode).
+		WithHeadGroupSpec(rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers:   []corev1.Container{{Name: "head", Image: "ray:latest"}},
+				NodeSelector: map[string]string{"restored": "true"},
+			},
+		}}).
+		WithWorkerGroups(
+			rayv1.WorkerGroupSpec{GroupName: "group1", Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+			}},
+			rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+			}},
+		).
+		WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "submitter"}},
+		}).
+		Obj()
+
 	testCases := map[string]struct {
 		job         *rayv1.RayJob
 		podSetsInfo []podset.PodSetInfo
 		wantChanged bool
+		wantJob     *rayv1.RayJob
 	}{
 		"fewer podSetsInfo than expected skips restore but clears runtime annotations": {
 			job: baseJob.Clone().
@@ -1044,11 +1066,27 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		"matching length without submitter restores pod sets": {
 			job: baseJob.Clone().Obj(),
 			podSetsInfo: []podset.PodSetInfo{
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
 			},
 			wantChanged: true,
+			wantJob: baseJob.Clone().
+				WithHeadGroupSpec(rayv1.HeadGroupSpec{Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers:   []corev1.Container{{Name: "head", Image: "ray:latest"}},
+						NodeSelector: map[string]string{"restored": "true"},
+					},
+				}}).
+				WithWorkerGroups(
+					rayv1.WorkerGroupSpec{GroupName: "group1", Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+					}},
+					rayv1.WorkerGroupSpec{GroupName: "group2", Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{NodeSelector: map[string]string{"restored": "true"}},
+					}},
+				).
+				Obj(),
 		},
 		"K8sJobMode with a missing submitter pod set is a no-op": {
 			job:         baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).Obj(),
@@ -1056,14 +1094,30 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			wantChanged: false,
 		},
 		"K8sJobMode with matching length restores pod sets including the submitter": {
-			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).Obj(),
+			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
+				Obj(),
 			podSetsInfo: []podset.PodSetInfo{
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "submitter", NodeSelector: map[string]string{"restored": "submitter"}},
 			},
 			wantChanged: true,
+			wantJob:     wantRestoredK8sJobModeJob,
+		},
+		"K8sJobMode restores the submitter by name when it is not the last pod set": {
+			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{}).
+				Obj(),
+			podSetsInfo: []podset.PodSetInfo{
+				{Name: "submitter", NodeSelector: map[string]string{"restored": "submitter"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
+			},
+			wantChanged: true,
+			wantJob:     wantRestoredK8sJobModeJob,
 		},
 	}
 
@@ -1072,6 +1126,11 @@ func TestRestorePodSetsInfo(t *testing.T) {
 			genJob := (*RayJob)(tc.job)
 			if gotChanged := genJob.RestorePodSetsInfo(t.Context(), tc.podSetsInfo); gotChanged != tc.wantChanged {
 				t.Errorf("RestorePodSetsInfo() = %v, want %v", gotChanged, tc.wantChanged)
+			}
+			if tc.wantJob != nil {
+				if diff := cmp.Diff(tc.wantJob, tc.job); diff != "" {
+					t.Errorf("RestorePodSetsInfo() job mismatch (-want,+got):\n%s", diff)
+				}
 			}
 			for _, key := range []string{raycluster.RayClusterPodsetReplicaSizesAnnotation, raycluster.RayClusterGenerationAnnotation} {
 				if _, found := tc.job.Annotations[key]; found {
