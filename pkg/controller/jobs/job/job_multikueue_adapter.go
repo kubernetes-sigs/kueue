@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
@@ -298,7 +299,7 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	}
 	oldParallelism := ptr.Deref(remoteJob.Spec.Parallelism, 0)
 	newParallelism := ptr.Deref(localJob.Spec.Parallelism, 0)
-	newWorkloadName := jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(localJob.GetName(), localJob.GetUID(), gvk, localJob.GetGeneration())
+	extra := strconv.FormatInt(localJob.GetGeneration(), 10)
 
 	// Detect and skip stale local Workload updates caused by a Job scale-up event.
 	//
@@ -310,7 +311,8 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	// If the current reconciliation observes the old Workload slice while the Job’s
 	// parallelism has already increased, the slice is considered stale. In this case,
 	// we return as if the sync is not needed to avoid propagating outdated state to the remote clusters.
-	if oldParallelism < newParallelism && workloadName != newWorkloadName {
+	if oldParallelism < newParallelism && !jobframework.MatchesWorkloadSliceName(workloadName, localJob, gvk, extra) {
+		newWorkloadName := jobframework.GenerateWorkloadNameWithExtra(localJob.GetName(), localJob.GetUID(), gvk, extra)
 		log.V(3).Info("Skipping stale ElasticWorkload sync",
 			"previousParallelism", oldParallelism,
 			"parallelism", newParallelism,
