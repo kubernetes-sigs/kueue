@@ -2760,8 +2760,7 @@ func TestFilterChecksForAdmission(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, log := utiltesting.ContextWithLog(t)
-			gotAdmissionChecks := admissionChecksForAdmission(log, admissioncheck.NewAdmissionChecks(tc.cq), *tc.wl.Status.Admission)
+			gotAdmissionChecks := AdmissionChecksForAdmission(admissioncheck.NewAdmissionChecks(tc.cq), *tc.wl.Status.Admission)
 			if diff := cmp.Diff(tc.wantAdmissionChecks, gotAdmissionChecks); diff != "" {
 				t.Errorf("Unexpected AdmissionChecks, (want-/got+):\n%s", diff)
 			}
@@ -2785,6 +2784,24 @@ func TestAdmissionChecksForWorkload(t *testing.T) {
 					Obj(), now).
 				Obj(),
 			wantAdmissionChecks: sets.New[kueue.AdmissionCheckReference]("ac1", "ac2", "ac3", "ac4", "ac6"),
+		},
+		"keep configured pending retries while waiting for quota": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionChecks(
+					kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending, RetryCount: new(int32(1))},
+					kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending},
+					kueue.AdmissionCheckState{Name: "removed", State: kueue.CheckStatePending, RetryCount: new(int32(1))},
+				).Obj(),
+			wantAdmissionChecks: sets.New[kueue.AdmissionCheckReference]("ac1", "ac3", "ac4", "ac6"),
+		},
+		"drop a pending retry when the new reservation uses a different flavor": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending, RetryCount: new(int32(1))}).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "flavor2", "1").Obj()).Obj(), now).
+				Obj(),
+			wantAdmissionChecks: sets.New[kueue.AdmissionCheckReference]("ac2", "ac3", "ac4", "ac6"),
 		},
 		"Only correct checks covering all relevant flavors returned for Workload without Quota Reserved ": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").

@@ -511,6 +511,56 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 	}
 }
 
+func TestReservationRetryChecks(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	retry := kueue.AdmissionCheckState{
+		Name: "scale", State: kueue.CheckStatePending, RetryCount: new(int32(1)), LastTransitionTime: metav1.NewTime(now),
+	}
+	checks := workload.AdmissionChecks{"scale": sets.New[kueue.ResourceFlavorReference]("burst"), "other": sets.New[kueue.ResourceFlavorReference]("spot")}
+	cases := map[string]struct {
+		flavor       kueue.ResourceFlavorReference
+		wantChecks   []kueue.AdmissionCheckState
+		wantAdmitted bool
+	}{
+		"different flavor waits for a missing check": {flavor: "spot"},
+		"same flavor preserves the retry":            {flavor: "burst", wantChecks: []kueue.AdmissionCheckState{retry}},
+		"different flavor drops the retry":           {flavor: "reserved", wantAdmitted: true},
+	}
+	for name, tc := range cases {
+		for _, mergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/WorkloadRequestUseMergePatch=%t", name, mergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, mergePatch)
+				ctx, log := utiltesting.ContextWithLog(t)
+				wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionCheck(retry).Obj()
+				cl := newSchedulerClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+				s := &Scheduler{client: cl, clock: testingclock.NewFakeClock(now)}
+				admission := utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, tc.flavor, "1").Obj(),
+				).Obj()
+				required := workload.AdmissionChecksForAdmission(checks, *admission)
+				assumed := wl.DeepCopy()
+				s.prepareWorkload(assumed, required, admission)
+				prunedRetries := len(assumed.Status.AdmissionChecks) < len(wl.Status.AdmissionChecks)
+				if err := s.patchWorkloadAdmission(ctx, log, wl, admission, required, prunedRetries); err != nil {
+					t.Fatal(err)
+				}
+				var stored kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err != nil {
+					t.Fatal(err)
+				}
+				for _, got := range []*kueue.Workload{assumed, &stored} {
+					if diff := cmp.Diff(tc.wantChecks, got.Status.AdmissionChecks, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected checks (-want +got):\n%s", diff)
+					}
+					if !workload.HasQuotaReservation(got) || workload.IsAdmitted(got) != tc.wantAdmitted {
+						t.Errorf("Unexpected conditions: %v", got.Status.Conditions)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestSchedule(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	fakeClock := testingclock.NewFakeClock(now)
