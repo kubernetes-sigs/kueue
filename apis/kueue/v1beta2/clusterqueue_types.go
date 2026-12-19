@@ -628,6 +628,12 @@ type ClusterQueuePreemption struct {
 	//    cohort, irrespective of priority. **Fair Sharing** preempt Workloads
 	//    in the cohort that satisfy the Fair Sharing preemptionStrategies.
 	//
+	// With the Fair Sharing `ReclaimOnly` preemption strategy (Alpha, behind
+	// the `FairSharingReclaimOnly` feature gate), `LowerPriority` and `Any`
+	// still filter the Workloads as above, but a Workload in another
+	// ClusterQueue is preempted only to reclaim nominal quota, never to
+	// balance shares. `Never` still disables preemption in the cohort.
+	//
 	// +optional
 	// +kubebuilder:default=Never
 	// +kubebuilder:validation:Enum=Never;LowerPriority;Any
