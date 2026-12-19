@@ -105,7 +105,13 @@ func (w *RayServiceWebhook) Default(ctx context.Context, obj *rayv1.RayService) 
 	}
 
 	if raycluster.IsAnElasticJob(obj) {
-		raycluster.GateElasticJobTemplates(&obj.Spec.RayClusterSpec)
+		managed, err := w.integrationManager.ShouldManageJob(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+		if err != nil {
+			return err
+		}
+		if managed {
+			raycluster.GateElasticJobTemplates(&obj.Spec.RayClusterSpec)
+		}
 	}
 
 	return nil

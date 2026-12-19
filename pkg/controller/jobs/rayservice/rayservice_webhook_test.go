@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -45,10 +46,11 @@ import (
 
 func TestDefault(t *testing.T) {
 	testCases := map[string]struct {
-		oldService   *rayv1.RayService
-		newService   *rayv1.RayService
-		manageAll    bool
-		featureGates map[featuregate.Feature]bool
+		oldService                   *rayv1.RayService
+		newService                   *rayv1.RayService
+		manageAll                    bool
+		managedJobsNamespaceSelector labels.Selector
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"managed elastic rayservice adds ElasticJobSchedulingGate": {
 			oldService: testingrayservice.MakeService("rayservice", "ns").
@@ -80,20 +82,54 @@ func TestDefault(t *testing.T) {
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 		},
+		"unmanaged elastic rayservice does not add ElasticJobSchedulingGate": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+		"elastic rayservice without queue when manageAll is true adds ElasticJobSchedulingGate": {
+			manageAll: true,
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"elastic rayservice in excluded namespace does not add ElasticJobSchedulingGate": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
-			cli := utiltesting.NewClientBuilder().Build()
+			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
+			cli := builder.Build()
 			cqCache := schdcache.New(cli)
 			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
 			wh := &RayServiceWebhook{
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageAll,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 			result := tc.oldService.DeepCopy()
 			if err := wh.Default(ctx, result); err != nil {

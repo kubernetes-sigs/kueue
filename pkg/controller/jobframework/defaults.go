@@ -57,6 +57,24 @@ func (m *IntegrationManager) ApplyDefaultForSuspend(ctx context.Context, job Gen
 	return nil
 }
 
+// ShouldManageJob reports whether Kueue will reconcile job on creation,
+// accounting for JobWithSkip, queue name, manageJobsWithoutQueueName,
+// ancestor ownership, and managedJobsNamespaceSelector.
+func (m *IntegrationManager) ShouldManageJob(ctx context.Context, job GenericJob, k8sClient client.Client,
+	manageJobsWithoutQueueName bool, managedJobsNamespaceSelector labels.Selector) (bool, error) {
+	if jws, implements := job.(JobWithSkip); implements && jws.Skip(ctx) {
+		return false, nil
+	}
+	shouldManage, err := m.WorkloadShouldBeSuspended(ctx, job.Object(), k8sClient, manageJobsWithoutQueueName, managedJobsNamespaceSelector, WithDeletingObjectTolerance(true))
+	if err != nil || !shouldManage {
+		return false, err
+	}
+	if QueueNameForObject(job.Object()) != "" {
+		return namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+	}
+	return true, nil
+}
+
 func (m *IntegrationManager) ApplyDefaultLocalQueue(
 	ctx context.Context,
 	k8sClient client.Client,

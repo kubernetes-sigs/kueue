@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -45,11 +46,12 @@ import (
 
 func TestDefault(t *testing.T) {
 	testcases := map[string]struct {
-		oldJob         *rayv1.RayJob
-		newJob         *rayv1.RayJob
-		manageAll      bool
-		defaultLqExist bool
-		featureGates   map[featuregate.Feature]bool
+		oldJob                       *rayv1.RayJob
+		newJob                       *rayv1.RayJob
+		manageAll                    bool
+		defaultLqExist               bool
+		managedJobsNamespaceSelector labels.Selector
+		featureGates                 map[featuregate.Feature]bool
 	}{
 		"unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
@@ -134,6 +136,37 @@ func TestDefault(t *testing.T) {
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 		},
+		"unmanaged elastic job does not add ElasticJobSchedulingGate": {
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Suspend(true).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Suspend(true).
+				Obj(),
+		},
+		"elastic job without queue when manageAll is true adds ElasticJobSchedulingGate": {
+			manageAll: true,
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"elastic job in excluded namespace does not add ElasticJobSchedulingGate": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			oldJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeJob("elastic-job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
@@ -141,6 +174,9 @@ func TestDefault(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			cli := builder.Build()
 			cqCache := schdcache.New(cli)
 			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
@@ -151,10 +187,11 @@ func TestDefault(t *testing.T) {
 				}
 			}
 			wh := &RayJobWebhook{
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageAll,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 			result := tc.oldJob.DeepCopy()
 			if err := wh.Default(ctx, result); err != nil {

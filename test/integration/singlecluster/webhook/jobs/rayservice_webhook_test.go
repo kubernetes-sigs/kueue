@@ -119,6 +119,23 @@ var _ = ginkgo.Describe("RayService Webhook", func() {
 				gomega.Expect(err).Should(gomega.HaveOccurred())
 				gomega.Expect(err).Should(utiltesting.BeForbiddenError())
 			})
+
+			ginkgo.It("should not inject ElasticJobSchedulingGate on unmanaged elastic RayService creation", func() {
+				service := testingrayservice.MakeService("rayservice-elastic-unmanaged", ns.Name).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Obj()
+
+				behavioral.MustCreate(ctx, k8sClient, service)
+
+				lookupKey := types.NamespacedName{Name: service.Name, Namespace: service.Namespace}
+				createdService := &rayv1.RayService{}
+				gomega.Expect(k8sClient.Get(ctx, lookupKey, createdService)).Should(gomega.Succeed())
+				gate := corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}
+				gomega.Expect(createdService.Spec.RayClusterSpec.HeadGroupSpec.Template.Spec.SchedulingGates).ShouldNot(gomega.ContainElement(gate))
+				for _, wgs := range createdService.Spec.RayClusterSpec.WorkerGroupSpecs {
+					gomega.Expect(wgs.Template.Spec.SchedulingGates).ShouldNot(gomega.ContainElement(gate))
+				}
+			})
 		})
 	})
 })

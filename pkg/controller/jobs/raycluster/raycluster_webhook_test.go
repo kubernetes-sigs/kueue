@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -45,10 +46,11 @@ import (
 
 func TestValidateDefault(t *testing.T) {
 	testcases := map[string]struct {
-		oldJob         *rayv1.RayCluster
-		newJob         *rayv1.RayCluster
-		manageAll      bool
-		defaultLqExist bool
+		oldJob                       *rayv1.RayCluster
+		newJob                       *rayv1.RayCluster
+		manageAll                    bool
+		defaultLqExist               bool
+		managedJobsNamespaceSelector labels.Selector
 	}{
 		"unmanaged": {
 			oldJob: testingrayutil.MakeCluster("job", "ns").
@@ -97,12 +99,55 @@ func TestValidateDefault(t *testing.T) {
 			newJob: testingrayutil.MakeCluster("test-job", "").
 				Obj(),
 		},
+		"managed elastic cluster adds ElasticJobSchedulingGate": {
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"unmanaged elastic cluster does not add ElasticJobSchedulingGate": {
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
+		"elastic cluster without queue when manageAll is true adds ElasticJobSchedulingGate": {
+			manageAll: true,
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+		},
+		"elastic cluster in excluded namespace does not add ElasticJobSchedulingGate": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"kueue-managed": "true"}),
+			oldJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("elastic-cluster", "ns").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			builder := utiltesting.NewClientBuilder()
+			if tc.managedJobsNamespaceSelector != nil {
+				builder = builder.WithObjects(utiltesting.MakeNamespace("ns"))
+			}
 			cli := builder.Build()
 			cqCache := schdcache.New(cli)
 			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
@@ -114,10 +159,11 @@ func TestValidateDefault(t *testing.T) {
 			}
 
 			wh := &RayClusterWebhook{
-				client:                     cli,
-				manageJobsWithoutQueueName: tc.manageAll,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       cli,
+				manageJobsWithoutQueueName:   tc.manageAll,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 			result := tc.oldJob.DeepCopy()
 			if err := wh.Default(ctx, result); err != nil {
