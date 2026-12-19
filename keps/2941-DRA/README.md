@@ -906,7 +906,7 @@ data:
 This validation approach eliminates ambiguity at configuration time rather than requiring
 complex runtime resolution logic, ensuring predictable and efficient workload admission.
 
-**Note**: A single mapping can have multiple capacity sources that sum into one quota
+**Note**: A single mapping can have multiple capacity sources that charge one quota
 resource, which does not violate this constraint. Tracking independent capacity
 dimensions as separate quota resources (same DeviceClass, different resource names)
 works when the capacity names differ, as it does for counter-based mappings with
@@ -1873,8 +1873,8 @@ borrowing only operates within the same resource.
 
 - At config load time: each counter source requires the `KueueDRAIntegrationPartitionableDevices`
   feature gate; each capacity source requires `KueueDRAIntegrationConsumableCapacity`.
-  A mapping can have several counter sources or several capacity sources, and their charges
-  sum into one quota resource (see [Consumable Capacity Validation](#validation-1)).
+  A mapping can have several counter sources or several capacity sources, and they charge
+  one quota resource (see [Consumable Capacity Validation](#validation-1)).
   Counter and capacity sources must not be mixed within the same mapping. Each source is validated for
   required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
   is compiled at config load time using the upstream `dracel` compiler to catch syntax
@@ -2036,10 +2036,11 @@ Quota usage examples against `gpu.memory: 800Gi`:
 When `sources` is absent on a mapping, the mapping behaves exactly as today (device-count
 quota). This is backward compatible.
 
-A single mapping can have multiple capacity sources, whose charges are summed into the
-mapping's quota resource. Each source should track the same dimension (e.g., `gpu.memory`)
-with different `deviceSelector` scopes, for example, aggregating memory from two GPU
-models into one pool. Mixing different dimensions (e.g., memory + cores) into one mapping
+A single mapping can have multiple capacity sources that track the same dimension
+(e.g., `gpu.memory`) for devices of different drivers, for example, aggregating memory from
+GPUs of two drivers into one pool. Kueue charges a request by the sources of the driver
+whose devices can serve it, and charges the largest of those charges when devices of more
+than one driver can serve it. Mixing different dimensions (e.g., memory + cores) into one mapping
 produces a meaningless sum and is not a supported use case. Independent dimensions require
 separate mappings with distinct resource names.
 
@@ -2086,6 +2087,14 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
      request, the workload is marked inadmissible
 8. For `count > 1`, multiplies per-device charge by count using saturating
    arithmetic (capped at `MaxInt64` rather than wrapping)
+9. When the mapping has capacity sources for more than one driver, charges each driver
+   by its own sources and charges the request the largest of those charges, because
+   kube-scheduler can allocate the devices of the request from any of these drivers.
+   A driver is not charged when its sources match no device, its devices lack a requested
+   capacity dimension, or their `RequestPolicy` refuses the request.
+   A device without a capacity dimension that the request does not ask for still accepts the request,
+   when another matched device of the driver has that dimension (see Capacity Lifecycle Scenarios).
+   The Workload is not admitted when fewer than `count` matched devices accept the request
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
@@ -2159,18 +2168,19 @@ inadmissible workload requeuing. No new controller logic is needed.
 - At config load time: when a `capacity` source is present on a `deviceClassMappings`
   entry, the `KueueDRAIntegrationConsumableCapacity` feature gate must be enabled.
   Each source entry must be either a counter or a capacity source (not both). Multiple
-  counter sources or multiple capacity sources are allowed per mapping (summed into one
-  quota resource). Two sources with the same `(driver, name)` are rejected. Counter and
-  capacity sources must not be mixed within the same mapping. Each source is validated for
-  required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
-  is compiled at config load time using the upstream `dracel` compiler to catch syntax and
-  type errors early.
+  counter sources (summed into one quota resource) or multiple capacity sources (charged per
+  driver, as described above) are allowed per mapping. Two sources with the same
+  `(driver, name)` are rejected. Counter and capacity sources must not be mixed within the
+  same mapping. Each source is validated for required fields (`name`, `driver`,
+  `deviceSelector`). The `deviceSelector` CEL expression is compiled at config load time
+  using the upstream `dracel` compiler to catch syntax and type errors early.
 - At runtime: no cross-validation between `name` and actual ResourceSlice capacity keys.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
-- At runtime: each capacity source must match at least the requested count of devices in the
-  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted, and Kueue
-  retries it with backoff.
+- At runtime: at least the requested count of matched devices in the ResourceSlices must
+  accept the request. When the `RequestPolicy` of every matched device refuses the request,
+  the Workload is marked inadmissible. Otherwise, when too few devices accept it, the Workload
+  is not admitted, and Kueue retries it with backoff.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 
@@ -2861,8 +2871,8 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 
 - support for consumable capacity devices via capacity-based quota (KEP-5075, beta in k8s 1.36)
 - rounding per RequestPolicy (ValidValues and ValidRange with Step) to prevent quota gaming
-- multiple capacity sources on a single mapping (same dimension, different device
-  selectors, summed into one quota resource)
+- multiple capacity sources on a single mapping (same dimension, different drivers,
+  charged per driver into one quota resource)
 - reuses the existing ResourceSlice controller from partitionable devices; capacity
   source drivers are added to the watched driver set at startup
 - integration and e2e tests

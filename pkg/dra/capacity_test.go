@@ -17,9 +17,12 @@ limitations under the License.
 package dra
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -28,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
@@ -289,7 +293,7 @@ func TestComputeCapacityCharge(t *testing.T) {
 				driver:       "gpu.example.com",
 				resourceName: "memory",
 			}
-			result, errs := computeCapacityCharge(log, cfg, tc.matched, tc.count, tc.explicitRequest, reqPath)
+			result, _, errs := computeCapacityCharge(log, cfg, tc.matched, tc.count, tc.explicitRequest, reqPath)
 			if tc.wantErrType != "" {
 				if len(errs) == 0 {
 					t.Fatalf("expected error type %s, got no error (result=%v)", tc.wantErrType, result)
@@ -308,6 +312,262 @@ func TestComputeCapacityCharge(t *testing.T) {
 			want := resource.MustParse(tc.wantCharge)
 			if !result.Equal(want) {
 				t.Errorf("got %s, want %s", result.String(), tc.wantCharge)
+			}
+		})
+	}
+}
+
+func TestDetermineCapacityResourcesForWorkloadWithTwoDrivers(t *testing.T) {
+	const (
+		driverA = "driver-a.example.com"
+		driverB = "driver-b.example.com"
+		pixel   = "pixel"
+	)
+	reqPath := field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0)
+	allDevices := resourcev1.DeviceSelector{CEL: &resourcev1.CELDeviceSelector{Expression: "true"}}
+	mapper := NewResourceMapper()
+	if err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/pixel",
+		DeviceClassNames: []corev1.ResourceName{"a.example.com", "both.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: pixel, Driver: driverA, DeviceSelector: allDevices}},
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: pixel, Driver: driverB, DeviceSelector: allDevices}},
+		},
+	}, {
+		Name:             "example.com/x",
+		DeviceClassNames: []corev1.ResourceName{"xy.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "x", Driver: driverA, DeviceSelector: allDevices}},
+		},
+	}, {
+		Name:             "example.com/y",
+		DeviceClassNames: []corev1.ResourceName{"xy.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverA, DeviceSelector: allDevices}},
+		},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+	sliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	sliceB := testingdra.MakeResourceSlice("b", driverB).
+		Pool("b", 1, 1).
+		Device("b-0").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	roundingSliceB := testingdra.MakeResourceSlice("b", driverB).
+		Pool("b", 1, 1).
+		Device("b-0").
+		DeviceCapacity(pixel, "8294400", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("307200")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("307200")), Step: new(resource.MustParse("307200"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+	validValuesSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").
+		DeviceCapacity(pixel, "100", &resourcev1.CapacityRequestPolicy{
+			Default:     new(resource.MustParse("20")),
+			ValidValues: []resource.Quantity{resource.MustParse("20")},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+
+	noPixelSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").AllowMultipleAllocations(true).
+		Obj()
+	noPixelSliceB := testingdra.MakeResourceSlice("b", driverB).
+		Pool("b", 1, 1).
+		Device("b-0").AllowMultipleAllocations(true).
+		Obj()
+	onePixelSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").DeviceCapacity(pixel, "100", nil).AllowMultipleAllocations(true).
+		Device("a-1").AllowMultipleAllocations(true).
+		Obj()
+	xySliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Device("d-1").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	splitXYSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Device("d-1").DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	xPoolSliceA := testingdra.MakeResourceSlice("x-pool", driverA).
+		Pool("x-pool", 1, 1).
+		Device("d-0").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	yPoolSliceA := testingdra.MakeResourceSlice("y-pool", driverA).
+		Pool("y-pool", 1, 1).
+		Device("d-0").DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+		Obj()
+	mixedSliceA := testingdra.MakeResourceSlice("a", driverA).
+		Pool("a", 1, 1).
+		Device("a-0").
+		DeviceCapacity(pixel, "100", &resourcev1.CapacityRequestPolicy{
+			Default:     new(resource.MustParse("20")),
+			ValidValues: []resource.Quantity{resource.MustParse("20")},
+		}).
+		AllowMultipleAllocations(true).
+		Device("a-1").DeviceCapacity(pixel, "100", nil).AllowMultipleAllocations(true).
+		Obj()
+
+	cases := map[string]struct {
+		slices  []client.Object
+		request resourcev1.DeviceRequest
+		want    map[kueue.PodSetReference]corev1.ResourceList
+		wantErr field.ErrorList
+	}{
+		"a class that reaches one driver is charged by that driver's sources": {
+			slices:  []client.Object{sliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("921600")},
+			},
+		},
+		"a class that reaches two drivers is charged once, not once per driver": {
+			slices:  []client.Object{sliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("921600")},
+			},
+		},
+		"a class that reaches two drivers is charged the larger driver charge": {
+			slices:  []client.Object{sliceA, roundingSliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("614400")},
+			},
+		},
+		"devices of two drivers together serve the count": {
+			slices:  []client.Object{sliceA, roundingSliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("1228800")},
+			},
+		},
+		"a device shortage is reported before a RequestPolicy refusal": {
+			slices:  []client.Object{validValuesSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"a driver whose RequestPolicy refuses the request is skipped": {
+			slices:  []client.Object{validValuesSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("50")},
+			},
+		},
+		"a skipped driver leaves a device shortage": {
+			slices:  []client.Object{validValuesSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"only devices whose RequestPolicy accepts the request serve the count": {
+			slices:  []client.Object{mixedSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"accepting devices of two drivers together serve the count": {
+			slices:  []client.Object{mixedSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("100")},
+			},
+		},
+		"a driver whose devices lack the requested dimension is skipped": {
+			slices:  []client.Object{noPixelSliceA, sliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/pixel": resource.MustParse("50")},
+			},
+		},
+		"a device without a dimension the request does not ask for serves the count": {
+			slices:  []client.Object{xySliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 2).CapacityRequests(map[string]string{"x": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {
+					"example.com/x": resource.MustParse("100"),
+					"example.com/y": resource.MustParse("200"),
+				},
+			},
+		},
+		"a device without a requested dimension does not serve the count": {
+			slices:  []client.Object{onePixelSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"a device with every requested dimension serves the count": {
+			slices:  []client.Object{xySliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {
+					"example.com/x": resource.MustParse("50"),
+					"example.com/y": resource.MustParse("50"),
+				},
+			},
+		},
+		"devices that each have only one requested dimension do not serve the count": {
+			slices:  []client.Object{splitXYSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"devices with the same name in different pools are different devices": {
+			slices:  []client.Object{xPoolSliceA, yPoolSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "xy.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+		"the errors of every driver are returned when no driver serves the request": {
+			slices:  []client.Object{validValuesSliceA, noPixelSliceB},
+			request: testingdra.MakeDeviceRequest("pixel", "both.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(reqPath, nil, ""),
+				field.InternalError(reqPath, errors.New("")),
+			},
+		},
+		"a request that every driver's RequestPolicy refuses is invalid": {
+			slices:  []client.Object{validValuesSliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 1).CapacityRequests(map[string]string{pixel: "50"}).Obj(),
+			wantErr: field.ErrorList{field.Invalid(reqPath, nil, "")},
+		},
+		"a request that no device of any driver serves is refused": {
+			slices:  []client.Object{sliceA},
+			request: testingdra.MakeDeviceRequest("pixel", "a.example.com", 2).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			wantErr: field.ErrorList{field.InternalError(reqPath, errors.New(""))},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			rct := utiltesting.MakeResourceClaimTemplate("pixel", "default").DeviceRequests(tc.request).Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&resourcev1.ResourceSlice{}, "spec.driver", func(obj client.Object) []string {
+					return []string{obj.(*resourcev1.ResourceSlice).Spec.Driver}
+				}).
+				WithObjects(append([]client.Object{
+					testingdra.MakeDeviceClass("a.example.com").CELSelector(`device.driver == "driver-a.example.com"`).Obj(),
+					testingdra.MakeDeviceClass("both.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("xy.example.com").CELSelector("true").Obj(),
+					rct,
+				}, tc.slices...)...).
+				Build()
+			wl := utiltestingapi.MakeWorkload("wl", "default").Obj()
+			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{Name: "pixel", ResourceClaimTemplateName: new("pixel")},
+			}
+
+			got, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl)
+			if diff := cmp.Diff(tc.wantErr, errs, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
+				t.Errorf("errors (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("charges (-want +got):\n%s", diff)
 			}
 		})
 	}

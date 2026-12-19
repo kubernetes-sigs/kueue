@@ -442,6 +442,11 @@ charging. Ensure it matches only devices that support shared allocation.
 If your cluster has a mix of exclusive and shareable devices under the
 same driver, narrow the selector using device attributes.
 
+If the devices of a DeviceClass come from more than one driver, add a
+`capacity` source for each driver to the same mapping. Kueue charges a request
+by the sources of the driver whose devices can serve it. When devices of more
+than one driver can serve it, Kueue charges the largest of those charges once.
+
 The `sources[].capacity.name` must match a capacity dimension key published by
 your DRA driver in `ResourceSlice` devices. You can inspect these with:
 
