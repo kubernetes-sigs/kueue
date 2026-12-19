@@ -45,7 +45,7 @@ import {
   hasTrueCondition,
   podCount,
 } from "../utils/workloadStatus";
-import { WorkloadConditionType } from "../constants/workloadConditions";
+import { ConditionType } from "../types";
 
 const Workloads = () => {
   const [selectedNamespace, setSelectedNamespace] = useState("");
@@ -190,7 +190,7 @@ const Workloads = () => {
                     </TableCell>
                     <TableCell>{getWorkloadStatus(workload)}</TableCell>
                     <TableCell>
-                      {hasTrueCondition(workload, WorkloadConditionType.Preempted) ? "Yes" : "No"}
+                      {hasTrueCondition(workload, ConditionType.Preempted) ? "Yes" : "No"}
                     </TableCell>
                     <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
                     <TableCell>{workload.spec.priority}</TableCell>
