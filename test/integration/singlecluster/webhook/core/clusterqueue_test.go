@@ -254,6 +254,16 @@ var _ = ginkgo.Describe("ClusterQueue Webhook", func() {
 				}
 			}
 		},
+			ginkgo.Entry("Should reject a negative Variant creation delay",
+				utiltestingapi.MakeClusterQueue("cluster-queue").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "1").Obj()).
+					ConcurrentAdmissionPolicySpec(&kueue.ConcurrentAdmissionPolicy{
+						ExplicitVariants: []kueue.ConcurrentAdmissionExplicitVariant{{
+							Name: "fallback", AllowedResourceFlavors: []kueue.ResourceFlavorReference{"on-demand"},
+							CreateDelaySeconds: new(int32(-1)),
+						}},
+					}).Obj(),
+				utiltesting.BeInvalidError()),
 			ginkgo.Entry("Should have non-negative borrowing limit",
 				utiltestingapi.MakeClusterQueue("cluster-queue").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("x86").Resource(corev1.ResourceCPU, "2", "-1").Obj()).

@@ -291,6 +291,15 @@ type ConcurrentAdmissionExplicitVariant struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
 	AllowedResourceFlavors []ResourceFlavorReference `json:"allowedResourceFlavors,omitempty"`
+
+	// createDelaySeconds is the time to wait after the parent Workload is created
+	// before this Variant can reserve quota or start admission checks. Preemption
+	// by another Workload restarts the delay; flavor migration does not.
+	// If omitted or zero, the Variant is eligible immediately.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	CreateDelaySeconds *int32 `json:"createDelaySeconds,omitempty"`
 }
 
 type ConcurrentAdmissionMigration struct {

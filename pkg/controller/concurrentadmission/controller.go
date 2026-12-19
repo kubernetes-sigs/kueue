@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -242,7 +243,20 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
-	if err := r.createVariants(ctx, parent, variants, desiredVariants); err != nil {
+	waiting, deadline, err := r.syncCreationDelays(ctx, parent, variants, desiredVariants)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("syncing variant creation delays: %w", err)
+	}
+	if !deadline.IsZero() {
+		defer func() {
+			// RequeueAfter starts when Reconcile returns, after the API writes.
+			remaining := max(deadline.Sub(r.clock.Now()), time.Nanosecond)
+			if retErr == nil && (result.RequeueAfter == 0 || remaining < result.RequeueAfter) {
+				result.RequeueAfter = remaining
+			}
+		}()
+	}
+	if err := r.createVariants(ctx, parent, variants, desiredVariants, waiting); err != nil {
 		return ctrl.Result{}, err
 	}
 	variants, err = r.deleteStaleVariants(ctx, parent, variants, desiredVariants)
@@ -257,6 +271,16 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 	if parentEvicted {
 		return ctrl.Result{}, nil
+	}
+	if len(waiting) > 0 {
+		// Held Variants still participate in eviction cleanup above, but cannot
+		// activate, transfer admission or block another Variant's preemption gate.
+		variants = slices.DeleteFunc(variants, func(v kueue.Workload) bool {
+			return waiting.Has(concurrentadmission.GetVariantFlavor(&v))
+		})
+		for flavor := range waiting {
+			delete(flavorOrder, flavor)
+		}
 	}
 
 	log.V(5).Info("Deactivating variants if needed")
@@ -375,14 +399,21 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 	return cq, nil
 }
 
-func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, desiredVariants []kueue.ConcurrentAdmissionExplicitVariant) error {
+func (r *variantReconciler) createVariants(
+	ctx context.Context, parent *kueue.Workload, variants []kueue.Workload,
+	desiredVariants []kueue.ConcurrentAdmissionExplicitVariant, waiting sets.Set[kueue.ResourceFlavorReference],
+) error {
 	log := ctrl.LoggerFrom(ctx)
 	for _, desired := range desiredVariants {
-		if r.hasVariantWithFlavor(ctx, variants, desired.AllowedResourceFlavors[0]) {
+		if waiting.Has(desired.AllowedResourceFlavors[0]) || r.hasVariantWithFlavor(ctx, variants, desired.AllowedResourceFlavors[0]) {
 			continue
 		}
 
 		variant := generateVariant(parent, desired)
+		if ptr.Deref(desired.CreateDelaySeconds, 0) > 0 && getAdmittedVariant(variants) != nil {
+			// Let the migration policy decide whether to activate this late arrival.
+			variant.Spec.Active = new(false)
+		}
 
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {

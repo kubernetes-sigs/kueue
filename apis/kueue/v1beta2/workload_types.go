@@ -824,6 +824,13 @@ type WorkloadStatus struct {
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	PreemptionGates []PreemptionGateState `json:"preemptionGates,omitempty"`
+
+	// lastVariantPreemptionTime is the most recent time a Variant was preempted
+	// by another Workload. Concurrent Admission records it on the parent when
+	// explicit Variants have creation delays, so their delays survive restarts.
+	//
+	// +optional
+	LastVariantPreemptionTime *metav1.Time `json:"lastVariantPreemptionTime,omitempty"`
 }
 
 type SchedulingStats struct {
