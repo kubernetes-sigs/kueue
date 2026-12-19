@@ -154,8 +154,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, nil
 	}
 	// Workload and Pod events bypass the predicate.
-	if managed, err := r.isManaged(ctx, ds); err != nil || !managed {
+	managed, err := r.isManaged(ctx, ds)
+	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if !managed {
+		// Kueue stops managing the DisaggregatedSet, for example when its
+		// namespace stops matching managedJobsNamespaceSelector. Its Workloads
+		// and gated Pods stay as they are, but Pods whose owners are gone are
+		// still released, as for a deleted DisaggregatedSet.
+		return reconcile.Result{}, r.releasePodsWithLostOwners(ctx, ds)
 	}
 	desired, err := podSets(ds)
 	if err != nil {
