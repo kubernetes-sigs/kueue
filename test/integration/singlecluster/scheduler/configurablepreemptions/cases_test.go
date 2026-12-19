@@ -468,6 +468,101 @@ var _ = ginkgo.Describe("ConfigurablePreemptions", ginkgo.Label("feature:configu
 		})
 	})
 
+	ginkgo.When("the rules of the PreemptionConfig start reading another preemptor label", func() {
+		var (
+			flavor *kueue.ResourceFlavor
+			cq     *kueue.ClusterQueue
+			lq     *kueue.LocalQueue
+			config *kueuealpha.PreemptionConfig
+		)
+
+		ginkgo.BeforeEach(func() {
+			config = kueuetestalpha1.MakePreemptionConfig("preemptor-labels-edited").
+				Rules(
+					kueuetestalpha1.MakePreemptionRule("prod-preempts-dev", kueuealpha.Always,
+						kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+							LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"class": "dev"}}).
+							Priority(kueuealpha.Base, kueuealpha.LessThan).
+							Obj(),
+					).PreemptorSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"class": "critical"}}).Obj(),
+				).Obj()
+			behavioral.MustCreate(ctx, k8sClient, config)
+
+			flavor = utiltestingapi.MakeResourceFlavor("rf-preemptor-labels-edited").Obj()
+			behavioral.MustCreate(ctx, k8sClient, flavor)
+
+			cq = utiltestingapi.MakeClusterQueue("cq-preemptor-labels-edited").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Annotation(kueuealpha.PreemptionConfigNameAnnotation, config.Name).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+			lq = utiltestingapi.MakeLocalQueue("lq-preemptor-labels-edited", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
+		})
+
+		ginkgo.It("tells apart the pending workloads by the label the edited rules read", func() {
+			makeWorkload := func(name string, priority int32, labels map[string]string) *kueue.Workload {
+				return utiltestingapi.MakeWorkload(name, ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					Priority(priority).
+					Labels(labels).
+					Request(corev1.ResourceCPU, "1").
+					Obj()
+			}
+			wlDev1 := makeWorkload("dev-1", 10, map[string]string{"class": "dev"})
+			wlDev2 := makeWorkload("dev-2", 10, map[string]string{"class": "dev"})
+			behavioral.MustCreate(ctx, k8sClient, wlDev1)
+			behavioral.MustCreate(ctx, k8sClient, wlDev2)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlDev1, wlDev2)
+
+			// No rule applies to these preemptors, so they stay pending throughout.
+			wlTeamB := makeWorkload("prod-team-b", 100, map[string]string{"class": "prod", "team": "b"})
+			wlTeamC := makeWorkload("prod-team-c", 100, map[string]string{"class": "prod", "team": "c"})
+			ginkgo.By("Sharing one scheduling hash while the rules read only the class label", func() {
+				behavioral.MustCreate(ctx, k8sClient, wlTeamB)
+				behavioral.MustCreate(ctx, k8sClient, wlTeamC)
+				// The one that is not the head is bulk-moved with it, before it is evaluated.
+				behavioral.ExpectPendingWorkloadsMetric(cq, 0, 2)
+				behavioral.ExpectPendingSchedulingHashesMetric(cq, 0, 1)
+			})
+
+			ginkgo.By("Making the rules read the team label as well", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(gomega.Succeed())
+					config.Spec.Rules[0].PreemptorSelector.MatchExpressions = []metav1.LabelSelectorRequirement{
+						{Key: "team", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"b"}},
+					}
+					g.Expect(k8sClient.Update(ctx, config)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Hashing the pending workloads of each team apart", func() {
+				behavioral.ExpectPendingSchedulingHashesMetric(cq, 0, 2)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlTeamB, wlTeamC)
+			})
+
+			ginkgo.By("Admitting the team the edited rules allow, but not the excluded one", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(gomega.Succeed())
+					config.Spec.Rules[0].PreemptorSelector.MatchLabels = map[string]string{"class": "prod"}
+					g.Expect(k8sClient.Update(ctx, config)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				integration.FinishEvictionOfWorkloadsInCQ(ctx, k8sClient, cq, 1)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlTeamC)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlTeamB)
+			})
+		})
+	})
+
 	ginkgo.When("WithinClusterQueue preemption is restricted to low-priority classes", func() {
 		var (
 			flavor *kueue.ResourceFlavor

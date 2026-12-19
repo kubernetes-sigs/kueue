@@ -2480,16 +2480,16 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 			wantHash:         false,
 		},
 		// A PreemptionConfig selects candidates by properties of the preemptor
-		// that the scheduling hash leaves out. Until the Manager reads which ones,
+		// that the scheduling hash leaves out. Until the Manager has the PreemptionConfig,
 		// a head that cannot be admitted must not take the rest of its scheduling
 		// hash to inadmissible.
-		"nofit with a PreemptionConfig not read yet does not trigger hash": {
+		"nofit with a PreemptionConfig the Manager does not have does not trigger hash": {
 			configurablePreemptions: true,
 			annotations:             withConfig,
 			reason:                  RequeueReasonNoFit,
 			wantHash:                false,
 		},
-		"preempt no candidates with a PreemptionConfig not read yet does not trigger hash": {
+		"preempt no candidates with a PreemptionConfig the Manager does not have does not trigger hash": {
 			configurablePreemptions: true,
 			annotations:             withConfig,
 			reason:                  RequeueReasonPreemptionNoCandidates,
@@ -2534,8 +2534,8 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 	}
 }
 
-// Referencing a PreemptionConfig stops bulk moves by hash until its rules are
-// read, but the workloads already bulk-moved keep their reason until they are
+// Referencing a PreemptionConfig stops bulk moves by hash until the ClusterQueue
+// has its PreemptorHashFields, but the workloads already bulk-moved keep their reason until they are
 // requeued.
 func TestUpdateWithPreemptionConfigStopsBulkMoves(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
@@ -2570,7 +2570,7 @@ func TestUpdateWithPreemptionConfigStopsBulkMoves(t *testing.T) {
 	cq.PushOrUpdate(newInfo("added-later"))
 	cq.RequeueIfNotPresent(ctx, newInfo("head-2"), RequeueReasonPreemptionNoCandidates, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
 	if active, _ := cq.Pending(); active != 1 {
-		t.Errorf("Active workloads = %d, want 1 before the rules of the PreemptionConfig are read", active)
+		t.Errorf("Active workloads = %d, want 1 before the ClusterQueue has the PreemptorHashFields", active)
 	}
 
 	if err := cq.Update(log, apiCQ); err != nil {
@@ -2583,7 +2583,7 @@ func TestUpdateWithPreemptionConfigStopsBulkMoves(t *testing.T) {
 }
 
 // The scheduling hashes of the queued workloads include the PreemptorHashFields
-// of the PreemptionConfig the ClusterQueue uses, once they are read, and no
+// of the PreemptionConfig the ClusterQueue uses, once it has them, and no
 // longer once it stops using it.
 func TestSetPreemptorHashFieldsRehashesQueuedWorkloads(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
@@ -2613,17 +2613,17 @@ func TestSetPreemptorHashFieldsRehashesQueuedWorkloads(t *testing.T) {
 	}
 	wantHashes(1, 1)
 	if a, b := hashOf("default/team-a"), hashOf("default/team-b"); a != b {
-		t.Fatalf("SchedulingHash = (%q, %q) before the PreemptionConfig is read, want equal", a, b)
+		t.Fatalf("SchedulingHash = (%q, %q) before the ClusterQueue has the PreemptorHashFields, want equal", a, b)
 	}
 
 	cq.setPreemptorHashFields(log, "other", &workload.PreemptorHashFields{LabelKeys: []string{"team"}})
 	if a, b := hashOf("default/team-a"), hashOf("default/team-b"); a != b {
-		t.Errorf("SchedulingHash = (%q, %q) after reading a PreemptionConfig the ClusterQueue does not use, want equal", a, b)
+		t.Errorf("SchedulingHash = (%q, %q) after setting the fields of a PreemptionConfig the ClusterQueue does not use, want equal", a, b)
 	}
 
 	cq.setPreemptorHashFields(log, "config", &workload.PreemptorHashFields{LabelKeys: []string{"team"}})
 	if a, b := hashOf("default/team-a"), hashOf("default/team-b"); a == b {
-		t.Errorf("SchedulingHash = (%q, %q) after reading the PreemptionConfig, want them told apart by the team label", a, b)
+		t.Errorf("SchedulingHash = (%q, %q) after setting the fields of its PreemptionConfig, want them told apart by the team label", a, b)
 	}
 	wantHashes(1, 1)
 

@@ -504,7 +504,14 @@ func (i *Info) rebuildTotalRequests(options *InfoOptions) {
 // SpecShape), effective count, total and per-Pod requests, minCount,
 // topologyRequest, the topology-spreading rules and their effective scope, and
 // the values of preemptorFields.
-func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []PodSetResources, specs []corev1.PodSpec, spreading map[tas.PodSetGroupKey]*tas.SpreadingSpec, preemptorFields *PreemptorHashFields) EquivalenceHash {
+func computeSchedulingHash(
+	log logr.Logger,
+	wl *kueue.Workload,
+	totalRequests []PodSetResources,
+	specs []corev1.PodSpec,
+	spreading map[tas.PodSetGroupKey]*tas.SpreadingSpec,
+	preemptorFields *PreemptorHashFields,
+) EquivalenceHash {
 	if !features.Enabled(features.SchedulingEquivalenceHashing) {
 		return SchedulingHashUnknown
 	}

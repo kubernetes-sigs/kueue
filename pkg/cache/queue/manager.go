@@ -24,6 +24,7 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -199,6 +200,10 @@ type Manager struct {
 	// Once the Evicted condition is observed by scheduler the expectation
 	// can be removed - the expectation is satisfied.
 	preemptionExpectations *expectations.Store
+
+	// preemptorHashFields holds the PreemptorHashFields of each PreemptionConfig
+	// that the PreemptionConfig controller stores in the scheduler cache, by name.
+	preemptorHashFields map[string]*workload.PreemptorHashFields
 }
 
 // NewManager is a factory for cache.queue.Manager. For tests,
@@ -212,6 +217,7 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		workloadAssignedQueues: make(map[workload.Reference]queue.LocalQueueReference),
 		finishedWorkloads:      make(map[workload.Reference]queue.LocalQueueReference),
 		unadmittedWorkloads:    newUnadmittedWorkloads(),
+		preemptorHashFields:    make(map[string]*workload.PreemptorHashFields),
 		workloadOrdering: workload.Ordering{
 			PodsReadyRequeuingTimestamp: config.EvictionTimestamp,
 		},
@@ -365,6 +371,7 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 	}
 	m.hm.AddClusterQueue(cqImpl)
 	m.hm.UpdateClusterQueueEdge(kueue.ClusterQueueReference(cq.Name), cq.Spec.CohortName)
+	m.setPreemptorHashFieldsLocked(ctrl.LoggerFrom(ctx), cqImpl)
 
 	// Iterate through existing queues, as queues corresponding to this cluster
 	// queue might have been added earlier.
@@ -462,6 +469,7 @@ func (m *Manager) UpdateClusterQueue(log logr.Logger, cq *kueue.ClusterQueue, re
 	if err := cqImpl.Update(log, cq); err != nil {
 		return err
 	}
+	m.setPreemptorHashFieldsLocked(log, cqImpl)
 	oldRoot, hadRoot := hierarchy.RootCohortName(cqImpl.Parent())
 	m.hm.UpdateClusterQueueEdge(cqName, cq.Spec.CohortName)
 
@@ -843,9 +851,6 @@ func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.L
 // computed by the scheduler during this cycle. It must be passed explicitly because info.Obj
 // has not yet been patched with the updated condition when RequeueWorkload is called.
 func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reason RequeueReason, quotaReservedReason QuotaReservedReason) bool {
-	if features.Enabled(features.SchedulingEquivalenceHashing) && triggersBulkMove(reason) {
-		m.readPreemptorHashFields(ctx, info.ClusterQueue)
-	}
 	requeued, draWorkload := m.requeueWorkloadLocked(ctx, info, reason, quotaReservedReason)
 	if draWorkload != nil {
 		m.draReconcileChannel <- event.TypedGenericEvent[*kueue.Workload]{Object: draWorkload}
@@ -973,45 +978,44 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	return added, nil
 }
 
-// readPreemptorHashFields reads the PreemptionConfig the ClusterQueue the
-// workload was popped from uses, if its PreemptorHashFields are not read yet,
-// so that it bulk-moves workloads. This happens once the ClusterQueue starts
-// using a PreemptionConfig, or after a read failed. The client reads from the
-// informer cache, as the scheduler does on every preemption attempt, so this
-// costs no API call once that informer is running. It runs without the Manager
-// lock held, as the first read starts that informer and waits for it to sync.
-func (m *Manager) readPreemptorHashFields(ctx context.Context, cqName kueue.ClusterQueueReference) {
-	m.RLock()
-	cq := m.hm.ClusterQueue(cqName)
-	m.RUnlock()
-	if cq == nil {
-		return
-	}
-	configName, needed := cq.needsPreemptorHashFields()
-	if !needed {
-		return
-	}
-	preemptionConfig := &kueuealpha.PreemptionConfig{}
-	if err := m.client.Get(ctx, client.ObjectKey{Name: configName}, preemptionConfig); err != nil {
-		log := ctrl.LoggerFrom(ctx).WithValues("clusterQueue", cqName, "preemptionConfigName", configName)
-		if apierrors.IsNotFound(err) {
-			log.V(3).Info("PreemptionConfig not found")
-		} else {
-			log.Error(err, "Failed to get PreemptionConfig")
-		}
-		return
-	}
-	fields := preemptionconfig.PreemptorHashFields(preemptionConfig)
-	// The scheduling hashes of the queued workloads change, so take the lock
-	// the other readers of the queued workloads hold.
+// AddOrUpdatePreemptionConfig keeps the PreemptorHashFields of the
+// PreemptionConfig, and sets them on the ClusterQueues that reference it, which
+// recomputes the scheduling hashes of their queued workloads if they changed.
+// It does not retry the inadmissible workloads.
+func (m *Manager) AddOrUpdatePreemptionConfig(log logr.Logger, pc *kueuealpha.PreemptionConfig) {
+	fields := preemptionconfig.PreemptorHashFields(pc)
 	m.Lock()
 	defer m.Unlock()
-	// A ClusterQueue recreated during the read shares the pending workloads,
-	// and must not have their hashes changed behind its hash counts.
-	if m.hm.ClusterQueue(cqName) != cq {
+	if old, ok := m.preemptorHashFields[pc.Name]; ok && equality.Semantic.DeepEqual(old, fields) {
 		return
 	}
-	cq.setPreemptorHashFields(ctrl.LoggerFrom(ctx), configName, fields)
+	m.preemptorHashFields[pc.Name] = fields
+	for _, cq := range m.hm.ClusterQueues() {
+		cq.setPreemptorHashFields(log, pc.Name, fields)
+	}
+}
+
+// DeletePreemptionConfig forgets the PreemptorHashFields of the
+// PreemptionConfig. The ClusterQueues that reference it stop bulk-moving
+// workloads by their scheduling hash until it is added again.
+func (m *Manager) DeletePreemptionConfig(log logr.Logger, name string) {
+	m.Lock()
+	defer m.Unlock()
+	if _, ok := m.preemptorHashFields[name]; !ok {
+		return
+	}
+	delete(m.preemptorHashFields, name)
+	for _, cq := range m.hm.ClusterQueues() {
+		cq.setPreemptorHashFields(log, name, nil)
+	}
+}
+
+// setPreemptorHashFieldsLocked sets on the ClusterQueue the PreemptorHashFields
+// of the PreemptionConfig it references. Must be called with the lock held.
+func (m *Manager) setPreemptorHashFieldsLocked(log logr.Logger, cq *ClusterQueue) {
+	if name, ok := cq.preemptionConfigName(); ok {
+		cq.setPreemptorHashFields(log, name, m.preemptorHashFields[name])
+	}
 }
 
 // forgetInflight releases the claim that Pop took on a workload in the given

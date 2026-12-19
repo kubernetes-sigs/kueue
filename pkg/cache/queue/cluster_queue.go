@@ -358,7 +358,7 @@ func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue) error 
 		if usesConfig {
 			c.preemptionConfig = &preemptionConfigState{configName: configName}
 		}
-		// The fields of the new PreemptionConfig are not read yet.
+		// The Manager sets the fields of the new PreemptionConfig, if it has them.
 		c.updatePreemptorHashFieldsLocked(log, nil)
 	}
 	c.active = apimeta.IsStatusConditionTrue(apiCQ.Status.Conditions, kueue.ClusterQueueActive)
@@ -374,8 +374,9 @@ func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue) error 
 type preemptionConfigState struct {
 	configName string
 	// hashFields are the PreemptorHashFields of the PreemptionConfig, which the
-	// scheduling hashes of the workloads in the ClusterQueue include. Nil until
-	// the PreemptionConfig is read, see Manager.readPreemptorHashFields.
+	// scheduling hashes of the workloads in the ClusterQueue include. Nil while
+	// the Manager does not have the PreemptionConfig, see
+	// Manager.AddOrUpdatePreemptionConfig.
 	hashFields *workload.PreemptorHashFields
 }
 
@@ -389,17 +390,6 @@ func (c *ClusterQueue) preemptionConfigName() (string, bool) {
 
 func (c *ClusterQueue) preemptionConfigNameLocked() (string, bool) {
 	if c.preemptionConfig == nil {
-		return "", false
-	}
-	return c.preemptionConfig.configName, true
-}
-
-// needsPreemptorHashFields returns the name of the PreemptionConfig the
-// ClusterQueue uses, and whether its PreemptorHashFields are still to be read.
-func (c *ClusterQueue) needsPreemptorHashFields() (string, bool) {
-	c.rwm.RLock()
-	defer c.rwm.RUnlock()
-	if c.preemptionConfig == nil || c.preemptionConfig.hashFields != nil {
 		return "", false
 	}
 	return c.preemptionConfig.configName, true
@@ -423,11 +413,11 @@ func (c *ClusterQueue) PreemptorHashFields() *workload.PreemptorHashFields {
 }
 
 // setPreemptorHashFields sets the PreemptorHashFields of the PreemptionConfig
-// with the given name, unless the ClusterQueue uses another one by now.
+// with the given name, if the ClusterQueue references it and has other ones.
 func (c *ClusterQueue) setPreemptorHashFields(log logr.Logger, configName string, fields *workload.PreemptorHashFields) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	if c.preemptionConfig == nil || c.preemptionConfig.configName != configName {
+	if c.preemptionConfig == nil || c.preemptionConfig.configName != configName || c.preemptionConfig.hashFields == fields {
 		return
 	}
 	c.preemptionConfig.hashFields = fields
