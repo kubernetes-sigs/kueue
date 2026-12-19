@@ -4613,6 +4613,210 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	}
 }
 
+// Settling a Workload's AFS usage can drop the last pending penalty while raising
+// consumed Usage. Without rebuilding the ClusterQueue's active heap, the next Pop
+// skips the pending-penalty rebuild and pops from stale pre-settlement heap order.
+func TestUpdateAfsConsumedUsageRebuildsActiveHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	afsConfig := &configapi.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+	fakeClock := testingclock.NewFakeClock(now)
+	cl := utiltesting.NewClientBuilder().Build()
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{},
+		WithAdmissionFairSharing(afsConfig), WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler.clock = fakeClock
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		Active(metav1.ConditionTrue).
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
+
+	lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq").Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+	setupLocalQueue(ctx, t, cl, qManager, lqA, false)
+	setupLocalQueue(ctx, t, cl, qManager, lqB, false)
+	if err := cqCache.AddLocalQueue(lqA); err != nil {
+		t.Fatalf("couldn't add lq-a to cache: %v", err)
+	}
+	if err := cqCache.AddLocalQueue(lqB); err != nil {
+		t.Fatalf("couldn't add lq-b to cache: %v", err)
+	}
+
+	// Enqueue both pending workloads while both LocalQueues have zero usage:
+	// higher priority puts wl-a-pending at the root of the active heap.
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+		Queue("lq-a").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+		Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending); err != nil {
+		t.Fatalf("Adding wl-a-pending: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending); err != nil {
+		t.Fatalf("Adding wl-b-pending: %v", err)
+	}
+
+	// Push an entry penalty for wl-a-admitted and settle it via updateAfsConsumedUsage.
+	// Settlement folds the penalty into Usage and clears the last pending penalty.
+	wlAAdmitted := utiltestingapi.MakeWorkload("wl-a-admitted", "ns").
+		Queue("lq-a").
+		Request(corev1.ResourceCPU, "4").
+		SimpleReserveQuota("cq", "rf", now).
+		AdmittedAt(true, now).
+		Obj()
+	lqAKey := utilqueue.KeyFromWorkload(wlAAdmitted)
+	qManager.AfsUsageLedger.PushPenalty(lqAKey, queueafs.WorkloadReference(workload.Key(wlAAdmitted)),
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}), now)
+
+	reconciler.updateAfsConsumedUsage(log, wlAAdmitted)
+
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+		t.Fatalf("expected no pending penalty after settlement")
+	}
+
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlBPending); got != want {
+		t.Errorf("Heads() popped %q after AFS settlement, want %q (lower usage lq-b)", got, want)
+	}
+}
+
+// Dropping the last pending penalty (via delete, deactivate, finish, or queue move)
+// lowers the LocalQueue's effective usage while clearing HasPendingPenalty. The
+// active heap must be rebuilt so the next Pop reflects the reduced usage.
+func TestSubAfsPenaltyRebuildsActiveHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	cases := map[string]struct {
+		dropPenalty func(ctx context.Context, r *WorkloadReconciler, assumedWl *kueue.Workload)
+	}{
+		"delete": {
+			dropPenalty: func(ctx context.Context, r *WorkloadReconciler, assumedWl *kueue.Workload) {
+				r.handleDelete(ctx, event.TypedDeleteEvent[*kueue.Workload]{Object: assumedWl})
+			},
+		},
+		"deactivate": {
+			dropPenalty: func(ctx context.Context, r *WorkloadReconciler, assumedWl *kueue.Workload) {
+				oldWl := utiltestingapi.MakeWorkload(assumedWl.Name, assumedWl.Namespace).
+					Queue(assumedWl.Spec.QueueName).
+					Active(true).
+					Obj()
+				newWl := oldWl.DeepCopy()
+				newWl.Spec.Active = new(false)
+				r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
+			},
+		},
+		"finish": {
+			dropPenalty: func(ctx context.Context, r *WorkloadReconciler, assumedWl *kueue.Workload) {
+				oldWl := assumedWl.DeepCopy()
+				newWl := assumedWl.DeepCopy()
+				newWl.Status.Conditions = append(newWl.Status.Conditions, metav1.Condition{
+					Type:   kueue.WorkloadFinished,
+					Status: metav1.ConditionTrue,
+				})
+				r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
+			},
+		},
+		"queue move": {
+			dropPenalty: func(ctx context.Context, r *WorkloadReconciler, assumedWl *kueue.Workload) {
+				oldWl := utiltestingapi.MakeWorkload(assumedWl.Name, assumedWl.Namespace).
+					Queue(assumedWl.Spec.QueueName).
+					Priority(-10).
+					Creation(now.Add(2 * time.Second)).
+					Obj()
+				newWl := oldWl.DeepCopy()
+				newWl.Spec.QueueName = "lq-b"
+				r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			afsConfig := &configapi.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			}
+			fakeClock := testingclock.NewFakeClock(now)
+			cl := utiltesting.NewClientBuilder().Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithClock(fakeClock),
+				qcache.WithAdmissionFairSharing(afsConfig),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{},
+				WithAdmissionFairSharing(afsConfig), WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler.clock = fakeClock
+
+			ctx, log := utiltesting.ContextWithLog(t)
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				Active(metav1.ConditionTrue).
+				AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+				Obj()
+			setupClusterQueue(ctx, t, cl, qManager, cqCache, cq, false)
+
+			lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq").Obj()
+			lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").Obj()
+			setupLocalQueue(ctx, t, cl, qManager, lqA, false)
+			setupLocalQueue(ctx, t, cl, qManager, lqB, false)
+			if err := cqCache.AddLocalQueue(lqA); err != nil {
+				t.Fatalf("couldn't add lq-a to cache: %v", err)
+			}
+			if err := cqCache.AddLocalQueue(lqB); err != nil {
+				t.Fatalf("couldn't add lq-b to cache: %v", err)
+			}
+
+			// Push a pending penalty on lq-a before enqueueing pending workloads, so
+			// wl-b-pending sits at the root of the active heap while lq-a is penalized.
+			assumedWl := utiltestingapi.MakeWorkload("wl-a-assumed", "ns").
+				Queue("lq-a").
+				Request(corev1.ResourceCPU, "4").
+				SimpleReserveQuota("cq", "rf", now).
+				Obj()
+			lqAKey := utilqueue.KeyFromWorkload(assumedWl)
+			qManager.AfsUsageLedger.PushPenalty(lqAKey, queueafs.WorkloadReference(workload.Key(assumedWl)),
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}), now)
+
+			wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", "ns").
+				Queue("lq-a").Priority(100).Creation(now).UID("uid-a").Obj()
+			wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", "ns").
+				Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlBPending); err != nil {
+				t.Fatalf("Adding wl-b-pending: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wlAPending); err != nil {
+				t.Fatalf("Adding wl-a-pending: %v", err)
+			}
+
+			// Drop the penalty; both LocalQueues now have zero effective usage, so
+			// higher-priority wl-a-pending must become the heap root.
+			tc.dropPenalty(ctx, reconciler, assumedWl)
+
+			if qManager.AfsUsageLedger.HasPendingPenalty(lqAKey) {
+				t.Fatalf("expected no pending penalty after %s", name)
+			}
+
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("got %d heads, want 1", len(heads))
+			}
+			if got, want := workload.Key(heads[0].Obj), workload.Key(wlAPending); got != want {
+				t.Errorf("Heads() popped %q after %s dropped penalty, want %q (higher priority lq-a)", got, name, want)
+			}
+		})
+	}
+}
+
 func TestReconcileScaleDown(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 	now := time.Now()

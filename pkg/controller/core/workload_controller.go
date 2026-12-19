@@ -1701,7 +1701,7 @@ func (r *WorkloadReconciler) handleDelete(ctx context.Context, e event.TypedDele
 	if afs.Enabled(r.admissionFSConfig) {
 		// Drop any entry penalty that never reached the accounting anchor;
 		// otherwise it stays charged until restart.
-		r.queues.AfsUsageLedger.SubPenalty(qutil.KeyFromWorkload(e.Object), queueafs.WorkloadReference(wlKey))
+		r.queues.SubLocalQueueAfsPenalty(log, qutil.KeyFromWorkload(e.Object), queueafs.WorkloadReference(wlKey))
 	}
 	// e.Object names the queue the Workload moved to after the scheduler assumed it.
 	r.notifyWatchers(deleted, e.Object)
@@ -1967,13 +1967,13 @@ func (r *WorkloadReconciler) reconcileAfsPenaltiesOnUpdate(
 	// requires removing the record from the previous queue.
 	wlRef := queueafs.WorkloadReference(workload.Key(e.ObjectNew))
 	if prevQueue != e.ObjectNew.Spec.QueueName {
-		r.queues.AfsUsageLedger.SubPenalty(qutil.NewLocalQueueReference(e.ObjectOld.Namespace, prevQueue), wlRef)
+		r.queues.SubLocalQueueAfsPenalty(log, qutil.NewLocalQueueReference(e.ObjectOld.Namespace, prevQueue), wlRef)
 	}
 	inactiveUnreserved := !active && !workload.HasQuotaReservation(e.ObjectNew)
 	wasActiveOrReserved := workload.IsActive(e.ObjectOld) || workload.HasQuotaReservation(e.ObjectOld)
 	if (inactiveUnreserved && wasActiveOrReserved) ||
 		(status == workload.StatusFinished && prevStatus != workload.StatusFinished) {
-		r.queues.AfsUsageLedger.SubPenalty(qutil.KeyFromWorkload(e.ObjectNew), wlRef)
+		r.queues.SubLocalQueueAfsPenalty(log, qutil.KeyFromWorkload(e.ObjectNew), wlRef)
 	}
 }
 
@@ -2016,7 +2016,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 	newUsage := afsAccountedUsage(r.cache, wl.Status.Admission.ClusterQueue, cacheLq)
 
 	var settled queueafs.Usage
-	updated := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
+	updated, err := r.queues.UpdateLocalQueueAfsUsage(log, lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		lastUpdate := old.LastUpdate
 		if !found {
 			lastUpdate = now
@@ -2040,6 +2040,9 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 		remaining.LastUpdate = storedLastUpdate
 		return remaining
 	})
+	if err != nil {
+		log.V(3).Info("Skipping heap rebuild after AFS consumed-usage update", "error", err)
+	}
 	if len(settled) > 0 {
 		log.V(5).Info("Entry penalty settled into consumed usage", "penalty", settled, "remaining", updated.PendingPenalty())
 	}
