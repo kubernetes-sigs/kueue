@@ -44,6 +44,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
@@ -188,7 +189,7 @@ func (r *CohortReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Config
 			LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "cohort-reconciler"),
 		}).
 		WatchesRawSource(source.Channel(r.cqUpdateCh, cqHandler)).
-		Complete(WithLeadingManager(mgr, r, &kueue.Cohort{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.Cohort{}, cfg))
 }
 
 // The event handlers keep the Cohort in the scheduler cache and the queue

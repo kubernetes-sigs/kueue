@@ -35,7 +35,7 @@ import (
 
 	kueueconfig "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
@@ -70,7 +70,7 @@ func (r *IncrementalDispatcherReconciler) SetupWithManager(mgr ctrl.Manager, cfg
 		Named(IncrementalDispatcherControllerName).
 		For(&kueue.Workload{}).
 		WithLogConstructor(roletracker.NewLogConstructor(r.roleTracker, IncrementalDispatcherControllerName)).
-		Complete(core.WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
 }
 
 func NewIncrementalDispatcherReconciler(
