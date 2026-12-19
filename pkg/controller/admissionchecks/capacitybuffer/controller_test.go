@@ -258,9 +258,8 @@ func TestReconcile(t *testing.T) {
 		// wantReplacedTemplateUID expects the trainer PodTemplate with this UID to be replaced.
 		wantReplacedTemplateUID types.UID
 
-		wantCheck              kueue.AdmissionCheckState
-		wantCheckUseMergePatch *kueue.AdmissionCheckState
-		wantTransitioned       bool
+		wantCheck        kueue.AdmissionCheckState
+		wantTransitioned bool
 		// wantTransitionTime is the expected transition time of a check that does
 		// not transition, if it is not one hour ago.
 		wantTransitionTime metav1.Time
@@ -491,11 +490,9 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			// The controller clears the updates, but the fake client retains them when applying the patch.
-			wantCheck:              kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
-			wantCheckUseMergePatch: &kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
-			wantTransitioned:       true,
-			wantBuffers:            map[string]int32{trainerBufferName: 0},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
 		"keeps the buffers while the workload is not admitted yet": {
 			workload: baseWorkload.Clone().
@@ -534,15 +531,7 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			// The controller clears the updates, but the fake client retains them when applying the patch.
 			wantCheck: kueue.AdmissionCheckState{
-				Name:                "check",
-				State:               kueue.CheckStateRetry,
-				Message:             "the topology was not assigned within 60s after the check became Ready",
-				RequeueAfterSeconds: new(int32(60)),
-				PodSetUpdates:       gatedTrainer,
-			},
-			wantCheckUseMergePatch: &kueue.AdmissionCheckState{
 				Name:                "check",
 				State:               kueue.CheckStateRetry,
 				Message:             "the topology was not assigned within 60s after the check became Ready",
@@ -856,9 +845,6 @@ func TestReconcile(t *testing.T) {
 					t.Fatalf("Getting the workload: %v", err)
 				}
 				wantCheck := tc.wantCheck
-				if features.Enabled(features.WorkloadRequestUseMergePatch) && tc.wantCheckUseMergePatch != nil {
-					wantCheck = *tc.wantCheckUseMergePatch
-				}
 				wantCheck.LastTransitionTime = earlier
 				if !tc.wantTransitionTime.IsZero() {
 					wantCheck.LastTransitionTime = tc.wantTransitionTime
