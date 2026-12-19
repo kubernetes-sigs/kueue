@@ -1988,6 +1988,17 @@ func TestEquivalentToWorkload(t *testing.T) {
 		).Obj(), time.Now().Truncate(time.Hour)).
 		AdmittedAt(true, time.Now().Truncate(time.Hour))
 
+	wlAdmittedWithTASWithoutTopologyRequest := wlWithoutTopologyRequest.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{
+				Name: kueue.DefaultPodSetName,
+				TopologyAssignment: utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltas.TopologyDomainAssignment{Values: []string{"node-1"}, Count: 1}).
+					Obj(),
+			},
+		).Obj(), time.Now().Truncate(time.Hour)).
+		AdmittedAt(true, time.Now().Truncate(time.Hour))
+
 	baseWl := utiltestingapi.MakeWorkload("base", testNS).
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 			PodSpec(baseJob().Spec.Template.Spec).
@@ -2249,6 +2260,36 @@ func TestEquivalentToWorkload(t *testing.T) {
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
 			want: false,
+		},
+		"workload created without TAS and admitted with TAS matches a running job with implicit TAS": {
+			job: (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+				UID(testJobUID).
+				PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Suspend(false).
+				Obj()),
+			wl:   wlAdmittedWithTASWithoutTopologyRequest.DeepCopy(),
+			want: true,
+		},
+		"workload created without TAS and admitted with TAS does not match a running job that requests a topology": {
+			job: (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+				UID(testJobUID).
+				PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+				PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Suspend(false).
+				Obj()),
+			wl:   wlAdmittedWithTASWithoutTopologyRequest.DeepCopy(),
+			want: false,
+		},
+		"workload created without TAS and admitted with TAS matches a running job that requests a topology while TAS is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+			job: (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+				UID(testJobUID).
+				PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+				PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Suspend(false).
+				Obj()),
+			wl:   wlAdmittedWithTASWithoutTopologyRequest.DeepCopy(),
+			want: true,
 		},
 	}
 	for name, tc := range testCases {
