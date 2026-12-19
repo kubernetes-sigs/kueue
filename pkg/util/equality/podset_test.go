@@ -156,11 +156,27 @@ func TestCompareProvisioningPodTemplates(t *testing.T) {
 		return out
 	}
 
+	withVolumes := func(volumes ...corev1.Volume) *corev1.PodTemplate {
+		pt := baseTemplate().Obj()
+		pt.Template.Spec.Volumes = volumes
+		return pt
+	}
+	pvc := corev1.Volume{Name: "data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}
+	scratch := corev1.Volume{Name: "scratch", EmptyDir: &corev1.EmptyDirVolumeSource{}}
 	cases := map[string]struct {
 		existing *corev1.PodTemplate
 		desired  *corev1.PodTemplate
 		want     bool
 	}{
+		"different volume declaration": {
+			existing: withVolumes(corev1.Volume{Name: "data", VolumeSource: scratch.VolumeSource}),
+			desired:  withVolumes(pvc),
+		},
+		"reordered volumes": {
+			existing: defaulted(withVolumes(pvc, scratch)),
+			desired:  withVolumes(scratch, pvc),
+			want:     true,
+		},
 		"identical": {
 			existing: baseTemplate().Obj(),
 			desired:  baseTemplate().Obj(),

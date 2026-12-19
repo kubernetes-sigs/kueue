@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -94,45 +95,31 @@ func (j *SparkApplication) sparkConfInt32(key string) *int32 {
 }
 
 func (j *SparkApplication) buildDriverPodTemplateSpec() (*corev1.PodTemplateSpec, error) {
-	pod := corev1.Pod{
-		Labels: map[string]string{
-			sparkcommon.LabelSparkApplicationSelector: j.Name,
-			sparkcommon.LabelSparkRole:                sparkcommon.SparkRoleDriver,
-		},
-		Spec: *emptyDriverPodTemplateSpec.Spec.DeepCopy(),
-	}
-
-	if err := mutateSparkPod((*sparkv1beta2.SparkApplication)(j), &pod); err != nil {
-		return nil, err
-	}
-	// RestorePodSetsInfo restores the template's scheduling gates from the PodSet when the job is stopped.
-	utilpod.GateFromTemplate(&pod, j.Spec.Driver.Template)
-
-	return &corev1.PodTemplateSpec{
-		ObjectMeta: pod.ObjectMeta,
-		Spec:       pod.Spec,
-	}, nil
+	return j.buildPodTemplateSpec(sparkcommon.SparkRoleDriver, false)
 }
 
 func (j *SparkApplication) buildExecutorPodTemplateSpec() (*corev1.PodTemplateSpec, error) {
+	return j.buildPodTemplateSpec(sparkcommon.SparkRoleExecutor, false)
+}
+
+func (j *SparkApplication) buildPodTemplateSpec(role string, legacy bool) (*corev1.PodTemplateSpec, error) {
+	base, template := emptyDriverPodTemplateSpec, j.Spec.Driver.Template
+	if role == sparkcommon.SparkRoleExecutor {
+		base, template = emptyExecutorPodTemplateSpec, j.Spec.Executor.Template
+	}
 	pod := corev1.Pod{
 		Labels: map[string]string{
 			sparkcommon.LabelSparkApplicationSelector: j.Name,
-			sparkcommon.LabelSparkRole:                sparkcommon.SparkRoleExecutor,
+			sparkcommon.LabelSparkRole:                role,
 		},
-		Spec: *emptyExecutorPodTemplateSpec.Spec.DeepCopy(),
+		Spec: *base.Spec.DeepCopy(),
 	}
-
-	if err := mutateSparkPod((*sparkv1beta2.SparkApplication)(j), &pod); err != nil {
+	if err := mutateSparkPod((*sparkv1beta2.SparkApplication)(j), &pod, legacy); err != nil {
 		return nil, err
 	}
-	// RestorePodSetsInfo restores the template's scheduling gates from the PodSet when the job is stopped.
-	utilpod.GateFromTemplate(&pod, j.Spec.Executor.Template)
-
-	return &corev1.PodTemplateSpec{
-		ObjectMeta: pod.ObjectMeta,
-		Spec:       pod.Spec,
-	}, nil
+	// RestorePodSetsInfo restores these scheduling gates when the job is stopped.
+	utilpod.GateFromTemplate(&pod, template)
+	return &corev1.PodTemplateSpec{ObjectMeta: pod.ObjectMeta, Spec: pod.Spec}, nil
 }
 
 // NOTE: Most of the below code is adapted from kubeflow/spark-operator internal code
@@ -163,12 +150,12 @@ func findContainer(pod *corev1.Pod) int {
 	}
 }
 
-func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod) error {
+func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod, legacy bool) error {
 	// this focuses on resource related fields only
 	options := []mutateSparkPodOption{
 		addVolumes,
 		addInitContainers,
-		addSidecarContainers,
+		addRoleSidecars(legacy),
 		addPriorityClassName,
 		addNodeSelectors,
 		addAffinity,
@@ -178,19 +165,46 @@ func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod) error {
 		addMemoryRequests,
 		addMemoryLimit,
 		addGPU,
-		addObjectMeta,
 	}
 
+	role := &app.Spec.Driver.SparkPodSpec
+	if sparkutil.IsExecutorPod(pod) {
+		role = &app.Spec.Executor.SparkPodSpec
+	}
 	for _, option := range options {
 		if err := option(pod, app); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	if !legacy {
+		// Set resources on the Spark container before appending template sidecars.
+		template := role.Template
+		if sparkutil.CompareSemanticVersion(app.Spec.SparkVersion, minSparkVersionForPodTemplates) < 0 {
+			template = nil
+		}
+		addTemplateResourcesAndSidecars(pod, template, role.Sidecars)
+	}
+	return addObjectMeta(pod, app)
 }
 
 type mutateSparkPodOption func(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error
+
+// addRoleSidecars preserves the previous mutation order when reconstructing
+// legacy PodSets: role volume mounts are added before sidecars and Spark
+// resources are set afterward.
+func addRoleSidecars(legacy bool) mutateSparkPodOption {
+	return func(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
+		if legacy {
+			role := &app.Spec.Driver.SparkPodSpec
+			if sparkutil.IsExecutorPod(pod) {
+				role = &app.Spec.Executor.SparkPodSpec
+			}
+			appendRoleSidecars(pod, role.Sidecars)
+		}
+		return nil
+	}
+}
 
 func addObjectMeta(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	mergeMetadata := func(base *corev1.PodTemplateSpec, labels, annotations map[string]string) metav1.ObjectMeta {
@@ -319,20 +333,61 @@ func appendInitContainers(existing, additional []corev1.Container) []corev1.Cont
 	return existing
 }
 
-func addSidecarContainers(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
-	var sidecars []corev1.Container
-	if sparkutil.IsDriverPod(pod) {
-		sidecars = app.Spec.Driver.Sidecars
-	} else if sparkutil.IsExecutorPod(pod) {
-		sidecars = app.Spec.Executor.Sidecars
+func addTemplateResourcesAndSidecars(pod *corev1.Pod, template *corev1.PodTemplateSpec, sidecars []corev1.Container) {
+	if template != nil {
+		// spark-submit selects the named Spark container, falling back to the first.
+		main := max(0, slices.IndexFunc(template.Spec.Containers, func(c corev1.Container) bool {
+			return c.Name == pod.Spec.Containers[0].Name
+		}))
+		for i := range template.Spec.Containers {
+			container := template.Spec.Containers[i].DeepCopy()
+			if i == main {
+				spark := &pod.Spec.Containers[0]
+				spark.Resources.Claims = container.Resources.Claims
+				spark.VolumeDevices = container.VolumeDevices
+				spark.VolumeMounts = append(container.VolumeMounts, spark.VolumeMounts...)
+				continue
+			}
+			pod.Spec.Containers = append(pod.Spec.Containers, *container)
+		}
+		for i := range template.Spec.ResourceClaims {
+			pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, *template.Spec.ResourceClaims[i].DeepCopy())
+		}
 	}
+	appendRoleSidecars(pod, sidecars)
+	if template != nil && len(template.Spec.Volumes) != 0 {
+		addReferencedTemplateVolumes(&pod.Spec, template.Spec.Volumes)
+	}
+}
 
+func appendRoleSidecars(pod *corev1.Pod, sidecars []corev1.Container) {
 	for _, sidecar := range sidecars {
 		if !hasContainer(pod, &sidecar) {
 			pod.Spec.Containers = append(pod.Spec.Containers, *sidecar.DeepCopy())
 		}
 	}
-	return nil
+}
+
+func addReferencedTemplateVolumes(spec *corev1.PodSpec, volumes []corev1.Volume) {
+	referenced := sets.New[string]()
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for _, container := range containers {
+			for _, mount := range container.VolumeMounts {
+				referenced.Insert(mount.Name)
+			}
+			for _, device := range container.VolumeDevices {
+				referenced.Insert(device.Name)
+			}
+		}
+	}
+	for _, volume := range spec.Volumes {
+		referenced.Delete(volume.Name)
+	}
+	for i := range volumes {
+		if referenced.Has(volumes[i].Name) {
+			spec.Volumes = append(spec.Volumes, *volumes[i].DeepCopy())
+		}
+	}
 }
 
 func addPriorityClassName(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
