@@ -1,0 +1,49 @@
+# Fails when a pull request removes or changes a feature gate and its release
+# note is NONE. See hack/testing/verify-feature-gate-release-note.sh.
+name: Feature gate release note
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - test/compatibility_lifecycle/reference/versioned_feature_list.yaml
+
+concurrency:
+  group: feature-gate-release-note-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check feature gate release note
+    if: github.repository == 'kubernetes-sigs/kueue'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine Go minor version
+        id: go-minor
+        run: echo "minor=$(awk '/^go /{split($2, v, "."); print v[1] "." v[2]; exit}' go.mod)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ steps.go-minor.outputs.minor }}.x'
+          check-latest: true
+
+      - name: Check feature gate release note
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          PR_LABELS=$(jq -r '.[]' <<< "${PR_LABELS_JSON}")
+          export PR_LABELS
+          make verify-feature-gate-release-note
