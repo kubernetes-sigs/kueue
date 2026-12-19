@@ -735,6 +735,38 @@ func TestValidateCreate(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlices: true,
 			},
 		},
+		"partial scale-up min start count of 0 is accepted without the partial scale-up strategy": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "0").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"partial scale-up min start count above the pod count is accepted": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				Parallelism(2).
+				Completions(2).
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "5").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"negative partial scale-up min start count is rejected": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(replicaMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation), "-1", "must be a non-negative integer"),
+			},
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"negative partial scale-up min start count is accepted with the partial scale-up gate disabled": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
@@ -1459,6 +1491,79 @@ func TestValidateUpdate(t *testing.T) {
 				features.PartialPreemption:            true,
 				features.ElasticJobsViaWorkloadSlices: true,
 			},
+		},
+		"changing the partial scale-up min start count is accepted": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"adding the partial scale-up min start count is accepted": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"removing the partial scale-up min start count is accepted": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"changing the partial scale-up min start count to a negative value is rejected": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(replicaMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation), "-1", "must be a non-negative integer"),
+			},
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"unchanged invalid partial scale-up min start count does not block unrelated updates": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "abc").
+				Label("team", "a").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "abc").
+				Label("team", "b").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"unchanged partial scale-up min start count above the new pod count is accepted": {
+			oldJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				Parallelism(4).
+				Completions(4).
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "3").
+				Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				Queue("queue").
+				Parallelism(2).
+				Completions(2).
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "3").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 		},
 	}
 	for name, tc := range testCases {

@@ -155,8 +155,38 @@ func (w *SparkApplicationWebhook) ValidateCreate(ctx context.Context, obj *spark
 	validationErrs = append(validationErrs, validateElasticJobTopologyRequest(fromObject(obj))...)
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
 		validationErrs = append(validationErrs, validatePartialPreemptionMinRetainedCount(fromObject(obj))...)
+		validationErrs = append(validationErrs, validateDriverPartialScaleUpMinStartCount(fromObject(obj))...)
+		validationErrs = append(validationErrs, validateExecutorPartialScaleUpMinStartCount(fromObject(obj))...)
 	}
 	return nil, validationErrs.ToAggregate()
+}
+
+// validateDriverPartialScaleUpMinStartCount forbids the
+// kueue.x-k8s.io/partial-scale-up-podset-min-start-count annotation on the driver, which Kueue
+// never starts partially. The annotations are read from the merged Pod metadata, as for the PodSets.
+func validateDriverPartialScaleUpMinStartCount(sparkApp *SparkApplication) field.ErrorList {
+	return jobframework.ForbidPartialScaleUpMinStartCount(podTemplateAnnotations(sparkApp.buildDriverPodTemplateSpec()), driverSpecPath,
+		"partial scale-up is not supported for the driver")
+}
+
+// validateExecutorPartialScaleUpMinStartCount validates the
+// kueue.x-k8s.io/partial-scale-up-podset-min-start-count annotation on the executors. Kueue
+// starts only the executors of an app with dynamic allocation partially, so the annotation is
+// forbidden on executors without dynamic allocation.
+func validateExecutorPartialScaleUpMinStartCount(sparkApp *SparkApplication) field.ErrorList {
+	annotations := podTemplateAnnotations(sparkApp.buildExecutorPodTemplateSpec())
+	if sparkApp.dynamicAllocation().Enabled {
+		return jobframework.ValidatePartialScaleUpMinStartCount(annotations, executorSpecPath)
+	}
+	return jobframework.ForbidPartialScaleUpMinStartCount(annotations, executorSpecPath,
+		"partial scale-up is not supported for executors without dynamic allocation")
+}
+
+func podTemplateAnnotations(template *corev1.PodTemplateSpec, err error) map[string]string {
+	if err != nil {
+		return nil
+	}
+	return template.Annotations
 }
 
 // validateElasticJobTopologyRequest rejects required or preferred topology on the
@@ -307,6 +337,20 @@ func (w *SparkApplicationWebhook) ValidateUpdate(ctx context.Context, oldSparkAp
 		// executor maximum drops while the app stays suspended, so it cannot end up at or
 		// above that maximum. A running app may still scale its executors below the floor.
 		allErrors = append(allErrors, validatePartialPreemptionMinRetainedCount(newApp)...)
+	}
+	wasManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(oldApp) != ""
+	isManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(newApp) != ""
+	becomesManaged := !wasManaged && isManaged
+	if isManaged {
+		if becomesManaged ||
+			jobframework.PartialScaleUpMinStartCountChanged(podTemplateAnnotations(oldApp.buildDriverPodTemplateSpec()), podTemplateAnnotations(newApp.buildDriverPodTemplateSpec())) {
+			allErrors = append(allErrors, validateDriverPartialScaleUpMinStartCount(newApp)...)
+		}
+		if becomesManaged ||
+			jobframework.PartialScaleUpMinStartCountChanged(podTemplateAnnotations(oldApp.buildExecutorPodTemplateSpec()), podTemplateAnnotations(newApp.buildExecutorPodTemplateSpec())) ||
+			oldApp.dynamicAllocation().Enabled != newApp.dynamicAllocation().Enabled {
+			allErrors = append(allErrors, validateExecutorPartialScaleUpMinStartCount(newApp)...)
+		}
 	}
 	return nil, allErrors.ToAggregate()
 }

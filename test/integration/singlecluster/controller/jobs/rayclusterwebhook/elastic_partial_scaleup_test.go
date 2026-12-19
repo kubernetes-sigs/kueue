@@ -109,6 +109,7 @@ var _ = ginkgo.Describe("KEP-12100 partial scale-up RayCluster end to end (Parti
 
 		ginkgo.By("the Workload is elastic and the worker podSet keeps the partial minCount")
 		gomega.Expect(wl.Annotations[workloadslicing.EnabledAnnotationKey]).Should(gomega.Equal(workloadslicing.EnabledAnnotationValue))
+		gomega.Expect(wl.Annotations[constants.ElasticJobScaleUpStrategyAnnotationKey]).Should(gomega.Equal(constants.ElasticJobScaleUpStrategyPartial))
 		workerPS := podset.FindPodSetByName(wl.Spec.PodSets, kueue.NewPodSetReference("workers-group-0"))
 		gomega.Expect(workerPS).ShouldNot(gomega.BeNil())
 		gomega.Expect(workerPS.MinCount).ShouldNot(gomega.BeNil())
@@ -305,6 +306,7 @@ var _ = ginkgo.Describe("KEP-12100 partial scale-up RayCluster end to end (Parti
 			g.Expect(workloads.Items).Should(gomega.HaveLen(1))
 			wl = workloads.Items[0]
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Expect(wl.Annotations[constants.ElasticJobScaleUpStrategyAnnotationKey]).Should(gomega.Equal(constants.ElasticJobScaleUpStrategyPartial))
 		workerPS := podset.FindPodSetByName(wl.Spec.PodSets, kueue.NewPodSetReference("workers-group-0"))
 		gomega.Expect(workerPS).ShouldNot(gomega.BeNil())
 		gomega.Expect(workerPS.MinCount).ShouldNot(gomega.BeNil())

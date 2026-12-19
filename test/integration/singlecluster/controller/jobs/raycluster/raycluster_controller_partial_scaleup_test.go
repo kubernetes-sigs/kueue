@@ -24,6 +24,7 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -118,8 +119,7 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 
 		// -------------------------------------------------------------------------------------
 		// KEP Step 0: job creation at 5 replicas. Total requested pods = 1 (head) + 5 (workers)
-		// = 6, which fits under the 7-pod quota, so the initial workload is admitted in full -
-		// initial creation is never partially admitted (Non-Goal).
+		// = 6, which fits under the 7-pod quota, so the initial workload is admitted in full.
 		// -------------------------------------------------------------------------------------
 		ginkgo.By("creating the raycluster with 5 worker replicas")
 		behavioral.MustCreate(ctx, k8sClient, testRayCluster)
@@ -574,13 +574,66 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, workersGroupName, 6)
 		expectPodsUsage(7)
 	})
-	ginkgo.It("Should re-admit the partially-admitted slice after a ClusterQueue drain", func() {
-		// Regression coverage for https://github.com/kubernetes-sigs/kueue/issues/15399.
-		// Draining finishes the evicted slice but keeps its pending scale-up probe, which then
-		// re-admits itself at its own floor via the scheduler's mustGrow-aware reducer (#15776).
+	ginkgo.It("Should partially admit the initial workload down to the minimum start count", func() {
 		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialScaleUpMinStartCountAnnotation, "3").
+			Queue(localQueue.Name).
+			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			FirstWorkerGroupReplicas(10, 3, 10).
+			Obj()
+
+		ginkgo.By("creating the raycluster with 10 workers, more than the 7-pod quota")
+		behavioral.MustCreate(ctx, k8sClient, testRayCluster)
+
+		ginkgo.By("the initial workload is admitted with the 6 workers that fit")
+		// The scale-up probe for the full request can appear right after the admission, so the
+		// initial workload is the one that replaces no other slice.
+		wl := &kueue.Workload{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			idx := slices.IndexFunc(wls.Items, func(w kueue.Workload) bool {
+				_, found := w.Annotations[workloadslicing.WorkloadSliceReplacementFor]
+				return !found
+			})
+			g.Expect(idx).ShouldNot(gomega.Equal(-1))
+			wl = &wls.Items[idx]
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersGroupName, 6)
+		expectPodsUsage(7)
+	})
+
+	ginkgo.It("Should keep the initial workload all-or-nothing without a minimum start count", func() {
+		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			Queue(localQueue.Name).
+			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			FirstWorkerGroupReplicas(10, 3, 10).
+			Obj()
+
+		ginkgo.By("creating the raycluster with 10 workers, more than the 7-pod quota")
+		behavioral.MustCreate(ctx, k8sClient, testRayCluster)
+
+		ginkgo.By("the initial workload is not admitted")
+		wl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl), metav1.Condition{
+			Type:   kueue.WorkloadQuotaReserved,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
+		})
+	})
+
+	ginkgo.It("Should re-admit the partially-admitted slice after a ClusterQueue drain", func() {
+		// Regression coverage for https://github.com/kubernetes-sigs/kueue/issues/15399.
+		// Draining finishes the evicted slice but keeps its pending scale-up probe, which then
+		// re-admits itself down to the worker group's minimum start count.
+		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialScaleUpMinStartCountAnnotation, "5").
 			Queue(localQueue.Name).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
 			FirstWorkerGroupReplicas(5, 5, 10).
@@ -646,6 +699,7 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialScaleUpMinStartCountAnnotation, "5").
 			Queue(localQueue.Name).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
 			FirstWorkerGroupReplicas(5, 5, 10).
@@ -706,16 +760,11 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, newProbe)
 	})
 
-	ginkgo.It("Should stay pending, not degrade, if a ClusterQueue drain also shrinks the quota below the chain's origin", func() {
-		// Known gap, not a regression: the probe's floor is copied forward from its
-		// predecessor's own recorded floor at creation (see the previous spec), tracing back
-		// through the whole chain to the count the job was first admitted at - here, 5. Once
-		// quota shrinks below even that, the probe still can't recover. Reaching lower would
-		// mean recording a floor below what the job has ever actually run at, e.g. after an
-		// explicit scale-down; nothing in the codebase weaves that into the chain's floor today.
+	ginkgo.It("Should stay pending, not degrade, if a ClusterQueue drain also shrinks the quota below the minimum start count", func() {
 		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialScaleUpMinStartCountAnnotation, "5").
 			Queue(localQueue.Name).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
 			FirstWorkerGroupReplicas(5, 5, 10).
@@ -747,11 +796,11 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 				kueue.WorkloadEvicted, kueue.WorkloadEvictedByClusterQueueStopped))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("the evicted slice is finished; the probe survives, its floor already 5")
+		ginkgo.By("the evicted slice is finished; the probe survives")
 		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice))
 		expectPodsUsage(0)
 
-		ginkgo.By("resuming the ClusterQueue with the quota shrunk below the chain's origin")
+		ginkgo.By("resuming the ClusterQueue with the quota shrunk below the minimum start count")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
 			clusterQueue.Spec.StopPolicy = new(kueue.None)
@@ -759,11 +808,11 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("the probe stays pending: 3 workers would fit, but its floor demands 5")
+		ginkgo.By("the probe stays pending: 3 workers would fit, but its minimum start count is 5")
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 		expectPodsUsage(0)
 
-		ginkgo.By("growing the quota back to the old baseline lets the probe recover")
+		ginkgo.By("growing the quota back lets the probe recover")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
 			clusterQueue.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota = resource.MustParse("7")
@@ -773,15 +822,11 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 		expectPodsUsage(7)
 	})
 
-	ginkgo.It("Should recover at a worker count the job already ran at, even below the probe's predecessor", func() {
-		// The probe's floor (5) is copied forward from its predecessor's own recorded floor at
-		// creation - not recomputed from the predecessor's live grant (6) - so it already traces
-		// back to the job's original, pre-scale-up count before eviction ever happens (see
-		// prepareWorkloadSliceForScaleUp). So once quota shrinks to fit only that original
-		// count, the probe recovers there, even though its predecessor only ever ran at 6.
+	ginkgo.It("Should readmit at the minimum start count after a ClusterQueue drain, below the probe's predecessor", func() {
 		testRayCluster := testingraycluster.MakeCluster("foo", ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialScaleUpMinStartCountAnnotation, "5").
 			Queue(localQueue.Name).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
 			FirstWorkerGroupReplicas(5, 5, 10).
@@ -817,10 +862,9 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice))
 		expectPodsUsage(0)
 
-		// 6 pods is exactly 1 head + 5 workers - the level the job was admitted at, and ran at
-		// successfully, before it ever scaled up. That's exactly the probe's frozen floor,
-		// while its predecessor's own eventual grant (6 workers, 7 pods) is unreachable here.
-		ginkgo.By("resuming the ClusterQueue with just enough quota for the job's original count")
+		// 6 pods is exactly 1 head + 5 workers, the minimum start count, while the predecessor's
+		// grant (6 workers, 7 pods) no longer fits.
+		ginkgo.By("resuming the ClusterQueue with just enough quota for the minimum start count")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
 			clusterQueue.Spec.StopPolicy = new(kueue.None)
@@ -828,7 +872,7 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
 			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("the job recovers at the 5 workers it already proved it could run")
+		ginkgo.By("the probe is admitted at the minimum start count of 5 workers")
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, probe, workersGroupName, 5)
 		expectPodsUsage(6)
 	})

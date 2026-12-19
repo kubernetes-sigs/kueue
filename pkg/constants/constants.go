@@ -124,4 +124,13 @@ const (
 	// This annotation is alpha-level, and is ignored by Kueue when the
 	// PartialPreemption feature gate is disabled.
 	PodSetPartialPreemptionMinRetainedCountAnnotation = "kueue.x-k8s.io/podset-partial-preemption-min-retained-count"
+
+	// PodSetPartialScaleUpMinStartCountAnnotation is a pod template annotation that
+	// sets the fewest Pods of a PodSet that Kueue may start an elastic Job with when
+	// the Job uses the partial scale-up strategy. The value must be a non-negative
+	// integer. A value above the PodSet count means the whole count.
+	//
+	// This annotation is alpha-level, and is ignored by Kueue when the
+	// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp feature gate is disabled.
+	PodSetPartialScaleUpMinStartCountAnnotation = "kueue.x-k8s.io/partial-scale-up-podset-min-start-count"
 )

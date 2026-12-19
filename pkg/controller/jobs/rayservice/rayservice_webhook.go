@@ -136,10 +136,11 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, &obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
-	// Validated only on create so that existing RayServices remain updatable
-	// (e.g. unsuspend or finalizer removal by Kueue) after an upgrade.
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
+		// Validated only on create so that existing RayServices remain updatable
+		// (e.g. unsuspend or finalizer removal by Kueue) after an upgrade.
 		validationErrs = append(validationErrs, validateUpgradeStrategy(obj)...)
+		validationErrs = append(validationErrs, raycluster.ValidatePartialScaleUp(&obj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterConfig"))...)
 	}
 	return nil, validationErrs.ToAggregate()
 }
@@ -219,6 +220,16 @@ func (w *RayServiceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	wasManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(oldJob) != ""
+	isManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != ""
+	if isManaged {
+		clusterSpecPath := field.NewPath("spec", "rayClusterConfig")
+		if !wasManaged {
+			allErrors = append(allErrors, raycluster.ValidatePartialScaleUp(&newObj.Spec.RayClusterSpec, clusterSpecPath)...)
+		} else {
+			allErrors = append(allErrors, raycluster.ValidatePartialScaleUpOnUpdate(&oldObj.Spec.RayClusterSpec, &newObj.Spec.RayClusterSpec, clusterSpecPath)...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 
