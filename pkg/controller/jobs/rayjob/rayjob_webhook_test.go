@@ -923,6 +923,31 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"adding new ungated worker group to legacy elastic job on update is rejected": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ShutdownAfterJobFinishes(true).
+				Obj(),
+			newJob: func() *rayv1.RayJob {
+				j := testingrayutil.MakeJob("job", "ns").
+					Queue("queue").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ShutdownAfterJobFinishes(true).
+					Obj()
+				wg := j.Spec.RayClusterSpec.WorkerGroupSpecs[0].DeepCopy()
+				wg.GroupName = "new-worker-group"
+				j.Spec.RayClusterSpec.WorkerGroupSpecs = append(j.Spec.RayClusterSpec.WorkerGroupSpecs, *wg)
+				return j
+			}(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
+		},
 		"invalid unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
 				ShutdownAfterJobFinishes(true).

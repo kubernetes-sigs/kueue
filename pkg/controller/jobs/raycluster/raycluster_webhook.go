@@ -33,6 +33,7 @@ import (
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 var (
@@ -114,6 +115,9 @@ func (w *RayClusterWebhook) shouldGateElasticJob(ctx context.Context, obj *rayv1
 	if err != nil || !nsManaged {
 		return false, err
 	}
+	if w.integrationManager == nil {
+		return w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "", nil
+	}
 	job := fromObject(obj)
 	managed, err := w.integrationManager.ShouldManageJob(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
 	if err != nil || managed {
@@ -121,9 +125,13 @@ func (w *RayClusterWebhook) shouldGateElasticJob(ctx context.Context, obj *rayv1
 	}
 	// Child RayClusters created from a Kueue-managed RayJob/RayService return
 	// managed=false from ShouldManageJob, but their templates still need the
-	// gate so they satisfy validation and get ungated from the parent's Workload.
+	// gate when the ancestor is elastic so they satisfy validation and get
+	// ungated from the parent's Workload.
 	ancestor, err := w.integrationManager.FindAncestorJobManagedByKueue(ctx, w.client, obj, w.manageJobsWithoutQueueName)
-	return ancestor != nil, err
+	if err != nil || ancestor == nil {
+		return false, err
+	}
+	return workloadslicing.Enabled(ancestor), nil
 }
 
 // +kubebuilder:webhook:path=/validate-ray-io-v1-raycluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create;update,versions=v1,name=vraycluster.kb.io,admissionReviewVersions=v1
@@ -142,6 +150,15 @@ func (w *RayClusterWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayCl
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, ValidateElasticJobTopologyRequest(obj, &obj.Spec, headGroupMetaPath, workerGroupSpecsPath)...)
+	if (w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "") && IsAnElasticJob(obj) {
+		shouldGate, err := w.shouldGateElasticJob(ctx, obj)
+		if err != nil {
+			return nil, err
+		}
+		if shouldGate {
+			validationErrs = append(validationErrs, ValidateElasticJobSchedulingGates(&obj.Spec, field.NewPath("spec"))...)
+		}
+	}
 	return nil, validationErrs.ToAggregate()
 }
 
@@ -153,15 +170,6 @@ func (w *RayClusterWebhook) validateCreate(ctx context.Context, job *rayv1.RayCl
 		spec := &job.Spec
 		specPath := field.NewPath("spec")
 
-		if IsAnElasticJob(job) {
-			nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, job.GetNamespace(), w.managedJobsNamespaceSelector)
-			if err != nil {
-				return nil, err
-			}
-			if nsManaged {
-				allErrors = append(allErrors, ValidateElasticJobSchedulingGates(spec, specPath)...)
-			}
-		}
 		allErrors = append(allErrors, ValidateCreate(job, spec, specPath)...)
 	}
 
@@ -219,6 +227,15 @@ func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	if (w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != "") && IsAnElasticJob(newObj) {
+		nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, newObj.GetNamespace(), w.managedJobsNamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		if nsManaged {
+			allErrors = append(allErrors, ValidateElasticJobSchedulingGatesUpdate(&oldObj.Spec, &newObj.Spec, field.NewPath("spec"))...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 

@@ -487,13 +487,12 @@ func ValidateElasticJobSchedulingGatesUpdate(oldSpec, newSpec *rayv1.RayClusterS
 	oldWorkerGated := make(map[string]bool, len(oldSpec.WorkerGroupSpecs))
 	for index := range oldSpec.WorkerGroupSpecs {
 		wgs := &oldSpec.WorkerGroupSpecs[index]
-		if slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
-			oldWorkerGated[wgs.GroupName] = true
-		}
+		oldWorkerGated[wgs.GroupName] = oldWorkerGated[wgs.GroupName] || slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate)
 	}
 	for index := range newSpec.WorkerGroupSpecs {
 		wgs := &newSpec.WorkerGroupSpecs[index]
-		if oldWorkerGated[wgs.GroupName] && !slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
+		wasGated, existed := oldWorkerGated[wgs.GroupName]
+		if (!existed || wasGated) && !slices.Contains(wgs.Template.Spec.SchedulingGates, workloadSliceSchedulingGate) {
 			allErrors = append(
 				allErrors,
 				field.Invalid(

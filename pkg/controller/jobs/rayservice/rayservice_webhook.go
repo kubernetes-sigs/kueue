@@ -138,11 +138,17 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
 		validationErrs = append(validationErrs, validateUpgradeStrategy(obj)...)
 		if raycluster.IsAnElasticJob(obj) {
-			nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, obj.GetNamespace(), w.managedJobsNamespaceSelector)
+			var shouldValidate bool
+			var err error
+			if w.integrationManager != nil {
+				shouldValidate, err = w.integrationManager.ShouldManageJob(ctx, fromObject(obj), w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+			} else {
+				shouldValidate, err = jobframework.NamespaceMatchesSelector(ctx, w.client, obj.GetNamespace(), w.managedJobsNamespaceSelector)
+			}
 			if err != nil {
 				return nil, err
 			}
-			if nsManaged {
+			if shouldValidate {
 				validationErrs = append(validationErrs, raycluster.ValidateElasticJobSchedulingGates(&obj.Spec.RayClusterSpec, field.NewPath("spec", "rayClusterConfig"))...)
 			}
 		}

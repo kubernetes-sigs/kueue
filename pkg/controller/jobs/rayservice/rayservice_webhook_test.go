@@ -612,6 +612,29 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"adding new ungated worker group to legacy elastic rayservice on update is rejected": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: func() *rayv1.RayService {
+				s := testingrayservice.MakeService("rayservice", "ns").
+					Queue("queue").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Obj()
+				wg := s.Spec.RayClusterSpec.WorkerGroupSpecs[0].DeepCopy()
+				wg.GroupName = "new-worker-group"
+				s.Spec.RayClusterSpec.WorkerGroupSpecs = append(s.Spec.RayClusterSpec.WorkerGroupSpecs, *wg)
+				return s
+			}(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
+					[]corev1.PodSchedulingGate(nil),
+					"an elastic job must have the ElasticJobSchedulingGate",
+				),
+			}.ToAggregate(),
+		},
 	}
 
 	for name, tc := range testCases {
