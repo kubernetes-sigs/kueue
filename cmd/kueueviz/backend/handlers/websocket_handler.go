@@ -104,10 +104,10 @@ func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context)
 	return h.webSocketHandler(dataFetcher, gvks, nil)
 }
 
-// informerTrigger schedules a snapshot refresh for a connection. Only updates have an oldObj.
-type informerTrigger func(gvk schema.GroupVersionKind, oldObj, obj any, notify func())
+// informerFilter runs before debouncing. oldObj is set only for updates.
+type informerFilter func(gvk schema.GroupVersionKind, oldObj, obj any) bool
 
-func (h *Handlers) webSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks []schema.GroupVersionKind, trigger informerTrigger) gin.HandlerFunc {
+func (h *Handlers) webSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks []schema.GroupVersionKind, filter informerFilter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		startTime := time.Now()
 		slog.Debug("WebSocket handler started")
@@ -160,7 +160,7 @@ func (h *Handlers) webSocketHandler(dataFetcher func(ctx context.Context) (any, 
 		}
 
 		// Use informer-based updates for real-time streaming
-		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks, trigger)
+		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks, filter)
 
 		slog.Debug("WebSocket handler completed", "duration", time.Since(startTime))
 	}
@@ -204,22 +204,24 @@ func (h *Handlers) handleInformerUpdates(
 	token string,
 	dataFetcher func(ctx context.Context) (any, error),
 	gvks []schema.GroupVersionKind,
-	trigger informerTrigger,
+	filter informerFilter,
 ) {
+	// Channel to signal when debounced update should be sent
 	updateChan := make(chan struct{}, 1)
-	notify := func() {
-		select {
-		case updateChan <- struct{}{}:
-		default:
-			// Channel already has a pending update
+
+	// Debounce rapid informer events (e.g. pod churn) into a single update
+	debounced := debounce.New(debounceDelay)
+	triggerUpdate := func(gvk schema.GroupVersionKind, oldObj, obj any) {
+		if filter != nil && !filter(gvk, oldObj, obj) {
+			return
 		}
-	}
-	if trigger == nil {
-		// By default, send a single update after a burst of informer events.
-		debounced := debounce.New(debounceDelay)
-		trigger = func(_ schema.GroupVersionKind, _, _ any, notify func()) {
-			debounced(notify)
-		}
+		debounced(func() {
+			select {
+			case updateChan <- struct{}{}:
+			default:
+				// Channel already has a pending update
+			}
+		})
 	}
 
 	type registrationInfo struct {
@@ -252,15 +254,15 @@ func (h *Handlers) handleInformerUpdates(
 		registration, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
 				slog.Debug("Informer: object added", "gvk", gvk)
-				trigger(gvk, nil, obj, notify)
+				triggerUpdate(gvk, nil, obj)
 			},
 			UpdateFunc: func(oldObj, newObj any) {
 				slog.Debug("Informer: object updated", "gvk", gvk)
-				trigger(gvk, oldObj, newObj, notify)
+				triggerUpdate(gvk, oldObj, newObj)
 			},
 			DeleteFunc: func(obj any) {
 				slog.Debug("Informer: object deleted", "gvk", gvk)
-				trigger(gvk, nil, obj, notify)
+				triggerUpdate(gvk, nil, obj)
 			},
 		})
 		if err != nil {

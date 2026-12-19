@@ -25,7 +25,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -35,6 +34,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -443,59 +443,115 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 	}
 }
 
-func TestWorkloadEventsDuringWorkloadChurn(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
-		wl.UID = "original"
-		updated := wl.DeepCopy()
-		updated.ResourceVersion = "2"
-		replacement := wl.DeepCopy()
-		replacement.UID = "replacement"
-		event := &corev1.Event{
-			Namespace:      wl.Namespace,
-			InvolvedObject: corev1.ObjectReference{Kind: "Workload", Name: wl.Name, UID: wl.UID},
-		}
-		jobEvent := event.DeepCopy()
-		jobEvent.InvolvedObject.Kind = "Job"
-		jobEvent.InvolvedObject.UID = "job"
+func TestWorkloadEventFilter(t *testing.T) {
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "original"
+	replacement := wl.DeepCopy()
+	replacement.UID = "replacement"
+	event := &corev1.Event{
+		Namespace:      wl.Namespace,
+		Name:           "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: wl.Namespace, Name: wl.Name, UID: wl.UID},
+	}
+	jobEvent := event.DeepCopy()
+	jobEvent.InvolvedObject.Kind = "Job"
+	jobEvent.InvolvedObject.UID = "job"
+	otherNamespace := event.DeepCopy()
+	otherNamespace.Namespace = "ns-2"
+	otherNamespace.InvolvedObject.Namespace = "ns-2"
+	otherWorkload := event.DeepCopy()
+	otherWorkload.InvolvedObject.Name = "wl-2"
+	withoutName := event.DeepCopy()
+	withoutName.InvolvedObject.Name = ""
+	withoutKind := event.DeepCopy()
+	withoutKind.InvolvedObject.Kind = ""
 
-		trigger := workloadEventTrigger(wl.Namespace, wl.Name)
-		var refreshes atomic.Int32
-		notify := func() { refreshes.Add(1) }
-		checkRefreshes := func(want int32) {
-			t.Helper()
-			synctest.Wait()
-			if got := refreshes.Load(); got != want {
-				t.Fatalf("got %d refreshes, want %d", got, want)
+	tests := map[string]struct {
+		gvk         schema.GroupVersionKind
+		oldObj      any
+		obj         any
+		wantRefresh bool
+	}{
+		"workload added": {
+			gvk:         WorkloadsGVK(),
+			obj:         wl,
+			wantRefresh: true,
+		},
+		"workload in another namespace": {
+			gvk: WorkloadsGVK(),
+			obj: makeWorkloadObj("ns-2", wl.Name, "lq-1"),
+		},
+		"workload updated with the same UID": {
+			gvk:    WorkloadsGVK(),
+			oldObj: wl,
+			obj:    wl.DeepCopy(),
+		},
+		"workload replaced": {
+			gvk:         WorkloadsGVK(),
+			oldObj:      wl,
+			obj:         replacement,
+			wantRefresh: true,
+		},
+		"workload deleted": {
+			gvk:         WorkloadsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"},
+			wantRefresh: true,
+		},
+		"workload event": {
+			gvk:         EventsGVK(),
+			obj:         event,
+			wantRefresh: true,
+		},
+		"event for a job with the same name": {
+			gvk: EventsGVK(),
+			obj: jobEvent,
+		},
+		"event in another namespace": {
+			gvk: EventsGVK(),
+			obj: otherNamespace,
+		},
+		"event for another workload": {
+			gvk: EventsGVK(),
+			obj: otherWorkload,
+		},
+		"event without an involved object name": {
+			gvk: EventsGVK(),
+			obj: withoutName,
+		},
+		"event without an involved object kind": {
+			gvk: EventsGVK(),
+			obj: withoutKind,
+		},
+		"event no longer references the workload": {
+			gvk:         EventsGVK(),
+			oldObj:      event,
+			obj:         otherWorkload,
+			wantRefresh: true,
+		},
+		"workload event deleted": {
+			gvk:         EventsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123", Obj: event},
+			wantRefresh: true,
+		},
+		"event deleted with only a key": {
+			gvk:         EventsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123"},
+			wantRefresh: true,
+		},
+		"event deleted with only a key in another namespace": {
+			gvk: EventsGVK(),
+			obj: cache.DeletedFinalStateUnknown{Key: "ns-2/wl-1.123"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			filter := workloadEventFilter(wl.Namespace, wl.Name)
+			got := filter(tc.gvk, tc.oldObj, tc.obj)
+			if diff := cmp.Diff(tc.wantRefresh, got); diff != "" {
+				t.Errorf("unexpected refresh decision (-want,+got):\n%s", diff)
 			}
-		}
-
-		trigger(WorkloadsGVK(), nil, makeWorkloadObj("ns-2", wl.Name, "lq-1"), notify)
-		trigger(WorkloadsGVK(), wl, updated, notify)
-		trigger(EventsGVK(), nil, jobEvent, notify)
-		time.Sleep(debounceDelay)
-		checkRefreshes(0)
-
-		// Events for the previous UID must not postpone the replacement's refresh.
-		trigger(WorkloadsGVK(), wl, replacement, notify)
-		for range 3 {
-			time.Sleep(debounceDelay / 4)
-			trigger(EventsGVK(), nil, event, notify)
-			checkRefreshes(0)
-		}
-		time.Sleep(debounceDelay / 4)
-		checkRefreshes(1)
-
-		trigger(EventsGVK(), nil, cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123", Obj: event}, notify)
-		time.Sleep(debounceDelay)
-		checkRefreshes(2)
-		trigger(WorkloadsGVK(), nil, cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"}, notify)
-		time.Sleep(debounceDelay)
-		checkRefreshes(3)
-		trigger(EventsGVK(), nil, &corev1.Event{Namespace: wl.Namespace, InvolvedObject: corev1.ObjectReference{UID: replacement.UID}}, notify)
-		time.Sleep(debounceDelay)
-		checkRefreshes(4)
-	})
+		})
+	}
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
