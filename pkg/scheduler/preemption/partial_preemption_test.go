@@ -133,6 +133,10 @@ func newPlanFixture(t *testing.T, fairSharing *config.FairSharing, cqs []*kueue.
 	newCache := func() *schdcache.Cache {
 		cqCache := schdcache.New(cl)
 		cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+		cqCache.AddOrUpdateAdmissionCheck(log, utiltestingapi.MakeAdmissionCheck("multikueue").
+			ControllerName(kueue.MultiKueueControllerName).
+			Active(metav1.ConditionTrue).
+			Obj())
 		for _, cq := range cqs {
 			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
 				t.Fatalf("Couldn't add ClusterQueue %q to cache: %v", cq.Name, err)
@@ -315,7 +319,10 @@ func TestPartialPlan(t *testing.T) {
 	}
 	cases := map[string]struct {
 		partialPreemption bool
-		quota             string
+		// multiKueueAdmissionCheck puts a MultiKueue AdmissionCheck on the
+		// ClusterQueue, which makes it the manager of a MultiKueue setup.
+		multiKueueAdmissionCheck bool
+		quota                    string
 		// candidates are admitted and offered to the search in this order.
 		candidates []*kueue.Workload
 		// others are admitted but never offered.
@@ -545,6 +552,17 @@ func TestPartialPlan(t *testing.T) {
 			wantTargets:       []planTarget{evict("v")},
 			wantYielded:       2,
 		},
+		// The manager's copy of a Workload that it dispatched carries no marker of its own until
+		// the worker reserves quota, so the ClusterQueue is what makes it whole.
+		"a victim on a ClusterQueue that dispatches to MultiKueue is evicted": {
+			partialPreemption:        true,
+			multiKueueAdmissionCheck: true,
+			quota:                    "6",
+			candidates:               []*kueue.Workload{shrinkable("v", 5, 1).Obj()},
+			incomingCPU:              "4",
+			wantTargets:              []planTarget{evict("v")},
+			wantYielded:              2,
+		},
 		"a victim waiting for recovery still shrinks": {
 			partialPreemption: true,
 			quota:             "6",
@@ -629,7 +647,7 @@ func TestPartialPlan(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
-			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)},
+			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota, tc.multiKueueAdmissionCheck)},
 				append(tc.candidates, tc.others...),
 				utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
 			yielded := 0
@@ -1506,14 +1524,17 @@ func strategiesName(fairSharing *config.FairSharing) string {
 	return strings.Join(names, " and ")
 }
 
-func partialPreemptionClusterQueue(cpuQuota string) *kueue.ClusterQueue {
-	return utiltestingapi.MakeClusterQueue("standalone").
+func partialPreemptionClusterQueue(cpuQuota string, multiKueueAdmissionCheck bool) *kueue.ClusterQueue {
+	cq := utiltestingapi.MakeClusterQueue("standalone").
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
 			Resource(corev1.ResourceCPU, cpuQuota).Obj()).
 		Preemption(kueue.ClusterQueuePreemption{
 			WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
-		}).
-		Obj()
+		})
+	if multiKueueAdmissionCheck {
+		cq = cq.AdmissionChecks("multikueue")
+	}
+	return cq.Obj()
 }
 
 // partialPreemptionVictim builds a victim of the "standalone" ClusterQueue that
