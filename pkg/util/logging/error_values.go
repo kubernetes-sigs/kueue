@@ -19,8 +19,6 @@ package logging
 import (
 	"reflect"
 	"slices"
-
-	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 )
 
 const (
@@ -70,6 +68,39 @@ func (e *errorWithValues) Unwrap() error {
 	return e.err
 }
 
+func (e *errorWithValues) errorValues() []any {
+	return e.keysAndValues
+}
+
+// The interfaces below describe the errors that the collector reads. None of
+// them includes Error(), so asserting an error to one of them checks what the
+// error does instead of its type.
+
+// valuesCarrier is implemented by an error that carries log values, as
+// returned by ErrorWithValues.
+type valuesCarrier interface {
+	errorValues() []any
+}
+
+// singleWrapper is implemented by an error that wraps one error, such as one
+// returned by fmt.Errorf with one %w verb.
+type singleWrapper interface {
+	Unwrap() error
+}
+
+// multiWrapper is implemented by an error that wraps several errors, such as
+// one returned by errors.Join.
+type multiWrapper interface {
+	Unwrap() []error
+}
+
+// aggregate matches a utilerrors.Aggregate, which does not implement Unwrap.
+// An error that has these methods implements utilerrors.Aggregate.
+type aggregate interface {
+	Errors() []error
+	Is(error) bool
+}
+
 type keyValue struct {
 	key   string
 	value any
@@ -107,17 +138,16 @@ func (c *errorValueCollector) collect(err error) {
 			c.incomplete = true
 		}
 	}()
-	switch e := err.(type) { //nolint:errorlint // walks every node of the error tree; errors.As stops at the first match
-	case *errorWithValues:
-		c.merge(e.keysAndValues)
-		c.collect(e.err)
-	case interface{ Unwrap() error }:
-		c.collect(e.Unwrap())
-	case interface{ Unwrap() []error }:
-		c.collectAll(e.Unwrap())
-	case utilerrors.Aggregate:
-		// Aggregate does not implement Unwrap.
-		c.collectAll(e.Errors())
+	// Each node is checked by itself: errors.As would stop at the first match.
+	if v, ok := err.(valuesCarrier); ok {
+		c.merge(v.errorValues())
+	}
+	if w, ok := err.(singleWrapper); ok {
+		c.collect(w.Unwrap())
+	} else if w, ok := err.(multiWrapper); ok {
+		c.collectAll(w.Unwrap())
+	} else if a, ok := err.(aggregate); ok {
+		c.collectAll(a.Errors())
 	}
 }
 
