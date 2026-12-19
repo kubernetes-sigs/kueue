@@ -348,7 +348,11 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 		}
 		// A TrainJob runs as the resolved JobSet, so the JobSet decides whether a
 		// Pod can run in the place of a succeeded one.
-		if jobframeworktas.NeedsDefaultFailedNodeWithSucceededPods(&replicatedJob.Template.Spec.Template.ObjectMeta, (*workloadjobset.JobSet)(jobset).NeverReplacesSucceededPods(replicatedJob)) {
+		if jobframeworktas.NeedsDefaultFailedNodeWithSucceededPods(
+			&replicatedJob.Template.Spec.Template.ObjectMeta,
+			info.SchedulingGates,
+			(*workloadjobset.JobSet)(jobset).NeverReplacesSucceededPods(replicatedJob),
+		) {
 			keep := map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep}
 			maps.Copy(keep, annotations)
 			annotations = keep

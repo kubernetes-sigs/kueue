@@ -406,7 +406,7 @@ func (j *Job) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSetsIn
 	}
 	// The Job controller never runs a succeeded Pod again, but it can run the next
 	// completion in its place. Check it after partial admission set the parallelism.
-	jobframeworktas.DefaultFailedNodeWithSucceededPods(&j.Spec.Template.ObjectMeta, jobframeworktas.RunsAllCompletionsAtOnce(&j.Spec))
+	jobframeworktas.DefaultFailedNodeWithSucceededPods(&j.Spec.Template.ObjectMeta, info.SchedulingGates, jobframeworktas.RunsAllCompletionsAtOnce(&j.Spec))
 	return nil
 }
 

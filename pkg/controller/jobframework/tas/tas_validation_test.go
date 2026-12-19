@@ -207,6 +207,30 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			},
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: annotationsPath.Key(kueue.PodIndexOffsetAnnotation).String()}},
 		},
+		"valid: failed-node-with-succeeded-pods set to Keep": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+			},
+		},
+		"valid: failed-node-with-succeeded-pods set to Replace": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+			},
+		},
+		"invalid: unsupported failed-node-with-succeeded-pods value": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: "keep",
+			},
+			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeNotSupported, Field: annotationsPath.Key(kueue.PodSetFailedNodeWithSucceededPodsAnnotation).String()}},
+		},
+		"valid: unsupported failed-node-with-succeeded-pods value when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: false,
+			},
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: "keep",
+			},
+		},
 	}
 
 	for name, tc := range testCases {

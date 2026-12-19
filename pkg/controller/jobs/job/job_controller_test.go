@@ -351,7 +351,6 @@ func TestPodSetsInfo(t *testing.T) {
 					Value:    "new-t-val",
 					Effect:   corev1.TaintEffectNoSchedule,
 				}).
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -411,7 +410,6 @@ func TestPodSetsInfo(t *testing.T) {
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
 				Parallelism(1).
 				PodAnnotation(kueue.WorkloadSliceNameAnnotation, "new-slice").
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -435,7 +433,6 @@ func TestPodSetsInfo(t *testing.T) {
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
 				Parallelism(2).
 				SetAnnotation(JobMinParallelismAnnotation, "2").
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -462,7 +459,6 @@ func TestPodSetsInfo(t *testing.T) {
 				Parallelism(5).
 				SetAnnotation(constants.ElasticJobAnnotation, "true").
 				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Obj(),
 			restoreInfo: []podset.PodSetInfo{
@@ -475,18 +471,22 @@ func TestPodSetsInfo(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: true,
 			},
-			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
-			runInfo:         []podset.PodSetInfo{{Count: 1}},
-			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).Suspend(false).Obj(),
-			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1}},
 		},
 		"does not set Keep when completions exceed parallelism": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: true,
 			},
 			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Completions(2).Obj()),
-			runInfo:         []podset.PodSetInfo{{Count: 1}},
-			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Completions(2).Suspend(false).Obj(),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Completions(2).SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
 			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
 		},
 		"does not set Keep when partial admission lowers parallelism below completions": {
@@ -495,23 +495,36 @@ func TestPodSetsInfo(t *testing.T) {
 			},
 			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
 				SetAnnotation(JobMinParallelismAnnotation, "2").Obj()),
-			runInfo: []podset.PodSetInfo{{Count: 2}},
+			runInfo: []podset.PodSetInfo{{Count: 2, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
 			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(2).Completions(4).
-				SetAnnotation(JobMinParallelismAnnotation, "2").Suspend(false).Obj(),
+				SetAnnotation(JobMinParallelismAnnotation, "2").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
 			restoreInfo: []podset.PodSetInfo{{Count: 4}},
 		},
 		"preserves the user value for a failed node with succeeded Pods": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: true,
 			},
-			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj()),
-			runInfo:         []podset.PodSetInfo{{Count: 1}},
-			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Suspend(false).Obj(),
-			restoreInfo:     []podset.PodSetInfo{{Count: 1, Annotations: map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace}}},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1, Annotations: map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace}}},
 		},
 		"does not set Keep when TASKeepNodeWithSucceededPods is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: false,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when the PodSet does not use TAS": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
 			},
 			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
 			runInfo:         []podset.PodSetInfo{{Count: 1}},
@@ -1323,7 +1336,6 @@ func TestReconciler(t *testing.T) {
 			},
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -1352,7 +1364,6 @@ func TestReconciler(t *testing.T) {
 		"Pod cluster queue label is not set when cluster queue name is too long": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -1455,7 +1466,6 @@ func TestReconciler(t *testing.T) {
 		"when workload is admitted the PodSetUpdates are propagated to job": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel("ac-key", "ac-value").
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
@@ -2753,7 +2763,6 @@ func TestReconciler(t *testing.T) {
 		"when workload is admitted the PodSetUpdates values matching for key": {
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodAnnotation("annotation-key1", "common-value").
 				PodAnnotation("annotation-key2", "only-in-check1").
@@ -2867,7 +2876,6 @@ func TestReconciler(t *testing.T) {
 			},
 			job: baseJobWrapper.DeepCopy(),
 			wantJob: *baseJobWrapper.Clone().
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -2906,7 +2914,6 @@ func TestReconciler(t *testing.T) {
 				SetAnnotation(constants.ElasticJobAnnotation, "true").
 				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
 				UID("test-uid").
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				PodLabel(constants.LocalQueueLabel, localQueueName).
@@ -3209,7 +3216,6 @@ func TestReconciler(t *testing.T) {
 				Obj(),
 			wantJob: *baseJobWrapper.Clone().
 				SetAnnotation(JobMinParallelismAnnotation, "5").
-				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
 				Suspend(false).
 				Parallelism(8).
 				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
