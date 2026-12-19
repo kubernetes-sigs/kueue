@@ -36,7 +36,6 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -190,7 +189,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 		ginkgo.By("checking that the parent stays admitted and gets the replacement node", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(parent)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(parent)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
 				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.Equal([]string{replacementNode}))
 				g.Expect(parent.Status.UnhealthyNodes).To(gomega.BeEmpty())
