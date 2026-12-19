@@ -33,36 +33,11 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
+import WorkloadEvictions from "../components/WorkloadEvictions";
+import { compareEvents, formatEventTimestamp, getEventTimestamp } from "../utils/events";
 import WorkloadQuota from "../components/WorkloadQuota";
 import { WorkloadConditionType } from "../types";
 import { getWorkloadStatus, podCount } from "../utils/workloadStatus";
-
-export const formatEventTimestamp = (timestamp) => {
-  if (!timestamp) return "N/A";
-
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return "N/A";
-
-  return `${date.toISOString().replace("T", "@").slice(0, 19)} UTC`;
-};
-
-export const getEventTimestamp = (event) =>
-  event?.firstTimestamp || event?.eventTime || event?.lastTimestamp || "";
-
-export const compareEvents = (a, b) => {
-  const aTime = new Date(getEventTimestamp(a)).getTime();
-  const bTime = new Date(getEventTimestamp(b)).getTime();
-  const aHasValidTime = !Number.isNaN(aTime);
-  const bHasValidTime = !Number.isNaN(bTime);
-
-  if (aHasValidTime !== bHasValidTime) return aHasValidTime ? -1 : 1;
-  if (aHasValidTime && aTime !== bTime) return bTime - aTime;
-
-  return (
-    (a.reason || "").localeCompare(b.reason || "") ||
-    (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
-  );
-};
 
 const WorkloadOutcome = ({ workload }) => {
   const status = getWorkloadStatus(workload);
@@ -104,43 +79,6 @@ const WorkloadOutcome = ({ workload }) => {
   );
 };
 
-const podsReadyTimeoutCauses = new Map([
-  ["WaitForStart", "Not all pods became ready before the startup timeout."],
-  ["WaitForRecovery", "Pods did not recover readiness before the recovery timeout."],
-  ["WaitForScheduling", "Not all required pods were scheduled before the scheduling timeout."],
-]);
-
-const WorkloadEvictions = ({ evictions = [] }) => {
-  const recorded = evictions.filter(({ count }) => count > 0).sort((a, b) => b.count - a.count);
-  if (!recorded.length) return null;
-
-  const total = recorded.reduce((sum, { count }) => sum + count, 0);
-  return (
-    <Box component="section" aria-label="Recorded evictions" sx={{ mb: 2 }}>
-      <Typography variant="h6">
-        {total} recorded {total === 1 ? "eviction" : "evictions"}
-      </Typography>
-      <Box component="ul" sx={{ mt: 0.5, mb: 0.5, pl: 3 }}>
-        {recorded.map(({ count, reason, underlyingCause }) => {
-          const explanation =
-            reason === "PodsReadyTimeout" && podsReadyTimeoutCauses.get(underlyingCause);
-          return (
-            <li key={JSON.stringify([reason, underlyingCause])}>
-              {count} × {reason}
-              {underlyingCause && ` / ${underlyingCause}`}
-              {explanation && ` — ${explanation}`}
-            </li>
-          );
-        })}
-      </Box>
-      <Typography variant="body2" color="text.secondary">
-        These counts are grouped by cause. Individual eviction times are not recorded in these
-        statistics.
-      </Typography>
-    </Box>
-  );
-};
-
 const WorkloadDetail = () => {
   const { namespace, workloadName } = useParams();
   const workloadUrl = `/ws/workload/${namespace}/${workloadName}`;
@@ -171,7 +109,12 @@ const WorkloadDetail = () => {
         <ViewYamlButton resourceType="workload" resourceName={workloadName} namespace={namespace} />
       </Box>
       <WorkloadOutcome workload={workload} />
-      <WorkloadEvictions evictions={workload.status?.schedulingStats?.evictions} />
+      <WorkloadEvictions
+        key={workload.metadata?.uid}
+        workload={workload}
+        events={events}
+        eventError={eventError}
+      />
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
           <Typography variant="body1">

@@ -31,11 +31,8 @@ vi.mock("../components/ViewYamlButton", () => ({
   ),
 }));
 
-import WorkloadDetail, {
-  compareEvents,
-  formatEventTimestamp,
-  getEventTimestamp,
-} from "./WorkloadDetail";
+import WorkloadDetail from "./WorkloadDetail";
+import { compareEvents, formatEventTimestamp, getEventTimestamp } from "../utils/events";
 
 afterEach(cleanup);
 
