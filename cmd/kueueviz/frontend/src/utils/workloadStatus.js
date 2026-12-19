@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { WorkloadConditionType } from "../constants/workloadConditions";
+
 export const hasTrueCondition = (workload, type) =>
   (workload?.status?.conditions || []).some(
     (condition) => condition.type === type && condition.status === "True"
@@ -23,20 +25,22 @@ export const hasTrueCondition = (workload, type) =>
 // uses for its STATUS column: Finished, then Admitted, then QuotaReserved,
 // otherwise Pending.
 export const getWorkloadStatus = (workload) => {
-  if (hasTrueCondition(workload, "Finished")) {
+  if (hasTrueCondition(workload, WorkloadConditionType.Finished)) {
     return "Finished";
   }
-  if (hasTrueCondition(workload, "Admitted")) {
+  if (hasTrueCondition(workload, WorkloadConditionType.Admitted)) {
     return "Admitted";
   }
-  if (hasTrueCondition(workload, "QuotaReserved")) {
+  if (hasTrueCondition(workload, WorkloadConditionType.QuotaReserved)) {
     return "QuotaReserved";
   }
   return "Pending";
 };
 
 export const getPreemptionReason = (workload) =>
-  workload.status?.conditions?.find((c) => c.type === "Preempted" && c.status === "True")?.reason;
+  workload.status?.conditions?.find(
+    (c) => c.type === WorkloadConditionType.Preempted && c.status === "True"
+  )?.reason;
 
 // podCount sums the pod counts of all pod sets of a workload.
 export const podCount = (workload) =>
