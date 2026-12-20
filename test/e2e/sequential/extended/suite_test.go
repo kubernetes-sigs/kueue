@@ -54,13 +54,19 @@ var _ = ginkgo.BeforeSuite(func() {
 
 	waitForAvailableStart := time.Now()
 	e2e.WaitForKueueAvailability(ctx, k8sClient)
+	lwsReady := false
 	if ginkgo.Label("feature:workloadidentifierannotations", "feature:disaggregatedset").MatchesLabelFilter(ginkgo.GinkgoLabelFilter()) {
 		e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sClient, cfg)
+		lwsReady = true
 	}
 	if ginkgo.Label("feature:managejobswithoutqueuename").MatchesLabelFilter(ginkgo.GinkgoLabelFilter()) {
 		e2e.WaitForJobSetAvailability(ctx, k8sClient)
 		e2e.WaitForAppWrapperAvailability(ctx, k8sClient)
 		e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sClient, cfg)
+		lwsReady = true
+	}
+	if err := e2e.RefreshLWSWebhookConfigurationsIfNeeded(ctx, k8sClient, lwsReady); err != nil {
+		ginkgo.GinkgoLogr.Error(err, "Failed to refresh LWS webhook configurations")
 	}
 	if ginkgo.Label("feature:spark").MatchesLabelFilter(ginkgo.GinkgoLabelFilter()) {
 		e2e.WaitForSparkOperatorAvailability(ctx, k8sClient)

@@ -18,7 +18,9 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -26,6 +28,7 @@ import (
 	"github.com/onsi/gomega"
 	prometheusapi "github.com/prometheus/client_golang/api"
 	prometheusv1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -173,6 +176,27 @@ func WaitForLeaderWorkerSetAvailability(ctx context.Context, k8sClient client.Cl
 	jcmKey := types.NamespacedName{Namespace: "lws-system", Name: "lws-controller-manager"}
 	waitForDeploymentAvailability(ctx, k8sClient, jcmKey, true)
 	waitForLeaderWorkerSetWebhookOnEachPod(ctx, k8sClient, CreateRestClient(cfg), jcmKey)
+}
+
+// RefreshLWSWebhookConfigurationsIfNeeded annotates both configurations after LWS
+// startup on fresh CI clusters to help the apiserver discard stale webhook accessors.
+// TODO: Remove once CI uses kind images with the fix for kubernetes/kubernetes#142374.
+func RefreshLWSWebhookConfigurationsIfNeeded(ctx context.Context, c client.Client, lwsReady bool) error {
+	if !lwsReady || os.Getenv("E2E_MODE") != "ci" || os.Getenv("E2E_REFRESH_LWS_WEBHOOKS") != "true" {
+		return nil
+	}
+	configs := []client.Object{
+		&admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "lws-mutating-webhook-configuration"}},
+		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "lws-validating-webhook-configuration"}},
+	}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"kueue.x-k8s.io/e2e-refresh-webhook-cache":"true"}}}`))
+	var errs []error
+	for _, config := range configs {
+		if err := c.Patch(ctx, config, patch); err != nil {
+			errs = append(errs, fmt.Errorf("refreshing %s: %w", config.GetName(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // LWS pods turn Ready before their webhook server listens, and before Kubernetes 1.37
