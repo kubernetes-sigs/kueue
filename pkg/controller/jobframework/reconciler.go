@@ -2159,6 +2159,8 @@ func (r *JobReconciler) updateWorkloadToMatchJob(ctx context.Context, job Generi
 	}
 	// The priority boost is not derived from the job, so keep the value set on the workload.
 	newWl.Spec.PriorityBoost = wl.Spec.PriorityBoost
+	// The yield time is not derived from the job, so keep the value set on the workload.
+	newWl.Spec.YieldTime = wl.Spec.YieldTime
 	wl.Spec = newWl.Spec
 	PropagatePartialPreemptionAnnotation(job.Object(), wl)
 	if err = r.client.Update(ctx, wl); err != nil {

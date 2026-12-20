@@ -1175,6 +1175,8 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 	// For elastic workloads detect a scale-down event and propagate changes to the remote.
 	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
 		local.Spec.DeepCopyInto(&remote.Spec)
+		// The yield time is not copied to the remotes.
+		remote.Spec.YieldTime = nil
 		updated = true
 	}
 
@@ -1235,6 +1237,10 @@ func isRemoteSpecOutOfSync(local, remote kueue.WorkloadSpec) bool {
 	// TODO(#21307): Revisit before Beta removes the annotation fallback.
 	local.WaitForPodsReady = nil
 	remote.WaitForPodsReady = nil
+	// The yield time is not copied to the remotes, so a difference in it is not
+	// considered as out-of-sync.
+	local.YieldTime = nil
+	remote.YieldTime = nil
 	return !equality.Semantic.DeepEqual(local, remote)
 }
 
@@ -2046,6 +2052,9 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 	}
 	remoteWl.Labels[kueue.MultiKueueOriginLabel] = origin
 	orig.Spec.DeepCopyInto(&remoteWl.Spec)
+	// Only the manager cluster orders by the yield time. Workers apply their
+	// existing queue rules, so the remote Workload does not carry it.
+	remoteWl.Spec.YieldTime = nil
 
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) && preemptionGated {
 		// Preemption gates should be treated independently on the remotes and manager,
