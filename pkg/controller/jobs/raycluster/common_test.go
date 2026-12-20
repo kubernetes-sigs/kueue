@@ -773,7 +773,6 @@ func TestBuildPodSets(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, tc.enablePartialScaleUpFeature)
-			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 			before := tc.rayClusterSpec.DeepCopy()
 			gotPodSets, err := BuildPodSets(tc.rayClusterSpec, tc.annotations)
 
