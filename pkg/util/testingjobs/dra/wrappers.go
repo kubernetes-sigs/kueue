@@ -54,6 +54,12 @@ func (d *DeviceClassWrapper) CreationTimestamp(timestamp metav1.Time) *DeviceCla
 	return d
 }
 
+// Generation sets the generation.
+func (d *DeviceClassWrapper) Generation(generation int64) *DeviceClassWrapper {
+	d.ObjectMeta.Generation = generation
+	return d
+}
+
 // ExtendedResourceName sets the extended resource name.
 func (d *DeviceClassWrapper) ExtendedResourceName(name string) *DeviceClassWrapper {
 	d.Spec.ExtendedResourceName = new(name)

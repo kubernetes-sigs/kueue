@@ -1476,10 +1476,10 @@ ClusterQueue only has quota for the DeviceClass-mapped logical name.
 The workload controller watches DeviceClass objects for create, update, and delete events.
 When a DeviceClass changes, the pending workloads requesting the specific
 `extendedResourceName` from that DeviceClass are requeued for re-evaluation. When a
-DeviceClass is created or deleted, every pending workload that uses ResourceClaimTemplates
-is also requeued, so Kueue checks again that the DeviceClasses it names exist. Workloads
-with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu` without
-a corresponding DeviceClass) skip DRA processing entirely.
+DeviceClass is created, deleted, or its spec changes, every pending workload that uses
+ResourceClaimTemplates is also requeued, so Kueue checks the DeviceClasses it names again.
+Workloads with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu`
+without a corresponding DeviceClass) skip DRA processing entirely.
 
 ### Partitionable Devices
 

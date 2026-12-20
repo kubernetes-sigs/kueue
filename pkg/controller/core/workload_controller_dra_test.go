@@ -1703,10 +1703,12 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
-		delete       bool
+		op           string
+		oldDC        *resourcev1.DeviceClass
 		wantRequests []reconcile.Request
 	}{
 		"create of a DeviceClass requeues pending workloads with ResourceClaimTemplates": {
+			op: "create",
 			wantRequests: []reconcile.Request{
 				{Namespace: "ns", Name: "wl-held-back"},
 				{Namespace: "ns", Name: "wl-pending"},
@@ -1714,13 +1716,35 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 		},
 		"create of a DeviceClass requeues pending workloads with ResourceClaimTemplates when extended resources are disabled": {
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationExtendedResource: false},
+			op:           "create",
 			wantRequests: []reconcile.Request{
 				{Namespace: "ns", Name: "wl-held-back"},
 				{Namespace: "ns", Name: "wl-pending"},
 			},
 		},
+		"update of a DeviceClass spec requeues pending workloads with ResourceClaimTemplates": {
+			op:    "update",
+			oldDC: testingdra.MakeDeviceClass("dc1").Generation(1).Obj(),
+			wantRequests: []reconcile.Request{
+				{Namespace: "ns", Name: "wl-held-back"},
+				{Namespace: "ns", Name: "wl-pending"},
+			},
+		},
+		"update of a DeviceClass spec requeues pending workloads with ResourceClaimTemplates when extended resources are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationExtendedResource: false},
+			op:           "update",
+			oldDC:        testingdra.MakeDeviceClass("dc1").Generation(1).Obj(),
+			wantRequests: []reconcile.Request{
+				{Namespace: "ns", Name: "wl-held-back"},
+				{Namespace: "ns", Name: "wl-pending"},
+			},
+		},
+		"update of a DeviceClass that keeps the generation is ignored": {
+			op:    "update",
+			oldDC: testingdra.MakeDeviceClass("dc1").Generation(2).Obj(),
+		},
 		"delete of a DeviceClass requeues pending workloads with ResourceClaimTemplates": {
-			delete: true,
+			op: "delete",
 			wantRequests: []reconcile.Request{
 				{Namespace: "ns", Name: "wl-held-back"},
 				{Namespace: "ns", Name: "wl-pending"},
@@ -1728,7 +1752,7 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 		},
 		"delete of a DeviceClass requeues pending workloads with ResourceClaimTemplates when extended resources are disabled": {
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationExtendedResource: false},
-			delete:       true,
+			op:           "delete",
 			wantRequests: []reconcile.Request{
 				{Namespace: "ns", Name: "wl-held-back"},
 				{Namespace: "ns", Name: "wl-pending"},
@@ -1750,13 +1774,16 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
 			r := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{}, WithDRABackedResources(dra.NewExtendedResourceCache()))
 			h := &deviceClassHandler{r: r}
-			dc := testingdra.MakeDeviceClass("dc1").Obj()
+			dc := testingdra.MakeDeviceClass("dc1").Generation(2).Obj()
 			q := &utiltesting.MockTypedRateLimitingInterface{}
 
-			if tc.delete {
-				h.Delete(ctx, event.DeleteEvent{Object: dc}, q)
-			} else {
+			switch tc.op {
+			case "create":
 				h.Create(ctx, event.CreateEvent{Object: dc}, q)
+			case "update":
+				h.Update(ctx, event.UpdateEvent{ObjectOld: tc.oldDC, ObjectNew: dc}, q)
+			case "delete":
+				h.Delete(ctx, event.DeleteEvent{Object: dc}, q)
 			}
 
 			gotRequests := q.Items
