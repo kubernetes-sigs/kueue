@@ -10360,6 +10360,38 @@ func TestEntryOrdering(t *testing.T) {
 			},
 		},
 	}
+	inputForOrderingYieldTime := []entry{
+		{
+			Obj: &kueue.Workload{
+				Name:              "created-second-yielded-second",
+				CreationTimestamp: metav1.NewTime(now.Add(time.Second)),
+				Spec: kueue.WorkloadSpec{
+					YieldTime: new(metav1.NewTime(now.Add(4 * time.Second))),
+				},
+			},
+			ClusterQueue: "cq-b",
+		},
+		{
+			Obj: &kueue.Workload{
+				Name:              "created-first-yielded-last",
+				CreationTimestamp: metav1.NewTime(now),
+				Spec: kueue.WorkloadSpec{
+					YieldTime: new(metav1.NewTime(now.Add(5 * time.Second))),
+				},
+			},
+			ClusterQueue: "cq-a",
+		},
+		{
+			Obj: &kueue.Workload{
+				Name:              "created-last-yielded-first",
+				CreationTimestamp: metav1.NewTime(now.Add(2 * time.Second)),
+				Spec: kueue.WorkloadSpec{
+					YieldTime: new(metav1.NewTime(now.Add(3 * time.Second))),
+				},
+			},
+			ClusterQueue: "cq-c",
+		},
+	}
 	for name, tc := range map[string]struct {
 		input            []entry
 		featureGates     map[featuregate.Feature]bool
@@ -10425,6 +10457,15 @@ func TestEntryOrdering(t *testing.T) {
 				"preemptor-not-borrowing",
 				"preemptor-borrowing",
 				"not-preemptor-not-borrowing",
+			},
+		},
+		"Workloads of different ClusterQueues have yield times; YieldTime is enabled": {
+			input:        inputForOrderingYieldTime,
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			wantOrder: []string{
+				"created-first-yielded-last",
+				"created-second-yielded-second",
+				"created-last-yielded-first",
 			},
 		},
 	} {
@@ -12018,6 +12059,32 @@ func TestEntryComparerLess(t *testing.T) {
 				features.PrioritizePreemptorWorkloads: true,
 			},
 			wantLess: false,
+		},
+		"equal share and priority falls through to FIFO on creation, not the yield time": {
+			a: &entry{
+				Obj: &kueue.Workload{
+					Name:              "created-first-yielded-last",
+					Namespace:         "default",
+					CreationTimestamp: metav1.NewTime(now),
+					Spec: kueue.WorkloadSpec{
+						YieldTime: new(metav1.NewTime(now.Add(3 * time.Second))),
+					},
+				},
+			},
+			b: &entry{
+				Obj: &kueue.Workload{
+					Name:              "created-last-yielded-first",
+					Namespace:         "default",
+					CreationTimestamp: metav1.NewTime(now.Add(time.Second)),
+					Spec: kueue.WorkloadSpec{
+						YieldTime: new(metav1.NewTime(now.Add(2 * time.Second))),
+					},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{
+				features.YieldTime: true,
+			},
+			wantLess: true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
