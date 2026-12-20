@@ -542,7 +542,7 @@ necessary to implement this enhancement.
 
 ### Graduation Criteria
 
-**Alpha (v0.21):**
+**Alpha (v0.22):**
 - Feature gate `JobOwnerRetentionPolicy` disabled by default.
 - Unit and integration tests as described in the Test Plan, including both
   stamp-first and delete-first orderings.
