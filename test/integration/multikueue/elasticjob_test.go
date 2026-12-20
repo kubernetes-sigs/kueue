@@ -20,9 +20,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
@@ -456,35 +458,36 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 		})
 	})
 
-	// Shared by the RayCluster specs below.
-	rayGVK := rayv1.GroupVersion.WithKind("RayCluster")
-	admission := func(workerCount int32) *utiltestingapi.AdmissionWrapper {
-		return utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
-			PodSets(
-				utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
-				utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(workerCount).Obj(),
-			)
-	}
-	getRayCluster := func(ctx context.Context, clnt client.Client, rc *rayv1.RayCluster) {
-		ginkgo.GinkgoHelper()
-		gomega.Expect(clnt.Get(ctx, client.ObjectKeyFromObject(rc), rc)).To(gomega.Succeed())
-	}
-	getWorkloadKey := func(rc *rayv1.RayCluster) types.NamespacedName {
-		ginkgo.GinkgoHelper()
-		getRayCluster(managerTestCluster.ctx, managerTestCluster.client, rc)
-		return types.NamespacedName{Name: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(rc.Name, rc.UID, rayGVK, rc.GetGeneration()), Namespace: rc.Namespace}
-	}
-	getWorkload := func(g gomega.Gomega, ctx context.Context, clnt client.Client, key types.NamespacedName) *kueue.Workload {
-		ginkgo.GinkgoHelper()
-		wl := &kueue.Workload{}
-		g.Expect(clnt.Get(ctx, key, wl)).To(gomega.Succeed())
-		return wl
-	}
-
 	ginkgo.It("Should scale an elastic RayCluster on the worker if admitted", func() {
 		manager := managerTestCluster
 		worker1 := worker1TestCluster
 		worker2 := worker2TestCluster
+
+		rayGVK := rayv1.GroupVersion.WithKind("RayCluster")
+		headPodSet := utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()
+		admission := func(workerCount int32) *utiltestingapi.AdmissionWrapper {
+			return utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(
+					headPodSet,
+					utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(workerCount).Obj(),
+				)
+		}
+
+		getRayCluster := func(ctx context.Context, clnt client.Client, rc *rayv1.RayCluster) {
+			ginkgo.GinkgoHelper()
+			gomega.Expect(clnt.Get(ctx, client.ObjectKeyFromObject(rc), rc)).To(gomega.Succeed())
+		}
+		getWorkloadKey := func(rc *rayv1.RayCluster) types.NamespacedName {
+			ginkgo.GinkgoHelper()
+			getRayCluster(manager.ctx, manager.client, rc)
+			return types.NamespacedName{Name: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(rc.Name, rc.UID, rayGVK, rc.GetGeneration()), Namespace: rc.Namespace}
+		}
+		getWorkload := func(g gomega.Gomega, ctx context.Context, clnt client.Client, key types.NamespacedName) *kueue.Workload {
+			ginkgo.GinkgoHelper()
+			wl := &kueue.Workload{}
+			g.Expect(clnt.Get(ctx, key, wl)).To(gomega.Succeed())
+			return wl
+		}
 
 		raycluster := testingraycluster.MakeCluster("raycluster1", f.managerNs.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -634,6 +637,8 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 		worker1 := worker1TestCluster
 		worker2 := worker2TestCluster
 
+		rayGVK := rayv1.GroupVersion.WithKind("RayCluster")
+
 		// Replicas stays 1 throughout; only MinReplicas moves from 1 to 2.
 		raycluster := testingraycluster.MakeCluster("raycluster1", f.managerNs.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -643,23 +648,37 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 		behavioral.MustCreate(manager.ctx, manager.client, raycluster)
 
 		ginkgo.By("observe: a workload is created in the manager cluster")
-		workloadKey := getWorkloadKey(raycluster)
+		gomega.Expect(manager.client.Get(manager.ctx, client.ObjectKeyFromObject(raycluster), raycluster)).To(gomega.Succeed())
+		workloadKey := types.NamespacedName{
+			Name:      jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(raycluster.Name, raycluster.UID, rayGVK, raycluster.GetGeneration()),
+			Namespace: raycluster.Namespace,
+		}
 		gomega.Eventually(func(g gomega.Gomega) {
-			getWorkload(g, manager.ctx, manager.client, workloadKey)
+			g.Expect(manager.client.Get(manager.ctx, workloadKey, &kueue.Workload{})).To(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("admit the workload on the manager cluster")
-		integration.SetQuotaReservation(manager.ctx, manager.client, workloadKey, admission(1).Obj())
+		integration.SetQuotaReservation(manager.ctx, manager.client, workloadKey,
+			utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+					utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(1).Obj(),
+				).Obj())
 
 		ginkgo.By("observe: the workload is created on all worker clusters", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				getWorkload(g, worker1.ctx, worker1.client, workloadKey)
-				getWorkload(g, worker2.ctx, worker2.client, workloadKey)
+				g.Expect(worker1.client.Get(worker1.ctx, workloadKey, &kueue.Workload{})).To(gomega.Succeed())
+				g.Expect(worker2.client.Get(worker2.ctx, workloadKey, &kueue.Workload{})).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("admit the workload on the worker1 cluster")
-		integration.SetQuotaReservation(worker1.ctx, worker1.client, workloadKey, admission(1).Obj())
+		integration.SetQuotaReservation(worker1.ctx, worker1.client, workloadKey,
+			utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+					utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(1).Obj(),
+				).Obj())
 
 		ginkgo.By("observe: the local admission check reflects the admission on the worker1 cluster")
 		behavioral.ExpectAdmissionCheckStateWithMessage(
@@ -671,10 +690,32 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 
 		ginkgo.By("observe: the RayCluster is synced to the worker1 cluster with the initial bounds", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				remote := raycluster.DeepCopy()
-				g.Expect(worker1.client.Get(worker1.ctx, client.ObjectKeyFromObject(remote), remote)).To(gomega.Succeed())
-				g.Expect(remote.Spec.Suspend).To(gomega.Equal(new(false)))
-				g.Expect(remote.Spec.WorkerGroupSpecs[0].MinReplicas).To(gomega.BeEquivalentTo(new(int32(1))))
+				remote := &rayv1.RayCluster{}
+				g.Expect(worker1.client.Get(worker1.ctx, client.ObjectKeyFromObject(raycluster), remote)).To(gomega.Succeed())
+				g.Expect(remote.Spec).To(gomega.BeComparableTo(rayv1.RayClusterSpec{
+					RayVersion: utiltesting.TestRayVersion(),
+					Suspend:    new(false),
+					HeadGroupSpec: rayv1.HeadGroupSpec{
+						RayStartParams: map[string]string{},
+					},
+					WorkerGroupSpecs: []rayv1.WorkerGroupSpec{{
+						GroupName:      "workers-group-0",
+						Replicas:       new(int32(1)),
+						MinReplicas:    new(int32(1)),
+						MaxReplicas:    new(int32(3)),
+						Priority:       new(int32(0)),
+						RayStartParams: map[string]string{},
+						NumOfHosts:     1,
+					}},
+				}, cmpopts.IgnoreFields(rayv1.HeadGroupSpec{}, "Template"), cmpopts.IgnoreFields(rayv1.WorkerGroupSpec{}, "Template")))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("observe: the RayCluster is unsuspended in the manager cluster", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerRayCluster := &rayv1.RayCluster{}
+				g.Expect(manager.client.Get(manager.ctx, client.ObjectKeyFromObject(raycluster), managerRayCluster)).To(gomega.Succeed())
+				g.Expect(managerRayCluster.Spec.Suspend).To(gomega.Equal(new(false)))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -687,16 +728,36 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 		})
 
 		ginkgo.By("observe: a new workload slice with the bounded count is created in the manager cluster")
-		boundWorkloadKey := getWorkloadKey(raycluster)
+		gomega.Expect(manager.client.Get(manager.ctx, client.ObjectKeyFromObject(raycluster), raycluster)).To(gomega.Succeed())
+		boundWorkloadKey := types.NamespacedName{
+			Name:      jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(raycluster.Name, raycluster.UID, rayGVK, raycluster.GetGeneration()),
+			Namespace: raycluster.Namespace,
+		}
 		gomega.Eventually(func(g gomega.Gomega) {
-			wl := getWorkload(g, manager.ctx, manager.client, boundWorkloadKey)
-			g.Expect(wl.Spec.PodSets[1].Count).To(gomega.BeEquivalentTo(int32(2)))
+			boundWorkload := &kueue.Workload{}
+			g.Expect(manager.client.Get(manager.ctx, boundWorkloadKey, boundWorkload)).To(gomega.Succeed())
+			g.Expect(boundWorkload.Spec.PodSets).To(gomega.BeComparableTo([]kueue.PodSet{
+				{
+					Name:  "head",
+					Count: 1,
+				},
+				{
+					Name:  "workers-group-0",
+					Count: 2,
+					TopologyRequest: &kueue.PodSetTopologyRequest{
+						PodIndexLabel: new(rayutils.RayWorkerReplicaIndexKey),
+						SubGroupCount: new(int32(2)),
+					},
+				},
+			}, cmpopts.IgnoreFields(kueue.PodSet{}, "Template")))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("emulate the scheduler: copy clusterName from the initial slice to the new slice", func() {
-			oldWorkload := getWorkload(gomega.Default, manager.ctx, manager.client, workloadKey)
+			oldWorkload := &kueue.Workload{}
+			gomega.Expect(manager.client.Get(manager.ctx, workloadKey, oldWorkload)).To(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
-				boundWorkload := getWorkload(g, manager.ctx, manager.client, boundWorkloadKey)
+				boundWorkload := &kueue.Workload{}
+				g.Expect(manager.client.Get(manager.ctx, boundWorkloadKey, boundWorkload)).To(gomega.Succeed())
 				boundWorkload.Status.ClusterName = oldWorkload.Status.ClusterName
 				g.Expect(manager.client.Status().Update(manager.ctx, boundWorkload)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -704,26 +765,45 @@ var _ = ginkgo.Describe("MultiKueue ElasticJob", ginkgo.Label("area:multikueue",
 
 		ginkgo.By("emulate the scheduler: admit the new slice and finish the initial slice in the manager cluster", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				oldWorkload := getWorkload(g, manager.ctx, manager.client, workloadKey)
+				oldWorkload := &kueue.Workload{}
+				g.Expect(manager.client.Get(manager.ctx, workloadKey, oldWorkload)).To(gomega.Succeed())
 				g.Expect(workload.Finish(manager.ctx, manager.client, oldWorkload, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new slice", behavioral.RealClock)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			integration.SetQuotaReservation(manager.ctx, manager.client, boundWorkloadKey, admission(2).Obj())
+			integration.SetQuotaReservation(manager.ctx, manager.client, boundWorkloadKey,
+				utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(2).Obj(),
+					).Obj())
 		})
 
 		ginkgo.By("emulate the scheduler: admit the new slice and finish the initial slice in the worker1 cluster", func() {
-			integration.SetQuotaReservation(worker1.ctx, worker1.client, boundWorkloadKey, admission(2).Obj())
+			integration.SetQuotaReservation(worker1.ctx, worker1.client, boundWorkloadKey,
+				utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("head").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-group-0").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Count(2).Obj(),
+					).Obj())
 			gomega.Eventually(func(g gomega.Gomega) {
-				wl := getWorkload(g, worker1.ctx, worker1.client, workloadKey)
-				g.Expect(workload.Finish(worker1.ctx, worker1.client, wl, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new slice", behavioral.RealClock)).To(gomega.Succeed())
+				oldWorkload := &kueue.Workload{}
+				g.Expect(worker1.client.Get(worker1.ctx, workloadKey, oldWorkload)).To(gomega.Succeed())
+				g.Expect(workload.Finish(worker1.ctx, worker1.client, oldWorkload, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new slice", behavioral.RealClock)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("observe: the raised MinReplicas is synced to the worker1 cluster", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				remote := raycluster.DeepCopy()
-				g.Expect(worker1.client.Get(worker1.ctx, client.ObjectKeyFromObject(remote), remote)).To(gomega.Succeed())
-				g.Expect(remote.Spec.WorkerGroupSpecs[0].Replicas).To(gomega.BeEquivalentTo(new(int32(1))))
-				g.Expect(remote.Spec.WorkerGroupSpecs[0].MinReplicas).To(gomega.BeEquivalentTo(new(int32(2))))
+				remote := &rayv1.RayCluster{}
+				g.Expect(worker1.client.Get(worker1.ctx, client.ObjectKeyFromObject(raycluster), remote)).To(gomega.Succeed())
+				g.Expect(remote.Spec.WorkerGroupSpecs).To(gomega.BeComparableTo([]rayv1.WorkerGroupSpec{{
+					GroupName:      "workers-group-0",
+					Replicas:       new(int32(1)),
+					MinReplicas:    new(int32(2)),
+					MaxReplicas:    new(int32(3)),
+					Priority:       new(int32(0)),
+					RayStartParams: map[string]string{},
+					NumOfHosts:     1,
+				}}, cmpopts.IgnoreFields(rayv1.WorkerGroupSpec{}, "Template")))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
