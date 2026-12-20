@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -62,9 +63,8 @@ func TestConcurrentAdmissionPreemptionVictims(t *testing.T) {
 		) {
 			count++
 
-			pods := victim.Pods()
-			if len(pods) != 1 || pods[0].UID != pod.UID {
-				t.Fatalf("expected Parent Pod, got %v", pods)
+			if diff := cmp.Diff([]*corev1.Pod{pod}, victim.Pods()); diff != "" {
+				t.Errorf("Unexpected potential victim Pods (-want,+got):\n%s", diff)
 			}
 
 			if got := victim.(*preemptionVictim).wlKey; got != variantKey {
@@ -86,15 +86,15 @@ func TestConcurrentAdmissionPreemptionVictims(t *testing.T) {
 			t.Fatalf("victim count = %d, want 1", len(victims))
 		}
 
-		pods := victims[0].Pods()
-		if len(pods) != 1 || pods[0].UID != pod.UID {
-			t.Fatalf("expected Parent Pod, got %v", pods)
+		if diff := cmp.Diff([]*corev1.Pod{pod}, victims[0].Pods()); diff != "" {
+			t.Errorf("Unexpected committed victim Pods (-want,+got):\n%s", diff)
 		}
 
-		keys := toPreemptionVictims(victims)
-
-		if len(keys) != 1 || keys[0] != variantKey {
-			t.Errorf("victim keys = %v, want [%v]", keys, variantKey)
+		if diff := cmp.Diff(
+			[]workload.Reference{variantKey},
+			toPreemptionVictims(victims),
+		); diff != "" {
+			t.Errorf("Unexpected preemption victim keys (-want,+got):\n%s", diff)
 		}
 	})
 }

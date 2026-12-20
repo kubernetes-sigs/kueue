@@ -31,6 +31,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -59,6 +60,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -564,6 +566,31 @@ func TestPreemptWorkload(t *testing.T) {
 	nonAdmittedVariant.UID = "wl1-a100-uid"
 	nonAdmittedVariant.Status.Conditions = nil
 
+	hostnameLeafVariant := admittedVariant.DeepCopy()
+	hostnameLeafVariant.Spec.PodSets = []kueue.PodSet{
+		{
+			Name:  "main",
+			Count: 1,
+			Template: corev1.PodTemplateSpec{
+				Spec: *existingPod.Spec.DeepCopy(),
+			},
+		},
+	}
+
+	hostnameLeafVariant.Status.Admission = utiltestingapi.MakeAdmission("cq").
+		PodSets(kueue.PodSetAssignment{
+			Name:  "main",
+			Count: new(int32(1)),
+			TopologyAssignment: utiltestingapi.MakeTopologyAssignment(
+				[]string{corev1.LabelHostname},
+			).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment(
+					[]string{"node1"}, 1,
+				).Obj()).
+				Obj(),
+		}).
+		Obj()
+
 	cases := map[string]struct {
 		setup            func(*podtracker.Tracker)
 		preemptKey       workload.Reference
@@ -602,6 +629,16 @@ func TestPreemptWorkload(t *testing.T) {
 			assumedWorkloads: []*kueue.Workload{
 				admittedVariant,
 				nonAdmittedVariant,
+			},
+		},
+		"preempt admitted hostname-leaf variant": {
+			setup: func(podTracker *podtracker.Tracker) {
+				podTracker.Track(existingPod)
+			},
+			preemptKey:   workload.Key(hostnameLeafVariant),
+			wantFeasible: true,
+			assumedWorkloads: []*kueue.Workload{
+				hostnameLeafVariant,
 			},
 		},
 		"preempt non-admitted sibling variant": {
@@ -1021,6 +1058,7 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 
 	node1 := testingnode.MakeNode("node1").
 		Label(corev1.LabelHostname, "node1").
+		Label("rack", "rack1").
 		StatusAllocatable(corev1.ResourceList{
 			corev1.ResourceCPU:  resource.MustParse("4"),
 			corev1.ResourcePods: resource.MustParse("10"),
@@ -1029,6 +1067,7 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		Obj()
 	node2 := testingnode.MakeNode("node2").
 		Label(corev1.LabelHostname, "node2").
+		Label("rack", "rack1").
 		StatusAllocatable(corev1.ResourceList{
 			corev1.ResourceCPU:  resource.MustParse("4"),
 			corev1.ResourcePods: resource.MustParse("10"),
@@ -1079,6 +1118,51 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		t.Fatal("expected Variant to be admitted")
 	}
 
+	wantVirtualPods := func(w *kueue.Workload) []*corev1.Pod {
+		return []*corev1.Pod{
+			{
+				Name:      virtualPodName(w.Name, "main", 0),
+				Namespace: "default",
+				UID:       types.UID("virtual-" + string(w.UID) + "-main-0"),
+				Labels: map[string]string{
+					constants.PodSetLabel: "main",
+				},
+				Annotations: map[string]string{
+					kueue.WorkloadAnnotation: w.Name,
+				},
+				Spec: corev1.PodSpec{
+					NodeName:   "node1",
+					Containers: []corev1.Container{{Name: "c"}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+				},
+			},
+			{
+				Name:      virtualPodName(w.Name, "main", 1),
+				Namespace: "default",
+				UID:       types.UID("virtual-" + string(w.UID) + "-main-1"),
+				Labels: map[string]string{
+					constants.PodSetLabel: "main",
+				},
+				Annotations: map[string]string{
+					kueue.WorkloadAnnotation: w.Name,
+				},
+				Spec: corev1.PodSpec{
+					NodeName:   "node2",
+					Containers: []corev1.Container{{Name: "c"}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+				},
+			},
+		}
+	}
+
+	sortPods := cmpopts.SortSlices(func(a, b *corev1.Pod) bool {
+		return a.Name < b.Name
+	})
+
 	simulatorFactory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
 	if err != nil {
 		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
@@ -1100,30 +1184,24 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 	}
 	wasSim := schedulerSimulator.(*wasSimulator)
 
-	variantPods := wasSim.pods.PodsForWorkload(
-		workload.NewReference("default", "wl1-h100"),
-	)
-
-	if len(variantPods) != 2 {
-		t.Errorf("Expected 2 variant pods, got %d", len(variantPods))
+	variantPods := wasSim.pods.PodsForWorkload(workload.Key(wl))
+	if diff := cmp.Diff(wantVirtualPods(wl), variantPods, sortPods); diff != "" {
+		t.Errorf("Unexpected Variant Pods (-want,+got):\n%s", diff)
 	}
 
 	parentPods := wasSim.pods.PodsForWorkload(
 		workload.NewReference("default", "wl1"),
 	)
-
 	if len(parentPods) != 0 {
 		t.Errorf("Expected 0 parent pods, got %d", len(parentPods))
 	}
 
-	if got := len(wasSim.pods.Pods()); got != 2 {
-		t.Errorf("Expected 2 simulated pods, got %d", got)
-	}
-
-	for _, p := range variantPods {
-		if !strings.HasPrefix(p.Name, "virtual-wl1-h100-main-") {
-			t.Errorf("Expected virtual pod, got real pod %q", p.Name)
-		}
+	if diff := cmp.Diff(
+		wantVirtualPods(wl),
+		wasSim.pods.Pods(),
+		sortPods,
+	); diff != "" {
+		t.Errorf("Unexpected simulated Pods (-want,+got):\n%s", diff)
 	}
 
 	// Replacing real Pods in a simulator must leave the factory's physical
@@ -1147,8 +1225,26 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		podTracker := &podtracker.Tracker{}
 		podTracker.Track(realPod)
 
+		// The admitted sibling uses non-hostname topology,
+		// so its real Pods remain tracked under the Parent.
+		admittedSibling := wl.DeepCopy()
+		admittedSibling.Status.Admission.PodSetAssignments[0].TopologyAssignment =
+			utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment(
+					[]string{"rack1"}, 2,
+				).Obj()).
+				Obj()
+
+		// The pending sibling has hostname-level assignments
+		// but must not replace the admitted sibling's real Pods.
 		pendingVariant := wl.DeepCopy()
+		pendingVariant.Name = "wl1-a100"
+		pendingVariant.UID = "wl1-a100-uid"
 		pendingVariant.Status.Conditions = nil
+
+		if !workload.IsAdmitted(admittedSibling) {
+			t.Fatal("admitted sibling should be admitted")
+		}
 
 		if workload.IsAdmitted(pendingVariant) {
 			t.Fatal("pending Variant should not be admitted")
@@ -1165,7 +1261,10 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 			nodes,
 			podTracker,
 			simulator.WithAssumedWorkloads(
-				[]*kueue.Workload{pendingVariant},
+				[]*kueue.Workload{
+					admittedSibling,
+					pendingVariant,
+				},
 			),
 		)
 		if err != nil {
@@ -1174,22 +1273,35 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 
 		wasSim := schedulerSimulator.(*wasSimulator)
 
-		parentPods := wasSim.pods.PodsForWorkload(
-			workload.NewReference("default", "wl1"),
-		)
-		if len(parentPods) != 1 {
-			t.Errorf("Expected 1 parent pod, got %d", len(parentPods))
+		if got := len(wasSim.pods.PodsForWorkload(
+			workload.Key(admittedSibling),
+		)); got != 0 {
+			t.Errorf("Expected 0 admitted sibling virtual pods, got %d", got)
+		}
+
+		parentPods := wasSim.pods.PodsForWorkload(parentKey)
+		if diff := cmp.Diff([]*corev1.Pod{realPod}, parentPods); diff != "" {
+			t.Errorf("Unexpected Parent Pods (-want,+got):\n%s", diff)
 		}
 
 		variantPods := wasSim.pods.PodsForWorkload(
 			workload.Key(pendingVariant),
 		)
-		if len(variantPods) != 2 {
-			t.Errorf("Expected 2 virtual pods, got %d", len(variantPods))
+		if diff := cmp.Diff(
+			wantVirtualPods(pendingVariant),
+			variantPods,
+			sortPods,
+		); diff != "" {
+			t.Errorf("Unexpected pending Variant Pods (-want,+got):\n%s", diff)
 		}
 
-		if got := len(wasSim.pods.Pods()); got != 3 {
-			t.Errorf("Expected 3 simulated pods, got %d", got)
+		wantPods := append(wantVirtualPods(pendingVariant), realPod)
+		if diff := cmp.Diff(
+			wantPods,
+			wasSim.pods.Pods(),
+			sortPods,
+		); diff != "" {
+			t.Errorf("Unexpected simulated Pods (-want,+got):\n%s", diff)
 		}
 	})
 }
