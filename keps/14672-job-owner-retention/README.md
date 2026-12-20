@@ -354,13 +354,7 @@ An owner is eligible for this policy only if it is reconciled through
 `ReconcileGenericJob`, its `GenericJob.Finished` can report a terminal state,
 and it is the sole controller owner of its Workload. On that basis the initial
 scope is `batch/Job`, JobSet, RayJob, AppWrapper, MPIJob, SparkApplication,
-TrainJob, the Kubeflow training types, and standalone Kueue-managed Pods —
-those with no suspending parent.
-
-A standalone Pod qualifies because `Pod.Finished` reports terminal status for a
-non-group Pod and `ConstructComposableWorkload` delegates to
-`ConstructWorkload` in that case, which sets a controller reference. The Pod is
-therefore the object whose deletion reclaims the work.
+TrainJob, and the Kubeflow training types.
 
 Excluded, and why:
 
@@ -370,20 +364,18 @@ Excluded, and why:
 - StatefulSet and LeaderWorkerSet have their own reconcilers, implement no
   `Finished`, and never reach `ReconcileGenericJob`. The policy cannot act on
   them.
-- Pods whose lifecycle is driven by a parent integration. The Deployment,
-  StatefulSet, LeaderWorkerSet and DisaggregatedSet webhooks stamp
-  `kueue.x-k8s.io/pod-suspending-parent` on their pod templates. A terminal
-  Deployment replica would otherwise qualify — it is a plain non-group Pod, its
-  Workload is controlled by the Pod, and `Pod.Finished` reports a terminal
-  phase — so `recordFinishedAt` skips any owner carrying that annotation.
-  Reclaiming those Pods belongs to the controller that created them.
-- Pod groups have no single controller owner — the pod reconciler attaches an
-  owner reference per member rather than a controller reference — so there is
-  no object whose deletion reclaims the group. `recordFinishedAt` skips any
-  owner that does not control its Workload, which excludes them. StatefulSet
-  and LeaderWorkerSet set a group name on their Pods, so they are excluded on
-  this ground as well, and `Pod.Finished` returns `finished=false` for serving
-  groups.
+- Plain Pods are out of scope in this version. A Pod reached through the pod
+  integration may be standalone, a member of a pod group, a replica whose
+  lifecycle a parent controller drives, or a framework-managed executor, and
+  the available signals do not separate those cleanly:
+  `kueue.x-k8s.io/pod-suspending-parent` is a user-set opt-in carrying a
+  free-form value — the Spark plain-Pod guide has executors set it to
+  `spark-driver` — and a Deployment replica queued through its own pod template
+  carries a queue label with no such annotation. `recordFinishedAt` therefore
+  skips Pods outright. Pod groups would be skipped in any case, since the pod
+  reconciler attaches an owner reference per member rather than a controller
+  reference, so no single object's deletion reclaims the group. Supporting Pods
+  would need an eligibility signal the pod integration does not expose today.
 
 Supporting the excluded cases would need a completion signal and a group-level
 owner that the jobframework does not have today; that is out of scope here.
@@ -483,7 +475,7 @@ owner that the jobframework does not have today; that is out of scope here.
    field is nil, mirroring `shouldHandleDeletionOfDeactivatedWorkload`.
 
 7. An owner is skipped — not stamped, and so never evaluated against
-   `jobs.afterFinished` — if it carries the
+   `jobs.afterFinished` — if it is a Pod, if it carries the
    `kueue.x-k8s.io/multikueue-origin` label, or if it is not the controller
    owner of its Workload. See
    [Supported integrations](#supported-integrations) and
@@ -503,8 +495,8 @@ necessary to implement this enhancement.
 
 - `recordFinishedAt`: stamps for `Succeeded` and `Failed`, does not stamp for
   `WorkloadSliceReplaced`, does not overwrite an existing stamp, does not
-  stamp an owner carrying `kueue.x-k8s.io/multikueue-origin`, and does not
-  stamp an owner that is not the controller of its Workload.
+  stamp an owner carrying `kueue.x-k8s.io/multikueue-origin`, does not stamp an
+  owner that is not the controller of its Workload, and does not stamp a Pod.
 - `handleOwnerAfterFinishedPolicy`: deletes once the period has elapsed,
   requeues with the remaining duration while it has not, does nothing without
   a stamp or without retention configured, and does nothing when the feature
