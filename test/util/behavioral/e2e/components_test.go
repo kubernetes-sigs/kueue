@@ -23,7 +23,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -66,12 +65,13 @@ func TestRefreshLWSWebhookConfigurationsIfNeeded(t *testing.T) {
 	t.Setenv("E2E_MODE", "ci")
 	t.Setenv("E2E_REFRESH_LWS_WEBHOOKS", "true")
 	m := &admissionv1.MutatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: mutating, Annotations: map[string]string{"existing": "keep"}},
-		Webhooks:   []admissionv1.MutatingWebhook{{ClientConfig: admissionv1.WebhookClientConfig{CABundle: []byte("ca")}}},
+		Name:        mutating,
+		Annotations: map[string]string{"existing": "keep"},
+		Webhooks:    []admissionv1.MutatingWebhook{{ClientConfig: admissionv1.WebhookClientConfig{CABundle: []byte("ca")}}},
 	}
 	v := &admissionv1.ValidatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: validating},
-		Webhooks:   []admissionv1.ValidatingWebhook{{ClientConfig: admissionv1.WebhookClientConfig{CABundle: []byte("ca")}}},
+		Name:     validating,
+		Webhooks: []admissionv1.ValidatingWebhook{{ClientConfig: admissionv1.WebhookClientConfig{CABundle: []byte("ca")}}},
 	}
 
 	t.Run("preserves webhook configuration on repeated refresh", func(t *testing.T) {

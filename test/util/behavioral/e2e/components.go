@@ -186,8 +186,8 @@ func RefreshLWSWebhookConfigurationsIfNeeded(ctx context.Context, c client.Clien
 		return nil
 	}
 	configs := []client.Object{
-		&admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "lws-mutating-webhook-configuration"}},
-		&admissionv1.ValidatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "lws-validating-webhook-configuration"}},
+		&admissionv1.MutatingWebhookConfiguration{Name: "lws-mutating-webhook-configuration"},
+		&admissionv1.ValidatingWebhookConfiguration{Name: "lws-validating-webhook-configuration"},
 	}
 	patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"kueue.x-k8s.io/e2e-refresh-webhook-cache":"true"}}}`))
 	var errs []error
