@@ -78,6 +78,7 @@ between profiles. The files are written as `minimalkueue.cpu.001.prof`, `minimal
 Setting `SCALABILITY_KUEUE_LOGS=1` will save the logs of minimalkueue in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.out.log` and `$(PROJECT_DIR)/artifacts/run-performance-scheduler/minimalkueue.err.log`
 
 The `qps` and `burst` values are applied to both the runner and MinimalKueue.
+Without them, the runner uses the envtest client defaults (QPS 1000, burst 2000) and MinimalKueue uses its own (QPS 50, burst 100).
 
 Setting `SCALABILITY_SCRAPE_INTERVAL` to an interval value (e.g. `1s`) will expose the metrics of `minimalkueue` and have them collected by the scalability runner in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/metricsDump.tgz` every interval.
 
