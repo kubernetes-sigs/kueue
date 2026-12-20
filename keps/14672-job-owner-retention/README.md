@@ -267,12 +267,13 @@ rejected as too restrictive for the common case administrators actually want
   user-editable object — `job-editor-role` grants patch on `batch/jobs`. A
   user could set a past timestamp to have a running Job collected, or a future
   one to keep a finished Job past its retention period.
-  **M**: While the Workload still exists it is the authority on whether the
-  work finished, so a stamp that disagrees with it is ignored. A timestamp in
-  the future is rejected. Once the Workload is gone the stamp is
-  unverifiable, but by then the owner was already eligible for collection, and
-  the capability is bounded to a user's own Jobs — which they can already
-  delete.
+  **M**: While the Workload exists it is the authority on when the work
+  finished, so Kueue writes the Workload's finish time over any annotation that
+  disagrees with it rather than leaving a tampered value in place. A stamp is
+  also ignored at read time while the Workload is present and unfinished, and a
+  timestamp in the future is ignored. Once the Workload is gone the stamp can no
+  longer be repaired, so from that point a user can delay or hasten collection —
+  bounded to their own Jobs, which they can already delete outright.
 
 
 ## Design Details
@@ -322,11 +323,13 @@ ignored rather than rejected. That keeps a config valid across enabling and
 disabling the gate.
 
 The `kueue.x-k8s.io/workload-finished-at` annotation is not validated on write,
-since Kueue writes it itself. On read, an empty or unparseable value is ignored:
-the evaluator logs at V(2) and the owner is not collected. The stamp is only
-written when the annotation is absent, so an invalid value is never rewritten
-and such an owner is never collected. No condition, event or metric is exposed
-for this — it indicates a hand-edited annotation rather than a Kueue failure.
+since Kueue writes it itself. While the Workload is still present and finished,
+Kueue writes its finish time over any annotation whose value differs, so an
+empty, unparseable or tampered value is repaired on the next reconcile rather
+than persisting. Once the Workload is gone there is nothing left to compare
+against: on read, an empty or unparseable value is ignored — the evaluator logs
+at V(2) and the owner is not collected. No condition, event or metric is exposed
+for this; it indicates a hand-edited annotation rather than a Kueue failure.
 
 ### RBAC
 
@@ -383,12 +386,14 @@ owner that the jobframework does not have today; that is out of scope here.
 ### Behavior
 
 1. When a Workload's `WorkloadFinished` condition is set with reason
-   `Succeeded` or `Failed`, Kueue stamps the finish timestamp as an
-   annotation on the owner object. The stamp is written at the two points in
-   `ReconcileGenericJob` (`pkg/controller/jobframework/reconciler.go`) where
-   a Workload has just been observed finished: the
-   `wl != nil && workloadfinish.IsFinished(wl)` branch, and the block
-   following `job.Finished(ctx)`.
+   `Succeeded` or `Failed`, Kueue stamps the finish timestamp as an annotation
+   on the owner object, writing it whenever the annotation is absent or holds a
+   different value. The condition's `LastTransitionTime` is stable, so repeated
+   reconciles converge on the same value rather than moving the timestamp
+   forward. The stamp is written at the two points in `ReconcileGenericJob`
+   (`pkg/controller/jobframework/reconciler.go`) where a Workload has just been
+   observed finished: the `wl != nil && workloadfinish.IsFinished(wl)` branch,
+   and the block following `job.Finished(ctx)`.
 
    It is not written inside `finalizeJob`, despite that being reached from
    both. `finalizeJob` has two further callers where stamping would be wrong
@@ -424,8 +429,8 @@ owner that the jobframework does not have today; that is out of scope here.
    that status write back to the owning job. No MultiKueue-specific
    handling is needed.
 
-   The stamp is written only when the annotation is absent, so repeated
-   reconciles do not move the timestamp forward.
+   The stamp is the Workload's own finish time, so repeated reconciles converge
+   on the same value rather than moving the timestamp forward.
 
    On enablement, owners whose Workloads finished earlier are stamped with their
    original finish timestamp, not with the time of enablement. Retention therefore
@@ -434,12 +439,15 @@ owner that the jobframework does not have today; that is out of scope here.
    enabled. This matches `workloads.afterFinished`, which behaves the same way.   
 
 2. During Kueue's reconciliation loop, an owner carrying this annotation is
-   evaluated against `jobs.afterFinished`: if the retention period has
-   elapsed, the owner is deleted (cascading to its dependent objects via
-   normal Kubernetes garbage collection); otherwise it is requeued for
-   reconciliation once the remaining duration has passed, mirroring the
-   evaluate-then-delete-or-requeue pattern KEP-1618 established for
-   Workloads.
+   evaluated against `jobs.afterFinished`: if the retention period has elapsed,
+   Kueue records an event on the owner and deletes it (cascading to its
+   dependent objects via normal Kubernetes garbage collection); otherwise it is
+   requeued for reconciliation once the remaining duration has passed,
+   mirroring the evaluate-then-delete-or-requeue pattern KEP-1618 established
+   for Workloads. The event uses the same `ReasonDeleted` reason as the
+   deactivation retention path — which emits `Deleted job: deactivation
+   retention period expired` — with a message naming this policy instead, so a
+   user can tell from `kubectl describe` why the owner disappeared.
 3. During Kueue's initial reconciliation loop, owners carrying the annotation
    are evaluated the same way. Owners without it are skipped, including those
    whose Workload was deleted before it could be stamped; see
@@ -494,9 +502,10 @@ necessary to implement this enhancement.
 #### Unit Tests
 
 - `recordFinishedAt`: stamps for `Succeeded` and `Failed`, does not stamp for
-  `WorkloadSliceReplaced`, does not overwrite an existing stamp, does not
-  stamp an owner carrying `kueue.x-k8s.io/multikueue-origin`, does not stamp an
-  owner that is not the controller of its Workload, and does not stamp a Pod.
+  `WorkloadSliceReplaced`, rewrites a stamp that disagrees with the Workload
+  and leaves an agreeing one unchanged, does not stamp an owner carrying
+  `kueue.x-k8s.io/multikueue-origin`, does not stamp an owner that is not the
+  controller of its Workload, and does not stamp a Pod.
 - `handleOwnerAfterFinishedPolicy`: deletes once the period has elapsed,
   requeues with the remaining duration while it has not, does nothing without
   a stamp or without retention configured, and does nothing when the feature
@@ -533,7 +542,26 @@ necessary to implement this enhancement.
 
 ### Graduation Criteria
 
-TBD
+**Alpha (v0.21):**
+- Feature gate `JobOwnerRetentionPolicy` disabled by default.
+- Unit and integration tests as described in the Test Plan, including both
+  stamp-first and delete-first orderings.
+- An event recorded on the owner when the policy deletes it.
+- Documentation of the interaction with `workloads.afterFinished`.
+
+**Beta (TBD):**
+- Feature gate enabled by default.
+- Address feedback from Alpha usage.
+- Decide whether Plain Pods can be supported, which needs an eligibility
+  signal the pod integration does not expose today.
+- Decide whether documenting the stamp's unreliability under a very short
+  `workloads.afterFinished` is sufficient, or whether a stronger ordering
+  mechanism is warranted.
+- Revisit per-owner-type retention durations if the single integration-agnostic
+  duration proves too coarse.
+
+**GA:**
+- Feature gate locked to true.
 
 ## Implementation History
 
