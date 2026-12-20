@@ -1,2 +1,6 @@
+# Published links to this repository that must keep resolving, one per line as "URL | where it is published".
+# make markdown-links requires each line to be a kubernetes-sigs/kueue URL on main followed by " | " and a source
+# note, and checks the URL against the checked-out tree, so renaming a linked heading or file fails.
+# A failure reports the line of this file.
 https://github.com/kubernetes-sigs/kueue/tree/main#community-discussion-contribution-and-support | kubernetes/test-infra config/jobs/kubernetes/sig-k8s-infra/trusted/sig-contribex-k8s-triage-robot.yaml: ci-k8s-triage-robot-{stale,rotten,close}-prs-kueue
 https://github.com/kubernetes-sigs/kueue#installation | published Kueue site pages and external links from before #17718

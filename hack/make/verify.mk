@@ -182,9 +182,41 @@ verify-checks: \
 # Giving the wrapper its own recipe body is the only way to enforce ordering
 # without recursive $(MAKE).
 
+# Check Markdown links and the published inbound links offline with lychee.
+# The inbound list must have the strict form "<kueue URL on main> | <source note>" on every non-comment line.
+# Links to github.com/kubernetes-sigs/kueue (blob/tree/main) are remapped to the checked-out tree,
+# so links to files and headings added by the same change pass.
+# Files come from git ls-files so ignored directories (bin/, _output/) and nested clones are not scanned.
+# Pass 1 checks every Markdown file outside site/ and the inbound links list.
+# Pass 2 checks site/ pages, where links such as /docs/... and ../page are Hugo paths rather than
+# repository paths, so only the repository URLs are checked: they are remapped through a symlink to the
+# tree, and --include accepts only that symlink prefix.
 define _markdown_links_recipe
-python3 $(PROJECT_DIR)/hack/testing/markdown-links/verify_test.py
-python3 $(PROJECT_DIR)/hack/testing/markdown-links/verify.py
+@cd "$(PROJECT_DIR)" && \
+inbound=hack/testing/markdown-links/inbound-links.txt; \
+bad=$$(grep -nvE '^[[:space:]]*(#.*)?$$|^https://github\.com/kubernetes-sigs/kueue(/?([#?][^[:space:]]*)?|/(blob|tree)/main([/#?][^[:space:]]*)?) \| .*[^[:space:]].*$$' "$$inbound"; [ $$? -le 1 ]) || exit 1; \
+if [ -n "$$bad" ]; then \
+	printf '%s\n' "$$bad" | sed "s|^|$$inbound:|" >&2; \
+	echo "$$inbound: each line must be a kubernetes-sigs/kueue URL on main, ' | ' and a source note" >&2; exit 1; \
+fi; \
+$(call _ls_repo_files,md_files,'*.md' ':!:site/' ':!:vendor/' ':!:**/node_modules/**'); \
+$(call _ls_repo_files,site_files,'site/*.md' ':!:**/node_modules/**'); \
+tmp_dir=$$(mktemp -d); \
+trap 'rm -r "$$tmp_dir"' EXIT; \
+ln -s "$(PROJECT_DIR)" "$$tmp_dir/repo"; \
+printf '%s\n' "$$md_files" hack/testing/markdown-links/inbound-links.txt > "$$tmp_dir/pass1.txt"; \
+printf '%s\n' "$$site_files" > "$$tmp_dir/pass2.txt"; \
+check() { \
+	self="$$1"; shift; \
+	"$(LYCHEE)" --offline --include-fragments --no-progress --root-dir "$(PROJECT_DIR)" --index-files 'README.md,.' \
+		--remap '^https://github\.com/kubernetes-sigs/kueue(?:/(?:blob|tree)/main)?/?(?:\?[^#]*)?(#.*)?$$ file://'"$$self"'/README.md$$1' \
+		--remap '^https://github\.com/kubernetes-sigs/kueue/(?:blob|tree)/main/([^?#]+)(?:\?[^#]*)?(#.*)?$$ file://'"$$self"'/$$1$$2' \
+		"$$@"; \
+}; \
+status=0; \
+check "$(PROJECT_DIR)" --files-from "$$tmp_dir/pass1.txt" || status=1; \
+check "$$tmp_dir/repo" --include "^file://$$tmp_dir/repo/" --files-from "$$tmp_dir/pass2.txt" || status=1; \
+exit $$status
 endef
 
 # Store in shell variable $(1) the tracked and untracked, non-ignored files
@@ -454,7 +486,7 @@ verify-image-build-test: ## Validate image builder lifetime and platform coverag
 	python3 $(PROJECT_DIR)/hack/testing/image-build_test.py
 
 .PHONY: verify-markdown-links
-verify-markdown-links: verify-docs-prereqs verify-helm-prereqs ## Check repository Markdown links and inbound anchors after generation.
+verify-markdown-links: lychee verify-docs-prereqs verify-helm-prereqs ## Check repository Markdown links and inbound anchors after generation.
 	$(_markdown_links_recipe)
 
 .PHONY: verify-issue-assignee-cap-test
@@ -505,7 +537,7 @@ verify-ray-version: ## Verify the rayproject/ray tag is a plain X.Y.Z release
 # ---- Standalone targets (lightweight, for local use) ----------------------
 
 .PHONY: markdown-links
-markdown-links: ## Check repository Markdown links and inbound anchors.
+markdown-links: lychee ## Check repository Markdown links and inbound anchors.
 	$(_markdown_links_recipe)
 
 .PHONY: gomod-verify

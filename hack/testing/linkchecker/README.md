@@ -2,7 +2,7 @@
 
 Kueue documentation is published at [kueue.sigs.k8s.io](https://kueue.sigs.k8s.io/) and built by Netlify. This directory contains scripts that crawl the site and report broken links.
 
-Repository Markdown links and published inbound anchors are checked offline by `make markdown-links`.
+Repository Markdown links and the inbound links in `hack/testing/markdown-links/inbound-links.txt` are checked offline by `make markdown-links`, which runs [lychee](https://github.com/lycheeverse/lychee).
 
 ## Targets
 
