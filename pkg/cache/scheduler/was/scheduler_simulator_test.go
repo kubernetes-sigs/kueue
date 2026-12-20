@@ -1087,9 +1087,9 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 			Name:  "main",
 			Count: 2,
 			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "c"}},
-				},
+				Spec: testingpod.MakePod("template", "default").
+					ContainerName("c").
+					Obj().Spec,
 			},
 		}).
 		Admission(
@@ -1118,45 +1118,23 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		t.Fatal("expected Variant to be admitted")
 	}
 
-	wantVirtualPods := func(w *kueue.Workload) []*corev1.Pod {
-		return []*corev1.Pod{
-			{
-				Name:      virtualPodName(w.Name, "main", 0),
-				Namespace: "default",
-				UID:       types.UID("virtual-" + string(w.UID) + "-main-0"),
-				Labels: map[string]string{
-					constants.PodSetLabel: "main",
-				},
-				Annotations: map[string]string{
-					kueue.WorkloadAnnotation: w.Name,
-				},
-				Spec: corev1.PodSpec{
-					NodeName:   "node1",
-					Containers: []corev1.Container{{Name: "c"}},
-				},
-				Status: corev1.PodStatus{
-					Phase: corev1.PodRunning,
-				},
-			},
-			{
-				Name:      virtualPodName(w.Name, "main", 1),
-				Namespace: "default",
-				UID:       types.UID("virtual-" + string(w.UID) + "-main-1"),
-				Labels: map[string]string{
-					constants.PodSetLabel: "main",
-				},
-				Annotations: map[string]string{
-					kueue.WorkloadAnnotation: w.Name,
-				},
-				Spec: corev1.PodSpec{
-					NodeName:   "node2",
-					Containers: []corev1.Container{{Name: "c"}},
-				},
-				Status: corev1.PodStatus{
-					Phase: corev1.PodRunning,
-				},
-			},
-		}
+	wantAdmittedPods := []*corev1.Pod{
+		testingpod.MakePod(virtualPodName("wl1-h100", "main", 0), "default").
+			UID("virtual-wl1-h100-uid-main-0").
+			Label(constants.PodSetLabel, "main").
+			Annotation(kueue.WorkloadAnnotation, "wl1-h100").
+			NodeName("node1").
+			ContainerName("c").
+			StatusPhase(corev1.PodRunning).
+			Obj(),
+		testingpod.MakePod(virtualPodName("wl1-h100", "main", 1), "default").
+			UID("virtual-wl1-h100-uid-main-1").
+			Label(constants.PodSetLabel, "main").
+			Annotation(kueue.WorkloadAnnotation, "wl1-h100").
+			NodeName("node2").
+			ContainerName("c").
+			StatusPhase(corev1.PodRunning).
+			Obj(),
 	}
 
 	sortPods := cmpopts.SortSlices(func(a, b *corev1.Pod) bool {
@@ -1185,7 +1163,7 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 	wasSim := schedulerSimulator.(*wasSimulator)
 
 	variantPods := wasSim.pods.PodsForWorkload(workload.Key(wl))
-	if diff := cmp.Diff(wantVirtualPods(wl), variantPods, sortPods); diff != "" {
+	if diff := cmp.Diff(wantAdmittedPods, variantPods, sortPods); diff != "" {
 		t.Errorf("Unexpected Variant Pods (-want,+got):\n%s", diff)
 	}
 
@@ -1196,11 +1174,7 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		t.Errorf("Expected 0 parent pods, got %d", len(parentPods))
 	}
 
-	if diff := cmp.Diff(
-		wantVirtualPods(wl),
-		wasSim.pods.Pods(),
-		sortPods,
-	); diff != "" {
+	if diff := cmp.Diff(wantAdmittedPods, wasSim.pods.Pods(), sortPods); diff != "" {
 		t.Errorf("Unexpected simulated Pods (-want,+got):\n%s", diff)
 	}
 
@@ -1241,6 +1215,25 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		pendingVariant.Name = "wl1-a100"
 		pendingVariant.UID = "wl1-a100-uid"
 		pendingVariant.Status.Conditions = nil
+
+		wantPendingPods := []*corev1.Pod{
+			testingpod.MakePod(virtualPodName("wl1-a100", "main", 0), "default").
+				UID("virtual-wl1-a100-uid-main-0").
+				Label(constants.PodSetLabel, "main").
+				Annotation(kueue.WorkloadAnnotation, "wl1-a100").
+				NodeName("node1").
+				ContainerName("c").
+				StatusPhase(corev1.PodRunning).
+				Obj(),
+			testingpod.MakePod(virtualPodName("wl1-a100", "main", 1), "default").
+				UID("virtual-wl1-a100-uid-main-1").
+				Label(constants.PodSetLabel, "main").
+				Annotation(kueue.WorkloadAnnotation, "wl1-a100").
+				NodeName("node2").
+				ContainerName("c").
+				StatusPhase(corev1.PodRunning).
+				Obj(),
+		}
 
 		if !workload.IsAdmitted(admittedSibling) {
 			t.Fatal("admitted sibling should be admitted")
@@ -1287,20 +1280,14 @@ func TestSnapshotVirtualPodsDeduplicationConcurrentAdmission(t *testing.T) {
 		variantPods := wasSim.pods.PodsForWorkload(
 			workload.Key(pendingVariant),
 		)
-		if diff := cmp.Diff(
-			wantVirtualPods(pendingVariant),
-			variantPods,
-			sortPods,
-		); diff != "" {
+
+		if diff := cmp.Diff(wantPendingPods, variantPods, sortPods); diff != "" {
 			t.Errorf("Unexpected pending Variant Pods (-want,+got):\n%s", diff)
 		}
 
-		wantPods := append(wantVirtualPods(pendingVariant), realPod)
-		if diff := cmp.Diff(
-			wantPods,
-			wasSim.pods.Pods(),
-			sortPods,
-		); diff != "" {
+		wantPods := append(wantPendingPods, realPod)
+
+		if diff := cmp.Diff(wantPods, wasSim.pods.Pods(), sortPods); diff != "" {
 			t.Errorf("Unexpected simulated Pods (-want,+got):\n%s", diff)
 		}
 	})
