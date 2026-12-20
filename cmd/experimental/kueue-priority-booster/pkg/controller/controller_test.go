@@ -18,9 +18,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -35,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/cmd/experimental/kueue-priority-booster/pkg/config"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
@@ -528,4 +532,184 @@ func TestShouldEnqueueWorkload(t *testing.T) {
 
 func ctrlRequest(name types.NamespacedName) ctrl.Request {
 	return ctrl.Request{NamespacedName: name}
+}
+
+func TestReconcileYieldTime(t *testing.T) {
+	requeuedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	previousYieldTime := requeuedAt.Add(-time.Hour)
+	errTest := errors.New("test error")
+	boostClearedEvent := "Normal PriorityBoostCleared Cleared spec.priorityBoost (workload not in scope, not admitted, or feature disabled)"
+	yieldTimeSetEvent := "Normal YieldTimeSet Set spec.yieldTime=" + requeuedAt.UTC().Format(time.RFC3339) + " after the workload yielded its turn"
+	batchSelector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+		MatchLabels: map[string]string{"tier": "batch"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preemptedWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadQuotaReserved,
+			Status:             metav1.ConditionFalse,
+			LastTransitionTime: metav1.NewTime(requeuedAt),
+			Reason:             "Pending",
+		}).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadAdmitted,
+			Status:             metav1.ConditionFalse,
+			LastTransitionTime: metav1.NewTime(requeuedAt),
+			Reason:             "NoReservation",
+		}).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(requeuedAt),
+			Reason:             kueue.WorkloadEvictedByPreemption,
+		})
+
+	cases := map[string]struct {
+		ordering   config.TimeSharingOrdering
+		extraOpts  []PriorityBoostReconcilerOption
+		wl         *kueue.Workload
+		patchErr   error
+		wantSpec   kueue.WorkloadSpec
+		wantEvents []string
+		wantErr    error
+	}{
+		"RoundRobin uses the time when QuotaReserved became False, not the eviction time": {
+			ordering: config.RoundRobin,
+			wl: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).
+				PriorityBoost(-defaultNegativeBoost).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(requeuedAt.Add(-30 * time.Second)),
+					Reason:             kueue.WorkloadEvictedByPreemption,
+				}).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadAdmitted,
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(requeuedAt.Add(-20 * time.Second)),
+					Reason:             "NoReservation",
+				}).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadQuotaReserved,
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(requeuedAt),
+					Reason:             "Pending",
+				}).
+				Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).YieldTime(requeuedAt).Obj().Spec,
+			wantEvents: []string{boostClearedEvent, yieldTimeSetEvent},
+		},
+		"RoundRobin does not record the YieldTimeSet event when the patch fails": {
+			ordering: config.RoundRobin,
+			wl:       preemptedWorkload.Clone().PriorityBoost(-defaultNegativeBoost).YieldTime(previousYieldTime).Obj(),
+			patchErr: errTest,
+			wantSpec: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).PriorityBoost(-defaultNegativeBoost).YieldTime(previousYieldTime).Obj().Spec,
+			wantErr:  errTest,
+		},
+		"DefaultOrder does not set the yield time": {
+			ordering:   config.DefaultOrder,
+			wl:         preemptedWorkload.Clone().PriorityBoost(-defaultNegativeBoost).Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).Obj().Spec,
+			wantEvents: []string{boostClearedEvent},
+		},
+		"RoundRobin keeps the yield time of a workload preempted during its interval": {
+			ordering: config.RoundRobin,
+			wl:       preemptedWorkload.Clone().YieldTime(previousYieldTime).Obj(),
+			wantSpec: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).YieldTime(previousYieldTime).Obj().Spec,
+		},
+		"RoundRobin keeps the yield time when Kueue reserved quota again first": {
+			ordering: config.RoundRobin,
+			wl: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).
+				PriorityBoost(-defaultNegativeBoost).
+				YieldTime(previousYieldTime).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadQuotaReserved,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(requeuedAt),
+					Reason:             "QuotaReserved",
+				}).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(requeuedAt),
+					Reason:             "QuotaReserved",
+				}).
+				Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).YieldTime(previousYieldTime).Obj().Spec,
+			wantEvents: []string{boostClearedEvent},
+		},
+		"RoundRobin does not set the yield time for an eviction other than preemption": {
+			ordering: config.RoundRobin,
+			wl: preemptedWorkload.Clone().
+				PriorityBoost(-defaultNegativeBoost).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(requeuedAt),
+					Reason:             kueue.WorkloadEvictedByPodsReadyTimeout,
+				}).
+				Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).Obj().Spec,
+			wantEvents: []string{boostClearedEvent},
+		},
+		"RoundRobin does not set the yield time when removing a positive boost": {
+			ordering:   config.RoundRobin,
+			wl:         preemptedWorkload.Clone().PriorityBoost(500).Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).Obj().Spec,
+			wantEvents: []string{boostClearedEvent},
+		},
+		"RoundRobin keeps the yield time when clearing the negative boost of an out-of-selector workload": {
+			ordering:  config.RoundRobin,
+			extraOpts: []PriorityBoostReconcilerOption{WithWorkloadSelector(batchSelector)},
+			wl: preemptedWorkload.Clone().
+				Labels(map[string]string{"tier": "interactive"}).
+				PriorityBoost(-defaultNegativeBoost).
+				YieldTime(previousYieldTime).
+				Obj(),
+			wantSpec:   utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNS).YieldTime(previousYieldTime).Obj().Spec,
+			wantEvents: []string{boostClearedEvent},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			scheme := newTestScheme(t)
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(tc.wl).WithObjects(tc.wl).Build()
+			if tc.patchErr != nil {
+				cl = interceptor.NewClient(cl, interceptor.Funcs{
+					Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+						return tc.patchErr
+					},
+				})
+			}
+			recorder := events.NewFakeRecorder(32)
+			opts := append(append(defaultReconcilerOpts(), WithOrdering(tc.ordering)), tc.extraOpts...)
+			r := NewPriorityBoostReconciler(cl, recorder, opts...)
+			req := types.NamespacedName{Name: tc.wl.Name, Namespace: tc.wl.Namespace}
+			_, gotErr := r.Reconcile(ctx, ctrlRequest(req))
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+			}
+
+			var updated kueue.Workload
+			if err := cl.Get(ctx, req, &updated); err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantSpec, updated.Spec, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected spec (-want,+got):\n%s", diff)
+			}
+
+			var gotEvents []string
+			for len(recorder.Events) > 0 {
+				gotEvents = append(gotEvents, <-recorder.Events)
+			}
+			if diff := cmp.Diff(tc.wantEvents, gotEvents); diff != "" {
+				t.Errorf("Unexpected events (-want,+got):\n%s", diff)
+			}
+		})
+	}
 }

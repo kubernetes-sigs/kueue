@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/cmd/experimental/kueue-priority-booster/pkg/config"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 )
 
@@ -42,12 +43,15 @@ import (
 // Workload spec.priorityBoost to a negative value. The negative
 // boost lowers the workload's effective priority so same-base-priority pending
 // workloads can preempt it under withinClusterQueue: LowerPriority. No boost
-// is set during the time-sharing interval.
+// is set during the time-sharing interval. With the RoundRobin ordering, it
+// also sets spec.yieldTime when it removes the negative boost from a workload
+// that was preempted after the interval.
 type PriorityBoostReconciler struct {
 	client              client.Client
 	recorder            events.EventRecorder
 	timeSharingInterval time.Duration
 	negativeBoostValue  int32
+	ordering            config.TimeSharingOrdering
 	workloadSelector    labels.Selector
 	maxWorkloadPriority *int32
 }
@@ -57,6 +61,7 @@ var _ reconcile.Reconciler = (*PriorityBoostReconciler)(nil)
 type PriorityBoostReconcilerOptions struct {
 	TimeSharingInterval time.Duration
 	NegativeBoostValue  int32
+	Ordering            config.TimeSharingOrdering
 	WorkloadSelector    labels.Selector
 	MaxWorkloadPriority *int32
 }
@@ -75,6 +80,12 @@ func WithNegativeBoostValue(v int32) PriorityBoostReconcilerOption {
 	}
 }
 
+func WithOrdering(ordering config.TimeSharingOrdering) PriorityBoostReconcilerOption {
+	return func(o *PriorityBoostReconcilerOptions) {
+		o.Ordering = ordering
+	}
+}
+
 func WithWorkloadSelector(s labels.Selector) PriorityBoostReconcilerOption {
 	return func(o *PriorityBoostReconcilerOptions) {
 		o.WorkloadSelector = s
@@ -90,6 +101,7 @@ func WithMaxWorkloadPriority(p *int32) PriorityBoostReconcilerOption {
 var defaultOptions = PriorityBoostReconcilerOptions{
 	TimeSharingInterval: 0,
 	NegativeBoostValue:  100000,
+	Ordering:            config.DefaultOrder,
 }
 
 func NewPriorityBoostReconciler(c client.Client, recorder events.EventRecorder, opts ...PriorityBoostReconcilerOption) *PriorityBoostReconciler {
@@ -102,6 +114,7 @@ func NewPriorityBoostReconciler(c client.Client, recorder events.EventRecorder, 
 		recorder:            recorder,
 		timeSharingInterval: options.TimeSharingInterval,
 		negativeBoostValue:  options.NegativeBoostValue,
+		ordering:            options.Ordering,
 		workloadSelector:    options.WorkloadSelector,
 		maxWorkloadPriority: options.MaxWorkloadPriority,
 	}
@@ -122,8 +135,13 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// When the Workload is out of scope, leave newBoost at zero to clear a controller-managed negative boost.
 	var newBoost int32
 	var requeueAfter time.Duration
+	// The booster writes spec.yieldTime only for a Workload it manages.
+	var yieldTime *metav1.Time
 	if r.workloadInScope(&wl) {
 		newBoost, requeueAfter = r.computeBoost(&wl)
+		if newBoost == 0 {
+			yieldTime = r.yieldTime(&wl)
+		}
 	} else if wl.Spec.PriorityBoost == nil || *wl.Spec.PriorityBoost >= 0 {
 		// Preserve manual boosts and skip Workloads that have no boost.
 		return ctrl.Result{}, nil
@@ -145,6 +163,9 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			wl.Spec.PriorityBoost = &newBoost
 		} else {
 			wl.Spec.PriorityBoost = nil
+			if yieldTime != nil {
+				wl.Spec.YieldTime = yieldTime
+			}
 		}
 		return true, nil
 	}); err != nil {
@@ -163,8 +184,45 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.V(3).Info("Removed spec.priorityBoost",
 			"workload", klog.KObj(&wl))
 	}
+	if yieldTime != nil {
+		r.recorder.Eventf(&wl, nil, corev1.EventTypeNormal, "YieldTimeSet", "YieldTimeSet",
+			"Set spec.yieldTime=%s after the workload yielded its turn", yieldTime.UTC().Format(time.RFC3339))
+		log.V(3).Info("Set spec.yieldTime",
+			"workload", klog.KObj(&wl),
+			"yieldTime", *yieldTime)
+	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// yieldTime returns the value of spec.yieldTime to write in the patch that
+// removes the negative boost, or nil if the booster does not write it.
+// With the RoundRobin ordering, it is the time when a workload that has the
+// negative boost and was preempted returned to the queue, that is, when its
+// QuotaReserved condition became False.
+// If Kueue reserved quota again before the booster removes the negative boost,
+// the requeue time is gone, and the booster does not write spec.yieldTime.
+// QuotaReserved=False implies Admitted is not True, because Kueue syncs
+// Admitted when it unsets the reservation.
+func (r *PriorityBoostReconciler) yieldTime(wl *kueue.Workload) *metav1.Time {
+	if r.ordering != config.RoundRobin {
+		return nil
+	}
+	// TODO: Preserve yieldTime when preemption starts before the interval ends.
+	// If quota release is delayed, the Workload can remain admitted long enough
+	// for the booster to set a negative boost after preemption has started.
+	if wl.Spec.PriorityBoost == nil || *wl.Spec.PriorityBoost >= 0 {
+		return nil
+	}
+	evictedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
+	if evictedCond == nil || evictedCond.Status != metav1.ConditionTrue || evictedCond.Reason != kueue.WorkloadEvictedByPreemption {
+		return nil
+	}
+	quotaReservedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if quotaReservedCond == nil || quotaReservedCond.Status != metav1.ConditionFalse {
+		return nil
+	}
+	return new(quotaReservedCond.LastTransitionTime)
 }
 
 // hasDesiredBoost reports whether the workload's spec.priorityBoost already
