@@ -1897,10 +1897,6 @@ func needsDelayedTopologyUpdate(local, remote *kueue.Workload) bool {
 			continue
 		}
 
-		if localPSA.TopologyAssignment == nil {
-			return true
-		}
-
 		if localPSA.DelayedTopologyRequest != nil &&
 			*localPSA.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending {
 			return true
@@ -1920,8 +1916,9 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 	}
 
 	if err := workloadpatching.PatchAdmissionStatus(ctx, w.client, group.local, w.clock, func(wl *kueue.Workload) (bool, error) {
+		var topologyUpdated bool
 		if needsTopologyUpdate {
-			updateDelayedTopologyRequest(wl, group.remotes[admittingRemote])
+			topologyUpdated = updateDelayedTopologyRequest(wl, group.remotes[admittingRemote])
 		}
 
 		if needsACUpdate {
@@ -1941,7 +1938,7 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 			wl.Status.NominatedClusterNames = nil
 		}
 
-		return true, nil
+		return topologyUpdated || needsACUpdate, nil
 	}); err != nil {
 		return fmt.Errorf("patching admission status from admitting worker cluster %q: %w", admittingRemote, err)
 	}
@@ -1956,11 +1953,12 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 	return nil
 }
 
-func updateDelayedTopologyRequest(local, remote *kueue.Workload) {
+func updateDelayedTopologyRequest(local, remote *kueue.Workload) bool {
 	if remote == nil || remote.Status.Admission == nil || local == nil || local.Status.Admission == nil {
-		return
+		return false
 	}
 
+	var updated bool
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
 		if remotePSA.TopologyAssignment == nil {
 			continue
@@ -1974,8 +1972,10 @@ func updateDelayedTopologyRequest(local, remote *kueue.Workload) {
 		if localPSA.DelayedTopologyRequest != nil &&
 			*localPSA.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending {
 			localPSA.DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStateReady)
+			updated = true
 		}
 	}
+	return updated
 }
 
 func (w *wlReconciler) workloadToOpenPreemptionGate(ctx context.Context, group *wlGroup) (*string, time.Duration) {
