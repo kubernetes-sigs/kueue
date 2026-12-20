@@ -30,6 +30,9 @@ import (
 	"time"
 )
 
+// finalScrapeTimeout bounds the final scrape, whose context is no longer canceled.
+const finalScrapeTimeout = 5 * time.Second
+
 func GetFreePort() (int, error) {
 	l, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -113,15 +116,23 @@ func (s *Scraper) Run(ctx context.Context, output string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return s.finalScrape(ctx, tw)
 		case <-ticker.C:
 			err := s.doScrape(ctx, tw)
 			if err != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
-					return nil
+					return s.finalScrape(ctx, tw)
 				}
 				return err
 			}
 		}
 	}
+}
+
+// finalScrape takes one more sample after ctx is canceled, so that the archive
+// also has the values from the end of the run, after the last tick.
+func (s *Scraper) finalScrape(ctx context.Context, tw *tar.Writer) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalScrapeTimeout)
+	defer cancel()
+	return s.doScrape(ctx, tw)
 }
