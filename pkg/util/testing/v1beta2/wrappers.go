@@ -275,6 +275,11 @@ func (w *WorkloadWrapper) PriorityBoost(boost int32) *WorkloadWrapper {
 	return w
 }
 
+func (w *WorkloadWrapper) YieldTime(t time.Time) *WorkloadWrapper {
+	w.Spec.YieldTime = &metav1.Time{Time: t}
+	return w
+}
+
 func (w *WorkloadWrapper) Priority(priority int32) *WorkloadWrapper {
 	w.Spec.Priority = &priority
 	return w
