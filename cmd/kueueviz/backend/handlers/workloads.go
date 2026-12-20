@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -188,6 +189,8 @@ func eventMatchesWorkload(event *corev1.Event, target cache.ObjectName) bool {
 	return event.Namespace == target.Namespace && ref.Name == target.Name && ref.Kind == WorkloadsGVK().Kind
 }
 
+const workloadMetadataTimeout = 5 * time.Second
+
 func (h *Handlers) workloadUID(ctx context.Context, key ctrlclient.ObjectKey, watchWorkload bool) (types.UID, error) {
 	if watchWorkload {
 		wl := &kueue.Workload{}
@@ -198,6 +201,9 @@ func (h *Handlers) workloadUID(ctx context.Context, key ctrlclient.ObjectKey, wa
 	// Without a Workload watch there is no second notification to correct it.
 	meta := &metav1.PartialObjectMetadata{}
 	meta.SetGroupVersionKind(WorkloadsGVK())
+	// This request shares the socket loop with heartbeats and token revalidation.
+	ctx, cancel := context.WithTimeout(ctx, workloadMetadataTimeout)
+	defer cancel()
 	err := h.client.GetAPIReader().Get(ctx, key, meta)
 	return meta.UID, err
 }

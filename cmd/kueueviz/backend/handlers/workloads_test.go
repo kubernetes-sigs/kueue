@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -599,6 +600,25 @@ func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
 	if diff := cmp.Diff([]corev1.Event{*event}, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 		t.Errorf("unexpected events after replacement (-want,+got):\n%s", diff)
 	}
+}
+
+func TestWorkloadEventsMetadataTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newFakeClient(t, &interceptor.Funcs{
+			Get: func(ctx context.Context, _ ctrlclient.WithWatch, _ ctrlclient.ObjectKey, _ ctrlclient.Object, _ ...ctrlclient.GetOption) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		h := New(client, nil, nil)
+		ctx, cancel := context.WithTimeout(t.Context(), h.heartbeatInterval)
+		defer cancel()
+
+		_, err := h.fetchWorkloadEvents(ctx, cache.NewObjectName("ns-1", "wl-1"), false)
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("expected the metadata lookup to time out before the next heartbeat, got %v (socket context: %v)", err, ctx.Err())
+		}
+	})
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
