@@ -39,8 +39,6 @@ type fakeDashboardClient struct {
 	podListCallsByNamespace map[string]int
 }
 
-func (d *fakeDashboardClient) GetAPIReader() ctrlclient.Reader { return d }
-
 func (d *fakeDashboardClient) Get(_ context.Context, _ ctrlclient.ObjectKey, _ ctrlclient.Object, _ ...ctrlclient.GetOption) error {
 	return nil
 }

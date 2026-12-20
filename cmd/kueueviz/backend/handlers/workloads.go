@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -28,7 +27,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -148,9 +146,8 @@ func (h *Handlers) WorkloadEventsWebSocketHandler() gin.HandlerFunc {
 			secondaryWatch{gvk: WorkloadsGVK(), gvr: WorkloadsGVR(), key: target},
 		)
 
-		watchWorkload := slices.Contains(gvks, WorkloadsGVK())
 		h.webSocketHandler(func(ctx context.Context) (any, error) {
-			return h.fetchWorkloadEvents(ctx, target, watchWorkload)
+			return h.fetchWorkloadEvents(ctx, target)
 		}, gvks, workloadEventFilter(target))(c)
 	}
 }
@@ -189,28 +186,9 @@ func eventMatchesWorkload(event *corev1.Event, target cache.ObjectName) bool {
 	return event.Namespace == target.Namespace && ref.Name == target.Name && ref.Kind == WorkloadsGVK().Kind
 }
 
-const workloadMetadataTimeout = 5 * time.Second
-
-func (h *Handlers) workloadUID(ctx context.Context, key ctrlclient.ObjectKey, watchWorkload bool) (types.UID, error) {
-	if watchWorkload {
-		wl := &kueue.Workload{}
-		err := h.client.Get(ctx, key, wl)
-		return wl.UID, err
-	}
-	// The first Event may arrive before the Workload cache sees a new UID.
-	// Without a Workload watch there is no second notification to correct it.
-	meta := &metav1.PartialObjectMetadata{}
-	meta.SetGroupVersionKind(WorkloadsGVK())
-	// This request shares the socket loop with heartbeats and token revalidation.
-	ctx, cancel := context.WithTimeout(ctx, workloadMetadataTimeout)
-	defer cancel()
-	err := h.client.GetAPIReader().Get(ctx, key, meta)
-	return meta.UID, err
-}
-
-func (h *Handlers) fetchWorkloadEvents(ctx context.Context, target cache.ObjectName, watchWorkload bool) ([]corev1.Event, error) {
-	uid, err := h.workloadUID(ctx, target.AsNamespacedName(), watchWorkload)
-	if err != nil {
+func (h *Handlers) fetchWorkloadEvents(ctx context.Context, target cache.ObjectName) ([]corev1.Event, error) {
+	wl := &kueue.Workload{}
+	if err := h.client.Get(ctx, target.AsNamespacedName(), wl); err != nil {
 		if apierrors.IsNotFound(err) {
 			return []corev1.Event{}, nil
 		}
@@ -218,7 +196,7 @@ func (h *Handlers) fetchWorkloadEvents(ctx context.Context, target cache.ObjectN
 	}
 
 	el := &corev1.EventList{}
-	if err := h.client.List(ctx, el, ctrlclient.InNamespace(target.Namespace), ctrlclient.MatchingFields{EventInvolvedObjectUIDField: string(uid)}); err != nil {
+	if err := h.client.List(ctx, el, ctrlclient.InNamespace(target.Namespace), ctrlclient.MatchingFields{EventInvolvedObjectUIDField: string(wl.UID)}); err != nil {
 		return nil, fmt.Errorf("error fetching events for workload %s: %w", target, err)
 	}
 	return slices.DeleteFunc(el.Items, func(event corev1.Event) bool {

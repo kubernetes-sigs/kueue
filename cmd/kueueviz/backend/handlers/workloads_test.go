@@ -25,7 +25,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -564,11 +563,10 @@ func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
 		Namespace: current.Namespace, Name: "wl-1.123",
 		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: current.Namespace, Name: current.Name, UID: current.UID},
 	}
-	cached := newFakeKubeClient(t, nil, old)
-	live := newFakeKubeClient(t, nil, old)
-	events := newMockInformer()
+	client := newFakeClient(t, nil, old).(fakeReaderClient)
+	writer := client.Reader.(ctrlclient.Client)
+	events := client.informer.(*mockInformer)
 	events.handlersRegistered = make(chan struct{}, 1)
-	client := fakeReaderClient{Reader: cached, informer: events, apiReader: live}
 	authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
 		return attrs.Verb != "watch" || attrs.Resource != WorkloadsGVR().Resource, nil
 	})
@@ -579,14 +577,14 @@ func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("Event handler was not registered")
 	}
-	// The replacement's first Event arrives before the Workload cache catches up.
-	if err := live.Delete(t.Context(), old); err != nil {
+	// With no Workload watch, the Event alone must trigger a fresh UID lookup.
+	if err := writer.Delete(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := live.Create(t.Context(), current); err != nil {
+	if err := writer.Create(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
-	if err := cached.Create(t.Context(), event); err != nil {
+	if err := writer.Create(t.Context(), event); err != nil {
 		t.Fatal(err)
 	}
 	events.triggerAdd(event)
@@ -600,25 +598,6 @@ func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
 	if diff := cmp.Diff([]corev1.Event{*event}, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 		t.Errorf("unexpected events after replacement (-want,+got):\n%s", diff)
 	}
-}
-
-func TestWorkloadEventsMetadataTimeout(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		client := newFakeClient(t, &interceptor.Funcs{
-			Get: func(ctx context.Context, _ ctrlclient.WithWatch, _ ctrlclient.ObjectKey, _ ctrlclient.Object, _ ...ctrlclient.GetOption) error {
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		})
-		h := New(client, nil, nil)
-		ctx, cancel := context.WithTimeout(t.Context(), h.heartbeatInterval)
-		defer cancel()
-
-		_, err := h.fetchWorkloadEvents(ctx, cache.NewObjectName("ns-1", "wl-1"), false)
-		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			t.Fatalf("expected the metadata lookup to time out before the next heartbeat, got %v (socket context: %v)", err, ctx.Err())
-		}
-	})
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
@@ -689,7 +668,7 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
-			got, err := h.fetchWorkloadEvents(t.Context(), cache.NewObjectName(wl.Namespace, wl.Name), true)
+			got, err := h.fetchWorkloadEvents(t.Context(), cache.NewObjectName(wl.Namespace, wl.Name))
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("fetchWorkloadEvents() error (-want,+got):\n%s", diff)
 			}

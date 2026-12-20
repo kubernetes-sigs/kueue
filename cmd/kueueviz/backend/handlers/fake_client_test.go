@@ -38,11 +38,8 @@ import (
 // interface used by the handlers.
 type fakeReaderClient struct {
 	ctrlclient.Reader
-	informer  ctrlcache.Informer
-	apiReader ctrlclient.Reader
+	informer ctrlcache.Informer
 }
-
-func (c fakeReaderClient) GetAPIReader() ctrlclient.Reader { return c.apiReader }
 
 func (c fakeReaderClient) GetInformerForKind(_ context.Context, _ schema.GroupVersionKind, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	return c.informer, nil
@@ -52,12 +49,7 @@ func (c fakeReaderClient) GetInformerForKind(_ context.Context, _ schema.GroupVe
 // seeded with objs. funcs may be used to inject errors.
 func newFakeClient(t *testing.T, funcs *interceptor.Funcs, objs ...ctrlclient.Object) Client {
 	t.Helper()
-	reader := newFakeKubeClient(t, funcs, objs...)
-	return fakeReaderClient{Reader: reader, informer: newMockInformer(), apiReader: reader}
-}
 
-func newFakeKubeClient(t *testing.T, funcs *interceptor.Funcs, objs ...ctrlclient.Object) ctrlclient.Client {
-	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		t.Fatalf("adding client-go scheme: %v", err)
@@ -71,7 +63,7 @@ func newFakeKubeClient(t *testing.T, funcs *interceptor.Funcs, objs ...ctrlclien
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}
-	return builder.Build()
+	return fakeReaderClient{Reader: builder.Build(), informer: newMockInformer()}
 }
 
 // authorizerFunc lets a test decide per request whether access is allowed.
