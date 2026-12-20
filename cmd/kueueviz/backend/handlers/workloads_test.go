@@ -545,12 +545,59 @@ func TestWorkloadEventFilter(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			filter := workloadEventFilter(wl.Namespace, wl.Name)
+			filter := workloadEventFilter(cache.NewObjectName(wl.Namespace, wl.Name))
 			got := filter(tc.gvk, tc.oldObj, tc.obj)
 			if diff := cmp.Diff(tc.wantRefresh, got); diff != "" {
 				t.Errorf("unexpected refresh decision (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
+	old := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	old.UID = "previous"
+	current := old.DeepCopy()
+	current.UID = "current"
+	event := &corev1.Event{
+		Namespace: current.Namespace, Name: "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: current.Namespace, Name: current.Name, UID: current.UID},
+	}
+	cached := newFakeKubeClient(t, nil, old)
+	live := newFakeKubeClient(t, nil, old)
+	events := newMockInformer()
+	events.handlersRegistered = make(chan struct{}, 1)
+	client := fakeReaderClient{Reader: cached, informer: events, apiReader: live}
+	authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+		return attrs.Verb != "watch" || attrs.Resource != WorkloadsGVR().Resource, nil
+	})
+	conn := dialWebSocketRoute(t, New(client, nil, authorizer), "/ws/workload/ns-1/wl-1/events")
+	readTextMessage(t, conn)
+	select {
+	case <-events.handlersRegistered:
+	case <-time.After(testTimeout):
+		t.Fatal("Event handler was not registered")
+	}
+	// The replacement's first Event arrives before the Workload cache catches up.
+	if err := live.Delete(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Create(t.Context(), current); err != nil {
+		t.Fatal(err)
+	}
+	if err := cached.Create(t.Context(), event); err != nil {
+		t.Fatal(err)
+	}
+	events.triggerAdd(event)
+	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var got []corev1.Event
+	if err := conn.ReadJSON(&got); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]corev1.Event{*event}, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+		t.Errorf("unexpected events after replacement (-want,+got):\n%s", diff)
 	}
 }
 
@@ -569,6 +616,12 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	jobEvent.Name = "wl-1.222"
 	jobEvent.InvolvedObject.Kind = "Job"
 	jobEvent.InvolvedObject.UID = "job-uid"
+	withoutName := event.DeepCopy()
+	withoutName.Name = "no-name"
+	withoutName.InvolvedObject.Name = ""
+	withoutKind := event.DeepCopy()
+	withoutKind.Name = "no-kind"
+	withoutKind.InvolvedObject.Kind = ""
 
 	errGet := errors.New("get workload")
 	errList := errors.New("list events")
@@ -581,6 +634,10 @@ func TestFetchWorkloadEvents(t *testing.T) {
 		"only events for the current workload": {
 			objs: []ctrlclient.Object{wl, &event, previous, jobEvent},
 			want: []corev1.Event{event},
+		},
+		"the UID alone cannot match an incomplete reference": {
+			objs: []ctrlclient.Object{wl, withoutName, withoutKind},
+			want: []corev1.Event{},
 		},
 		"recreated workload has no events yet": {
 			objs: []ctrlclient.Object{wl, previous},
@@ -612,7 +669,7 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
-			got, err := h.fetchWorkloadEvents(t.Context(), wl.Namespace, wl.Name)
+			got, err := h.fetchWorkloadEvents(t.Context(), cache.NewObjectName(wl.Namespace, wl.Name), true)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("fetchWorkloadEvents() error (-want,+got):\n%s", diff)
 			}

@@ -197,6 +197,8 @@ func newMockClient(informersByGVK map[schema.GroupVersionKind]*mockInformer) *mo
 	return &mockClient{informersByGVK: informersByGVK}
 }
 
+func (m *mockClient) GetAPIReader() ctrlclient.Reader { return m }
+
 func (m *mockClient) Get(_ context.Context, _ ctrlclient.ObjectKey, _ ctrlclient.Object, _ ...ctrlclient.GetOption) error {
 	return nil
 }

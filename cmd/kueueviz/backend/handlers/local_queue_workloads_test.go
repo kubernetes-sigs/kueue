@@ -35,6 +35,8 @@ type fakeWorkloadClient struct {
 	err       error
 }
 
+func (f *fakeWorkloadClient) GetAPIReader() ctrlclient.Reader { return f }
+
 func (f *fakeWorkloadClient) Get(_ context.Context, _ ctrlclient.ObjectKey, _ ctrlclient.Object, _ ...ctrlclient.GetOption) error {
 	return f.err
 }

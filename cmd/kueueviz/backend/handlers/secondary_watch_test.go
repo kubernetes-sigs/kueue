@@ -48,13 +48,13 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
 				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
 				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
-				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "ns-1", "wl-1"),
 			},
 			wantErrorCalls: []authorizationv1.ResourceAttributes{
 				middleware.ResourceAccess("get", WorkloadsGVR(), "ns-1", "wl-1"),
 				middleware.ResourceAccess("list", EventsGVR(), "ns-1", ""),
 				middleware.ResourceAccess("watch", EventsGVR(), "ns-1", ""),
-				middleware.ResourceAccess("watch", WorkloadsGVR(), "", ""),
+				middleware.ResourceAccess("watch", WorkloadsGVR(), "ns-1", "wl-1"),
 			},
 		},
 		"workloads dashboard": {
@@ -372,7 +372,7 @@ func runSecondaryWatchCase(t *testing.T, tc secondaryWatchCase) {
 	if tc.useAuthorizer {
 		authorizer = authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
 			got = append(got, attrs)
-			if attrs.Verb != "watch" || attrs.Namespace != "" || attrs.Name != "" {
+			if attrs.Verb != "watch" {
 				return true, nil
 			}
 			if _, ok := tc.errored[attrs.Resource]; ok {

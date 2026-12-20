@@ -55,11 +55,12 @@ const (
 	tokenValidationTimeout = 5 * time.Second
 )
 
-// secondaryWatch is an informer that may drive live updates only when the caller
-// can watch that resource cluster-wide.
+// secondaryWatch is cluster-wide unless the socket filters notifications to
+// a specific object. In that case, authorize the same key as the filter.
 type secondaryWatch struct {
 	gvk schema.GroupVersionKind
 	gvr schema.GroupVersionResource
+	key cache.ObjectName
 }
 
 // gvksWithAuthorizedSecondaryWatches returns primary plus each secondary GVK the
@@ -86,7 +87,7 @@ func (h *Handlers) gvksWithAuthorizedSecondaryWatches(c *gin.Context, identity m
 	}
 
 	for _, watch := range secondary {
-		allowed, err := h.authorizer.Authorize(c.Request.Context(), identity, middleware.ResourceAccess("watch", watch.gvr, "", ""))
+		allowed, err := h.authorizer.Authorize(c.Request.Context(), identity, middleware.ResourceAccess("watch", watch.gvr, watch.key.Namespace, watch.key.Name))
 		if err != nil {
 			middleware.AbortWithWebSocketAwareStatus(c, http.StatusServiceUnavailable, "authorization service unavailable", middleware.WSCloseServiceUnavailable)
 			return nil

@@ -28,18 +28,23 @@ import (
 type Client interface {
 	ctrlclient.Reader
 
+	GetAPIReader() ctrlclient.Reader
 	GetInformerForKind(ctx context.Context, gvk schema.GroupVersionKind, opts ...cache.InformerGetOption) (cache.Informer, error)
 }
 
 type client struct {
 	ctrlclient.Reader
 	cache.Informers
+	apiReader ctrlclient.Reader
 }
+
+func (c *client) GetAPIReader() ctrlclient.Reader { return c.apiReader }
 
 func NewClientFromManager(manager ctrlmanager.Manager) Client {
 	return &client{
 		Reader:    manager.GetClient(),
 		Informers: manager.GetCache(),
+		apiReader: manager.GetAPIReader(),
 	}
 }
 
