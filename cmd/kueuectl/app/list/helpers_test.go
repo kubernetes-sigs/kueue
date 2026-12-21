@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -112,74 +113,106 @@ func TestDecodeResourceTypeName(t *testing.T) {
 }
 
 func TestPagedListPrinter(t *testing.T) {
-	remaining := int64(5)
-	makePage := func(rv, cont string, rem *int64, names ...string) *kueue.WorkloadList {
-		items := make([]kueue.Workload, len(names))
-		for i, name := range names {
-			items[i] = kueue.Workload{ObjectMeta: metav1.ObjectMeta{Name: name}}
-		}
-		return &kueue.WorkloadList{
-			ListMeta: metav1.ListMeta{
-				ResourceVersion:    rv,
-				Continue:           cont,
-				RemainingItemCount: rem,
-			},
-			Items: items,
-		}
-	}
-
 	testCases := map[string]struct {
 		merge       bool
 		pages       []runtime.Object
 		wantPrinted []runtime.Object
-		wantErr     bool
+		wantErr     error
 	}{
 		"merge disabled prints each page as it arrives": {
 			merge: false,
 			pages: []runtime.Object{
-				makePage("1", "tok1", &remaining, "wl-1"),
-				makePage("2", "", nil, "wl-2"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+				},
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+				},
 			},
 			wantPrinted: []runtime.Object{
-				makePage("1", "tok1", &remaining, "wl-1"),
-				makePage("2", "", nil, "wl-2"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+				},
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+				},
 			},
 		},
 		"merge enabled with single page clears pagination metadata and prints once": {
 			merge: true,
 			pages: []runtime.Object{
-				makePage("1", "tok1", &remaining, "wl-1", "wl-2"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
+					Items: []kueue.Workload{
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
+					},
+				},
 			},
 			wantPrinted: []runtime.Object{
-				makePage("1", "", nil, "wl-1", "wl-2"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+					Items: []kueue.Workload{
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
+					},
+				},
 			},
 		},
 		"merge enabled with multiple pages merges items once on last page": {
 			merge: true,
 			pages: []runtime.Object{
-				makePage("1", "tok1", &remaining, "wl-1", "wl-2"),
-				makePage("2", "tok2", nil),
-				makePage("3", "", nil, "wl-3"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
+					Items: []kueue.Workload{
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
+					},
+				},
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "2", Continue: "tok2"},
+				},
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "3"},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-3"}}},
+				},
 			},
 			wantPrinted: []runtime.Object{
-				makePage("1", "", nil, "wl-1", "wl-2", "wl-3"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+					Items: []kueue.Workload{
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
+						{ObjectMeta: metav1.ObjectMeta{Name: "wl-3"}},
+					},
+				},
 			},
 		},
 		"merge enabled with non-list first page returns error": {
 			merge: true,
 			pages: []runtime.Object{
 				&kueue.Workload{ObjectMeta: metav1.ObjectMeta{Name: "not-a-list"}},
-				makePage("2", "", nil, "wl-2"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+				},
 			},
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"merge enabled with non-list subsequent page returns error": {
 			merge: true,
 			pages: []runtime.Object{
-				makePage("1", "tok1", &remaining, "wl-1"),
+				&kueue.WorkloadList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
+					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+				},
 				&kueue.Workload{ObjectMeta: metav1.ObjectMeta{Name: "not-a-list"}},
 			},
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 	}
 
@@ -201,14 +234,8 @@ func TestPagedListPrinter(t *testing.T) {
 				}
 			}
 
-			if tc.wantErr {
-				if gotErr == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
-			}
-			if gotErr != nil {
-				t.Fatalf("unexpected error: %v", gotErr)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantPrinted, printed); diff != "" {
 				t.Errorf("unexpected printed objects (-want/+got):\n%s", diff)
