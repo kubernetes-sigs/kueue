@@ -16,22 +16,23 @@ limitations under the License.
 
 import { describe, it, expect } from "vitest";
 import { formatTaint, formatToleration } from "./taints";
+import { type Taint, TaintEffect, type Toleration, TolerationOperator } from "../types";
 
 describe("formatTaint", () => {
-  it.each([
+  it.each<[name: string, taint: Taint, want: string]>([
     [
       "key, value and effect",
-      { key: "gpu", value: "true", effect: "NoSchedule" },
+      { key: "gpu", value: "true", effect: TaintEffect.NoSchedule },
       "gpu=true:NoSchedule",
     ],
     [
       "no value",
-      { key: "node-role.kubernetes.io/control-plane", effect: "NoSchedule" },
+      { key: "node-role.kubernetes.io/control-plane", effect: TaintEffect.NoSchedule },
       "node-role.kubernetes.io/control-plane:NoSchedule",
     ],
     [
       "empty value from the nodes list",
-      { key: "spot", value: "", effect: "NoExecute" },
+      { key: "spot", value: "", effect: TaintEffect.NoExecute },
       "spot:NoExecute",
     ],
   ])("%s", (_, taint, want) => {
@@ -40,25 +41,34 @@ describe("formatTaint", () => {
 });
 
 describe("formatToleration", () => {
-  it.each([
+  it.each<[name: string, toleration: Toleration, want: string]>([
     [
       "Equal with value",
-      { key: "gpu", operator: "Equal", value: "true", effect: "NoSchedule" },
+      {
+        key: "gpu",
+        operator: TolerationOperator.Equal,
+        value: "true",
+        effect: TaintEffect.NoSchedule,
+      },
       "gpu=true:NoSchedule",
     ],
     ["operator omitted", { key: "gpu", value: "true" }, "gpu=true"],
     [
       "Exists with key",
-      { key: "spot", operator: "Exists", effect: "NoSchedule" },
+      { key: "spot", operator: TolerationOperator.Exists, effect: TaintEffect.NoSchedule },
       "spot:NoSchedule op=Exists",
     ],
-    ["Exists without key tolerates everything", { operator: "Exists" }, "op=Exists"],
+    [
+      "Exists without key tolerates everything",
+      { operator: TolerationOperator.Exists },
+      "op=Exists",
+    ],
     [
       "tolerationSeconds",
       {
         key: "node.kubernetes.io/not-ready",
-        operator: "Exists",
-        effect: "NoExecute",
+        operator: TolerationOperator.Exists,
+        effect: TaintEffect.NoExecute,
         tolerationSeconds: 300,
       },
       "node.kubernetes.io/not-ready:NoExecute op=Exists for 300s",

@@ -42,7 +42,7 @@ import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
 import { podCount } from "../utils/workloadStatus";
-import { WorkloadConditionType } from "../constants/workloadConditions";
+import { WorkloadConditionType } from "../types";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
 // writes as "(UID: <workload-uid>, JobUID: <job-uid>)".
