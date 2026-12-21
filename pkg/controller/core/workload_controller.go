@@ -2922,7 +2922,9 @@ func (r *WorkloadReconciler) resolveGranularUnadmittedQuotaReservedCondition(
 		}
 		wlInfo := workload.NewInfoFromClient(ctx, r.client, wl, workload.WithSkipSchedulingHash())
 		admissibilityErr = workload.ValidateAdmissibility(ctx, r.client, wlInfo, selector)
-		if admissibilityErr != nil && errors.Is(admissibilityErr, workload.ErrInternal) {
+		// A RuntimeClass update between building the Info and validating it
+		// reports outdated effective PodSpecs; the retry rebuilds them.
+		if errors.Is(admissibilityErr, workload.ErrInternal) || errors.Is(admissibilityErr, workload.ErrOutdatedEffectivePodSpecs) {
 			return "", "", admissibilityErr
 		}
 	}
