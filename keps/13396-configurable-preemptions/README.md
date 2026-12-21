@@ -18,7 +18,6 @@
     - [Story 3 - Business driven preemption rules](#story-3---business-driven-preemption-rules)
       - [Support declarative priority class selection (since v0.21)](#support-declarative-priority-class-selection-since-v021)
     - [Story 4 - Priority threshold for reclaim within Cohort (since v0.22)](#story-4---priority-threshold-for-reclaim-within-cohort-since-v022)
-    - [Story 5 - Nominal-quota reclaim only with Fair Sharing (since v0.22)](#story-5---nominal-quota-reclaim-only-with-fair-sharing-since-v022)
   - [Notes](#notes)
   - [Constraints](#constraints)
   - [Caveats](#caveats)
@@ -631,31 +630,6 @@ spec:
       preemptorBorrowing: "Forbidden"
       ruleNames: ["reclaim-cohort-quota-from-low-priority", "hierarchical-reclaim-from-low-priority"]
 ```
-
-#### Story 5 - Nominal-quota reclaim only with Fair Sharing (since v0.22)
-
-An admin wants to keep Fair Sharing enabled globally for share-based admission ordering, while limiting cross-ClusterQueue preemption to reclaiming nominal quota without share-based preemption between borrowing ClusterQueues ([Issue #17630](https://github.com/kubernetes-sigs/kueue/issues/17630)).
-
-With global Fair Sharing enabled and the ClusterQueue's `spec.preemption` policies set to `Never`, a single pass with `preemptorBorrowing: "Forbidden"` and a `BuiltIn` rule targeting `quota: "BorrowingFromSharedCohort"` reclaims borrowed capacity only when the preemptor ClusterQueue ends within its own nominal quota (and never preempts when the preemptor ClusterQueue would borrow):
-
-```yaml
-spec:
-  rules:
-    - name: reclaim
-      algorithm: "BuiltIn"
-      activationPolicy:
-        trigger: "Always"
-      candidateSelectors:
-        - scope: "WithinCohortTree"
-          excludeScope: "WithinClusterQueue"
-          quota: "BorrowingFromSharedCohort"
-  passes:
-    - name: non-borrowing-reclaim
-      preemptorBorrowing: "Forbidden"
-      ruleNames: ["reclaim"]
-```
-
-For now, `preemptorBorrowing: "Forbidden"` enforces nominal quota at the ClusterQueue level; extending this to Cohort-level nominal reclaim in hierarchical cohorts is future work (see [Passes and Quota Conditions](#passes-and-quota-conditions)).
 
 ### Notes
 
@@ -1618,7 +1592,7 @@ It still controls cohort admission order, DRS accounting, weights, and metrics a
 | Global Fair Sharing | BuiltIn rules | Configurable rules |
 | ------------------- | ------------- | ------------------ |
 | Off | Classical preemption. Passes with `preemptorBorrowing` express its borrowing and non-borrowing attempts. | Default candidate ordering, in their trigger tiers. |
-| On | Fair Sharing preemption, with the global `preemptionStrategies` and the Fair Sharing feature gates, as for `spec.preemption`. Passes with `preemptorBorrowing: Forbidden` require the preemptor ClusterQueue to end within its nominal quota. | Default candidate ordering, in their trigger tiers. No share check applies to them. |
+| On | Fair Sharing preemption, with the global `preemptionStrategies` and the Fair Sharing feature gates, as for `spec.preemption`. Passes with `preemptorBorrowing: Forbidden` require the preemptor ClusterQueue to end within its nominal quota, and `quota: BorrowingFromPreemptorSubtree` restricts candidates to hierarchical nominal-quota reclaim. | Default candidate ordering, in their trigger tiers. No share check applies to them. |
 
 When global Fair Sharing is on, a ClusterQueue whose config has no BuiltIn rules and whose `spec.preemption` policies are `Never` does no Fair Sharing preemption.
 Admission order, DRS accounting, and incoming preemptions from other ClusterQueues still work.
@@ -1635,12 +1609,7 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
     The default pass counts as a pass.
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
-- When global Fair Sharing is on:
-  - Rejects `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
-    Fair Sharing preemption does not use classical hierarchical reclaim; what this selector should mean there is left for a later version.
-    Passes with `preemptorBorrowing: Forbidden` are allowed with BuiltIn rules and restrict the pass so the preemptor ClusterQueue ends within its nominal quota.
-- The checks that depend on global Fair Sharing run when a config is created and when the checked fields change.
-  If the global configuration changes later, the scheduler skips the passes and selectors that the built-in algorithm does not support and logs a warning.
+- Both `quota: BorrowingFromPreemptorSubtree` on BuiltIn rules and `preemptorBorrowing: Forbidden` on passes with BuiltIn rules are allowed when global Fair Sharing is on.
 
 **`ClusterQueue` validating webhook:**
 
@@ -1745,7 +1714,7 @@ to implement this enhancement.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with a Configurable rule in the same pass.
-   - With global Fair Sharing on, reject `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule, and allow `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules.
+   - With global Fair Sharing on, allow both `quota: BorrowingFromPreemptorSubtree` on BuiltIn rules and `preemptorBorrowing: Forbidden` on passes with BuiltIn rules.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
 7. Isolated passes (`spec.passes`):

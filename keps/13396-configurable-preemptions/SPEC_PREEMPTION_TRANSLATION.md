@@ -4,6 +4,7 @@
 - [Selectors](#selectors)
 - [Classical Preemption](#classical-preemption)
 - [Fair Sharing Preemption](#fair-sharing-preemption)
+  - [Nominal-Quota Reclaim Only](#nominal-quota-reclaim-only)
 - [Preemption Reasons](#preemption-reasons)
 - [Differences From <code>spec.preemption</code>](#differences-from-specpreemption)
 <!-- /toc -->
@@ -112,6 +113,22 @@ spec:
       candidateSelectors:
         - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromSharedCohort}
 ```
+
+### Nominal-Quota Reclaim Only
+
+To keep global Fair Sharing enabled for admission ordering while limiting cross-ClusterQueue preemption to reclaiming nominal quota at both the ClusterQueue and Cohort levels ([Issue #17630](https://github.com/kubernetes-sigs/kueue/issues/17630)), use a `BuiltIn` rule with `quota: BorrowingFromPreemptorSubtree` (in the default `preemptorBorrowing: Allowed` pass, so hierarchical reclaim is permitted):
+
+```yaml
+spec:
+  rules:
+    - name: reclaim
+      algorithm: BuiltIn
+      activationPolicy: {trigger: Always}
+      candidateSelectors:
+        - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromPreemptorSubtree}
+```
+
+- Note: This uses the regular Fair Sharing `BuiltIn` preemption strategy for now, until Fair Sharing is supported in the `Configurable` algorithm (see [Fair Sharing Checks on Configurable Rules](FUTURE_WORK.md#fair-sharing-checks-on-configurable-rules)).
 
 ## Preemption Reasons
 
