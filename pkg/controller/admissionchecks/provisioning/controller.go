@@ -769,19 +769,21 @@ func (c *Controller) reqIsNeeded(ctx context.Context, wl *kueue.Workload, prc *k
 }
 
 func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfig) (bool, error) {
-	assignments := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
+	psAssignments := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
 		return psa.Name
 	})
 	managedResources := sets.New(prc.Spec.ManagedResources...)
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
-		if ps.Count <= 0 || (managedResources.Len() > 0 && !podUses(&ps.Template.Spec, managedResources)) {
+
+		psa, err := managedPodSetAssignment(ps, psAssignments, managedResources)
+		if err != nil {
+			return false, err
+		}
+		if psa == nil {
 			continue
 		}
-		psa, found := assignments[ps.Name]
-		if !found {
-			return false, fmt.Errorf("%w: missing assignment for PodSet %q", errInconsistentPodSetAssignments, ps.Name)
-		}
+
 		if ptr.Deref(psa.Count, ps.Count) > 0 {
 			return true, nil
 		}
@@ -789,23 +791,68 @@ func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfi
 	return false, nil
 }
 
-func requiredPodSets(podSets []kueue.PodSet, resources []corev1.ResourceName) []kueue.PodSetReference {
+func requiredPodSets(
+	podSets []kueue.PodSet,
+	psAssignments map[kueue.PodSetReference]*kueue.PodSetAssignment,
+	resources []corev1.ResourceName,
+) ([]kueue.PodSetReference, error) {
 	resourcesSet := sets.New(resources...)
 	users := make([]kueue.PodSetReference, 0, len(podSets))
 	for i := range podSets {
 		ps := &podSets[i]
-		if ps.Count > 0 && (len(resources) == 0 || podUses(&ps.Template.Spec, resourcesSet)) {
-			users = append(users, ps.Name)
+
+		psa, err := managedPodSetAssignment(ps, psAssignments, resourcesSet)
+		if err != nil {
+			return nil, err
 		}
+		if psa == nil {
+			continue
+		}
+
+		users = append(users, ps.Name)
 	}
-	return users
+	return users, nil
 }
 
-// podUses reports whether the pod or any of its containers or init
-// containers requests or limits at least one of the resources in resourceSet.
-func podUses(pod *corev1.PodSpec, resourceSet sets.Set[corev1.ResourceName]) bool {
+func managedPodSetAssignment(
+	ps *kueue.PodSet,
+	psAssignments map[kueue.PodSetReference]*kueue.PodSetAssignment,
+	managedResources sets.Set[corev1.ResourceName],
+) (*kueue.PodSetAssignment, error) {
+	if ps.Count <= 0 {
+		return nil, nil
+	}
+	psa, found := psAssignments[ps.Name]
+	var resourceUsage corev1.ResourceList
+	if found {
+		resourceUsage = psa.ResourceUsage
+	}
+	if managedResources.Len() > 0 &&
+		!podUses(&ps.Template.Spec, resourceUsage, managedResources) {
+		return nil, nil
+	}
+	if !found {
+		return nil, fmt.Errorf("%w: missing assignment for PodSet %q", errInconsistentPodSetAssignments, ps.Name)
+	}
+	return psa, nil
+}
+
+// podUses reports whether the pod, or any of its containers or init
+// containers, requests or limits a resource in resourceSet.
+// It also matches resources with a non-zero quantity in resourceUsage, the
+// PodSet's admitted usage, such as DRA logical resources.
+func podUses(
+	pod *corev1.PodSpec,
+	resourceUsage corev1.ResourceList,
+	resourceSet sets.Set[corev1.ResourceName],
+) bool {
 	if pod.Resources != nil && resourceRequirementsUseAny(pod.Resources, resourceSet) {
 		return true
+	}
+	for name, quantity := range resourceUsage {
+		if resourceSet.Has(name) && !quantity.IsZero() {
+			return true
+		}
 	}
 	for i := range pod.InitContainers {
 		if resourceRequirementsUseAny(&pod.InitContainers[i].Resources, resourceSet) {
@@ -1461,17 +1508,17 @@ func requestedPodSets(
 	previousCounts workload.PodSetsCounts,
 ) ([]MergedPodSet, error) {
 	log := ctrl.LoggerFrom(ctx)
-	expectedPodSets := requiredPodSets(wl.Spec.PodSets, prcSpec.ManagedResources)
 	psaMap := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(p *kueue.PodSetAssignment) kueue.PodSetReference { return p.Name })
 	podSetMap := utilslices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
 
+	expectedPodSets, err := requiredPodSets(wl.Spec.PodSets, psaMap, prcSpec.ManagedResources)
+	if err != nil {
+		return nil, err
+	}
+
 	requested := []MergedPodSet{}
 	for _, psName := range expectedPodSets {
-		ps, psFound := podSetMap[psName]
-		psa, psaFound := psaMap[psName]
-		if !psFound || !psaFound {
-			return nil, errInconsistentPodSetAssignments
-		}
+		ps, psa := podSetMap[psName], psaMap[psName]
 
 		count := ptr.Deref(psa.Count, ps.Count)
 		if count <= 0 {
