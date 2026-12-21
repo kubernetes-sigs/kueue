@@ -17,7 +17,7 @@ From the repository root:
 make site-server
 ```
 
-See [`site/README.md`](https://github.com/kubernetes-sigs/kueue/blob/main/site/README.md) for Hugo version requirements and Netlify parity notes.
+Hugo and Node.js versions and Netlify build settings are configured in [`netlify.toml`](https://github.com/kubernetes-sigs/kueue/blob/main/netlify.toml).
 
 ## Netlify deploy previews
 
@@ -31,12 +31,13 @@ Wait for the `deploy/netlify` GitHub commit status to succeed on your PR head co
 
 ## Link verification
 
-Broken documentation links are checked in two ways:
+Broken documentation links are checked in three ways:
 
 1. **Periodic job** — `periodic-kueue-verify-website-links-main` crawls the live site daily.
 2. **Presubmit job** — `pull-kueue-verify-website-links-preview-main` crawls your PR's Netlify preview.
+3. **Repository check** — `make verify` (via `make markdown-links`) checks relative links, anchors, and links to this repository in Markdown files offline with [lychee](https://github.com/lycheeverse/lychee). It runs in `pull-kueue-verify-main`, so it blocks merge.
 
-For website PRs, after Netlify succeeds, trigger the presubmit on your pull request:
+For website PRs, after Netlify succeeds, trigger the preview presubmit (item 2) on your pull request:
 
 ```text
 /test pull-kueue-verify-website-links-preview-main
@@ -48,6 +49,7 @@ Locally:
 
 ```bash
 make verify-website-links
+make markdown-links
 ```
 
 For details on scripts, skip conditions, and environment variables, see [`hack/testing/linkchecker/README.md`](https://github.com/kubernetes-sigs/kueue/blob/main/hack/testing/linkchecker/README.md).
