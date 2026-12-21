@@ -271,7 +271,6 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
 			Annotation(constants.GroupServingAnnotationKey, constants.GroupServingAnnotationValue).
 			Gate(constants.SchedulingGateName).
-			KueueFinalizer().
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
 
@@ -325,7 +324,6 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
 			Annotation(constants.GroupServingAnnotationKey, constants.GroupServingAnnotationValue).
 			Gate(constants.SchedulingGateName).
-			KueueFinalizer().
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
 
