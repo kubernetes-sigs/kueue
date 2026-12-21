@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -3690,13 +3691,7 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 
 			for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
 				err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{})
-				wantExists := false
-				for _, name := range tc.wantVariantsMid {
-					if name == v.Name {
-						wantExists = true
-						break
-					}
-				}
+				wantExists := slices.Contains(tc.wantVariantsMid, v.Name)
 				if wantExists && err != nil {
 					t.Errorf("variant %s should still exist after first reconcile, got err: %v", v.Name, err)
 				}
