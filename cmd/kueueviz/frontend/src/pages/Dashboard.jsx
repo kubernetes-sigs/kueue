@@ -96,7 +96,7 @@ const DashboardView = () => {
   const [pageSize, setPageSize] = useState(25);
   const [snapshot, setSnapshot] = useState(null);
   const [kueueData, setKueueData] = useState(null);
-  const notifiedPreemptions = useRef(new Map());
+  const notifiedPreemptionsRef = useRef(new Map());
   const onSnapshot = useCallback((next) => {
     setSnapshot(next);
     if (next.data) setKueueData(next.data);
@@ -140,15 +140,16 @@ const DashboardView = () => {
       )
     ).length;
 
-  useEffect(() => {
+  const showPage = (index) => {
+    setPage(index);
     setExpandedRows({});
     setExpandAll(false);
-  }, [dashboardUrl]);
+  };
 
-  useEffect(() => {
-    if (!loading && snapshot?.data && pagination && pagination.page !== page)
-      setPage(pagination.page);
-  }, [pagination, page, loading, snapshot]);
+  if (!loading && pagination && pagination.page !== page) {
+    // The backend clamps the page when live deletions remove the requested one.
+    showPage(pagination.page);
+  }
 
   useEffect(() => {
     const preemptions =
@@ -165,8 +166,8 @@ const DashboardView = () => {
         }));
     preemptions.forEach((preemption) => {
       const transition = `${preemption.lastTransitionTime || ""}:${preemption.reason}`;
-      if (notifiedPreemptions.current.get(preemption.uid) === transition) return;
-      notifiedPreemptions.current.set(preemption.uid, transition);
+      if (notifiedPreemptionsRef.current.get(preemption.uid) === transition) return;
+      notifiedPreemptionsRef.current.set(preemption.uid, transition);
       toast.error(`Workload ${preemption.name} was preempted: ${preemption.reason}`, {
         toastId: `${preemption.uid}:${transition}`,
       });
@@ -198,11 +199,14 @@ const DashboardView = () => {
     return (
       <Tooltip
         title={splitPreemptionMessage(preemptedText, workloadsByUid).map((segment, index) =>
+          // Segments are re-split from a string, so their index is their identity.
           segment.to ? (
+            // eslint-disable-next-line @eslint-react/no-array-index-key
             <Link key={index} to={segment.to}>
               {segment.text}
             </Link>
           ) : (
+            // eslint-disable-next-line @eslint-react/no-array-index-key
             <span key={index}>{segment.text}</span>
           )
         )}
@@ -359,7 +363,7 @@ const DashboardView = () => {
                         value={selectedNamespace}
                         onChange={(e) => {
                           setSelectedNamespace(e.target.value);
-                          setPage(0);
+                          showPage(0);
                         }}
                         inputProps={{ "aria-label": "Filter by namespace" }}
                         displayEmpty
@@ -554,10 +558,10 @@ const DashboardView = () => {
             page={pagination.page}
             rowsPerPage={pagination.pageSize}
             rowsPerPageOptions={[25, 50, 100]}
-            onPageChange={(_, nextPage) => setPage(nextPage)}
+            onPageChange={(_, nextPage) => showPage(nextPage)}
             onRowsPerPageChange={(event) => {
               setPageSize(Number(event.target.value));
-              setPage(0);
+              showPage(0);
             }}
           />
         )}
