@@ -4970,6 +4970,101 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			}
 		})
 	}
+
+	// A spec update bumps metadata.generation. PushOrUpdate skips it while the
+	// workload is inflight, so the scheduler gives back an evaluation of the old
+	// spec, and RequeueWorkload is the only place that can see the new one.
+	specUpdateCases := map[string]struct {
+		mutateSpec    func(w *kueue.Workload)
+		requeueReason RequeueReason
+		wantActive    bool
+	}{
+		"spec changed while inflight": {
+			mutateSpec: func(w *kueue.Workload) {
+				w.Spec.PodSets[0].Count = 3
+			},
+			requeueReason: RequeueReasonNoFit,
+			wantActive:    true,
+		},
+		"unchanged spec stays inadmissible": {
+			requeueReason: RequeueReasonNoFit,
+			wantActive:    false,
+		},
+		"namespace mismatch stays inadmissible after spec changed while inflight": {
+			mutateSpec: func(w *kueue.Workload) {
+				w.Spec.PodSets[0].Count = 3
+			},
+			requeueReason: RequeueReasonNamespaceMismatch,
+			wantActive:    false,
+		},
+	}
+	for name, tc := range specUpdateCases {
+		t.Run(name, func(t *testing.T) {
+			clk := testingclock.NewFakeClock(time.Now())
+			wl := utiltestingapi.MakeWorkload("a", "earth").
+				Queue("foo").
+				Generation(1).
+				Obj()
+			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+			lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("cq").Obj()
+			cl := utiltesting.NewFakeClient(wl, lq, cq)
+			manager := NewManagerForUnitTests(cl, nil, WithClock(clk), WithPreemptionExpectations(preemptexpectations.New()))
+			ctx, log := utiltesting.ContextWithLog(t)
+			if err := manager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Failed adding queue: %v", err)
+			}
+			if err := manager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed adding clusterQueue: %v", err)
+			}
+
+			popped := popOneHead(t, manager, "cq")
+			if popped == nil || workload.Key(popped.Obj) != "earth/a" {
+				t.Fatalf("checked out %v, want earth/a", popped)
+			}
+
+			cqImpl := manager.getClusterQueue("cq")
+			wantWl := wl
+			if tc.mutateSpec != nil {
+				var w kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(popped.Obj), &w); err != nil {
+					t.Fatalf("Failed getting workload: %v", err)
+				}
+				tc.mutateSpec(&w)
+				// The fake client does not bump the generation on spec updates.
+				w.Generation++
+				if err := cl.Update(ctx, &w); err != nil {
+					t.Fatalf("Failed updating workload: %v", err)
+				}
+				if err := manager.AddOrUpdateWorkload(ctx, log, &w); err != nil {
+					t.Fatalf("Failed updating workload in queue manager: %v", err)
+				}
+				wantWl = &w
+			}
+
+			if !manager.RequeueWorkload(ctx, &popped.Info, tc.requeueReason, QuotaReservedReason(kueue.WorkloadQuotaReservedReasonWaitingForQuota)) {
+				t.Fatal("RequeueWorkload did not requeue the workload")
+			}
+			if tc.wantActive {
+				if got := cqImpl.workloads.GetActive("earth/a"); got == nil {
+					t.Error("workload whose spec changed while inflight was not placed in active heap")
+				} else if diff := gocmp.Diff(wantWl, got.Obj, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("active workload mismatch (-want,+got):\n%s", diff)
+				}
+				if cqImpl.workloads.inadmissible.hasKey("earth/a") {
+					t.Error("workload whose spec changed while inflight was placed in inadmissible")
+				}
+			} else {
+				if cqImpl.workloads.GetActive("earth/a") != nil {
+					t.Error("workload was unexpectedly placed in active heap")
+				}
+				if got := cqImpl.workloads.GetInadmissible("earth/a"); got == nil {
+					t.Error("workload was not placed in inadmissible")
+				} else if diff := gocmp.Diff(wantWl, got.Obj, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("inadmissible workload mismatch (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
 }
 
 // TestDeleteLocalQueueReleasesInflight covers deleting a LocalQueue while one of

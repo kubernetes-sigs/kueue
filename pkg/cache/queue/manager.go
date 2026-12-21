@@ -930,6 +930,10 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	// status updates do not bump metadata.generation, so PushOrUpdate cannot
 	// detect them via LastEvaluatedGeneration if the update arrived while inflight.
 	statusChanged := admissibilityStatusChanged(info.Obj, &w)
+	// A spec update that arrived while inflight was skipped by PushOrUpdate, so
+	// this requeue is the only place that sees it. The scheduler evaluated the
+	// generation it popped, not this one.
+	specChangedSinceEval := info.LastEvaluatedGeneration != 0 && w.Generation != info.LastEvaluatedGeneration
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -941,7 +945,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 
 	var requeueImmediate bool
 	if reason != RequeueReasonNamespaceMismatch {
-		requeueImmediate = draRequestsRefreshed || statusChanged
+		requeueImmediate = draRequestsRefreshed || statusChanged || specChangedSinceEval
 	}
 	var added bool
 	if requeueImmediate {
