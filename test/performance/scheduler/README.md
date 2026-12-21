@@ -251,3 +251,24 @@ default is used. For example:
 ```bash
 SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 SCALABILITY_REFILL_BUDGET=2 make run-tas-performance-scheduler
 ```
+
+### TAS scenarios for refill
+
+Two TAS configs exercise refill where topology placement decides admission. They have no `rangespec.yaml`
+and no make target of their own; run them through `SCALABILITY_TAS_GENERATOR_CONFIG`:
+
+- `configs/tas-contended/generator.yaml`: 16 ClusterQueues whose nominal quota adds up to twice the topology's
+  capacity, with host-sized and half-rack workloads that must stay within one node or one rack. The topology,
+  not quota, decides whether a workload is admitted.
+- `configs/tas-backlog/generator.yaml`: one ClusterQueue with a deep backlog that borrows the quota of 15
+  others, in a topology with room for all of it. This is the control without topology contention.
+
+In both, workloads run longer than the 1 s default batch period of the inadmissible requeue. With shorter
+runtimes, a full ClusterQueue waits idle for its next requeue, so the run would measure that wait rather than
+the scheduler.
+
+```bash
+SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
+  SCALABILITY_TAS_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/tas-contended/generator.yaml \
+  SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-tas-performance-scheduler
+```
