@@ -31,6 +31,7 @@
     "react-toastify": "^11.1.0"
   },
   "devDependencies": {
+    "@eslint-react/eslint-plugin": "^5.30.9",
     "@eslint/js": "^10.0.1",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.3",

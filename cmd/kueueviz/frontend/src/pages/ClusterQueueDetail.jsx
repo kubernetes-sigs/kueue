@@ -196,10 +196,10 @@ const ClusterQueueDetail = () => {
                 </TableRow>
               </TableHead>
               <TableBody>
-                {clusterQueue.spec.resourceGroups.map((group, groupIndex) => (
-                  <React.Fragment key={`resourceGroup-${groupIndex}`}>
+                {clusterQueue.spec.resourceGroups.map((group) => (
+                  <React.Fragment key={group.coveredResources.join(",")}>
                     {group.flavors.map((flavor) => (
-                      <React.Fragment key={`${groupIndex}-${flavor.name}`}>
+                      <React.Fragment key={flavor.name}>
                         {flavor.resources?.map((resource, resourceIndex) => {
                           const usageFlavor = clusterQueue.status?.flavorsUsage?.find(
                             (f) => f.name === flavor.name
@@ -253,7 +253,7 @@ const ClusterQueueDetail = () => {
                           };
 
                           return (
-                            <TableRow key={`${groupIndex}-${flavor.name}-${resource.name}`}>
+                            <TableRow key={resource.name}>
                               {resourceIndex === 0 && (
                                 <TableCell rowSpan={flavor.resources.length}>
                                   <Link to={`/resource-flavor/${flavor.name}`}>{flavor.name}</Link>
@@ -335,7 +335,7 @@ const ClusterQueueDetail = () => {
                       </TableRow>
                     )}
                     {reservations.map((reservation, resIndex) => (
-                      <React.Fragment key={`${queue.name}-reservation-${resIndex}`}>
+                      <React.Fragment key={reservation.name}>
                         {reservation.resources.map((resource, resResourceIndex) => (
                           <TableRow key={`${queue.name}-${reservation.name}-${resource.name}`}>
                             {/* Display Queue Name with rowSpan across all flavors and resources */}
