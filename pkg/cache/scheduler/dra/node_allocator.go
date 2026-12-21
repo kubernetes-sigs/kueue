@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/dynamic-resource-allocation/structured"
 )
@@ -44,7 +45,7 @@ type nodeAllocators struct {
 	state       *deviceState
 	classLister structured.DeviceClassLister
 	celCache    *dracel.Cache
-	slices      map[poolKey][]*resourceapi.ResourceSlice
+	slices      map[poolKey][]*draapi.ResourceSlice
 	pools       *slicePools
 }
 
@@ -55,7 +56,16 @@ type nodeAllocator struct {
 
 func newNodeAllocators(ctx context.Context, features structured.Features, state *deviceState, classLister structured.DeviceClassLister,
 	deviceSlices []*resourceapi.ResourceSlice, celCache *dracel.Cache, pools *slicePools) (*nodeAllocators, error) {
-	shared, err := structured.NewAllocator(ctx, features, state.allocated, classLister, deviceSlices, celCache)
+	// The allocator reads slices in the form of the DRA library, as kube-scheduler
+	// does.
+	allocatorSlices := make([]*draapi.ResourceSlice, len(deviceSlices))
+	for i, slice := range deviceSlices {
+		allocatorSlices[i] = new(draapi.ResourceSlice)
+		if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(slice, allocatorSlices[i], nil); err != nil {
+			return nil, fmt.Errorf("converting ResourceSlice %q: %w", slice.Name, err)
+		}
+	}
+	shared, err := structured.NewAllocator(ctx, features, state.allocated, classLister, allocatorSlices, celCache)
 	if err != nil {
 		return nil, err
 	}
@@ -67,13 +77,13 @@ func newNodeAllocators(ctx context.Context, features structured.Features, state 
 		state:        state,
 		classLister:  classLister,
 		celCache:     celCache,
-		slices:       make(map[poolKey][]*resourceapi.ResourceSlice),
+		slices:       make(map[poolKey][]*draapi.ResourceSlice),
 		pools:        pools,
 	}
 	countedPools := sets.New[poolKey]()
-	for _, slice := range deviceSlices {
+	for i, slice := range deviceSlices {
 		pool := slicePoolKey(slice)
-		a.slices[pool] = append(a.slices[pool], slice)
+		a.slices[pool] = append(a.slices[pool], allocatorSlices[i])
 		if usesCounters(slice) {
 			countedPools.Insert(pool)
 		}
@@ -102,7 +112,7 @@ func (a *nodeAllocators) forNode(ctx context.Context, node *corev1.Node) (struct
 	if cached, found := a.byNode[node.Name]; found && cached.generation == generation {
 		return cached.allocator, nil
 	}
-	var nodeSlices []*resourceapi.ResourceSlice
+	var nodeSlices []*draapi.ResourceSlice
 	for _, pool := range a.pools.forNode(node.Name) {
 		nodeSlices = append(nodeSlices, a.slices[pool]...)
 	}

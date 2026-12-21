@@ -115,7 +115,7 @@ func NewTopologyInformerWithOptions(client versioned.Interface, options internal
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedTopologyInformerWithOptions(client versioned.Interface, options internalinterfaces.InformerOptions) TopologyIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "topologys"}
+	gvr := schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "topologies"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*apiskueuev1beta2.Topology](cache.NewSharedIndexInformerWithOptions(

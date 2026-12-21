@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	storagelisters "k8s.io/client-go/listers/storage/v1"
-	"k8s.io/component-helpers/resource"
 	"k8s.io/component-helpers/storage/ephemeral"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -72,6 +71,7 @@ func (d *stateData) Clone() fwk.StateData {
 // In the Filter phase, pod binding cache is created for the pod and used in
 // Reserve and PreBind phases.
 type VolumeBinding struct {
+	fh          fwk.Handle
 	Binder      SchedulerVolumeBinder
 	PVCLister   corelisters.PersistentVolumeClaimLister
 	classLister storagelisters.StorageClassLister
@@ -262,9 +262,12 @@ func (pl *VolumeBinding) isSchedulableAfterCSIStorageCapacityChange(logger klog.
 		"volumeLimit(old)", oldLimit,
 	)
 
-	if newLimit != nil && (oldLimit == nil || newLimit.Value() > oldLimit.Value()) {
-		logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
-		return fwk.Queue, nil
+	if newLimit != nil {
+		newLimitCopy := *newLimit
+		if oldLimit == nil || newLimitCopy.Cmp(*oldLimit) > 0 {
+			logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
+			return fwk.Queue, nil
+		}
 	}
 
 	logger.V(5).Info("CSIStorageCapacity was updated, but it doesn't make this pod schedulable")
@@ -349,9 +352,6 @@ func (pl *VolumeBinding) podHasPVCs(pod *v1.Pod) (bool, error) {
 // immediate PVCs bound. If not all immediate PVCs are bound, an
 // UnschedulableAndUnresolvable is returned.
 func (pl *VolumeBinding) PreFilter(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
-	if pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && resource.IsPodResizeDeferred(pod) {
-		return nil, fwk.NewStatus(fwk.Skip)
-	}
 	logger := klog.FromContext(ctx)
 	// If pod does not reference any PVC, we don't need to do anything.
 	if hasPVC, err := pl.podHasPVCs(pod); err != nil {
@@ -416,9 +416,6 @@ func getStateData(cs fwk.CycleState) (*stateData, error) {
 // The predicate returns true if all bound PVCs have compatible PVs with the node, and if all unbound
 // PVCs can be matched with an available and node-compatible PV.
 func (pl *VolumeBinding) Filter(ctx context.Context, cs fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
-	if pl.fts.EnableInPlacePodVerticalScalingSchedulerPreemption && resource.IsPodResizeDeferred(pod) {
-		return nil
-	}
 	logger := klog.FromContext(ctx)
 	node := nodeInfo.Node()
 
@@ -585,6 +582,14 @@ func (pl *VolumeBinding) PreBind(ctx context.Context, cs fwk.CycleState, pod *v1
 	if !ok {
 		return fwk.AsStatus(fmt.Errorf("%w %q", errNoPodVolumeForNode, nodeName))
 	}
+	// Unreserve only reverts assumed cache state, not the API updates below.
+	// Once binding starts, preemption must delete the pod instead of canceling
+	// its binding cycle so that generic ephemeral volumes can be reclaimed.
+	if pl.fh != nil {
+		if bindingPod := pl.fh.GetPodInPreBind(pod.UID); bindingPod != nil && !bindingPod.MarkPrebound() {
+			return fwk.AsStatus(context.Cause(ctx))
+		}
+	}
 	logger := klog.FromContext(ctx)
 	logger.V(5).Info("Trying to bind volumes for pod", "pod", klog.KObj(pod))
 	err = pl.Binder.BindPodVolumes(ctx, pod, podVolumes)
@@ -650,6 +655,7 @@ func New(ctx context.Context, plArgs runtime.Object, fh fwk.Handle, fts feature.
 		scorer = buildScorerFunction(shape)
 	}
 	return &VolumeBinding{
+		fh:          fh,
 		Binder:      binder,
 		PVCLister:   pvcInformer.Lister(),
 		classLister: storageClassInformer.Lister(),

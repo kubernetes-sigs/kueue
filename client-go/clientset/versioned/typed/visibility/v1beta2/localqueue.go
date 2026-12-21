@@ -41,6 +41,7 @@ type LocalQueueInterface interface {
 	Create(ctx context.Context, localQueue *visibilityv1beta2.LocalQueue, opts v1.CreateOptions) (*visibilityv1beta2.LocalQueue, error)
 	Update(ctx context.Context, localQueue *visibilityv1beta2.LocalQueue, opts v1.UpdateOptions) (*visibilityv1beta2.LocalQueue, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts v1.DeleteOptions) (v1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*visibilityv1beta2.LocalQueue, error)
 	List(ctx context.Context, opts v1.ListOptions) (*visibilityv1beta2.LocalQueueList, error)

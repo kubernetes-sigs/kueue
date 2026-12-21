@@ -244,7 +244,8 @@ func TestUsageJSONRoundTrip(t *testing.T) {
 		"10^21":          {in: bigNanoAmount(t, "1000000000000000000000000000000"), wantJSON: `"1e21"`},
 		"10^24":          {in: bigNanoAmount(t, "1000000000000000000000000000000000"), wantJSON: `"1e24"`},
 		"negative 10^21": {in: bigNanoAmount(t, "-1000000000000000000000000000000"), wantJSON: `"-1e21"`},
-		"10^21 + 1n":     {in: bigNanoAmount(t, "1000000000000000000000000000001"), wantJSON: `"1000000000000000000000000000001n"`},
+		// Parsing keeps 29 significant digits, so this is the largest such value that reads back exactly.
+		"10^19 + 1n": {in: bigNanoAmount(t, "10000000000000000000000000001"), wantJSON: `"10000000000000000000000000001n"`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

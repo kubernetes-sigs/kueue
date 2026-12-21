@@ -115,7 +115,7 @@ func NewWorkloadPriorityClassInformerWithOptions(client versioned.Interface, opt
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedWorkloadPriorityClassInformerWithOptions(client versioned.Interface, options internalinterfaces.InformerOptions) WorkloadPriorityClassIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloadpriorityclasss"}
+	gvr := schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloadpriorityclasses"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*apiskueuev1beta2.WorkloadPriorityClass](cache.NewSharedIndexInformerWithOptions(

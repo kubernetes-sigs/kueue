@@ -25,7 +25,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -232,11 +231,11 @@ func (c *contractEnforcer) RemovePodGroup(ctx context.Context, pg *schedulingv1b
 	return c.impl.RemovePodGroup(ctx, pg)
 }
 
-func (c *contractEnforcer) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (c *contractEnforcer) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	return c.impl.AddCompositePodGroup(ctx, cpg)
 }
 
-func (c *contractEnforcer) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (c *contractEnforcer) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	return c.impl.RemoveCompositePodGroup(ctx, cpg)
 }
 

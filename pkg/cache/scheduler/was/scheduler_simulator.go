@@ -25,7 +25,6 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -56,7 +55,7 @@ type wasSimulator struct {
 	// AddCompositePodGroup so they can be replayed onto emptyCluster when it is
 	// lazily initialized.
 	podGroups          map[client.ObjectKey]*schedulingv1beta1.PodGroup
-	compositePodGroups map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup
+	compositePodGroups map[client.ObjectKey]*schedulingv1beta1.CompositePodGroup
 }
 
 // lazyCluster builds its cluster on first use, so cycles that never ask do not
@@ -133,10 +132,11 @@ func (s *wasSimulator) FindFeasibleNodes(
 	if err != nil {
 		return nil, err
 	}
-	feasibleNodeNames, _, err := cluster.CanSchedulePod(ctx, dummyPod, placement)
+	feasibility, err := cluster.CanSchedulePod(ctx, dummyPod, placement)
 	if err != nil {
 		return nil, err
 	}
+	feasibleNodeNames := feasibility.FeasibleNodeNames
 
 	for _, nodeName := range feasibleNodeNames {
 		leaf := candidateLeaves[nodeName]
@@ -283,7 +283,7 @@ func (s *wasSimulator) RemovePodGroup(ctx context.Context, pg *schedulingv1beta1
 	return nil
 }
 
-func (s *wasSimulator) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (s *wasSimulator) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	if err := s.wasSnapshot.AddCompositePodGroup(ctx, cpg); err != nil {
 		return err
 	}
@@ -296,7 +296,7 @@ func (s *wasSimulator) AddCompositePodGroup(ctx context.Context, cpg *scheduling
 	return nil
 }
 
-func (s *wasSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (s *wasSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	if err := s.wasSnapshot.RemoveCompositePodGroup(ctx, cpg); err != nil {
 		return err
 	}

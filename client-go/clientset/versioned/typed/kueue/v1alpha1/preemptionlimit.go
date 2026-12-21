@@ -43,6 +43,7 @@ type PreemptionLimitInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, preemptionLimit *kueuev1alpha1.PreemptionLimit, opts v1.UpdateOptions) (*kueuev1alpha1.PreemptionLimit, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts v1.DeleteOptions) (v1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*kueuev1alpha1.PreemptionLimit, error)
 	List(ctx context.Context, opts v1.ListOptions) (*kueuev1alpha1.PreemptionLimitList, error)

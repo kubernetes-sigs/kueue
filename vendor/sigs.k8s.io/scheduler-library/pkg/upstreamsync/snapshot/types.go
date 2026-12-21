@@ -17,6 +17,7 @@ package snapshot
 import (
 	v1 "k8s.io/api/core/v1"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/scheduler-library/pkg/preemption"
 )
 
@@ -84,8 +85,29 @@ type SchedulingResult struct {
 	Status *fwk.Status
 	// SelectedNodeName is the node the pod was scheduled on, empty if it was not scheduled.
 	SelectedNodeName string
-	// CycleState is the state of the scheduling cycle.
+	// CycleState holds the per-cycle plugin data recorded during scheduling, which is used
+	// to reserve or unreserve the pod. It is nil when [ClusterSnapshot.ScheduleWorkload]
+	// requires preemption of new victims, because those victims are still in the snapshot
+	// and reserving the pod requires removing them first, which invalidates the cycle state.
+	// When waiting only on [WorkloadPreemptionOptions.CommittedVictims], those victims have
+	// already been removed from the snapshot, so CycleState remains populated.
 	CycleState fwk.CycleState
+}
+
+// FeasibilityResult is the result of ClusterSnapshot.CanSchedulePod.
+type FeasibilityResult struct {
+	// FeasibleNodeNames are the nodes of the placement the pod can be scheduled on, in no
+	// particular order.
+	FeasibleNodeNames []string
+	// CycleState holds the data the plugins stored while pre-filtering and filtering, which the
+	// node names alone do not carry. The DynamicResources plugin, for example, stores the devices
+	// it would allocate on each node, which state.ClusterState.AssumeAndReserve needs to reserve
+	// one of the feasible nodes. It is nil when an error is returned or the placement has no nodes.
+	CycleState fwk.CycleState
+	// Diagnosis explains why the remaining nodes of the placement were rejected. It is nil when
+	// the placement has no nodes or the call fails before it looks for feasible nodes, and it can
+	// be set together with a returned error.
+	Diagnosis *framework.Diagnosis
 }
 
 // Unpreemption is the handle returned by ClusterSnapshot.PreemptPods, allowing the preempted pods
@@ -176,7 +198,7 @@ type WorkloadSchedulingResult struct {
 	WaitingForPreemption bool
 
 	// PreemptionVictims is the final set of new victims determined by the scheduling algorithm to be required for the workload to fit.
-	// It is a subset of victims specified in [WorkloadPreemptionOptions.PotentialVictims] (excluding [WorkloadPreemptionOptions.CommittedVictims]),
+	// It is a subset of the exact caller-provided instances from [WorkloadPreemptionOptions.PotentialVictims] (excluding [WorkloadPreemptionOptions.CommittedVictims]),
 	// and is empty when the workload fits without preemption (Pass 1) or by waiting only on CommittedVictims (Pass 2).
 	PreemptionVictims []PreemptionVictim
 }

@@ -25,7 +25,6 @@ import (
 	"slices"
 	"strings"
 
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -69,7 +68,7 @@ func (e *ErrUnsupportableWorkload) Error() string {
 // and functions mapping each pod to its leaf PodGroup and index.
 type WorkloadVirtualPodGroups struct {
 	PodGroups          []*schedulingv1beta1.PodGroup
-	CompositePodGroups []*schedulingv1alpha3.CompositePodGroup
+	CompositePodGroups []*schedulingv1beta1.CompositePodGroup
 	LeafPGForPod       func(podSetName kueue.PodSetReference, replicaIdx int) string
 	// PodIndexOffset returns the offset added to the pod indexes of a PodSet whose pods share
 	// a leaf PodGroup with pods of the PodSets listed before it in the same PodSet group, so
@@ -145,19 +144,19 @@ func newVPG(name schedulingGroupName, namespace, topology string, count int32) *
 }
 
 // newVCPG creates a CompositePodGroup with gang group count and optional topology constraint
-func newVCPG(name schedulingGroupName, namespace, topology string, groupCount int32) *schedulingv1alpha3.CompositePodGroup {
-	cpg := &schedulingv1alpha3.CompositePodGroup{
+func newVCPG(name schedulingGroupName, namespace, topology string, groupCount int32) *schedulingv1beta1.CompositePodGroup {
+	cpg := &schedulingv1beta1.CompositePodGroup{
 		Name:      string(name),
 		Namespace: namespace,
-		Spec: schedulingv1alpha3.CompositePodGroupSpec{
-			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: groupCount},
+		Spec: schedulingv1beta1.CompositePodGroupSpec{
+			SchedulingPolicy: schedulingv1beta1.CompositePodGroupSchedulingPolicy{
+				Gang: &schedulingv1beta1.CompositeGangSchedulingPolicy{MinGroupCount: groupCount},
 			},
 		},
 	}
 	if topology != "" {
-		cpg.Spec.SchedulingConstraints = &schedulingv1alpha3.CompositePodGroupSchedulingConstraints{
-			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: topology}},
+		cpg.Spec.SchedulingConstraints = &schedulingv1beta1.CompositePodGroupSchedulingConstraints{
+			Topology: []schedulingv1beta1.TopologyConstraint{{Key: topology}},
 		}
 	}
 	return cpg
@@ -235,7 +234,7 @@ type virtualPodGroupFactory struct {
 	wl          *kueue.Workload
 	podToLeafPG map[kueue.PodSetReference]podSetLeafMapping
 	vpgMap      map[schedulingGroupName]*schedulingv1beta1.PodGroup
-	vcpgMap     map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup
+	vcpgMap     map[schedulingGroupName]*schedulingv1beta1.CompositePodGroup
 	cpgHeights  map[schedulingGroupName]int
 }
 
@@ -244,7 +243,7 @@ func newVirtualPodGroupFactory(wl *kueue.Workload) *virtualPodGroupFactory {
 		wl:          wl,
 		podToLeafPG: make(map[kueue.PodSetReference]podSetLeafMapping),
 		vpgMap:      make(map[schedulingGroupName]*schedulingv1beta1.PodGroup),
-		vcpgMap:     make(map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup),
+		vcpgMap:     make(map[schedulingGroupName]*schedulingv1beta1.CompositePodGroup),
 		cpgHeights:  make(map[schedulingGroupName]int),
 	}
 }
