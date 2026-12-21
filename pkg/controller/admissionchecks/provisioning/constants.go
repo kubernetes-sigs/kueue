@@ -17,9 +17,10 @@ limitations under the License.
 package provisioning
 
 const (
-	ConfigKind           = "ProvisioningRequestConfig"
-	CheckInactiveMessage = "the check is not active"
-	NoRequestNeeded      = "the provisioning request is not needed"
+	ConfigKind                 = "ProvisioningRequestConfig"
+	CheckInactiveMessage       = "the check is not active"
+	NoRequestNeeded            = "the provisioning request is not needed"
+	AdmittedBeforeCheckMessage = "the workload was admitted before the check was added"
 
 	// placeholderImage is set on every container and init container without an
 	// image in a ProvisioningRequest PodTemplate. It is never pulled. The tag
