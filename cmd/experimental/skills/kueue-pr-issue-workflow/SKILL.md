@@ -57,10 +57,14 @@ When the `release-note` fence is empty, is `NONE` on a user-visible behavior
 change, or restates the commit title, replace it with one user-facing
 sentence. Call [kueue-release-notes](../kueue-release-notes/SKILL.md) for
 wording, the narrow prefix, and the `ACTION REQUIRED:` shape. Do not run
-`/release-note-edit`. Put one sentence in the fence. Do not paste the
+`/release-note-edit`. Put one sentence in the fence, plus the
+`ACTION REQUIRED:` line when needed. Do not paste the
 Detailed, Concise, Balanced, or Rationale variants into the PR body. Use
 `ACTION REQUIRED:` when admission or validation can reject an existing
 object. Leave `NONE` for docs-only, test-only, and refactor-only diffs.
+Feature gate removals and stage or default changes are user-visible, even for
+Alpha: follow the feature gate section of
+[kueue-release-notes](../kueue-release-notes/SKILL.md).
 
 #### Test intent in Useful notes
 
