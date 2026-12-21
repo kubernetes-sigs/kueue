@@ -60,6 +60,15 @@ func (d *DeviceClassWrapper) Generation(generation int64) *DeviceClassWrapper {
 	return d
 }
 
+// Label sets a label.
+func (d *DeviceClassWrapper) Label(key, value string) *DeviceClassWrapper {
+	if d.Labels == nil {
+		d.Labels = map[string]string{}
+	}
+	d.Labels[key] = value
+	return d
+}
+
 // ExtendedResourceName sets the extended resource name.
 func (d *DeviceClassWrapper) ExtendedResourceName(name string) *DeviceClassWrapper {
 	d.Spec.ExtendedResourceName = new(name)
