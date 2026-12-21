@@ -3005,7 +3005,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest, []metav1.Condition{{
+				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{{
 					Type:    autoscaling.Provisioned,
 					Status:  metav1.ConditionTrue,
 					Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
