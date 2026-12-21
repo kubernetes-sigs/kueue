@@ -13,10 +13,10 @@ still fail the installation.
 
 Tools without a `module` in `data.json` are binary-only, for example lychee, and
 never fall back to a source build. The installer retries HTTP 408, 429, 618, and
-5xx responses and network failures with exponential backoff, for up to seven
-attempts (2s doubling, matching `hack/testing/retry.sh`), then fails. Missing
-releases (HTTP 404), unsupported platforms, and checksum failures fail
-immediately without retrying.
+5xx responses and network failures with exponential backoff, with the same
+attempts and backoff as `hack/testing/retry.sh`, then fails. Missing
+releases (HTTP 404), unsupported platforms, untrusted TLS certificates, and
+checksum failures fail immediately without retrying.
 
 Optional `data.json` fields:
 
@@ -26,8 +26,7 @@ Optional `data.json` fields:
   tools fail, and tools with a module build from source.
 - `checksums` maps each asset filename to its SHA256, pinning digests in
   `data.json` instead of downloading a checksum file. Each tool needs exactly one
-  of `checksum` or `checksums`, and an asset without an entry fails. Update the
-  digests together with the Make version.
+  of `checksum` or `checksums`, and an asset without an entry fails.
 
 Source installation requires the Go module and its dependencies to be available
 through the configured Go module proxy or cache. A failed source installation
