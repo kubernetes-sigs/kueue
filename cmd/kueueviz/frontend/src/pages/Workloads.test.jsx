@@ -108,6 +108,31 @@ describe("Workloads", () => {
     expect(screen.getByText("No workloads found in any namespace.")).toBeInTheDocument();
   });
 
+  it("shows referenced and legacy priority class names", () => {
+    renderPage({
+      data: {
+        workloads: {
+          items: [
+            wl("ns-1", "referenced", {
+              spec: { priorityClassRef: { name: "training" }, priorityClassName: "old" },
+            }),
+            wl("ns-2", "legacy", { spec: { priorityClassName: "batch" } }),
+          ],
+        },
+      },
+    });
+    expect(
+      within(screen.getByRole("link", { name: "referenced" }).closest("tr")).getByRole("cell", {
+        name: "training",
+      })
+    ).toBeVisible();
+    expect(
+      within(screen.getByRole("link", { name: "legacy" }).closest("tr")).getByRole("cell", {
+        name: "batch",
+      })
+    ).toBeVisible();
+  });
+
   it("renders the details of a workload", () => {
     renderPage({
       data: {
