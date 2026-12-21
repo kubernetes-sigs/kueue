@@ -208,7 +208,10 @@ func TestScaleDownWaitsForActiveOwnedPods(t *testing.T) {
 		fastQuotaRelease   bool
 		unannotated        bool
 		unreservedWorkload bool
-		wantWaitingForPods bool
+		// missingPriorityClass points the StatefulSet at a priority class that
+		// does not exist, so the priority sync fails during scale-down.
+		missingPriorityClass bool
+		wantWaitingForPods   bool
 	}{
 		"no pods": {},
 		"running pod retains quota": {
@@ -239,6 +242,10 @@ func TestScaleDownWaitsForActiveOwnedPods(t *testing.T) {
 		"unreserved workload converges to OnHold": {
 			unreservedWorkload: true,
 		},
+		"missing priority class does not drop the recheck for a terminating pod": {
+			hasPod: true, phase: corev1.PodRunning, ownerUID: "sts-uid",
+			deletionAge: time.Second, graceSeconds: 120, missingPriorityClass: true, wantWaitingForPods: true,
+		},
 	}
 
 	for name, tc := range cases {
@@ -246,9 +253,16 @@ func TestScaleDownWaitsForActiveOwnedPods(t *testing.T) {
 			now := time.Now()
 			features.SetFeatureGateDuringTest(t, features.FastQuotaReleaseInPodIntegration, tc.fastQuotaRelease)
 			ctx := t.Context()
-			sts := statefulsettesting.MakeStatefulSet("sts", "ns").UID("sts-uid").Replicas(0).Obj()
+			stsBuilder := statefulsettesting.MakeStatefulSet("sts", "ns").UID("sts-uid").Replicas(0)
+			if tc.missingPriorityClass {
+				stsBuilder.WorkloadPriorityClass("missing")
+			}
+			sts := stsBuilder.Obj()
 			wlBuilder := utiltestingapi.MakeWorkload(GetWorkloadName(sts.UID, sts.Name), sts.Namespace).
 				Queue("lq").OwnerReference(gvk, sts.Name, string(sts.UID))
+			if tc.missingPriorityClass {
+				wlBuilder.WorkloadPriorityClassRef("low").Priority(10)
+			}
 			if !tc.unreservedWorkload {
 				wlBuilder.ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now)
 			} else {
@@ -278,7 +292,7 @@ func TestScaleDownWaitsForActiveOwnedPods(t *testing.T) {
 			if err := SetupIndexes(ctx, utiltesting.AsIndexer(builder)); err != nil {
 				t.Fatalf("SetupIndexes() error = %v", err)
 			}
-			r := &Reconciler{client: builder.Build()}
+			r := &Reconciler{client: builder.Build(), record: &utiltesting.EventRecorder{}}
 			recheckAfter, err := r.reconcileWorkload(ctx, sts, wl)
 			if err != nil {
 				t.Fatalf("reconcileWorkload() error = %v", err)
