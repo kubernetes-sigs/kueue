@@ -183,6 +183,8 @@ func WaitForLeaderWorkerSetAvailability(ctx context.Context, k8sClient client.Cl
 }
 
 // Annotate both LWS webhook configurations to invalidate stale apiserver cache entries.
+// This must run after LWS injects its CA. LWS serves webhooks only after that, so
+// waitForLeaderWorkerSetWebhookOnEachPod guarantees it. If that check is removed, wait for the CA here.
 // TODO: Remove once CI uses kind images with the fix for kubernetes/kubernetes#142374.
 func refreshLWSWebhookConfigurations(ctx context.Context, c client.Client) error {
 	configs := []client.Object{
