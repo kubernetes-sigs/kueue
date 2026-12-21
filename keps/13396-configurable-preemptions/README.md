@@ -79,13 +79,10 @@ updates.
 -->
 
 This KEP introduces **Configurable Preemptions** in Kueue through the `PreemptionConfig` cluster-scoped CRD (with rate-limiting guardrails via `PreemptionLimit` moved to [KEP-16925](/keps/16925-preemption-limits/README.md)).
-This enables declarative preemption policies for scenarios unsupported by existing heuristics, including topology defragmentation, mission-critical "hero" workloads, classical and Fair Sharing preemption narrowed by custom selectors, and business SLA constraints.
-With `PreemptionConfig`, administrators configure triggers (quota or topology) and candidate selectors, including priority relations and an upper bound, priority classes, queue scope inclusion and exclusion, workload and ClusterQueue labels, numeric labels, time constraints (including queue-order time), and cohort borrowing (including hierarchical reclaim).
-A rule with `algorithm: BuiltIn` sends its candidates through the existing classical or Fair Sharing preemption, so a `PreemptionConfig` can express every `spec.preemption` policy and narrow it with selectors.
-Rules can be grouped into isolated passes (`spec.passes`) that roll back when they fail, and a pass can forbid the preemptor ClusterQueue from borrowing (`preemptorBorrowing: Forbidden`).
-Custom ordering, Fair Sharing checks on Configurable rules, and minimal trigger duration remain in [Future Work](FUTURE_WORK.md).
-In Alpha, `PreemptionConfig` is referenced via an annotation on the `ClusterQueue` (`kueue.x-k8s.io/preemption-config-name`), keeping the defaulting of `spec.preemption` intact; configurable preemption candidates are appended after the classical/fair sharing preemption candidates (or run standalone when `spec.preemption` policies are set to `Never`).
-For Beta+, both strategies will become mutually exclusive via a formal API field, and the annotation will be retired.
+It enables declarative preemption policies for scenarios unsupported by existing heuristics, including topology defragmentation, mission-critical "hero" workloads, business SLA constraints, and classical or Fair Sharing preemption narrowed and composed with custom rules.
+With `PreemptionConfig`, administrators define preemption triggers, candidate selection criteria (such as priority, queue and cohort scope, labels, time constraints, and cohort borrowing), and isolated preemption passes that roll back when pass-level constraints are not met, achieving feature parity with `ClusterQueue.spec.preemption`.
+Custom candidate ordering remains in [Future Work](FUTURE_WORK.md).
+In Alpha, a `ClusterQueue` references a `PreemptionConfig` via an annotation while preserving `spec.preemption` compatibility, transitioning to a mutually exclusive formal API field in Beta+.
 
 ## Motivation
 
