@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -876,11 +877,13 @@ var _ = ginkgo.Describe("TAS topology spreading with fair sharing refill", func(
 		})
 
 		ginkgo.By("freeing the quota in a single step", func() {
+			metrics.AdmissionAttemptsTotal.Reset()
 			integration.FinishWorkloads(ctx, k8sClient, blocker)
 		})
 
 		ginkgo.By("checking the two Workloads landed in different blocks", func() {
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, spread...)
+			behavioral.ExpectSuccessfulAdmissionAttempts(1, "==")
 			blocks := make([]string, 0, len(spread))
 			gomega.Eventually(func(g gomega.Gomega) {
 				blocks = blocks[:0]
