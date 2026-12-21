@@ -120,10 +120,10 @@ const (
 	//   because the job may run another Pod in the place of a succeeded one.
 	// - Keep: keep the node, because the job never runs another Pod in the place
 	//   of a succeeded one.
-	// Kueue reads the annotation from the Pods. When it starts a batch/v1 Job, or
-	// a JobSet or TrainJob that never restarts, it sets Keep on the Pod templates
-	// of Jobs whose completions don't exceed their parallelism, unless the user
-	// already set the annotation there.
+	// Kueue reads the annotation from the Pods. When it starts a batch/v1 Job that
+	// is not elastic, or a JobSet or TrainJob that never restarts, it sets Keep on
+	// the Pod templates of Jobs whose completions don't exceed their parallelism,
+	// unless the user already set the annotation there.
 	// This annotation is beta-level for the TASKeepNodeWithSucceededPods feature gate.
 	PodSetFailedNodeWithSucceededPodsAnnotation = "kueue.x-k8s.io/podset-failed-node-with-succeeded-pods"
 

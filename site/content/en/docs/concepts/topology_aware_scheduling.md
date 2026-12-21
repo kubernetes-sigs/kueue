@@ -268,7 +268,8 @@ failed when all of the workload's Pods assigned to it have succeeded and have th
 no other Pod runs in their place. When Kueue starts a job, it sets the annotation to
 `Keep` for a batch/v1 Job whose `completions` don't exceed its `parallelism`, unless
 the Pod template already has the annotation. With more `completions`, the Job runs its
-next Pod in the place of a succeeded one. Kueue does the same for the Jobs of a JobSet
+next Pod in the place of a succeeded one. Kueue doesn't set it for an elastic Job, which
+can lower its `parallelism` while it runs. Kueue does the same for the Jobs of a JobSet
 that cannot restart. A JobSet cannot restart when it has no `failurePolicy`, or has
 `maxRestarts: 0` and no `RestartJobSetAndIgnoreMaxRestarts` or
 `RestartJobAndIgnoreMaxRestarts` rule. A TrainJob runs as a JobSet, so the same
