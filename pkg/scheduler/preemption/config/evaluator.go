@@ -44,6 +44,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+var (
+	errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
+	errInitializeLimiter         = errors.New("cannot initialize preemption limiter")
+)
+
 // PreemptionEvaluator selects the preemption candidates according to the configuration.
 //
 // FindCandidates is its entry point, yielding the candidates selected by the rules
@@ -97,9 +102,8 @@ func NewPreemptionEvaluator(
 }
 
 // NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator of the given preemptor for
-// the given PreemptionConfig, within the given limitsSnapshot. It returns nil if
-// ConfigurablePreemptionLimits is enabled and limitsSnapshot is nil or a PreemptionLimit in
-// it is invalid.
+// the given PreemptionConfig, within the given limitsSnapshot. It returns an error if
+// ConfigurablePreemptionLimits is enabled and the snapshot is missing or contains an invalid limit.
 func NewEvaluatorForPreemptionConfig(
 	ctx context.Context,
 	log logr.Logger,
@@ -109,21 +113,20 @@ func NewEvaluatorForPreemptionConfig(
 	preemptionExpectations *expectations.Store,
 	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
-) *PreemptionEvaluator {
+) (*PreemptionEvaluator, error) {
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil
+			return nil, errLimitsSnapshotUnavailable
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfig.Name)
-			return nil
+			return nil, fmt.Errorf("%w: %w", errInitializeLimiter, err)
 		}
 	}
-	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering)
+	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering), nil
 }
 
 // HasRules returns whether the PreemptionConfig holds any rule at all. It only
