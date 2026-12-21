@@ -2691,9 +2691,9 @@ rejected field. A direct ResourceClaim reference gets `QuotaReserved` reason `Mi
 `Requeued` reason `Inadmissible` instead. With `UnadmittedWorkloadsObservability` disabled, every
 reason is `Inadmissible`.
 The Workload is pushed into neither the active nor the inadmissible queue.
-Kueue retries a Workload that the CEL device check rejects with backoff, and processes it again
-when a ResourceSlice is created, deleted, or its spec changes. It does not retry the
-rejections in the table above on a timer.
+Kueue retries a Workload that has too few matching devices with backoff, and processes any
+Workload the CEL device check rejects again when a ResourceSlice is created, deleted, or its
+spec changes. It does not retry the rejections in the table above on a timer.
 Once the cause is resolved, the Workload gets
 `{type: "Requeued", status: "True", reason: "DRAResourcesResolved"}` and moves to the scheduling
 flow. This is how an `exactly` request with unresolved DRA resources is handled today.

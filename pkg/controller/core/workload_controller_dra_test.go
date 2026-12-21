@@ -2415,12 +2415,17 @@ func TestResourceSliceHandler_Create(t *testing.T) {
 		})
 
 	testCases := map[string]struct {
-		workloads    []client.Object
-		wantRequests []reconcile.Request
+		workloads       []client.Object
+		isInInitialList bool
+		wantRequests    []reconcile.Request
 	}{
 		"requeues a workload held back by DRA": {
 			workloads:    []client.Object{heldBackByDRA.Clone().Obj()},
 			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+		"ignores a slice from the initial list": {
+			workloads:       []client.Object{heldBackByDRA.Clone().Obj()},
+			isInInitialList: true,
 		},
 		"requeues a workload held back by DRA with the legacy Inadmissible reason": {
 			workloads: []client.Object{
@@ -2505,7 +2510,7 @@ func TestResourceSliceHandler_Create(t *testing.T) {
 			slice := testingdra.MakeResourceSlice("slice", "gpu.example.com").Device("gpu-0").Obj()
 			q := &utiltesting.MockTypedRateLimitingInterface{}
 
-			h.Create(ctx, event.CreateEvent{Object: slice}, q)
+			h.Create(ctx, event.CreateEvent{Object: slice, IsInInitialList: tc.isInInitialList}, q)
 
 			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
 				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
