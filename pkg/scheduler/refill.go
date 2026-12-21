@@ -25,6 +25,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
@@ -81,20 +82,20 @@ func (s *Scheduler) newRefillPass(iterator entryIterator, snapshot *schdcache.Sn
 	}
 }
 
-// refillStopReason values are the labels a future refill_stops_total{reason}
-// would inherit. Unlike a qcache.RequeueReason they decide nothing.
+// refillStopReason values are the labels emitted to refill_stops_total{reason}.
+// Unlike a qcache.RequeueReason they decide nothing.
 type refillStopReason string
 
 const (
 	// refillContinue means a successor joined the cycle, so nothing stopped.
 	refillContinue                  refillStopReason = ""
 	refillStopNotAdmitted           refillStopReason = "EntryNotAdmitted"
-	refillStopSecondPass            refillStopReason = "SecondPassAdmission"
-	refillStopVariantAdmitted       refillStopReason = "VariantAdmitted"
-	refillStopNoFreeCapacity        refillStopReason = "NoFreeCapacity"
-	refillStopBudget                refillStopReason = "BudgetExhausted"
-	refillStopQueueEmpty            refillStopReason = "QueueEmpty"
-	refillStopSuccessorNotNominated refillStopReason = "SuccessorNotNominated"
+	refillStopSecondPass            refillStopReason = refillStopReason(metrics.RefillStopReasonSecondPass)
+	refillStopVariantAdmitted       refillStopReason = refillStopReason(metrics.RefillStopReasonVariantAdmitted)
+	refillStopNoFreeCapacity        refillStopReason = refillStopReason(metrics.RefillStopReasonNoFreeCapacity)
+	refillStopBudget                refillStopReason = refillStopReason(metrics.RefillStopReasonBudgetExhausted)
+	refillStopQueueEmpty            refillStopReason = refillStopReason(metrics.RefillStopReasonQueueEmpty)
+	refillStopSuccessorNotNominated refillStopReason = refillStopReason(metrics.RefillStopReasonSuccessorNotNominated)
 )
 
 // afterEntryProcessed pulls a ClusterQueue's next workload into the running
@@ -126,6 +127,7 @@ func (r *refillPass) afterEntryProcessed(ctx context.Context, e *entry) {
 		"reason", reason,
 		"clusterQueue", klog.KRef("", string(e.ClusterQueue)),
 		"remainingBudget", r.budget)
+	metrics.ReportRefillStop(e.ClusterQueue, metrics.RefillStopReason(reason), r.scheduler.customLabels.CQGet(e.ClusterQueue), r.scheduler.roleTracker)
 }
 
 // tryRefill pops the ClusterQueue's next workload into the cycle, or reports
