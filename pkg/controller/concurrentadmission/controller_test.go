@@ -3709,16 +3709,34 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 				t.Errorf("unexpected parent after first reconcile (-want,+got):\n%s", diff)
 			}
 
-			for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
-				err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{})
-				wantExists := slices.Contains(tc.wantVariantsMid, v.Name)
-				if wantExists && err != nil {
-					t.Errorf("variant %s should still exist after first reconcile, got err: %v", v.Name, err)
-				}
-				if !wantExists && !apierrors.IsNotFound(err) {
-					t.Errorf("variant %s should be deleted after first reconcile, got err: %v", v.Name, err)
+			assertVariants := func(stage string, wantRemaining []string) {
+				t.Helper()
+				for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
+					gotVariant := &kueue.Workload{}
+					err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), gotVariant)
+					wantExists := slices.Contains(wantRemaining, v.Name)
+					if !wantExists {
+						if !apierrors.IsNotFound(err) {
+							t.Errorf("variant %s should be deleted %s, got err: %v", v.Name, stage, err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Errorf("variant %s should still exist %s, got err: %v", v.Name, stage, err)
+						continue
+					}
+					if tc.unadmittedVariantFinalizer != "" && v.Name == unadmittedVariant.Name {
+						if gotVariant.DeletionTimestamp.IsZero() {
+							t.Errorf("variant %s should have DeletionTimestamp set %s", v.Name, stage)
+						}
+						if diff := cmp.Diff([]string{tc.unadmittedVariantFinalizer}, gotVariant.Finalizers); diff != "" {
+							t.Errorf("variant %s unexpected finalizers %s (-want,+got):\n%s", v.Name, stage, diff)
+						}
+					}
 				}
 			}
+
+			assertVariants("after first reconcile", tc.wantVariantsMid)
 
 			// Second reconcile completes cleanup, removes the parent label and cleanup annotation, and preserves admission.
 			if _, err := r.Reconcile(t.Context(), req); err != nil {
@@ -3731,16 +3749,7 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 			if diff := cmp.Diff(makePromotedParent(false, false), gotParent, workloadCmpOpts...); diff != "" {
 				t.Errorf("unexpected parent after second reconcile (-want,+got):\n%s", diff)
 			}
-			for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
-				err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{})
-				wantExists := slices.Contains(tc.wantVariantsFinal, v.Name)
-				if wantExists && err != nil {
-					t.Errorf("variant %s should still exist after second reconcile, got err: %v", v.Name, err)
-				}
-				if !wantExists && !apierrors.IsNotFound(err) {
-					t.Errorf("variant %s should be deleted after second reconcile, got err: %v", v.Name, err)
-				}
-			}
+			assertVariants("after second reconcile", tc.wantVariantsFinal)
 		})
 	}
 }
