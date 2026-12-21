@@ -13,6 +13,7 @@
     - [Story 3 - Global Preemption Rate Limiting](#story-3---global-preemption-rate-limiting)
     - [Story 4 - Protecting a Mission-Critical ClusterQueue from Preemption](#story-4---protecting-a-mission-critical-clusterqueue-from-preemption)
     - [Story 5 - Fair Preemption Budget per Tenant in a Shared Cohort](#story-5---fair-preemption-budget-per-tenant-in-a-shared-cohort)
+    - [Story 6 - Limiting Same-Priority Preemptions](#story-6---limiting-same-priority-preemptions)
   - [Caveats](#caveats)
   - [Risks and Mitigations](#risks-and-mitigations)
     - [Performance degradation](#performance-degradation)
@@ -25,7 +26,6 @@
   - [In-Memory State Management](#in-memory-state-management)
   - [Re-computation of Preemption Targets Upon Preemption Limits Consumption Overlap](#re-computation-of-preemption-targets-upon-preemption-limits-consumption-overlap)
   - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
-  - [Rule-Level Rate Limiting via <code>ruleNames</code>](#rule-level-rate-limiting-via-rulenames)
     - [First Matching Rule Satisfying the Limits](#first-matching-rule-satisfying-the-limits)
   - [Observability](#observability)
   - [Test Plan](#test-plan)
@@ -105,7 +105,7 @@ spec:
 
 ##### Story 1.1 - Safe rollout of a new preemption rule
 
-When adding a new rule to an existing `PreemptionConfig`, administrators can use `ruleNames` to limit only that rule instead of the whole config. Existing stable rules keep running as usual. The new rule starts with a strict limit that administrators can raise or remove once it proves stable.
+When adding a new rule to an existing `PreemptionConfig`, administrators can use `ruleNames` to limit only that rule instead of the whole config. Existing stable rules keep running as usual. The new rule starts with a strict limit that administrators can raise or remove once it proves stable. Available since v0.22.
 
 ```yaml
 spec:
@@ -182,30 +182,20 @@ spec:
   windowSeconds: 3600
 ```
 
-#### Story 6 - Different Preemption Limits based on Workload Priority
+#### Story 6 - Limiting Same-Priority Preemptions
 
-Block preemptions of high priority workloads, while allowing preemptions of lower priority workloads.
+Rate-limit preemptions between workloads of the same priority, while allowing higher-priority workloads to preempt lower-priority workloads without restriction. Available since v0.22.
 
 ```yaml
 spec:
   aggregation: "Global"
-  limit: 0
+  limit: 5
   windowSeconds: 3600
   configSelector:
     matchLabels:
       example.com/config-name: "prod-preemption-config"
   ruleNames:
-    - "high-priority-workloads"
----
-spec:
-  aggregation: "Global"
-  limit: 20
-  windowSeconds: 3600
-  configSelector:
-    matchLabels:
-      example.com/config-name: "prod-preemption-config"
-  ruleNames:
-    - "low-priority-workloads"
+    - "equal-priority-preemptions"
 ```
 
 `PreemptionConfig` example for limits above:
@@ -218,22 +208,16 @@ metadata:
     example.com/config-name: "prod-preemption-config"
 spec:
   rules:
-    - name: "high-priority-worloads"
+    - name: "lower-priority-preemptions"
       activationPolicy: {trigger: "InsufficientQuota"}
       candidateSelectors:
         - scope: "WithinCohortTree"
           priority: {mode: "Base", comparison: "LessThan"}
-          priorityClassSelector:
-            sourceRef: {group: "kueue.x-k8s.io", kind: "WorkloadPriorityClass"}
-            nameExpressions: [{operator: "In", values: ["high-priority"]}]
-    - name: "low-priority-workloads"
+    - name: "equal-priority-preemptions"
       activationPolicy: {trigger: "InsufficientQuota"}
       candidateSelectors:
         - scope: "WithinCohortTree"
-          priority: {mode: "Base", comparison: "LessThan"}
-          priorityClassSelector:
-            sourceRef: {group: "kueue.x-k8s.io", kind: "WorkloadPriorityClass"}
-            nameExpressions: [{operator: "In", values: ["low-priority"]}]
+          priority: {mode: "Base", comparison: "LessThanOrEqual"}
 ```
 
 ### Caveats
