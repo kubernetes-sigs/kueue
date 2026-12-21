@@ -312,7 +312,7 @@ Building the heaps takes `O(n)` and each pick takes `O(log(n/c) + c)` (up to the
    | Queue selector | Dynamic check on the picked workload | If the check fails |
    | -------------- | ------------------------------------ | ------------------ |
    | No `quota` | None. | — |
-   | `quota: Borrowing` | The workload uses a resource needed by the preemptor that its ClusterQueue, and every Cohort below the LCA with the preemptor, is still borrowing. | Drop the queue if its ClusterQueue, or any of its ancestor Cohorts below the LCA with the preemptor, no longer borrows any needed resource; otherwise skip this workload. Both are permanent because borrowing only goes down during a search. |
+   | `quota: BorrowingFromSharedCohort` | The workload uses a resource needed by the preemptor that its ClusterQueue, and every Cohort below the LCA with the preemptor, is still borrowing. | Drop the queue if its ClusterQueue, or any of its ancestor Cohorts below the LCA with the preemptor, no longer borrows any needed resource; otherwise skip this workload. Both are permanent because borrowing only goes down during a search. |
    | `fairSharing: LessThanOrEqualToFinalShare` | The selector's `quota` check, then the share check with this workload removed. | Park the whole queue if the preemptor's branch share is above the candidate's branch share before eviction, because no workload in the queue can pass; otherwise park this workload. |
    | `fairSharing: LessThanInitialShare` | The selector's `quota` check, then the share check on current shares. | Park the whole queue. |
 

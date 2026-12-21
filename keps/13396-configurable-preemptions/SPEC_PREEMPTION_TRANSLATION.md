@@ -36,7 +36,7 @@ This base selector matches workloads that use a needed resource their ClusterQue
 | `reclaimWithinCohort` | Base selector |
 | --------------------- | ------------- |
 | `Never` | None, so no rule for other ClusterQueues is needed. |
-| `Any` | `{scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: Borrowing}` |
+| `Any` | `{scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromSharedCohort}` |
 | `LowerPriority` | The `Any` selector with `priority: {mode: Boosted, comparison: LessThan}` added. |
 
 ## Classical Preemption
@@ -50,10 +50,10 @@ This base selector matches workloads that use a needed resource their ClusterQue
 
 Classical preemption makes up to two attempts, and each becomes a pass:
 
-| Pass | `preemptorQuota` | Rules | What it does |
-| ---- | ---------------- | ----- | ------------ |
-| `borrowing` | `Any` | `local`, `hierarchical-reclaim`, `borrow` | Lets the preemptor ClusterQueue borrow. In other ClusterQueues, it takes only hierarchical reclaim candidates and, with the `borrow` rule, lower-priority candidates up to the threshold. |
-| `non-borrowing` | `WithinNominal` | `local`, `reclaim` | Takes any candidate that `reclaimWithinCohort` allows, as long as the preemptor ClusterQueue ends within its nominal quota. |
+| Pass | `preemptorBorrowing` | Rules | What it does |
+| ---- | -------------------- | ----- | ------------ |
+| `borrowing` | `Allowed` | `local`, `hierarchical-reclaim`, `borrow` | Lets the preemptor ClusterQueue borrow. In other ClusterQueues, it takes only hierarchical reclaim candidates and, with the `borrow` rule, lower-priority candidates up to the threshold. |
+| `non-borrowing` | `Forbidden` | `local`, `reclaim` | Takes any candidate that `reclaimWithinCohort` allows, as long as the preemptor ClusterQueue ends within its nominal quota. |
 
 - **Order:** `borrowing` runs first, for every setting.
 - **No reclaim:** when `reclaimWithinCohort` is `Never`, there are no passes, and the default single pass runs `local`.
@@ -72,15 +72,15 @@ spec:
       algorithm: BuiltIn
       activationPolicy: {trigger: Always}
       candidateSelectors:
-        - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: Borrowing}
+        - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromSharedCohort}
     - name: hierarchical-reclaim
       algorithm: BuiltIn
       activationPolicy: {trigger: Always}
       candidateSelectors:
         - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromPreemptorSubtree}
   passes:
-    - {name: borrowing, preemptorQuota: Any, ruleNames: [local, hierarchical-reclaim]}
-    - {name: non-borrowing, preemptorQuota: WithinNominal, ruleNames: [local, reclaim]}
+    - {name: borrowing, preemptorBorrowing: Allowed, ruleNames: [local, hierarchical-reclaim]}
+    - {name: non-borrowing, preemptorBorrowing: Forbidden, ruleNames: [local, reclaim]}
 ```
 
 The README shows the [same config with `borrowWithinCohort`](README.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022).
@@ -110,7 +110,7 @@ spec:
       algorithm: BuiltIn
       activationPolicy: {trigger: Always}
       candidateSelectors:
-        - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: Borrowing}
+        - {scope: WithinCohortTree, excludeScope: WithinClusterQueue, quota: BorrowingFromSharedCohort}
 ```
 
 ## Preemption Reasons

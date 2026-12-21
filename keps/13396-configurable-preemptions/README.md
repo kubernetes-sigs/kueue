@@ -82,7 +82,7 @@ This KEP introduces **Configurable Preemptions** in Kueue through the `Preemptio
 This enables declarative preemption policies for scenarios unsupported by existing heuristics, including topology defragmentation, mission-critical "hero" workloads, classical and Fair Sharing preemption narrowed by custom selectors, and business SLA constraints.
 With `PreemptionConfig`, administrators configure triggers (quota or topology) and candidate selectors, including priority relations and an upper bound, priority classes, queue scope inclusion and exclusion, workload and ClusterQueue labels, numeric labels, time constraints (including queue-order time), and cohort borrowing (including hierarchical reclaim).
 A rule with `algorithm: BuiltIn` sends its candidates through the existing classical or Fair Sharing preemption, so a `PreemptionConfig` can express every `spec.preemption` policy and narrow it with selectors.
-Rules can be grouped into isolated passes (`spec.passes`) that roll back when they fail, and a pass can require the preemptor ClusterQueue to end within its nominal quota (`preemptorQuota: WithinNominal`).
+Rules can be grouped into isolated passes (`spec.passes`) that roll back when they fail, and a pass can forbid the preemptor ClusterQueue from borrowing (`preemptorBorrowing: Forbidden`).
 Custom ordering, Fair Sharing checks on Configurable rules, and minimal trigger duration remain in [Future Work](FUTURE_WORK.md).
 In Alpha, `PreemptionConfig` is referenced via an annotation on the `ClusterQueue` (`kueue.x-k8s.io/preemption-config-name`), keeping the defaulting of `spec.preemption` intact; configurable preemption candidates are appended after the classical/fair sharing preemption candidates (or run standalone when `spec.preemption` policies are set to `Never`).
 For Beta+, both strategies will become mutually exclusive via a formal API field, and the annotation will be retired.
@@ -270,7 +270,7 @@ Introduce a new CRD **PreemptionConfig** that will be used to define:
 
 In Alpha, configurable preemption candidates are appended after the classical/fair sharing preemption candidates (see [Integration](#integration)); with `spec.preemption` policies set to `Never`, the `PreemptionConfig` runs on its own.
 Rules with `algorithm: BuiltIn` send their candidates through the existing classical or Fair Sharing algorithm, which keeps its ordering and checks, while the selectors narrow whom it may preempt.
-Rules can be grouped into isolated passes (`spec.passes`), and a pass can require the preemptor ClusterQueue to end within its nominal quota (`preemptorQuota: WithinNominal`).
+Rules can be grouped into isolated passes (`spec.passes`), and a pass can forbid the preemptor ClusterQueue from borrowing (`preemptorBorrowing: Forbidden`).
 Custom candidate ordering and other extensions are deferred to [Future Work](FUTURE_WORK.md).
 
 The **PreemptionConfig** object is a cluster-wide resource that can be referenced by multiple ClusterQueues.
@@ -466,7 +466,7 @@ Requested functionalities from the community can be satisfied with the following
          candidateSelectors:
            - scope: "WithinParentCohort"
              excludeScope: "WithinClusterQueue"
-             quota: "Borrowing"
+             quota: "BorrowingFromSharedCohort"
              priorityClassSelector:
                sourceRef:
                  group: kueue.x-k8s.io
@@ -591,7 +591,7 @@ spec:
       candidateSelectors:
         - scope: "WithinCohortTree"
           excludeScope: "WithinClusterQueue"
-          quota: "Borrowing"
+          quota: "BorrowingFromSharedCohort"
           priorityClassSelector:
             nameExpressions:
               - operator: NotIn
@@ -652,7 +652,7 @@ One inherent risk is users deploying ill-defined preemption configs that could l
 
 A config with BuiltIn rules must list every part of the policy it replaces.
 If it leaves out the hierarchical reclaim rule or the classical passes, it reclaims less, or in another order, than the `spec.preemption` it was meant to match.
-Kueue does not reject such configs, including ones that can loop: for example, a `quota: Borrowing` selector without `priority.comparison: LessThan` in a pass with `preemptorQuota: Any` lets two borrowing ClusterQueues preempt each other (see [Caveats](#caveats)).
+Kueue does not reject such configs, including ones that can loop: for example, a `quota: BorrowingFromSharedCohort` selector without `priority.comparison: LessThan` in a pass with `preemptorBorrowing: Allowed` lets two borrowing ClusterQueues preempt each other (see [Caveats](#caveats)).
 
 Mitigation: [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) gives the rules and passes for every `spec.preemption` setting.
 
@@ -711,7 +711,7 @@ type PreemptionConfigSpec struct {
   // If the preemptions collected during a pass cannot satisfy the pass-level constraints, or
   // the workload cannot fit after them, the next pass is evaluated on the fresh cluster state
   // (without the preemptions of previous passes).
-  // When omitted, a single default pass runs all Rules with preemptorQuota: Any.
+  // When omitted, a single default pass runs all Rules with preemptorBorrowing: Allowed.
   // Pass names must be unique.
   //
   // +optional
@@ -741,29 +741,29 @@ type PreemptionConfigPass struct {
   // +kubebuilder:validation:MaxItems=64
   RuleNames []string `json:"ruleNames,omitempty"`
 
-  // preemptorQuota specifies which quota the preemptor ClusterQueue may use in the final
-  // post-preemption state.
-  // - Any (default): the pass succeeds once the workload fits in the cohort quota, even if the
-  //   preemptor ClusterQueue uses more than its nominal quota.
-  // - WithinNominal: the pass succeeds only if the preemptor ClusterQueue's final usage (with
-  //   the preemptor workload) fits within its nominal quota on all requested resources.
+  // preemptorBorrowing specifies whether the preemptor ClusterQueue is allowed to borrow
+  // beyond its nominal quota in the final post-preemption state.
+  // - Allowed (default): the pass succeeds once the workload fits in the cohort quota, even if
+  //   the preemptor ClusterQueue borrows beyond its nominal quota.
+  // - Forbidden: the pass succeeds only if the preemptor ClusterQueue's final usage (with
+  //   the preemptor workload) fits within its own nominal quota on all requested resources.
   //   The quota of its Cohorts is not checked.
   //
   // +optional
-  // +kubebuilder:default=Any
-  PreemptorQuota *PreemptorQuotaPolicy `json:"preemptorQuota,omitempty"`
+  // +kubebuilder:default=Allowed
+  PreemptorBorrowing *PreemptorBorrowingPolicy `json:"preemptorBorrowing,omitempty"`
 }
 
-// PreemptorQuotaPolicy specifies which quota the preemptor ClusterQueue may use
-// in the final post-preemption state of a pass.
+// PreemptorBorrowingPolicy specifies whether the preemptor ClusterQueue may borrow
+// beyond its nominal quota in the final post-preemption state of a pass.
 //
 // +enum
-// +kubebuilder:validation:Enum=Any;WithinNominal
-type PreemptorQuotaPolicy string
+// +kubebuilder:validation:Enum=Allowed;Forbidden
+type PreemptorBorrowingPolicy string
 
 const (
-  PreemptorQuotaAny           PreemptorQuotaPolicy = "Any"
-  PreemptorQuotaWithinNominal PreemptorQuotaPolicy = "WithinNominal"
+  PreemptorBorrowingAllowed   PreemptorBorrowingPolicy = "Allowed"
+  PreemptorBorrowingForbidden PreemptorBorrowingPolicy = "Forbidden"
 )
 
 // PreemptionConfigActivationTrigger specifies when preemption rule should be treated as active.
@@ -1011,26 +1011,32 @@ type PreemptionConfigPreemptionCandidateSelector struct {
 // quota they use.
 // A ClusterQueue or Cohort borrows a resource when it uses more of it than its nominal quota.
 // Possible values:
-// - "Borrowing": the candidate uses borrowed quota that the preemptor can reclaim.
-//   It uses a resource that the preemptor needs, and its ClusterQueue borrows that resource
-//   from a Cohort it shares with the preemptor.
-// - "BorrowingFromPreemptorSubtree": the candidate matches "Borrowing", and the cohort hierarchy gives the preemptor a stronger claim to that quota.
-//   The preemptor workload fits within the nominal quota of the preemptor's ClusterQueue, or of one of the preemptor's Cohorts that the candidate is not part of.
+// - "BorrowingFromSharedCohort": the candidate uses a resource that the preemptor needs, and
+//   its ClusterQueue (along with every Cohort between it and the Cohort it shares with the
+//   preemptor) is borrowing that resource from that shared Cohort.
+// - "BorrowingFromPreemptorSubtree": the candidate uses a needed resource that its ClusterQueue
+//   (along with every Cohort between it and the Cohort it shares with the preemptor) borrows
+//   from that shared Cohort, and the cohort hierarchy gives the preemptor a stronger claim to
+//   that quota.
+//   The preemptor workload fits within the nominal quota of the preemptor's ClusterQueue, or of
+//   one of the preemptor's Cohorts that the candidate is not part of.
 //   The candidate can then be preempted even if the preemptor's ClusterQueue ends up
-//   borrowing, as in hierarchical reclaim today.
+//   borrowing. This is the same mechanism used by `reclaimWithinCohort`, known as hierarchical
+//   reclaim.
 //
 // +enum
-// +kubebuilder:validation:Enum=Borrowing;BorrowingFromPreemptorSubtree
+// +kubebuilder:validation:Enum=BorrowingFromSharedCohort;BorrowingFromPreemptorSubtree
 type PreemptionConfigQuotaConstraint string
 
 const (
-  // PreemptionConfigQuotaBorrowing selects candidates that use borrowed quota the preemptor
-  // can reclaim.
-  PreemptionConfigQuotaBorrowing PreemptionConfigQuotaConstraint = "Borrowing"
+  // PreemptionConfigQuotaBorrowingFromSharedCohort selects candidates that use a needed
+  // resource their ClusterQueue borrows from a Cohort shared with the preemptor.
+  PreemptionConfigQuotaBorrowingFromSharedCohort PreemptionConfigQuotaConstraint = "BorrowingFromSharedCohort"
 
-  // PreemptionConfigQuotaBorrowingFromPreemptorSubtree selects candidates that use borrowed
-  // quota the preemptor can reclaim, when the preemptor workload fits within the nominal quota
-  // of the preemptor's ClusterQueue or of one of its Cohorts that the candidate is not part of.
+  // PreemptionConfigQuotaBorrowingFromPreemptorSubtree selects candidates that use a needed
+  // resource their ClusterQueue borrows from a Cohort shared with the preemptor, when the
+  // preemptor workload fits within the nominal quota of the preemptor's ClusterQueue or of
+  // one of its Cohorts that the candidate is not part of.
   PreemptionConfigQuotaBorrowingFromPreemptorSubtree PreemptionConfigQuotaConstraint = "BorrowingFromPreemptorSubtree"
 )
 
@@ -1378,8 +1384,8 @@ BuiltIn rules use the trigger tiers as follows:
   The tiers keep their order and conditions, and victims of earlier tiers stay evicted.
   Backfilling and the Fair Sharing verification of the final targets run once, over the victims of all tiers.
 
-Under classical preemption, a [pass](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022) is one attempt of the algorithm, and `preemptorQuota` says whether the preemptor ClusterQueue must end within its nominal quota.
-Under Fair Sharing, a pass is one Fair Sharing search with the global `preemptionStrategies`.
+With classical preemption, `spec.preemption` may run up to two attempts (with and without borrowing); in a `PreemptionConfig`, the number of passes is determined by [`spec.passes`](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022), where each pass corresponds to one classical attempt and `preemptorBorrowing` controls whether the preemptor ClusterQueue may borrow in it.
+With Fair Sharing, each pass runs one Fair Sharing search with the global `preemptionStrategies`.
 
 [Expressing `spec.preemption` in a `PreemptionConfig`](#expressing-specpreemption-in-a-preemptionconfig-since-v022) lists the rules for every `spec.preemption` setting.
 
@@ -1399,12 +1405,12 @@ It uses these terms:
 
 | Value | Selects | `spec.preemption` counterpart |
 | ----- | ------- | ----------------------------- |
-| `Borrowing` | Workloads using a needed resource that their ClusterQueue, and every Cohort between it and the LCA, is borrowing. | The candidates of `reclaimWithinCohort`. |
-| `BorrowingFromPreemptorSubtree` | `Borrowing` workloads, when the preemptor workload fits within the nominal quota of a preemptor subtree. | Hierarchical reclaim: the preemptor takes back quota that its subtree lent out. |
+| `BorrowingFromSharedCohort` | Workloads using a needed resource that their ClusterQueue, and every Cohort between it and the LCA, is borrowing. | The candidates of `reclaimWithinCohort`. |
+| `BorrowingFromPreemptorSubtree` | `BorrowingFromSharedCohort` workloads, when the preemptor workload fits within the nominal quota of a preemptor subtree. | Hierarchical reclaim: the preemptor takes back quota that its subtree lent out. |
 
-- **`Borrowing` follows the simulation:** It is checked when a candidate is picked, so once evictions bring a ClusterQueue back within its nominal quota, its remaining workloads are no longer candidates.
+- **`BorrowingFromSharedCohort` follows the simulation:** It is checked when a candidate is picked, so once evictions bring a ClusterQueue (or a Cohort between it and the LCA) back within its nominal quota, its remaining workloads are no longer candidates.
 - **The preemptor part is decided once:** Whether the preemptor workload fits within the nominal quota of a preemptor subtree is decided at the start of each pass, before any simulated eviction, as classical preemption decides it at the start of its search today.
-- **The preemptor ClusterQueue may still borrow:** A `BorrowingFromPreemptorSubtree` candidate can be preempted in a pass with `preemptorQuota: Any`, because the workload fits within the nominal quota of a preemptor subtree.
+- **The preemptor ClusterQueue may still borrow:** A `BorrowingFromPreemptorSubtree` candidate can be preempted in a pass with `preemptorBorrowing: Allowed`, because the workload fits within the nominal quota of a preemptor subtree.
 
 In this cohort tree, ClusterQueue `q` has no nominal quota and its Cohort `c` has 2:
 
@@ -1438,18 +1444,18 @@ Some policies instead need an all-or-nothing attempt that rolls back if the fina
 - The first pass after which the workload fits and the pass-level constraints are satisfied is used as the preemption plan, and later passes are not evaluated.
   Fitting refers to the preemption simulation; admission happens later and can still fail (for example, because of overlapping preemption targets).
   If a pass fails, all its simulated evictions roll back before the next pass starts.
-- `preemptorQuota` is the pass-level constraint on the final post-preemption state:
-  - `Any` (default): the pass succeeds once cohort quota fits, even if the preemptor ClusterQueue borrows.
-  - `WithinNominal`: the pass succeeds only if the preemptor ClusterQueue's final usage (with the preemptor workload) fits within its nominal quota on all requested resources.
+- `preemptorBorrowing` is the pass-level constraint on the final post-preemption state:
+  - `Allowed` (default): the pass succeeds once cohort quota fits, even if the preemptor ClusterQueue borrows.
+  - `Forbidden`: the pass succeeds only if the preemptor ClusterQueue's final usage (with the preemptor workload) fits within its own nominal quota on all requested resources.
     The quota of its Cohorts is not checked.
-- If `spec.passes` is omitted, a single default pass runs all `spec.rules` with `preemptorQuota: Any`.
+- If `spec.passes` is omitted, a single default pass runs all `spec.rules` with `preemptorBorrowing: Allowed`.
 
 Classical preemption makes up to two attempts, and each is a pass:
 
 | Attempt of classical preemption | Candidates in other ClusterQueues | Pass |
 | ------------------------------- | --------------------------------- | ---- |
-| Borrowing | Hierarchical reclaim candidates and `borrowWithinCohort` candidates. | `preemptorQuota: Any`, with the `quota: BorrowingFromPreemptorSubtree` rule and the `borrowWithinCohort` rule. |
-| Non-borrowing | Every `reclaimWithinCohort` candidate. | `preemptorQuota: WithinNominal`, with the `quota: Borrowing` rule. |
+| Borrowing | Hierarchical reclaim candidates and `borrowWithinCohort` candidates. | `preemptorBorrowing: Allowed`, with a `quota: BorrowingFromPreemptorSubtree` rule and (when borrowing preemption is desired) a priority-constrained `quota: BorrowingFromSharedCohort` rule. |
+| Non-borrowing | Every `reclaimWithinCohort` candidate. | `preemptorBorrowing: Forbidden`, with a `quota: BorrowingFromSharedCohort` rule. |
 
 This example matches `withinClusterQueue: LowerPriority`, `reclaimWithinCohort: Any`, and `borrowWithinCohort: {policy: LowerPriority, maxPriorityThreshold: 300}`:
 
@@ -1472,7 +1478,7 @@ spec:
       candidateSelectors:
         - scope: "WithinCohortTree"
           excludeScope: "WithinClusterQueue"
-          quota: "Borrowing"
+          quota: "BorrowingFromSharedCohort"
     - name: hierarchical-reclaim
       algorithm: "BuiltIn"
       activationPolicy:
@@ -1488,7 +1494,7 @@ spec:
       candidateSelectors:
         - scope: "WithinCohortTree"
           excludeScope: "WithinClusterQueue"
-          quota: "Borrowing"
+          quota: "BorrowingFromSharedCohort"
           priority:
             mode: "Boosted"
             comparison: "LessThan"
@@ -1498,7 +1504,7 @@ spec:
       ruleNames: ["local", "hierarchical-reclaim", "borrow"]
     - name: non-borrowing
       ruleNames: ["local", "reclaim"]
-      preemptorQuota: "WithinNominal"
+      preemptorBorrowing: "Forbidden"
 ```
 
 With the default `borrowWithinCohort`, there is no `borrow` rule.
@@ -1528,7 +1534,7 @@ Configurable rules differ from BuiltIn rules as follows:
 
 - **Preemption reason:** Their victims get `ConfigurablePreemption` (with the config name in `Evicted.underlyingCause`).
 - **Partial preemption:** Their victims are always evicted whole; `PartialPreemption` does not shrink them (see [KEP-975](../975-partial-preemption/README.md)).
-- **Per-resource borrowing:** Their `quota: Borrowing` checks that the workload uses a resource its ClusterQueue is actually borrowing.
+- **Per-resource borrowing:** Their `quota: BorrowingFromSharedCohort` checks that the workload uses a resource its ClusterQueue is actually borrowing.
   A BuiltIn rule under classical preemption only checks that the workload uses a needed resource and that its ClusterQueue borrows a needed resource.
 - **Queue-order timestamp:** With `PrioritySortingWithinCohort` off, `spec.preemption` victims with the `InCohortReclaimWhileBorrowing` reason get a later queue-order timestamp, which `sinceQueueOrder` reads; victims of Configurable rules do not.
 
@@ -1571,7 +1577,7 @@ It still controls cohort admission order, DRS accounting, weights, and metrics a
 
 | Global Fair Sharing | BuiltIn rules | Configurable rules |
 | ------------------- | ------------- | ------------------ |
-| Off | Classical preemption. Passes with `preemptorQuota` express its borrowing and non-borrowing attempts. | Default candidate ordering, in their trigger tiers. |
+| Off | Classical preemption. Passes with `preemptorBorrowing` express its borrowing and non-borrowing attempts. | Default candidate ordering, in their trigger tiers. |
 | On | Fair Sharing preemption, with the global `preemptionStrategies` and the Fair Sharing feature gates, as for `spec.preemption`. | Default candidate ordering, in their trigger tiers. No share check applies to them. |
 
 When global Fair Sharing is on, a ClusterQueue whose config has no BuiltIn rules and whose `spec.preemption` policies are `Never` does no Fair Sharing preemption.
@@ -1590,7 +1596,7 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
 - When global Fair Sharing is on:
-  - Rejects `preemptorQuota: WithinNominal` on a pass with BuiltIn rules, and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
+  - Rejects `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules, and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
     Fair Sharing preemption has no borrowing and non-borrowing attempts; what these fields should mean there is left for a later version.
 - The checks that depend on global Fair Sharing run when a config is created and when the checked fields change.
   If the global configuration changes later, the scheduler skips the passes and selectors that the built-in algorithm does not support and logs a warning.
@@ -1684,7 +1690,7 @@ to implement this enhancement.
 1. Preemption Evaluator:
    - Uses only rules that are applicable according to the trigger.
    - Collects candidates from multiple rules and deduplicates.
-   - Tests each candidate selector: `priority.maxValue` (with base and boosted priority), `excludeScope` (all scope pairs), `quota: Borrowing` (flat and hierarchical cohorts, per-resource check, candidates skipped once their ClusterQueue is back within nominal quota), `quota: BorrowingFromPreemptorSubtree` (fit within the nominal quota of a preemptor subtree while the preemptor ClusterQueue borrows, decided at the start of the pass), and `timeConstraints.sinceQueueOrder` (bounds and comparison against the preemptor, including after PodsReady-timeout and AdmissionCheck requeues).
+   - Tests each candidate selector: `priority.maxValue` (with base and boosted priority), `excludeScope` (all scope pairs), `quota: BorrowingFromSharedCohort` (flat and hierarchical cohorts, per-resource check, candidates skipped once their ClusterQueue is back within nominal quota), `quota: BorrowingFromPreemptorSubtree` (fit within the nominal quota of a preemptor subtree while the preemptor ClusterQueue borrows, decided at the start of the pass), and `timeConstraints.sinceQueueOrder` (bounds and comparison against the preemptor, including after PodsReady-timeout and AdmissionCheck requeues).
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules, and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
@@ -1698,13 +1704,13 @@ to implement this enhancement.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with a Configurable rule in the same pass.
-   - With global Fair Sharing on, reject `preemptorQuota: WithinNominal` on a pass with BuiltIn rules and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
+   - With global Fair Sharing on, reject `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
 7. Isolated passes (`spec.passes`):
    - Passes run in order, and the first one after which the workload fits and the pass-level constraints are satisfied is used; a failed pass rolls back its simulated evictions before the next pass starts.
-   - `preemptorQuota: WithinNominal` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Any` does not.
-   - Omitting `spec.passes` runs all rules in a single pass with `preemptorQuota: Any`.
+   - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Allowed` does not.
+   - Omitting `spec.passes` runs all rules in a single pass with `preemptorBorrowing: Allowed`.
    - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass, and duplicate pass names.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; configurable preemption logic lives in its `config` subpackage, with webhook validation in `pkg/webhooks`.
@@ -1714,7 +1720,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 #### Integration tests
 
 1. New configurable preemptions are used when the `ConfigurablePreemptions` feature gate is enabled and a preemption config is specified for a ClusterQueue (old preemptions are covered by existing tests).
-2. Pre-made config tests satisfying the main user stories — defrag, hero jobs, Fair Sharing and classical preemption through BuiltIn rules (`spec.preemption` policies set to `Never`), non-borrowing reclaim through a pass with `preemptorQuota: WithinNominal`, hierarchical reclaim (`quota: BorrowingFromPreemptorSubtree`), and `LowerOrNewerEqualPriority` through `timeConstraints.sinceQueueOrder`.
+2. Pre-made config tests satisfying the main user stories — defrag, hero jobs, Fair Sharing and classical preemption through BuiltIn rules (`spec.preemption` policies set to `Never`), non-borrowing reclaim through a pass with `preemptorBorrowing: Forbidden`, hierarchical reclaim (`quota: BorrowingFromPreemptorSubtree`), and `LowerOrNewerEqualPriority` through `timeConstraints.sinceQueueOrder`.
 3. Mixed-cohort integration tests with standard `spec.preemption` ClusterQueues and `PreemptionConfig` ClusterQueues sharing a cohort (both flat and hierarchical).
 4. Admission webhook integration tests covering global Fair Sharing enabled vs. disabled.
 5. The existing preemption and Fair Sharing integration suites run with the equivalent `PreemptionConfig` instead of `spec.preemption`.
@@ -1740,7 +1746,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 - Workloads can be preempted according to rules defined in the preemption config.
 - Workloads that are preempted have the rule that triggered the preemption added in the eviction condition.
 - Lazy defragmentation use cases are covered by Configurable rules, and classical and Fair Sharing preemption by BuiltIn rules (`algorithm: BuiltIn`), with scheduler performance benchmarks.
-- Isolated passes (`spec.passes` with `preemptorQuota`), cohort borrowing selectors (`quota: Borrowing` and `quota: BorrowingFromPreemptorSubtree`), the queue-order time constraint (`timeConstraints.sinceQueueOrder`), and the priority upper bound (`priority.maxValue`) are implemented.
+- Isolated passes (`spec.passes` with `preemptorBorrowing`), cohort borrowing selectors (`quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`), the queue-order time constraint (`timeConstraints.sinceQueueOrder`), and the priority upper bound (`priority.maxValue`) are implemented.
 
 #### Beta
 
@@ -1799,8 +1805,8 @@ Expose the implementation under feature gate "ConfigurablePreemptions", integrat
 **Step 3.** Add built-in algorithm rules and cohort borrowing in Alpha:
 - Built-in algorithm rules (`algorithm: BuiltIn`), which send their candidates through classical or Fair Sharing preemption.
 - Scope exclusion (`excludeScope`).
-- Cohort borrowing selectors (`quota: Borrowing` and `quota: BorrowingFromPreemptorSubtree`).
-- Isolated preemption passes (`spec.passes`) with `preemptorQuota`.
+- Cohort borrowing selectors (`quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`).
+- Isolated preemption passes (`spec.passes`) with `preemptorBorrowing`.
 - Queue-order time constraint (`timeConstraints.sinceQueueOrder`).
 - Absolute priority bound for candidates (`priority.maxValue`).
 - Admission webhooks (`PreemptionConfig` and `ClusterQueue`) for selector, rule, and pass validation.
@@ -1949,20 +1955,27 @@ Other places for the borrowing and hierarchical reclaim conditions were consider
    - _Drawbacks_: A pass then holds either hierarchical reclaim candidates or `borrowWithinCohort` candidates, while classical preemption takes both in one attempt.
      When a preemptor needs one victim of each kind, no pass succeeds and the workload stays pending.
    - _Advantages_: One field instead of a selector and a pass field.
-2. **One rule for `quota: Borrowing` and `quota: BorrowingFromPreemptorSubtree`**:
+2. **One rule for `quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`**:
    - _Drawbacks_: The rule would have to select hierarchical reclaim candidates in the borrowing pass and every borrower in the non-borrowing pass, so one selector would mean two candidate sets.
    - _Advantages_: One rule fewer in every classical config.
-3. **`preemptorQuota` on the rule**:
+3. **`preemptorBorrowing` on the rule**:
    - _Drawbacks_: It is a condition on the state after the preemptions, which depends on all victims of the attempt, not on the candidates of one rule.
      The pass-level field is enough once hierarchical reclaim is a selector.
    - _Advantages_: The default classical config would need no passes.
 4. **Hierarchical reclaim inside the built-in algorithm** (no `BorrowingFromPreemptorSubtree` selector):
-   - _Drawbacks_: A `quota: Borrowing` rule would select different workloads depending on the pass, and hierarchical reclaim could not be narrowed on its own.
+   - _Drawbacks_: A `quota: BorrowingFromSharedCohort` rule would select different workloads depending on the pass, and hierarchical reclaim could not be narrowed on its own.
    - _Advantages_: One rule fewer, and a config cannot leave out hierarchical reclaim by mistake.
 5. **Conditional passes** (skip or reorder passes based on the state at the start of the search):
    - _Drawbacks_: More API for a difference that affects one state of the default `borrowWithinCohort` (see [Known Differences](#known-differences-from-specpreemption)).
    - _Advantages_: Closes that difference.
      It is reviewed again for Beta.
+6. **Struct for `candidateSelectors[].quota`** (`quota: {candidate: Borrowing, preemptorWithinNominal: CohortSubtree | Cohort | ClusterQueue}`):
+   - _Drawbacks_: Adds nesting while only one candidate-side value is needed today, and a bare `Borrowing` value would still clash in meaning with pass-level `preemptorBorrowing` (which checks only the preemptor ClusterQueue's nominal quota, not ancestor Cohorts).
+   - _Advantages_: Decomposes the candidate borrowing check from the preemptor nominal-quota scope so each side can evolve independently.
+7. **Naming the pass constraint `preemptorQuota: Any | WithinNominal` instead of `preemptorBorrowing: Allowed | Forbidden`**:
+   - _Drawbacks_: Less aligned with existing Kueue API borrowing terminology (`borrowWithinCohort`, `borrowingLimit`) and less natural for expressing future hierarchical borrowing constraints.
+   - _Advantages_: Avoids mentioning borrowing on the pass while `quota` mentions it on the selector.
+     Using `BorrowingFromSharedCohort` and `BorrowingFromPreemptorSubtree` on `quota` removes that ambiguity, and `preemptorBorrowing` can later be extended with hierarchical values (for example, allowing the preemptor ClusterQueue to exceed its own nominal quota when reclaiming quota while maintaining an ancestor Cohort subtree's nominal quota).
 
 ## Future Work Ideas
 
