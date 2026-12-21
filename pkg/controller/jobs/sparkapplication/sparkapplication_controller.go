@@ -589,6 +589,14 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	if err != nil {
 		return 0, err
 	}
+	return j.numExecutorsFrom(da, pods), nil
+}
+
+// numExecutorsFrom returns the executor count for the listing pods. It is split
+// out of numExecutors so a caller that has already listed the executor pods
+// decides on the same snapshot it recorded, rather than listing them again.
+func (j *SparkApplication) numExecutorsFrom(da sparkv1beta2.DynamicAllocation, pods executorPods) int32 {
+	initialTarget := j.initialExecutorTarget(da)
 	count, ready, maxID, failedIDs := pods.active, pods.ready, pods.maxID, pods.failedIDs
 	// The driver creates its initial executors in batches, so fewer executors before
 	// it has created them all are not a scale-down. Spark numbers the executors of a
@@ -614,7 +622,7 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 		// then creates no replacement. Once every remaining executor is ready and
 		// none is pending, nothing is starting, so the count follows the executors.
 		if !j.unreplacedFailure(da, count, ready, failedIDs) {
-			return initialTarget, nil
+			return initialTarget
 		}
 	}
 	// Clamp the count to [minExecutors, maxExecutors]. minExecutors goes last, so
@@ -625,7 +633,7 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	if minExecutors := da.MinExecutors; minExecutors != nil {
 		count = max(count, *minExecutors)
 	}
-	return count, nil
+	return count
 }
 
 // executorPods is what one listing of the executor pods of the current
@@ -855,18 +863,17 @@ func (j *SparkApplication) GetCustomAnnotations(ctx context.Context, c client.Cl
 		annotations[failedExecutorIDsAnnotation] = formatFailedExecutorIDs(pods.failedIDs)
 	}
 	if da := j.dynamicAllocation(); da.Enabled && !j.executorsStarted() {
-		ready, err := j.readyExecutors(ctx, c)
-		if err != nil {
-			return nil, err
+		// The start marker is decided on the same pod listing the annotations
+		// come from: a second listing could see a failure the first one missed,
+		// and the two decisions would disagree about the same moment.
+		target := j.initialExecutorTarget(da)
+		if j.driverStarted() {
+			target = j.numExecutorsFrom(da, pods)
 		}
 		// The driver can lower its target before it starts all its starting
 		// executors, and the executor PodSet then shrinks with numExecutors, so
 		// the starting executors are no more than numExecutors.
-		target, err := j.numExecutors(ctx, c)
-		if err != nil {
-			return nil, err
-		}
-		if ready >= int(min(j.startingExecutors(da), target)) {
+		if pods.ready >= int(min(j.startingExecutors(da), target)) {
 			annotations[executorsStartedSubmissionAnnotation] = j.Status.SubmissionID
 		}
 	}

@@ -1225,6 +1225,24 @@ func TestGetCustomAnnotations(t *testing.T) {
 				executorsStartedSubmissionAnnotation: "sub-1",
 			},
 		},
+		"dynamic allocation, a failed executor with no replacement: the ready executors start the submission": {
+			sparkApp: elasticSparkApp.Clone().SubmissionID("sub-1").
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(4))}).
+				Obj(),
+			pods: []corev1.Pod{
+				readyExecutorPod(1),
+				readyExecutorPod(2),
+				readyExecutorPod(3),
+				*executorPod.Clone().Name("exec-4").Label(sparkcommon.LabelSparkExecutorID, "4").StatusPhase(corev1.PodFailed).Obj(),
+			},
+			want: map[string]string{
+				maxExecutorIDAnnotation:              "4",
+				maxExecutorIDSubmissionAnnotation:    "sub-1",
+				failedExecutorIDsAnnotation:          "4",
+				executorsStartedSubmissionAnnotation: "sub-1",
+			},
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -1240,6 +1258,51 @@ func TestGetCustomAnnotations(t *testing.T) {
 				t.Errorf("GetCustomAnnotations() mismatch (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestGetCustomAnnotationsReadsPodsOnce pins that the annotations and the start
+// marker come from one listing of the executor pods. A second listing could see
+// an executor that failed in between, and the failed IDs it records and the
+// start marker it sets would then describe two different moments.
+func TestGetCustomAnnotationsReadsPodsOnce(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesForSparkApplication, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	app := sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SubmissionID("sub-1").
+		DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(2)), MaxExecutors: new(int32(10))}).
+		AppState(sparkappv1beta2.ApplicationStateRunning).
+		Obj()
+	base := testingpod.MakePod("", "ns").
+		Label(sparkcommon.LabelSparkAppName, "sparkapp").
+		Label(sparkcommon.LabelSparkRole, sparkcommon.SparkRoleExecutor).
+		Label(sparkcommon.LabelSubmissionID, "sub-1")
+	mk := func(id int) corev1.Pod {
+		return *base.Clone().Name(fmt.Sprintf("exec-%d", id)).
+			Label(sparkcommon.LabelSparkExecutorID, strconv.Itoa(id)).
+			StatusPhase(corev1.PodRunning).
+			StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}).
+			Obj()
+	}
+	lists := 0
+	cl := utiltesting.NewClientBuilder().WithLists(&corev1.PodList{Items: []corev1.Pod{mk(1), mk(2)}}).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				lists++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	got, err := (*SparkApplication)(app).GetCustomAnnotations(ctx, cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lists != 1 {
+		t.Errorf("executor pods listed %d times, want 1", lists)
+	}
+	if got[executorsStartedSubmissionAnnotation] != "sub-1" {
+		t.Errorf("start marker = %q, want sub-1; annotations %v", got[executorsStartedSubmissionAnnotation], got)
 	}
 }
 
