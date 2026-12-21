@@ -160,6 +160,15 @@ Today `web` loses all three Pods. With this KEP each Deployment loses one and
 stays within its PDB. `team-a` is admitted as quickly as today, because the
 victims are deleted as today.
 
+If `team-a`'s demand is a Pod-based Deployment, each of its Pods is a preemptor
+of its own, with its own attempt. Budgets are counted within one attempt, so
+the second attempt must not see `web`'s budget as 1 again while `web-3`'s Pod
+is terminating; with `FastQuotaReleaseInPodIntegration`, `web-3`'s quota is
+already released then. The initial budget is therefore also bounded by the
+healthy Pods counted from the cache (see [Victim selection](#victim-selection)):
+`web-3`'s Pod stops counting as soon as it is terminating, before the
+disruption controller updates the PDB's status.
+
 #### Story 2: not enough budget
 
 Same as Story 1, but `team-b` runs only `web` and `api`. After `web-3` and
@@ -177,10 +186,12 @@ victim selection is the same as today.
 ### Notes/Constraints/Caveats
 
 - **Best effort.** PDB status is computed by the disruption controller and read
-  from the scheduler's informer cache, so it can lag. For example, a Pod that
-  became unready a moment ago may not yet be reflected in
-  `disruptionsAllowed`. The scheduler may then delete a victim it believed was
-  within budget. This is the same trade-off kube-scheduler makes.
+  from the scheduler's informer cache, so it can lag. Counting healthy Pods
+  from the cache covers Pods that became unready or started terminating since
+  the status was written, but `status.desiredHealthy` can still lag, for
+  example right after a Deployment is scaled. The scheduler may then delete a
+  victim it believed was within budget. This is the same trade-off
+  kube-scheduler makes.
 - **Priority comes first.** A within-budget candidate is preferred only over
   over-budget candidates that tie with it on priority and on every ordering key
   before priority (see [Victim selection](#victim-selection)). The KEP never
@@ -226,7 +237,9 @@ For a Pod-integration candidate, the scheduler finds its Pods through the
 Workload's owner references (a Pod-integration Workload is owned by its Pods)
 and reads them from the manager's informer cache, which already holds Pods for
 the Pod integration. It lists the PDBs in the candidate's namespace from the
-cache and matches each PDB's selector against each Pod's labels.
+cache and matches each PDB's selector against each Pod's labels. When the
+namespace has PDBs, it also lists the namespace's Pods from the cache, to count
+each PDB's healthy Pods (see [Victim selection](#victim-selection)).
 
 Results are memoized for the duration of one preemption attempt: the PDBs per
 namespace, and the matching PDBs per candidate.
@@ -254,6 +267,7 @@ today:
 |---|---|---|
 | A Pod in the Workload's owner references is not in the cache (for example, it was just deleted) | That Pod is not counted against any PDB. If none of its Pods are found, the candidate has no PDB, so it is within budget. | Nothing; the Pod is gone or terminating. |
 | Listing PDBs fails | Every candidate in that namespace is treated as having no PDB for this attempt. | A log entry, and `kueue_preemption_pdb_lookup_errors_total` is incremented. |
+| Listing the namespace's Pods fails | Each PDB's initial budget is its status alone. | A log entry, and `kueue_preemption_pdb_lookup_errors_total` is incremented. |
 | A PDB's status has not been computed yet (`observedGeneration` behind `generation`) | The PDB is treated as having no budget, so its candidates are over budget. This matches the eviction API, which refuses evictions until the status is current. | As for any over-budget victim (see [Observability](#observability)). |
 
 The informer cannot be unsynced while the scheduler runs, because the manager
@@ -262,8 +276,13 @@ waits for the sync at startup.
 ### Victim selection
 
 In `getTargets`, for the classical strategy and with the gate enabled, each
-attempt keeps a budget per PDB, starting from the PDB's initial budget:
-`status.disruptionsAllowed`, or zero for a PDB whose status is stale (see
+attempt keeps a budget per PDB, starting from the PDB's initial budget: the
+smaller of `status.disruptionsAllowed` and the number of healthy Pods the PDB
+selects above `status.desiredHealthy`. Healthy Pods are counted from the cache
+as the disruption controller counts them: ready and not terminating. The count
+covers the Pods of victims of earlier attempts that are terminating before the
+disruption controller updates the status. A PDB whose status is stale has an
+initial budget of zero (see
 [Missing data and lookup errors](#missing-data-and-lookup-errors)).
 
 The classical candidate iterator returns candidates in groups: the candidates
@@ -400,6 +419,8 @@ to implement this enhancement.
   - a run never spans two groups of the classical iterator;
   - a candidate that waited is checked again and skipped if it is no longer
     eligible;
+  - a terminating or unready Pod that the PDB status still counts lowers the
+    initial budget;
   - a missing Pod, a failed PDB list, and a PDB with stale status are handled
     as described in [Missing data and lookup errors](#missing-data-and-lookup-errors);
   - Pods that are terminating do not count;
@@ -424,9 +445,11 @@ directly and set each PDB's status (`observedGeneration`,
 #### e2e tests
 
 A cohort with two ClusterQueues and Deployments with PDBs, where PDB status is
-computed by the real disruption controller: the lender scales up and reclaims,
-and no Deployment goes below its PDB while another Deployment of the same
-priority has budget.
+computed by the real disruption controller: the lender scales up a Pod-based
+Deployment, so each of its Pods preempts in its own attempt, and no Deployment
+goes below its PDB while another Deployment of the same priority has budget.
+The test does not scale a victim Deployment while the reclaim runs, since
+`status.desiredHealthy` would lag.
 
 ### Graduation Criteria
 
