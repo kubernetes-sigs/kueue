@@ -3341,7 +3341,7 @@ func (s *TASFlavorSnapshot) fillLeaderOnlyLeafCounts(
 	}
 	for id := range state.leaderFeasibleLeaves.Difference(workerFeasible) {
 		leaf := s.leaves[id]
-		if !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+		if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
 			continue
 		}
 		remainingCapacity := s.availableCapacityForLeaf(leaf, requirements, cachingRemainingResourcesEnabled)
@@ -3450,7 +3450,7 @@ func (s *TASFlavorSnapshot) remainingCapacityForLeaf(leaf *leafDomain, simulateE
 func (s *TASFlavorSnapshot) fillLeafCounts(leaf *leafDomain, requirements *topologyAssignmentPodRequirements, state *findTopologyAssignmentState, cachingRemainingResourcesEnabled bool) {
 	// leaf.id contains only the hostname for hostname-level topologies, while
 	// levelValues retain the full domain path needed for this ancestry check.
-	if !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+	if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
 		state.stats.TopologyDomain++
 		return
 	}

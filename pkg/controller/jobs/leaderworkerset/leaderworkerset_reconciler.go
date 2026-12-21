@@ -460,6 +460,9 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 	previousQueueName := wl.Spec.QueueName
 	res := syncWorkload(ctx, lws, wl)
 	if !res.updated {
+		if res.waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
+			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent, res.waitForPodsReadyErr)
+		}
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {
@@ -478,7 +481,7 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 		jobframework.RecordAdmissionGatedByUpdateEvent(r.record, lws)
 	}
 	if res.waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
-		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent)
+		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent, res.waitForPodsReadyErr)
 	}
 
 	return nil
@@ -490,6 +493,7 @@ type workloadSyncResult struct {
 	tolerationsUpdated      bool
 	admissionGatedByUpdated bool
 	waitForPodsReadyEvent   jobframework.WaitForPodsReadyEvent
+	waitForPodsReadyErr     error
 }
 
 func syncWorkload(
@@ -517,7 +521,7 @@ func syncWorkload(
 
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 		var waitForPodsReadyUpdated bool
-		waitForPodsReadyUpdated, res.waitForPodsReadyEvent = jobframework.SyncWaitForPodsReady(ctx, lws, wl)
+		waitForPodsReadyUpdated, res.waitForPodsReadyEvent, res.waitForPodsReadyErr = jobframework.SyncWaitForPodsReady(ctx, lws, wl)
 		if waitForPodsReadyUpdated {
 			res.updated = true
 		}

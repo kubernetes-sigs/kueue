@@ -38,7 +38,9 @@ type ProvisioningRequestConfigSpecApplyConfiguration struct {
 	// If empty, all resources are considered managed.
 	//
 	// If not empty, the ProvisioningRequest will contain only the podsets that are
-	// requesting at least one of them.
+	// requesting at least one of them. A podset that gets a device from a DRA
+	// ResourceClaimTemplate requests the logical resource name that
+	// deviceClassMappings in the Kueue Configuration maps the device class to.
 	//
 	// If none of the workloads podsets is requesting at least a managed resource,
 	// the workload is considered ready.

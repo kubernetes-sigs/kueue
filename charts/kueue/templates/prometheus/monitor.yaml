@@ -32,7 +32,12 @@ spec:
     - path: /metrics
       port: https
       scheme: https
+      {{- if .Values.metrics.serviceMonitor.authorization }}
+      authorization:
+      {{- toYaml .Values.metrics.serviceMonitor.authorization | nindent 8 }}
+      {{- else }}
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      {{- end }}
       tlsConfig:
       {{- if .Values.metrics.serviceMonitor.tlsConfig }}
       {{- toYaml .Values.metrics.serviceMonitor.tlsConfig | nindent 8 }}

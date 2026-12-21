@@ -46,7 +46,6 @@ func TestChartPackaging(t *testing.T) {
 
 	sourceFiles := []string{
 		"charts/kueue/values.yaml",
-		"cmd/experimental/kueue-populator/charts/kueue-populator/values.yaml",
 		"cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster/values.yaml",
 	}
 	before := map[string][]byte{}
@@ -101,11 +100,6 @@ func TestChartPackaging(t *testing.T) {
 				{"kueueViz", "backend", "image", "tag"},
 				{"kueueViz", "frontend", "image", "tag"},
 			},
-		},
-		"Populator": {
-			archive:            "kueue-populator-0.20.6.tgz",
-			tagPaths:           [][]string{{"kueuePopulator", "image", "tag"}},
-			hasKueueDependency: true,
 		},
 		"Priority Booster": {
 			archive:            "kueue-priority-booster-0.20.6.tgz",

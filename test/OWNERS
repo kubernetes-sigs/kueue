@@ -5,5 +5,6 @@ emeritus_approvers:
 
 approvers:
 - test-approvers
+- kueue-code-approvers
 reviewers:
 - test-reviewers

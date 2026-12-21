@@ -24,6 +24,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -56,6 +58,60 @@ func (p *PriorityClassWrapper) PriorityValue(v int32) *PriorityClassWrapper {
 // Obj returns the inner PriorityClass.
 func (p *PriorityClassWrapper) Obj() *schedulingv1.PriorityClass {
 	return &p.PriorityClass
+}
+
+// PodGroupWrapper wraps a PodGroup.
+type PodGroupWrapper struct {
+	schedulingv1beta1.PodGroup
+}
+
+// MakePodGroup creates a wrapper for a PodGroup.
+func MakePodGroup(name, namespace string) *PodGroupWrapper {
+	return &PodGroupWrapper{schedulingv1beta1.PodGroup{
+		Name:      name,
+		Namespace: namespace,
+	}}
+}
+
+// GangMinCount sets a gang scheduling policy with the given minimum member count.
+func (p *PodGroupWrapper) GangMinCount(count int32) *PodGroupWrapper {
+	p.Spec.SchedulingPolicy.Gang = &schedulingv1beta1.GangSchedulingPolicy{MinCount: count}
+	return p
+}
+
+// ParentCompositePodGroupName sets the parent CompositePodGroup.
+func (p *PodGroupWrapper) ParentCompositePodGroupName(name string) *PodGroupWrapper {
+	p.Spec.ParentCompositePodGroupName = &name
+	return p
+}
+
+// Obj returns the inner PodGroup.
+func (p *PodGroupWrapper) Obj() *schedulingv1beta1.PodGroup {
+	return &p.PodGroup
+}
+
+// CompositePodGroupWrapper wraps a CompositePodGroup.
+type CompositePodGroupWrapper struct {
+	schedulingv1alpha3.CompositePodGroup
+}
+
+// MakeCompositePodGroup creates a wrapper for a CompositePodGroup.
+func MakeCompositePodGroup(name, namespace string) *CompositePodGroupWrapper {
+	return &CompositePodGroupWrapper{schedulingv1alpha3.CompositePodGroup{
+		Name:      name,
+		Namespace: namespace,
+	}}
+}
+
+// GangMinGroupCount sets a gang scheduling policy with the given minimum child-group count.
+func (c *CompositePodGroupWrapper) GangMinGroupCount(count int32) *CompositePodGroupWrapper {
+	c.Spec.SchedulingPolicy.Gang = &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: count}
+	return c
+}
+
+// Obj returns the inner CompositePodGroup.
+func (c *CompositePodGroupWrapper) Obj() *schedulingv1alpha3.CompositePodGroup {
+	return &c.CompositePodGroup
 }
 
 // RuntimeClassWrapper wraps a RuntimeClass.
@@ -290,6 +346,20 @@ func (p *PodTemplateWrapper) NodeSelector(k, v string) *PodTemplateWrapper {
 
 func (p *PodTemplateWrapper) Toleration(toleration corev1.Toleration) *PodTemplateWrapper {
 	p.Template.Spec.Tolerations = append(p.Template.Spec.Tolerations, toleration)
+	return p
+}
+
+func (p *PodTemplateWrapper) ResourceClaimTemplate(claimName, templateName string) *PodTemplateWrapper {
+	p.Template.Spec.ResourceClaims = append(p.Template.Spec.ResourceClaims, corev1.PodResourceClaim{
+		Name:                      claimName,
+		ResourceClaimTemplateName: new(templateName),
+	})
+	if len(p.Template.Spec.Containers) > 0 {
+		p.Template.Spec.Containers[0].Resources.Claims = append(
+			p.Template.Spec.Containers[0].Resources.Claims,
+			corev1.ResourceClaim{Name: claimName},
+		)
+	}
 	return p
 }
 

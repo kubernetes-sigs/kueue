@@ -168,11 +168,11 @@ func TestIncompleteRedistributionCondition(t *testing.T) {
 				t.Fatalf("Distributed condition after interrupted update = %+v, want Unknown/DistributionIncomplete", condition)
 			}
 
-			// The fake client lists queues by name. Verify both attempted writes
-			// and the one successful write, regardless of whether the conflict
-			// happened before or after the receiver's status update.
-			if !slices.Equal(attemptedWrites, []string{"cq-a", "cq-b"}) {
-				t.Fatalf("status write attempts = %v, want [cq-a cq-b]", attemptedWrites)
+			// Increases run before decreases regardless of list order, so the
+			// receiver is attempted before the donor in both cases.
+			wantAttempts := []string{tc.receiverName, donorName}
+			if !slices.Equal(attemptedWrites, wantAttempts) {
+				t.Fatalf("status write attempts = %v, want %v", attemptedWrites, wantAttempts)
 			}
 			if !slices.Equal(successfulWrites, []string{tc.receiverName}) {
 				t.Fatalf("successful status writes = %v, want [%s]", successfulWrites, tc.receiverName)
