@@ -842,7 +842,7 @@ func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reas
 	requeued, draWorkload := m.requeueWorkloadLocked(ctx, info, reason, quotaReservedReason)
 	if draWorkload != nil {
 		m.draReconcileChannel <- event.TypedGenericEvent[*kueue.Workload]{Object: draWorkload}
-		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel due to a generation change while inflight",
+		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel because its charges went stale while inflight",
 			"workload", klog.KObj(draWorkload), "generation", draWorkload.Generation)
 	}
 	return requeued
@@ -922,6 +922,10 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 			draRequestsRefreshed = draRequestsChanged(info, queuedInfo)
 			info.TotalRequests = queuedInfo.TotalRequests
 			info.SchedulingHash = ""
+		} else if features.Enabled(features.KueueDRAIntegration) && podRequestsChanged(info, fresh) {
+			// A RuntimeClass overhead or LimitRange change moved the requests
+			// without a generation bump, and no reconcile has charged them yet.
+			return false, w.DeepCopy()
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
@@ -1413,4 +1417,15 @@ func (m *Manager) LocalQueueExists(lqRef queue.LocalQueueReference) bool {
 func (m *Manager) LocalQueueExistsWithoutLock(lqRef queue.LocalQueueReference) bool {
 	_, ok := m.localQueues[lqRef]
 	return ok
+}
+
+// podRequestsChanged reports whether the effective PodSpecs of two Infos for
+// the same workload generation request different resources.
+func podRequestsChanged(oldInfo, newInfo *workload.Info) bool {
+	for i := range newInfo.Obj.Spec.PodSets {
+		if !equality.Semantic.DeepEqual(resources.PodRequests(oldInfo.PodSpec(i)), resources.PodRequests(newInfo.PodSpec(i))) {
+			return true
+		}
+	}
+	return false
 }

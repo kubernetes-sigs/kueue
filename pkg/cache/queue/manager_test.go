@@ -461,6 +461,9 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 		// changeRuntimeClass changes the RuntimeClass's nodeSelector while the
 		// workload is inflight, so the scheduler judged a stale effective PodSpec.
 		changeRuntimeClass bool
+		// changeOverhead also gives the RuntimeClass a pod overhead, which moves
+		// the requests the DRA charges were computed from.
+		changeOverhead bool
 	}{
 		"requeues with the charges it holds while the object has not changed": {
 			draIntegration:    true,
@@ -493,6 +496,14 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			requeueReason:      RequeueReasonNoFit,
 			wantRequeued:       true,
 			wantTotalRequests:  gpuCharge,
+		},
+		"hands the workload to the controller when a RuntimeClass change moved its requests while inflight": {
+			draIntegration:     true,
+			clientGeneration:   1,
+			changeRuntimeClass: true,
+			changeOverhead:     true,
+			requeueReason:      RequeueReasonNoFit,
+			wantSentGeneration: 1,
 		},
 		"hands the workload to the controller once the object has moved on": {
 			draIntegration:     true,
@@ -610,6 +621,9 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			}
 			if tc.changeRuntimeClass {
 				runtimeClass.Scheduling.NodeSelector = map[string]string{"pool": "gpu"}
+				if tc.changeOverhead {
+					runtimeClass.Overhead = &nodev1.Overhead{PodFixed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}
+				}
 				if err := kClient.Update(ctx, runtimeClass); err != nil {
 					t.Fatalf("Failed updating RuntimeClass: %v", err)
 				}
