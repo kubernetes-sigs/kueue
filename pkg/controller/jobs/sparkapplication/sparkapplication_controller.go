@@ -585,10 +585,11 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	if c == nil || !j.driverStarted() {
 		return initialTarget, nil
 	}
-	count, ready, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
+	pods, err := j.countExecutorPods(ctx, c)
 	if err != nil {
 		return 0, err
 	}
+	count, ready, maxID, failedIDs := pods.active, pods.ready, pods.maxID, pods.failedIDs
 	// The driver creates its initial executors in batches, so fewer executors before
 	// it has created them all are not a scale-down. Spark numbers the executors of a
 	// submission from 1 and never reuses an ID, so the highest executor ID is the
@@ -627,11 +628,26 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	return count, nil
 }
 
-// countExecutorPods returns the number of executor pods of the current
-// submission that the driver keeps, pending or running, and the highest
-// executor ID among all of them. It reads pods rather than
-// status.executorState, because the Spark Operator stops adding executors
-// there once their ID exceeds its tracking limit.
+// executorPods is what one listing of the executor pods of the current
+// submission shows.
+type executorPods struct {
+	// active counts the executor pods that are pending or running.
+	active int32
+	// ready counts the running executor pods that are ready and not being
+	// deleted.
+	ready int
+	// maxID is the highest executor ID among the listed pods.
+	maxID int
+	// failedIDs holds the failed executor IDs recorded for the submission,
+	// plus the IDs of the listed pods that are in the Failed phase.
+	failedIDs sets.Set[int]
+}
+
+// countExecutorPods lists the executor pods of the current submission: how many
+// of them the driver keeps, pending or running, how many are ready, the highest
+// executor ID among them, and the failed IDs recorded for the submission. It
+// reads pods rather than status.executorState, because the Spark Operator stops
+// adding executors there once their ID exceeds its tracking limit.
 //
 // Known limit: a failed executor is recorded only if a reconcile lists its Pod
 // in the Failed phase. Spark deletes executor Pods on termination by default
@@ -646,29 +662,27 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 // pending, so a replacement the driver has requested but not yet created can
 // briefly lose the hold. The count then follows the executors, and the
 // replacement scales it back up as a new executor.
-func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Client) (int32, int, int, sets.Set[int], error) {
+func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Client) (executorPods, error) {
 	pods, err := j.listExecutorPods(ctx, c)
 	if err != nil {
-		return 0, 0, 0, nil, err
+		return executorPods{}, err
 	}
-	var active int32
-	var ready, maxID int
-	failedIDs := j.recordedFailedExecutorIDs()
+	counted := executorPods{failedIDs: j.recordedFailedExecutorIDs()}
 	for _, pod := range pods.Items {
 		if pod.Status.Phase == corev1.PodPending || pod.Status.Phase == corev1.PodRunning {
-			active++
+			counted.active++
 		}
 		if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil && podReady(&pod) {
-			ready++
+			counted.ready++
 		}
 		if id, err := strconv.Atoi(pod.Labels[sparkcommon.LabelSparkExecutorID]); err == nil {
-			maxID = max(maxID, id)
+			counted.maxID = max(counted.maxID, id)
 			if pod.Status.Phase == corev1.PodFailed {
-				failedIDs.Insert(id)
+				counted.failedIDs.Insert(id)
 			}
 		}
 	}
-	return active, ready, maxID, failedIDs, nil
+	return counted, nil
 }
 
 // unreplacedFailure reports whether a ramp-up failure has no replacement coming:
@@ -809,20 +823,23 @@ func (j *SparkApplication) driverStopped() bool {
 // GetCustomAnnotations records the highest executor ID of the current
 // submission of an elastic job in maxExecutorIDAnnotation, for numExecutors and
 // GetWorkloadNameExtraPart. The recorded ID never decreases within a
-// submission, so it survives the deletion of executor pods. With dynamic
-// allocation, it also records in executorsStartedSubmissionAnnotation that the
-// executors of the submission have started, once its starting executors are
-// all ready, for PodsReady.
+// submission, so it survives the deletion of executor pods. While the driver
+// ramps up it also records the failed executor IDs of the submission in
+// failedExecutorIDsAnnotation, for numExecutors, and it rewrites that record
+// even when the set is empty so the IDs of a previous submission do not carry
+// over. With dynamic allocation, it records in
+// executorsStartedSubmissionAnnotation that the executors of the submission
+// have started, once its starting executors are all ready, for PodsReady.
 func (j *SparkApplication) GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error) {
 	if !isAnElasticJob(j) || j.Status.SubmissionID == "" {
 		return nil, nil
 	}
-	_, _, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
+	pods, err := j.countExecutorPods(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	annotations := map[string]string{
-		maxExecutorIDAnnotation:           strconv.Itoa(max(j.recordedMaxExecutorID(), maxID)),
+		maxExecutorIDAnnotation:           strconv.Itoa(max(j.recordedMaxExecutorID(), pods.maxID)),
 		maxExecutorIDSubmissionAnnotation: j.Status.SubmissionID,
 	}
 	// The failed IDs only matter while the driver ramps up. Once its executors
@@ -834,8 +851,8 @@ func (j *SparkApplication) GetCustomAnnotations(ctx context.Context, c client.Cl
 	// of a previous submission are cleared in the same update that moves
 	// maxExecutorIDSubmissionAnnotation to the current one. Otherwise the next
 	// reconcile would read them as failures of this submission.
-	if !j.executorsStarted() && (len(failedIDs) > 0 || j.Annotations[failedExecutorIDsAnnotation] != "") {
-		annotations[failedExecutorIDsAnnotation] = formatFailedExecutorIDs(failedIDs)
+	if !j.executorsStarted() && (pods.failedIDs.Len() > 0 || j.Annotations[failedExecutorIDsAnnotation] != "") {
+		annotations[failedExecutorIDsAnnotation] = formatFailedExecutorIDs(pods.failedIDs)
 	}
 	if da := j.dynamicAllocation(); da.Enabled && !j.executorsStarted() {
 		ready, err := j.readyExecutors(ctx, c)
