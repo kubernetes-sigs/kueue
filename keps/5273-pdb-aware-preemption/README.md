@@ -351,6 +351,13 @@ A pod group is one Workload. It is within budget only if every PDB selecting
 any of its Pods has budget for all of the Pods it selects. A group is never
 split: it is chosen or not as a whole, as today.
 
+For a StatefulSet, this means a PDB such as `maxUnavailable: 1` puts the whole
+group over budget, since a preemption takes all of its replicas. The benefit is
+coarse but real: a StatefulSet protected by a PDB is chosen after the
+candidates of the same priority that fit their budgets or have no PDB, and only
+if the preemptor still does not fit. This KEP cannot spare some of a group's
+replicas; shrinking a Workload is the subject of KEP-975 and KEP-6334.
+
 ### Observability
 
 - The preemption message on the victim's `Evicted` condition and the
