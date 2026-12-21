@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -176,15 +175,16 @@ func WaitForLeaderWorkerSetAvailability(ctx context.Context, k8sClient client.Cl
 	jcmKey := types.NamespacedName{Namespace: "lws-system", Name: "lws-controller-manager"}
 	waitForDeploymentAvailability(ctx, k8sClient, jcmKey, true)
 	waitForLeaderWorkerSetWebhookOnEachPod(ctx, k8sClient, CreateRestClient(cfg), jcmKey)
+	if IsE2EModeCI() {
+		if err := refreshLWSWebhookConfigurations(ctx, k8sClient); err != nil {
+			ginkgo.GinkgoLogr.Error(err, "Failed to refresh LWS webhook configurations")
+		}
+	}
 }
 
-// RefreshLWSWebhookConfigurationsIfNeeded annotates both configurations after LWS
-// startup on fresh CI clusters to help the apiserver discard stale webhook accessors.
+// Annotate both LWS webhook configurations to invalidate stale apiserver cache entries.
 // TODO: Remove once CI uses kind images with the fix for kubernetes/kubernetes#142374.
-func RefreshLWSWebhookConfigurationsIfNeeded(ctx context.Context, c client.Client, lwsReady bool) error {
-	if !lwsReady || os.Getenv("E2E_MODE") != "ci" || os.Getenv("E2E_REFRESH_LWS_WEBHOOKS") != "true" {
-		return nil
-	}
+func refreshLWSWebhookConfigurations(ctx context.Context, c client.Client) error {
 	configs := []client.Object{
 		&admissionv1.MutatingWebhookConfiguration{Name: "lws-mutating-webhook-configuration"},
 		&admissionv1.ValidatingWebhookConfiguration{Name: "lws-validating-webhook-configuration"},
