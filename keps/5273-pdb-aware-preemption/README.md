@@ -264,8 +264,14 @@ waits for the sync at startup.
 In `getTargets`, for the classical strategy and with the gate enabled, each
 attempt keeps a budget per PDB, starting from the PDB's initial budget:
 `status.disruptionsAllowed`, or zero for a PDB whose status is stale (see
-[Missing data and lookup errors](#missing-data-and-lookup-errors)). Candidates are still visited in `CandidatesOrdering` order, grouped into runs
-that tie on every key up to and including priority:
+[Missing data and lookup errors](#missing-data-and-lookup-errors)).
+
+The classical candidate iterator returns candidates in groups: the candidates
+that are already evicted, then hierarchical reclaim, reclaim by priority, and
+candidates in the preemptor's ClusterQueue. Each group is sorted by
+`CandidatesOrdering` on its own. Candidates are still visited in that order,
+grouped into runs of consecutive candidates of the same group that tie on
+every ordering key up to and including priority:
 
 1. Within a run, a candidate within budget is chosen as today, and the budget
    of each PDB that selects its Pods is reduced by the number of its Pods that
@@ -280,6 +286,23 @@ that tie on every key up to and including priority:
 
 So within-budget candidates are preferred within a priority level, and a lower
 priority level is always used up before a higher one, as today.
+
+The reordering keeps these invariants:
+
+- **Groups.** A run never spans two groups, so no candidate moves to another
+  group, and the groups are used up in the same order as today.
+- **Eligibility.** Whether a candidate can still be preempted depends on the
+  snapshot: once its ClusterQueue, or a cohort between it and the preemptor's,
+  is back within nominal quota, it is skipped. The snapshot changes as victims
+  are chosen, so every candidate is checked when it is chosen. A candidate
+  chosen as soon as the iterator returns it was checked against the same
+  snapshot. A candidate that waited, because it was set aside or because it
+  starts the next run while the set-aside candidates are chosen, is checked
+  again and skipped if it is no longer eligible, as the iterator would have
+  skipped it. No candidate is added, and none is chosen that the iterator would
+  reject at that point.
+- **Fit.** The fit check and fill-back run on the real snapshot as today, so
+  the targets still let the preemptor fit.
 
 `fillBackWorkloads` is unchanged. It tries to put victims back in the reverse
 of the order in which they were chosen, and within a run the over-budget
@@ -298,9 +321,10 @@ reported.
 Candidates that are already `Evicted` are unaffected: they come first in the
 order and their Pods are already terminating.
 
-The preemption oracle used during flavor assignment is unchanged: the change
-only reorders candidates and never removes one, so whether preemption can make
-room is the same.
+The preemption oracle used during flavor assignment runs the same `getTargets`
+with the same candidates, so it sees the same order as the preemption it
+predicts. Its result can still differ from today's, because the victims chosen
+within a group can differ.
 
 ### Pod groups
 
@@ -328,6 +352,15 @@ split: it is chosen or not as a whole, as today.
   handling:** unchanged. They do not choose victims.
 - **MultiKueue:** preemption on a worker cluster is done by the worker's Kueue;
   the manager is unaffected.
+- **Partial preemption (KEP-975):** its shrink and whole-eviction passes take
+  candidates from the same iterator, so Pod-integration candidates are
+  reordered in both. Shrinkable Workloads are not owned by Pods, so they have
+  no PDB here and keep their order.
+- **Workload-Aware Scheduling:** the WAS planner offers the same candidates to
+  the scheduler library, which takes the shortest prefix of them that fits and
+  then reprieves victims in reverse order, as `getTargets` and fill-back do.
+  The reordering applies as is. The scheduler library does not count PDB
+  violations itself yet.
 - **Partial preemption (KEP-975) and native Deployments (KEP-6334):** each
   applies its own PDB contract to a different set of Workloads, on purpose.
   KEP-975 evicts through the Eviction API when it shrinks an opted-in elastic
@@ -364,6 +397,9 @@ to implement this enhancement.
   - fill-back puts back over-budget victims first, and violations are
     recomputed from the final set;
   - a set-aside candidate that is chosen reduces the budget like any other;
+  - a run never spans two groups of the classical iterator;
+  - a candidate that waited is checked again and skipped if it is no longer
+    eligible;
   - a missing Pod, a failed PDB list, and a PDB with stale status are handled
     as described in [Missing data and lookup errors](#missing-data-and-lookup-errors);
   - Pods that are terminating do not count;
