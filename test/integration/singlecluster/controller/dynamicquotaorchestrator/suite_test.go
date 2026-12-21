@@ -18,15 +18,18 @@ package dynamicquotaorchestrator
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
@@ -46,6 +49,9 @@ var (
 	k8sClient client.Client
 	ctx       context.Context
 	fwk       *framework.Framework
+
+	dqoReconcileMu     sync.Mutex
+	dqoReconcileCounts = make(map[string]int)
 )
 
 func TestAPIs(t *testing.T) {
@@ -58,12 +64,37 @@ var _ = ginkgo.BeforeSuite(func() {
 	fwk = &framework.Framework{}
 	cfg = fwk.Init()
 	ctx, k8sClient = fwk.SetupClient(cfg)
-	fwk.StartManager(ctx, cfg, managerSetup)
+	fwk.StartManager(ctx, cfg, managerSetup, framework.WithNewClient(newDQOCountingClient))
 })
 
 var _ = ginkgo.AfterSuite(func() {
 	fwk.Teardown()
 })
+
+func newDQOCountingClient(cfg *rest.Config, opts client.Options) (client.Client, error) {
+	c, err := client.NewWithWatch(cfg, opts)
+	if err != nil {
+		return nil, err
+	}
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			// Each DQO reconcile starts with a Get on the manager's client.
+			// The specs use the separate client created by SetupClient.
+			if _, ok := obj.(*kueuealpha.DynamicQuotaOrchestrator); ok {
+				dqoReconcileMu.Lock()
+				dqoReconcileCounts[key.Name]++
+				dqoReconcileMu.Unlock()
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}), nil
+}
+
+func dqoReconcileCount(name string) int {
+	dqoReconcileMu.Lock()
+	defer dqoReconcileMu.Unlock()
+	return dqoReconcileCounts[name]
+}
 
 func managerSetup(ctx context.Context, mgr manager.Manager) {
 	ginkgo.GinkgoHelper()

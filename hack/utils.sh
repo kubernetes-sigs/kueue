@@ -72,10 +72,22 @@ function version_less_than() {
   (( ${major1:-0} < ${major2:-0} ))
 }
 
+# Prints the first release version that no longer ships the image,
+# or nothing if Kueue still releases it.
+# The kueue-populator moved to kubernetes-sigs/kueue-addons after v0.21.
+# $1 - image name
+function image_removed_version() {
+  case "$1" in
+    kueue-populator | charts/kueue-populator) echo "0.22.0" ;;
+  esac
+}
+
 # Returns 0 if the image should be skipped, else 1
 # Skips the image if the release version is older than
 # the image's initial release version.
 # E.g. skip 0.17.7 (< 0.18.0) for kueue-priority-booster.
+# Also skips the image if Kueue no longer releases it at the release
+# version, see image_removed_version.
 # If the image is new (does not have a minimum version defined)
 # it will not be skipped.
 # $1 - image name
@@ -85,6 +97,12 @@ function should_skip_image() {
   local name="$1"
   local release_version="$2"
   local images_file_path="$3"
+
+  local removed_version
+  removed_version=$(image_removed_version "${name}")
+  if [[ -n "${removed_version}" ]] && ! version_less_than "${release_version}" "${removed_version}"; then
+    return 0 # Skip, Kueue no longer releases it
+  fi
 
   if [[ ! -f "${images_file_path}" ]]; then
     return 1 # Do not skip if file is missing (failsafe)

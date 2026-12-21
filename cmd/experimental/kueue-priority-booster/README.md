@@ -63,7 +63,7 @@ can preempt.
 
 ## Build
 
-This directory is part of the root `sigs.k8s.io/kueue` Go module (same layout as `kueue-populator`); there is no separate `go.mod` here.
+This directory is part of the root `sigs.k8s.io/kueue` Go module; there is no separate `go.mod` here.
 
 ```bash
 make build

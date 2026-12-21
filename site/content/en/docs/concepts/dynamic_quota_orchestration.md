@@ -215,6 +215,10 @@ DQO is alpha. Keep these points in mind:
 
 - When capacity goes down, Kueue does not evict workloads that are already
   admitted. Usage can be above the new quota for a while.
+- When DQO moves quota between ClusterQueues or Cohorts, it writes the
+  increases before the decreases. The sum of the effective quotas can be above
+  the capacity for a short time, or until DQO retries a failed update. During
+  that time, Kueue can admit workloads above the capacity.
 - Effective quotas stay on every object that the orchestrator no longer
   writes. This happens when you delete the DynamicQuotaOrchestrator, remove
   `capacityDistribution`, change `subtreeRootQuotaRef`, or move a ClusterQueue

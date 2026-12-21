@@ -111,11 +111,17 @@ linters:
         - name: use-slices-sort
         - name: use-waitgroup-go
     forbidigo:
+      # Match the package path of the selector, not only its source text,
+      # so a pattern can apply to one package.
+      analyze-types: true
       forbid:
         - pattern: ^sort\.(Slice|Sort|Stable|String).*$
           msg: Please use slices package instead of sort for better performance and consistency
         - pattern: ^ptr\.To.*$
           msg: Please use `new` instead of `ptr.To` for consistency
+        - pattern: ^.*\.(Expect|Eventually|Consistently)?WithOffset$
+          pkg: ^github\.com/onsi/gomega(/.*)?$
+          msg: Please start the helper with `ginkgo.GinkgoHelper()` and assert without the offset
     usetesting:
       os-temp-dir: true
       os-setenv: true

@@ -59,6 +59,34 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaExpiration(t *testing.T) {
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "4").Obj())
 	oneCPU := utiltestingapi.MakeEffectiveQuotaStatus().
 		ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "1").Obj()))
+	cpuMemoryProvider := utiltestingalpha.MakeCapacityProvider("cp").
+		OrchestratedFlavors("gpu-00").
+		Condition(metav1.Condition{
+			Type:   kueuealpha.CapacityProviderCapacitySynchronized,
+			Status: metav1.ConditionTrue,
+			Reason: kueuealpha.CapacityProviderReasonSynchronized,
+		}).
+		Capacity(utiltestingalpha.MakeNormalizedCapacity().Flavors(
+			utiltestingalpha.MakeNormalizedCapacityFlavor("gpu-00").
+				Resource(corev1.ResourceCPU, "4").
+				Resource(corev1.ResourceMemory, "4").
+				Obj(),
+		).Obj()).
+		Obj()
+
+	// The cases with a failed increase use these objects. cq-a gives up CPU
+	// quota. cq-b gains it, and the status update of cq-b fails.
+	threeCPU := utiltestingapi.MakeEffectiveQuotaStatus().
+		ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "3").Obj()))
+	donor := utiltestingapi.MakeClusterQueue("cq-a").
+		Cohort("root").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "1").Obj())
+	receiver := utiltestingapi.MakeClusterQueue("cq-b").
+		Cohort("root").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "3").Obj()).
+		EffectiveQuotaStatus(oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj())
+	renewedRoot := utiltestingapi.MakeCohort("root").
+		EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj())
 
 	cases := map[string]struct {
 		clock         time.Time
@@ -204,6 +232,179 @@ func TestDynamicQuotaOrchestratorEffectiveQuotaExpiration(t *testing.T) {
 			wantRequeueAfter:  ttl/2 - 30*time.Second,
 			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{"cq": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj()},
 			wantCohorts:       map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(10*time.Second + ttl)).Obj()},
+		},
+		"mixed ClusterQueues are updated once and requeue follows the earliest expirationTime": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(time.Minute)).Obj()).
+					Obj(),
+			},
+			// The ClusterQueues exchange 2 CPUs for 2 units of memory.
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+						Resource(corev1.ResourceCPU, "3").
+						Resource(corev1.ResourceMemory, "1").
+						Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+						Resource(corev1.ResourceCPU, "1").
+						Resource(corev1.ResourceMemory, "3").Obj())).
+						ExpirationTime(now.Add(ttl)).
+						Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+						Resource(corev1.ResourceCPU, "1").
+						Resource(corev1.ResourceMemory, "3").
+						Obj()).
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+						Resource(corev1.ResourceCPU, "3").
+						Resource(corev1.ResourceMemory, "1").Obj())).
+						ExpirationTime(now.Add(ttl)).
+						Obj()).
+					Obj(),
+			},
+			statusUpdateDuration: 10 * time.Second,
+			// Each ClusterQueue is written once, then the Cohort and the DQO are written.
+			wantRequeueAfter: ttl/2 - 40*time.Second,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-a": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+					Resource(corev1.ResourceCPU, "3").
+					Resource(corev1.ResourceMemory, "1").Obj())).
+					ExpirationTime(now.Add(ttl)).
+					Obj(),
+				"cq-b": utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").
+					Resource(corev1.ResourceCPU, "1").
+					Resource(corev1.ResourceMemory, "3").Obj())).
+					ExpirationTime(now.Add(10*time.Second + ttl)).
+					Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(20*time.Second + ttl)).Obj()},
+		},
+		"a failed increase renews the current quota of a donor instead of decreasing it": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				donor.Clone().EffectiveQuotaStatus(threeCPU.Clone().ExpirationTime(now.Add(time.Minute)).Obj()).Obj(),
+				receiver.Clone().Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-a": threeCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
+		"a failed increase renews the current quota of another receiver instead of increasing it": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			// Each ClusterQueue gains 1 CPU. DQO attempts cq-b first.
+			clusterQueues: []*kueue.ClusterQueue{
+				receiver.Clone().Obj(),
+				receiver.Clone().Name("cq-c").EffectiveQuotaStatus(oneCPU.Clone().ExpirationTime(now.Add(time.Minute)).Obj()).Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+				"cq-c": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
+		"a failed increase does not write the first effective quota of another receiver": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			// Each ClusterQueue gains 1 CPU. cq-c has no effective quota to renew.
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-b").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "1").Obj()).
+					EffectiveQuotaStatus(oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-c").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+				"cq-c": nil,
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
+		"a failed increase does not renew a quota that spec.resourceGroups no longer lists": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("root").
+					EffectiveQuotaStatus(threeCPU.Clone().ExpirationTime(now.Add(time.Minute)).Obj()).
+					Obj(),
+				receiver.Clone().Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-a": threeCPU.Clone().ExpirationTime(now.Add(time.Minute)).Obj(),
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
+		"a failed increase does not renew an expired quota": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			// Kueue uses the 5 CPUs of spec.resourceGroups for cq-a, so cq-a gives up quota.
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("gpu-00").Resource(corev1.ResourceCPU, "5").Obj()).
+					EffectiveQuotaStatus(threeCPU.Clone().ExpirationTime(now.Add(-time.Minute)).Obj()).
+					Condition(kueue.EffectiveQuotaActive, metav1.ConditionFalse, kueue.EffectiveQuotaActiveReasonExpired, "status.effectiveQuotas.expirationTime has passed").
+					Obj(),
+				receiver.Clone().Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-a": threeCPU.Clone().ExpirationTime(now.Add(-time.Minute)).Obj(),
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
+		},
+		"a failed increase does not renew a quota of another orchestrator": {
+			clock:    now,
+			dqo:      dqo.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "root").Obj(),
+			provider: cpuMemoryProvider.DeepCopy(),
+			cohorts:  []*kueue.Cohort{renewedRoot.Clone().Obj()},
+			clusterQueues: []*kueue.ClusterQueue{
+				donor.Clone().EffectiveQuotaStatus(threeCPU.Clone().Name("deleted-dqo").ExpirationTime(now.Add(time.Minute)).Obj()).Obj(),
+				receiver.Clone().Obj(),
+			},
+			statusUpdateErrs: map[string]error{"cq-b": errInjectedStatusUpdate},
+			wantErr:          errInjectedStatusUpdate,
+			wantClusterQueues: map[string]*kueue.EffectiveQuotaStatus{
+				"cq-a": threeCPU.Clone().Name("deleted-dqo").ExpirationTime(now.Add(time.Minute)).Obj(),
+				"cq-b": oneCPU.Clone().ExpirationTime(now.Add(ttl)).Obj(),
+			},
+			wantCohorts: map[string]*kueue.EffectiveQuotaStatus{"root": utiltestingapi.MakeEffectiveQuotaStatus().ExpirationTime(now.Add(ttl)).Obj()},
 		},
 		"renewal already due after the status updates requeues immediately": {
 			clock:                now,
