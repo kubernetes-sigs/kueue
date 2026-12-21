@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/onsi/gomega"
 	prometheusapi "github.com/prometheus/client_golang/api"
 	prometheusv1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -173,6 +175,30 @@ func WaitForLeaderWorkerSetAvailability(ctx context.Context, k8sClient client.Cl
 	jcmKey := types.NamespacedName{Namespace: "lws-system", Name: "lws-controller-manager"}
 	waitForDeploymentAvailability(ctx, k8sClient, jcmKey, true)
 	waitForLeaderWorkerSetWebhookOnEachPod(ctx, k8sClient, CreateRestClient(cfg), jcmKey)
+	if IsE2EModeCI() {
+		if err := refreshLWSWebhookConfigurations(ctx, k8sClient); err != nil {
+			ginkgo.GinkgoLogr.Error(err, "Failed to refresh LWS webhook configurations")
+		}
+	}
+}
+
+// Annotate both LWS webhook configurations to invalidate stale apiserver cache entries.
+// This must run after LWS injects its CA. LWS serves webhooks only after that, so
+// waitForLeaderWorkerSetWebhookOnEachPod guarantees it. If that check is removed, wait for the CA here.
+// TODO: Remove once CI uses kind images with the fix for kubernetes/kubernetes#142374.
+func refreshLWSWebhookConfigurations(ctx context.Context, c client.Client) error {
+	configs := []client.Object{
+		&admissionv1.MutatingWebhookConfiguration{Name: "lws-mutating-webhook-configuration"},
+		&admissionv1.ValidatingWebhookConfiguration{Name: "lws-validating-webhook-configuration"},
+	}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"kueue.x-k8s.io/e2e-refresh-webhook-cache":"true"}}}`))
+	var errs []error
+	for _, config := range configs {
+		if err := c.Patch(ctx, config, patch); err != nil {
+			errs = append(errs, fmt.Errorf("refreshing %s: %w", config.GetName(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // LWS pods turn Ready before their webhook server listens, and before Kubernetes 1.37
