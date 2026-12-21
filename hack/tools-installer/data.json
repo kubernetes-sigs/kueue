@@ -1,40 +1,57 @@
 {
-    "golangci-lint": {
-        "module": "github.com/golangci/golangci-lint/v2",
-        "package": "github.com/golangci/golangci-lint/v2/cmd/golangci-lint",
-        "repository": "golangci/golangci-lint",
-        "asset": "golangci-lint-{number}-{goos}-{goarch}.tar.gz",
-        "checksum": "golangci-lint-{number}-checksums.txt"
+  "golangci-lint": {
+    "module": "github.com/golangci/golangci-lint/v2",
+    "package": "github.com/golangci/golangci-lint/v2/cmd/golangci-lint",
+    "repository": "golangci/golangci-lint",
+    "asset": "golangci-lint-{number}-{goos}-{goarch}.tar.gz",
+    "checksum": "golangci-lint-{number}-checksums.txt"
+  },
+  "gotestsum": {
+    "module": "gotest.tools/gotestsum",
+    "repository": "gotestyourself/gotestsum",
+    "asset": "gotestsum_{number}_{goos}_{goarch}.tar.gz",
+    "checksum": "gotestsum-{number}-checksums.txt"
+  },
+  "kind": {
+    "module": "sigs.k8s.io/kind",
+    "repository": "kubernetes-sigs/kind",
+    "asset": "kind-{goos}-{goarch}",
+    "checksum": "kind-{goos}-{goarch}.sha256sum"
+  },
+  "yq": {
+    "module": "github.com/mikefarah/yq/v4",
+    "repository": "mikefarah/yq",
+    "asset": "yq_{goos}_{goarch}",
+    "checksum": "checksums-bsd"
+  },
+  "mdtoc": {
+    "module": "sigs.k8s.io/mdtoc",
+    "repository": "kubernetes-sigs/mdtoc",
+    "asset": "mdtoc-{goarch}-{goos}",
+    "checksum": "checksums.txt"
+  },
+  "helm-docs": {
+    "module": "github.com/norwoodj/helm-docs",
+    "package": "github.com/norwoodj/helm-docs/cmd/helm-docs",
+    "repository": "norwoodj/helm-docs",
+    "asset": "helm-docs_{number}_{platform}_{arch}.tar.gz",
+    "checksum": "checksums.txt"
+  },
+  "lychee": {
+    "repository": "lycheeverse/lychee",
+    "tag": "lychee-v{number}",
+    "asset": "lychee-{target}.tar.gz",
+    "targets": {
+      "linux/amd64": "x86_64-unknown-linux-musl",
+      "linux/arm64": "aarch64-unknown-linux-musl",
+      "darwin/amd64": "x86_64-apple-darwin",
+      "darwin/arm64": "aarch64-apple-darwin"
     },
-    "gotestsum": {
-        "module": "gotest.tools/gotestsum",
-        "repository": "gotestyourself/gotestsum",
-        "asset": "gotestsum_{number}_{goos}_{goarch}.tar.gz",
-        "checksum": "gotestsum-{number}-checksums.txt"
-    },
-    "kind": {
-        "module": "sigs.k8s.io/kind",
-        "repository": "kubernetes-sigs/kind",
-        "asset": "kind-{goos}-{goarch}",
-        "checksum": "kind-{goos}-{goarch}.sha256sum"
-    },
-    "yq": {
-        "module": "github.com/mikefarah/yq/v4",
-        "repository": "mikefarah/yq",
-        "asset": "yq_{goos}_{goarch}",
-        "checksum": "checksums-bsd"
-    },
-    "mdtoc": {
-        "module": "sigs.k8s.io/mdtoc",
-        "repository": "kubernetes-sigs/mdtoc",
-        "asset": "mdtoc-{goarch}-{goos}",
-        "checksum": "checksums.txt"
-    },
-    "helm-docs": {
-        "module": "github.com/norwoodj/helm-docs",
-        "package": "github.com/norwoodj/helm-docs/cmd/helm-docs",
-        "repository": "norwoodj/helm-docs",
-        "asset": "helm-docs_{number}_{platform}_{arch}.tar.gz",
-        "checksum": "checksums.txt"
+    "checksums": {
+      "lychee-x86_64-unknown-linux-musl.tar.gz": "73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5",
+      "lychee-aarch64-unknown-linux-musl.tar.gz": "5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535",
+      "lychee-x86_64-apple-darwin.tar.gz": "887503a9cff667d322b8d0892b40bf49976eb9507af8483220a3706cdad55978",
+      "lychee-aarch64-apple-darwin.tar.gz": "c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977"
     }
+  }
 }
