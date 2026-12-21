@@ -6856,6 +6856,35 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(4 * 1048576),
 			},
 		},
+		"WorkloadWithReplacementThatDrainsAPodSetToZero": {
+			// A Recreate rollout that changes the request: the replacement slice keeps
+			// the drained PodSet at count 0, so its quota is credited to the new one.
+			podSets: []PodSetAssignment{
+				{
+					Name:    "old",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Preempt}},
+					Count:   0,
+				},
+				{
+					Name:    "new",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Preempt}},
+					Count:   4,
+				},
+			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet("old", 4).Request(corev1.ResourceCPU, "500m").Obj()).
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("old", 0).Request(corev1.ResourceCPU, "500m").Obj(),
+					*utiltestingapi.MakePodSet("new", 4).Request(corev1.ResourceCPU, "600m").Obj(),
+				).
+				Obj()),
+			want: resources.FlavorResourceQuantities{
+				// old: (0 - 4) * 500m = -2000m, new: 4 * 600m = 2400m.
+				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(400),
+			},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
