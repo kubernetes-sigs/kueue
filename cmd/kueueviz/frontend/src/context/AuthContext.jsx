@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, use, useCallback, useEffect, useMemo, useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { getBackendHttpUrl } from "../utils/urlHelper";
 
@@ -26,10 +26,14 @@ export const AuthProvider = ({ children }) => {
   const navigate = useNavigate();
 
   useEffect(() => {
-    fetch(`${getBackendHttpUrl()}/auth/status`)
+    const controller = new AbortController();
+
+    fetch(`${getBackendHttpUrl()}/auth/status`, { signal: controller.signal })
       .then((statusResp) => statusResp.json())
       .then((status) => setAuthMode(status.authMode))
       .catch(() => setAuthMode("Disabled"));
+
+    return () => controller.abort();
   }, []);
 
   const login = useCallback((newToken) => {
@@ -48,11 +52,11 @@ export const AuthProvider = ({ children }) => {
     [token, login, logout, authMode]
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return <AuthContext value={value}>{children}</AuthContext>;
 };
 
 export const useAuth = () => {
-  const ctx = useContext(AuthContext);
+  const ctx = use(AuthContext);
   if (!ctx) {
     throw new Error("useAuth must be used within AuthProvider");
   }
