@@ -883,7 +883,7 @@ func (w *wlReconciler) reconcileRemoteFinished(
 			err = fmt.Errorf("resetting admission check after sync failure on worker cluster %q: %w", remote, err)
 			return reconcile.Result{}, utillogging.ErrorWithValues(err, "reason", remoteFinishedCond.Reason)
 		}
-		w.recorder.Eventf(group.local, nil, corev1.EventTypeWarning, "MultiKueue", "MultiKueue", api.TruncateEventMessage(acs.Message))
+		w.recorder.Eventf(group.local, nil, corev1.EventTypeWarning, "MultiKueue", "MultiKueue", "%s", api.TruncateEventMessage(acs.Message))
 		return reconcile.Result{}, nil
 	}
 
@@ -962,7 +962,7 @@ func (w *wlReconciler) reconcileRemoteEviction(
 
 		metrics.ReportMultiKueueWorkloadEvicted(admittedClusterQueue(group.local), evictedRemote, remoteEvictCond.Reason, w.roleTracker)
 
-		w.recorder.Eventf(group.local, nil, corev1.EventTypeNormal, "MultiKueue", "MultiKueue", acs.Message)
+		w.recorder.Eventf(group.local, nil, corev1.EventTypeNormal, "MultiKueue", "MultiKueue", "%s", acs.Message)
 		return true, reconcile.Result{}, nil
 	}
 	return false, reconcile.Result{}, nil
@@ -1948,7 +1948,7 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 
 	if needsACUpdate {
 		if !wasReady {
-			w.recorder.Eventf(group.local, nil, corev1.EventTypeNormal, "MultiKueue", "MultiKueue", api.TruncateEventMessage(acs.Message))
+			w.recorder.Eventf(group.local, nil, corev1.EventTypeNormal, "MultiKueue", "MultiKueue", "%s", api.TruncateEventMessage(acs.Message))
 		}
 		w.enqueueComponentWorkloads(ctx, group.local)
 	}
