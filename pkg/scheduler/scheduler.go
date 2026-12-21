@@ -329,7 +329,7 @@ func (e *entry) markAssumed() {
 
 // recordAssignment stores a flavor assignment, its preemption targets, and
 // retains the earliest retry timestamp across in-cycle recomputations,
-// appending any blocking PreemptionLimit to inadmissibleMsg.
+// appending preemption diagnostics to inadmissibleMsg.
 // FlavorScanState aliases the stored assignment's FlavorScanState so it
 // tracks any later mutation.
 func (e *entry) recordAssignment(r assignmentResult) {
@@ -337,7 +337,20 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.preemptionTargets = r.targets
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
+	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.candidateSearchFailed)
 	e.FlavorScanState = &e.assignment.FlavorScanState
+}
+
+func appendCandidateSearchMessage(msg string, searchFailed bool) string {
+	if !searchFailed {
+		return msg
+	}
+	// Workload readers may not have access to the PreemptionConfig. Log details in the preemptor.
+	const diagnostic = "an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
+	if msg == "" {
+		return diagnostic
+	}
+	return msg + "; " + diagnostic
 }
 
 func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemptionLimit) string {
@@ -531,8 +544,6 @@ func (s *Scheduler) processEntry(
 	fits, err := s.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preemptedWorkloads)
 	if err != nil {
 		log.Error(err, "Failed to re-compute the assignment")
-		e.markSkipped(err.Error())
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		return
 	}
 	mode := e.assignment.RepresentativeMode()
@@ -1096,7 +1107,7 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		}
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
-		e.inadmissibleMsg = err.Error()
+		e.inadmissibleMsg = appendCandidateSearchMessage(err.Error(), result.candidateSearchFailed)
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
@@ -1171,6 +1182,8 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	e.NominationMapping = nil
 
 	if err != nil {
+		e.markSkipped(appendCandidateSearchMessage(err.Error(), result.candidateSearchFailed))
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		return false, err
 	}
 
@@ -1886,6 +1899,8 @@ type assignmentResult struct {
 	// blockingLimit is the PreemptionLimit which blocked preemption candidates
 	// during the computation. It is set only when the workload cannot fit.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// candidateSearchFailed is reported only when no assignment plan can fit.
+	candidateSearchFailed bool
 }
 
 // getAssignments computes the assignment of the workload, and adds what the
@@ -1899,7 +1914,9 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// during TAS overlap re-evaluation.
 	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
 	blockingLimit := s.preemptor.TakeBlockingLimit()
+	candidateSearchFailed := s.preemptor.TakeCandidateSearchFailed()
 	if err != nil {
+		result.candidateSearchFailed = candidateSearchFailed
 		return result, err
 	}
 	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
@@ -1907,6 +1924,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// explains nothing, so report it only when the workload cannot fit.
 	if !plan.CanFit() {
 		result.blockingLimit = blockingLimit
+		result.candidateSearchFailed = candidateSearchFailed
 	}
 	return result, nil
 }
