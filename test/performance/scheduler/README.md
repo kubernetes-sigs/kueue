@@ -92,6 +92,7 @@ Runs the performance-scheduler with minimalkueue and checks the results against 
 ## Scrape result
 
 The scrape result `metricsDump.tgz` contains a set of `<ts>.prometheus` files, where `ts` is the millisecond representation of the epoch time at the moment each scrape was stared and can be used during the import in a visualization tool.
+The runner also tries one more scrape when the run ends.
 
 If an instance of [VictoriaMetrics](https://docs.victoriametrics.com/) listening at `http://localhost:8428` is used, a metrics dump can be imported like:
 

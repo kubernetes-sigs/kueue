@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -116,9 +117,15 @@ func main() {
 	})
 
 	log.Info("Start runner", "outputDir", outputDir, "crdsPath", crdsPath)
-	errCh := make(chan error, 3)
+	// One slot per sender, so that no sender blocks once main stops reading.
+	errCh := make(chan error, 5)
 	wg := &sync.WaitGroup{}
 	ctx, ctxCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	// minimalkueue has its own context so that it outlives the final scrape.
+	cmdCtx, cmdCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	cmdWG := &sync.WaitGroup{}
+	// cmdErr is set when minimalkueue fails, and read after cmdWG.Wait.
+	var cmdErr error
 	var cfg *rest.Config
 
 	if *minimalKueuePath != "" {
@@ -195,7 +202,7 @@ func main() {
 			workloadConcurrency:  *workloadConcurrency,
 			metricsPort:          metricsPort,
 		}
-		err = runCommand(ctx, cfg, errCh, wg)
+		err = runCommand(cmdCtx, cfg, errCh, cmdWG, &cmdErr)
 		if err != nil {
 			log.Error(err, "MinimalKueue start")
 			os.Exit(1)
@@ -257,8 +264,16 @@ func main() {
 			endWithError = true
 		}
 	}
+	// A failed final scrape is only logged.
 	ctxCancel()
 	wg.Wait()
+	cmdCancel()
+	cmdWG.Wait()
+	// main stops reading errCh before minimalkueue is stopped.
+	if cmdErr != nil && !endWithError {
+		log.Error(cmdErr, "Error")
+		endWithError = true
+	}
 
 	if endWithError {
 		os.Exit(1)
@@ -300,7 +315,7 @@ type minimalKueueConfig struct {
 	burst, workloadConcurrency, metricsPort                      int
 }
 
-func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error, wg *sync.WaitGroup) error {
+func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error, wg *sync.WaitGroup, exitErr *error) error {
 	log := ctrl.LoggerFrom(ctx).WithName("Run command")
 
 	cmd := exec.CommandContext(ctx, cfg.cmdPath, "--kubeconfig", filepath.Join(cfg.workDir, cfg.kubeconfig))
@@ -382,13 +397,10 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 			defer errWriter.Close()
 		}
 		err := cmd.Wait()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				// nothing to do here
-			default:
-				errCh <- fmt.Errorf("command: %w", err)
-			}
+		// minimalkueue exits 0 on SIGINT, so a failed exit counts even once ctx is done.
+		if _, failed := errors.AsType[*exec.ExitError](err); failed || (err != nil && ctx.Err() == nil) {
+			*exitErr = fmt.Errorf("command: %w", err)
+			errCh <- *exitErr
 		}
 
 		cs := stats.CmdStats{
