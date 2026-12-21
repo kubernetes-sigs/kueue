@@ -1591,7 +1591,7 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 				{Namespace: "ns", Name: "wl-pending"},
 			},
 		},
-		"update of a DeviceClass that keeps the generation is ignored": {
+		"update of a DeviceClass that changes only a label is ignored": {
 			op:    "update",
 			oldDC: testingdra.MakeDeviceClass("dc1").Generation(2).Obj(),
 		},
@@ -1626,7 +1626,7 @@ func TestDeviceClassHandler_RequeuesPendingWorkloadsWithClaimTemplates(t *testin
 			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
 			r := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{}, WithDRABackedResources(dra.NewExtendedResourceCache()))
 			h := &deviceClassHandler{r: r}
-			dc := testingdra.MakeDeviceClass("dc1").Generation(2).Obj()
+			dc := testingdra.MakeDeviceClass("dc1").Generation(2).Label("example.com/updated", "true").Obj()
 			q := &utiltesting.MockTypedRateLimitingInterface{}
 
 			switch tc.op {

@@ -1163,7 +1163,7 @@ follows the allocation rather than whichever class the lookup happened to return
    See [Risks and Mitigations](#risks-and-mitigations) for the full breakdown.
 
 3. DeviceClass `extendedResourceName` updated: the DeviceClass event handler triggers the
-   workload controller's Reconcile, and only the pending workloads requesting the affected
+   workload controller's Reconcile, and the pending workloads requesting the affected
    `extendedResourceName` are requeued (resolved via the workload index). The same TOCTOU
    considerations as scenario 2 apply.
 
