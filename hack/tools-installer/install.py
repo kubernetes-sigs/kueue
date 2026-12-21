@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -35,12 +36,17 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger(__name__)
 
 # Keys are executable names; Make supplies the destination path and pinned version.
-# Packages default to their module and tags to {version}.
+# Packages default to their module and tags to {version}. Tools without a module
+# are binary-only: they have no source fallback and retry transient failures instead.
 TOOLS = json.loads(Path(__file__).with_name("data.json").read_text())
 
 
 def log_directory():
-    return Path(os.environ.get("INSTALL_LOG_DIR", Path(__file__).resolve().parents[2] / ".cache/tool-installation"))
+    return Path(
+        os.environ.get(
+            "INSTALL_LOG_DIR", Path(__file__).resolve().parents[2] / ".cache/tool-installation"
+        )
+    )
 
 
 def configure_logging(name):
@@ -79,6 +85,20 @@ class NoReleaseBinary(ValueError):
     """The requested release or a verified binary for this host is unavailable."""
 
 
+class TransientDownloadError(NoReleaseBinary):
+    """A release download failed in a way that may succeed on a later attempt."""
+
+
+class UnsupportedPlatform(NoReleaseBinary):
+    """The tool publishes no release for this host; only tools with a module can build from source."""
+
+
+# Binary-only tools retry in-process, backing off RETRY_DELAY * 2**n seconds between attempts.
+# These match the defaults of hack/testing/retry.sh, which Make used for the old lychee download.
+RETRY_ATTEMPTS = 7
+RETRY_DELAY = 2
+
+
 def require_pinned_version(name, version):
     """Reject the empty version Make used to pass through after a failed lookup.
 
@@ -95,8 +115,17 @@ def install_source(name, version, destination):
     package = tool.get("package", module)
     LOG.info("Building %s from %s@%s into %s", name, package, version, destination)
     result = subprocess.run(
-        ["bash", str(Path(__file__).with_name("source.sh")), str(destination), module, version, package],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        [
+            "bash",
+            str(Path(__file__).with_name("source.sh")),
+            str(destination),
+            module,
+            version,
+            package,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
     if result.stdout:
         LOG.debug("Source build output for %s:\n%s", name, result.stdout.rstrip())
@@ -104,7 +133,7 @@ def install_source(name, version, destination):
 
 
 def download(url):
-    """Try a release download once before falling back to a pinned source build."""
+    """Make a single download attempt; callers decide whether to retry or fall back."""
     headers = {"User-Agent": "kueue-tool-installer"}
     LOG.debug("Downloading %s", url)
     with urlopen(Request(url, headers=headers), timeout=120) as response:
@@ -113,11 +142,7 @@ def download(url):
         return content
 
 
-def release(name, version, goos, goarch):
-    """Resolve the repository, release tag, and binary asset for a pinned tool."""
-    if name not in TOOLS:
-        raise ValueError(f"No upstream binary configured for {name}")
-    tool = TOOLS[name]
+def template_values(tool, version, goos, goarch):
     values = {
         "version": version,
         "number": version.removeprefix("v"),
@@ -126,7 +151,27 @@ def release(name, version, goos, goarch):
         "platform": {"darwin": "Darwin", "linux": "Linux"}.get(goos, goos),
         "arch": {"amd64": "x86_64", "arm64": "arm64"}.get(goarch, goarch),
     }
-    return tool["repository"], tool.get("tag", "{version}").format(**values), tool["asset"].format(**values)
+    if "targets" in tool:
+        target = tool["targets"].get(f"{goos}/{goarch}")
+        if target is None:
+            raise UnsupportedPlatform(
+                f"No release target for {goos}/{goarch}; supported: {', '.join(tool['targets'])}"
+            )
+        values["target"] = target
+    return values
+
+
+def release(name, version, goos, goarch):
+    """Resolve the repository, release tag, and binary asset for a pinned tool."""
+    if name not in TOOLS:
+        raise ValueError(f"No upstream binary configured for {name}")
+    tool = TOOLS[name]
+    values = template_values(tool, version, goos, goarch)
+    return (
+        tool["repository"],
+        tool.get("tag", "{version}").format(**values),
+        tool["asset"].format(**values),
+    )
 
 
 def parse_checksums(text, filename=None):
@@ -146,38 +191,70 @@ def parse_checksums(text, filename=None):
 
 def release_binary(name, version, goos, goarch):
     repo, tag, filename = release(name, version, goos, goarch)
+    tool = TOOLS[name]
+    if ("checksum" in tool) == ("checksums" in tool):
+        raise ValueError(f"Tool {name} needs exactly one of checksum or checksums")
     LOG.debug("Selected release %s@%s, asset %s", repo, tag, filename)
     base = f"https://github.com/{repo}/releases/download/{quote(tag, safe='')}/"
-    checksum_file = TOOLS[name]["checksum"].format(
-        version=version, number=version.removeprefix("v"), goos=goos, goarch=goarch, asset=filename,
-    )
     try:
-        checksums = parse_checksums(download(base + checksum_file).decode(), filename)
-        if not checksums:
-            raise ValueError(f"No SHA256 checksums in {checksum_file}")
-        if filename not in checksums:
-            raise NoReleaseBinary(f"Upstream checksum manifest has no {filename}")
+        if "checksums" in tool:
+            # Pinned in data.json, so a missing entry means the pins are stale, not that the release is unavailable.
+            if filename not in tool["checksums"]:
+                raise ValueError(f"No pinned SHA256 for {filename} in data.json")
+            checksums = tool["checksums"]
+        else:
+            checksum_file = tool["checksum"].format(
+                **template_values(tool, version, goos, goarch), asset=filename
+            )
+            checksums = parse_checksums(download(base + checksum_file).decode(), filename)
+            if not checksums:
+                raise ValueError(f"No SHA256 checksums in {checksum_file}")
+            if filename not in checksums:
+                raise NoReleaseBinary(f"Upstream checksum manifest has no {filename}")
         content = download(base + filename)
     except HTTPError as error:
         # 618 (jwt:expired) is a non-standard transient error returned by
         # GitHub's release CDN for expired signed download URLs.
         if error.code not in (404, 408, 429, 618) and not 500 <= error.code < 600:
             raise
-        # The pinned Go module can remain available while GitHub releases are unavailable.
-        raise NoReleaseBinary(f"Upstream release {repo}@{tag} is unavailable: {error}") from error
+        # Module tools can build from source while GitHub releases are unavailable;
+        # binary-only tools retry the transient codes instead.
+        failure = NoReleaseBinary if error.code == 404 else TransientDownloadError
+        raise failure(f"Upstream release {repo}@{tag} is unavailable: {error}") from error
     except (URLError, TimeoutError, HTTPException, ConnectionError) as error:
-        raise NoReleaseBinary(f"Could not download upstream release {repo}@{tag}: {error}") from error
+        raise TransientDownloadError(
+            f"Could not download upstream release {repo}@{tag}: {error}"
+        ) from error
     expected = checksums[filename]
     if hashlib.sha256(content).hexdigest() != expected.lower():
         raise ValueError(f"SHA256 mismatch for {filename}")
     LOG.debug("Verified SHA256 %s for %s", expected.lower(), filename)
     if filename.endswith(".tar.gz"):
         with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
-            candidates = [member for member in archive.getmembers() if member.isfile() and Path(member.name).name == name]
+            candidates = [
+                member
+                for member in archive.getmembers()
+                if member.isfile() and Path(member.name).name == name
+            ]
             if len(candidates) != 1:
                 raise ValueError(f"Expected one {name} binary in {filename}")
             return archive.extractfile(candidates[0]).read()
     return content
+
+
+def release_binary_only(name, version, goos, goarch):
+    """Retry transient failures for a tool that cannot fall back to a source build."""
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            return release_binary(name, version, goos, goarch)
+        except TransientDownloadError as error:
+            if attempt == RETRY_ATTEMPTS:
+                raise NoReleaseBinary(f"{error} (gave up after {attempt} attempts)") from error
+            delay = RETRY_DELAY * 2 ** (attempt - 1)
+            LOG.warning(
+                "%s; retrying in %ds (attempt %d of %d)", error, delay, attempt, RETRY_ATTEMPTS
+            )
+            time.sleep(delay)
 
 
 def install(name, version, destination):
@@ -188,19 +265,24 @@ def install(name, version, destination):
     destination = Path(destination)
     marker = destination.with_name(destination.name + ".release-version")
     identity = f"{version} {goos}/{goarch}\n"
+    has_source = "module" in TOOLS.get(name, {})
     LOG.debug("Installing %s %s for %s/%s into %s", name, version, goos, goarch, destination)
     if destination.is_file() and os.access(destination, os.X_OK) and marker.is_file():
         if marker.read_text() == identity:
             LOG.info("Reusing %s %s for %s/%s", name, version, goos, goarch)
             return
-        if marker.read_text() == identity + "source\n":
+        if has_source and marker.read_text() == identity + "source\n":
             LOG.debug("Checking cached source build for %s", name)
             install_source(name, version, destination)
             return
     LOG.info("Downloading %s %s for %s/%s", name, version, goos, goarch)
     try:
-        binary = release_binary(name, version, goos, goarch)
+        binary = (release_binary if has_source else release_binary_only)(
+            name, version, goos, goarch
+        )
     except NoReleaseBinary as error:
+        if not has_source:
+            raise type(error)(f"{error}; {name} has no Go module to build from") from error
         LOG.info("%s; using a source build", error)
         # Source installation retains its own retries; integrity failures must still fail.
         install_source(name, version, destination)
