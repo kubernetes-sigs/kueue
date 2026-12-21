@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import {
+  Box,
   CircularProgress,
   Grid,
   Paper,
@@ -191,7 +192,7 @@ const ClusterQueueDetail = () => {
       </Grid>
 
       {/* Resource Groups — Quota vs Usage */}
-      <div data-testid="resource-quotas-section">
+      <Box component="section" data-testid="resource-quotas-section" sx={{ alignSelf: "stretch" }}>
         <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
           Resource Quotas & Usage
           <FormControlLabel
@@ -208,7 +209,11 @@ const ClusterQueueDetail = () => {
         </Typography>
 
         {clusterQueue.spec?.resourceGroups && clusterQueue.spec.resourceGroups.length > 0 ? (
-          <TableContainer component={Paper} className="tableContainerWithBorder">
+          <TableContainer
+            component={Paper}
+            className="tableContainerWithBorder"
+            sx={{ boxSizing: "border-box", mx: "auto" }}
+          >
             <Table>
               <TableHead>
                 <TableRow>
@@ -286,7 +291,10 @@ const ClusterQueueDetail = () => {
                             <TableRow key={resource.name}>
                               {resourceIndex === 0 && (
                                 <>
-                                  <TableCell rowSpan={flavor.resources.length}>
+                                  <TableCell
+                                    rowSpan={flavor.resources.length}
+                                    sx={{ whiteSpace: "nowrap" }}
+                                  >
                                     <Link to={`/resource-flavor/${flavor.name}`}>
                                       {flavor.name}
                                     </Link>
@@ -338,7 +346,7 @@ const ClusterQueueDetail = () => {
         ) : (
           <Typography>No resource groups defined for this cluster queue.</Typography>
         )}
-      </div>
+      </Box>
 
       {/* Local Queues Section */}
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
