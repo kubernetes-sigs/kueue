@@ -145,6 +145,21 @@ func (j *JobWrapper) ShutdownAfterJobFinishes(value bool) *JobWrapper {
 	return j
 }
 
+// DeletionRules sets the deletion rules of the RayJob's deletion strategy.
+func (j *JobWrapper) DeletionRules(rules ...rayv1.DeletionRule) *JobWrapper {
+	j.Spec.DeletionStrategy = &rayv1.DeletionStrategy{DeletionRules: rules}
+	return j
+}
+
+// LegacyDeletionPolicies sets the deprecated onSuccess and onFailure deletion policies.
+func (j *JobWrapper) LegacyDeletionPolicies(onSuccess, onFailure rayv1.DeletionPolicyType) *JobWrapper {
+	j.Spec.DeletionStrategy = &rayv1.DeletionStrategy{
+		OnSuccess: &rayv1.DeletionPolicy{Policy: &onSuccess},
+		OnFailure: &rayv1.DeletionPolicy{Policy: &onFailure},
+	}
+	return j
+}
+
 func (j *JobWrapper) ClusterSelector(value map[string]string) *JobWrapper {
 	j.Spec.ClusterSelector = value
 	return j
