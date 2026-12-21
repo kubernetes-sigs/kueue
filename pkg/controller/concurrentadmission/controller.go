@@ -296,8 +296,13 @@ func (r *variantReconciler) cleanupParentAndVariants(
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
-		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+	// Skip admission sync on a retry where all variants are already gone and the
+	// parent is admitted; otherwise a failed final label Update would look like
+	// admission loss and evict the already-promoted parent.
+	if len(variants) > 0 || !workload.IsAdmitted(parent) {
+		if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
+			return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+		}
 	}
 
 	// Delete non-admitted variants first so a transient delete failure leaves
