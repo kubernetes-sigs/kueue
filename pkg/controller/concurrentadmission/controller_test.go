@@ -3563,7 +3563,7 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 	transientDeleteErr := errors.New("transient delete failure")
 	transientUpdateErr := errors.New("transient update failure")
 
-	makePromotedParent := func(withParentLabel bool) *kueue.Workload {
+	makePromotedParent := func(withParentLabel, withCleanupAnnotation bool) *kueue.Workload {
 		w := utiltestingapi.MakeWorkload("wl-parent", "default").
 			UID("parent-uid").
 			Queue("lq-no-policy").
@@ -3584,14 +3584,20 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 		if withParentLabel {
 			w = w.Label(constants.ConcurrentAdmissionParentLabelKey, "true")
 		}
+		if withCleanupAnnotation {
+			w = w.Annotation(cleanupAdmissionPreservedAnnotation, "true")
+		}
 		return w.Obj()
 	}
 
 	testCases := map[string]struct {
-		failFirstDelete bool
-		failFirstUpdate bool
-		wantFirstErr    error
-		wantVariantsMid []string
+		failFirstDelete            bool
+		failFinalParentUpdate      bool
+		unadmittedVariantFinalizer string
+		wantFirstErr               error
+		wantCleanupAnnotationMid   bool
+		wantVariantsMid            []string
+		wantVariantsFinal          []string
 	}{
 		"retries after transient variant delete failure": {
 			failFirstDelete: true,
@@ -3599,9 +3605,18 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 			wantVariantsMid: []string{"wl-variant-on-demand", "wl-variant-spot"},
 		},
 		"preserves admission after transient final parent update failure": {
-			failFirstUpdate: true,
-			wantFirstErr:    transientUpdateErr,
-			wantVariantsMid: nil,
+			failFinalParentUpdate:    true,
+			wantFirstErr:             transientUpdateErr,
+			wantCleanupAnnotationMid: true,
+			wantVariantsMid:          nil,
+		},
+		"preserves admission on retry when a terminating variant remains": {
+			failFinalParentUpdate:      true,
+			unadmittedVariantFinalizer: "example.com/retain",
+			wantFirstErr:               transientUpdateErr,
+			wantCleanupAnnotationMid:   true,
+			wantVariantsMid:            []string{"wl-variant-spot"},
+			wantVariantsFinal:          []string{"wl-variant-spot"},
 		},
 	}
 
@@ -3631,16 +3646,19 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 				SimpleReserveQuota("cq-no-policy", "on-demand", now).
 				AdmittedAt(true, now).
 				Obj()
-			unadmittedVariant := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+			unadmittedVariantBuilder := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
 				Queue("lq-no-policy").
 				AllowedFlavors("spot").
 				Request(corev1.ResourceCPU, "1").
 				PreemptionGates(caGate()).
-				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid").
-				Obj()
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid")
+			if tc.unadmittedVariantFinalizer != "" {
+				unadmittedVariantBuilder = unadmittedVariantBuilder.Finalizers(tc.unadmittedVariantFinalizer)
+			}
+			unadmittedVariant := unadmittedVariantBuilder.Obj()
 
 			failDelete := tc.failFirstDelete
-			failUpdate := tc.failFirstUpdate
+			failFinalUpdate := tc.failFinalParentUpdate
 			objects := []client.Object{cq, lq, parent, admittedVariant, unadmittedVariant}
 			cl := utiltesting.NewClientBuilder().
 				WithObjects(objects...).
@@ -3654,9 +3672,11 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 						return c.Delete(ctx, obj, opts...)
 					},
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-						if failUpdate && obj.GetName() == parent.Name {
-							failUpdate = false
-							return transientUpdateErr
+						if failFinalUpdate && obj.GetName() == parent.Name {
+							if wl, ok := obj.(*kueue.Workload); ok && !concurrentadmission.IsParent(wl) {
+								failFinalUpdate = false
+								return transientUpdateErr
+							}
 						}
 						return c.Update(ctx, obj, opts...)
 					},
@@ -3685,7 +3705,7 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
 				t.Fatalf("failed to get parent after first reconcile: %v", err)
 			}
-			if diff := cmp.Diff(makePromotedParent(true), gotParent, workloadCmpOpts...); diff != "" {
+			if diff := cmp.Diff(makePromotedParent(true, tc.wantCleanupAnnotationMid), gotParent, workloadCmpOpts...); diff != "" {
 				t.Errorf("unexpected parent after first reconcile (-want,+got):\n%s", diff)
 			}
 
@@ -3700,7 +3720,7 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 				}
 			}
 
-			// Second reconcile completes cleanup, removes the parent label, and preserves admission.
+			// Second reconcile completes cleanup, removes the parent label and cleanup annotation, and preserves admission.
 			if _, err := r.Reconcile(t.Context(), req); err != nil {
 				t.Fatalf("second Reconcile() unexpected error: %v", err)
 			}
@@ -3708,14 +3728,75 @@ func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
 			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
 				t.Fatalf("failed to get parent after second reconcile: %v", err)
 			}
-			if diff := cmp.Diff(makePromotedParent(false), gotParent, workloadCmpOpts...); diff != "" {
+			if diff := cmp.Diff(makePromotedParent(false, false), gotParent, workloadCmpOpts...); diff != "" {
 				t.Errorf("unexpected parent after second reconcile (-want,+got):\n%s", diff)
 			}
 			for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
-				if err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+				err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{})
+				wantExists := slices.Contains(tc.wantVariantsFinal, v.Name)
+				if wantExists && err != nil {
+					t.Errorf("variant %s should still exist after second reconcile, got err: %v", v.Name, err)
+				}
+				if !wantExists && !apierrors.IsNotFound(err) {
 					t.Errorf("variant %s should be deleted after second reconcile, got err: %v", v.Name, err)
 				}
 			}
 		})
+	}
+}
+
+func TestCleanupParentWithNoVariantsEvictsAdmittedParent(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+
+	now := metav1.Now().Time
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-parent", "default").
+		UID("parent-uid").
+		Queue("lq-no-policy").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", now).
+		AdmittedAt(true, now).
+		Obj()
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lq, parent).
+		WithStatusSubresource(parent).
+		Build()
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newVariantReconciler(cl, qManager, &utiltesting.EventRecorder{}, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err != nil {
+		t.Fatalf("Reconcile() unexpected error: %v", err)
+	}
+
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatalf("failed to get parent: %v", err)
+	}
+	wantParent := utiltestingapi.MakeWorkload("wl-parent", "default").
+		UID("parent-uid").
+		Queue("lq-no-policy").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", now).
+		AdmittedAt(true, now).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadEvicted,
+			Status:  metav1.ConditionTrue,
+			Reason:  "ConcurrentAdmissionDisabled",
+			Message: "ConcurrentAdmission is no longer enabled for this ClusterQueue",
+		}).
+		Obj()
+	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts...); diff != "" {
+		t.Errorf("unexpected parent after zero-variant cleanup (-want,+got):\n%s", diff)
 	}
 }

@@ -69,6 +69,14 @@ const (
 	ReasonPreemptionUngatedVariant = "PreemptionUngatedVariant"
 
 	preemptionTimeout = 5 * time.Minute
+
+	// cleanupAdmissionPreservedAnnotation records on a parent Workload that its
+	// admission was verified or promoted from an admitted Variant before deleting
+	// that Variant during ConcurrentAdmission cleanup. It is removed together
+	// with ConcurrentAdmissionParentLabelKey once cleanup finishes so retries
+	// after a failed Variant deletion or final label Update do not evict the
+	// parent.
+	cleanupAdmissionPreservedAnnotation = "kueue.x-k8s.io/concurrent-admission-cleanup-preserved"
 )
 
 type variantReconciler struct {
@@ -296,10 +304,8 @@ func (r *variantReconciler) cleanupParentAndVariants(
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	// Skip admission sync on a retry where all variants are already gone and the
-	// parent is admitted; otherwise a failed final label Update would look like
-	// admission loss and evict the already-promoted parent.
-	if len(variants) > 0 || !workload.IsAdmitted(parent) {
+	admissionPreserved := parent.Annotations[cleanupAdmissionPreservedAnnotation] == "true"
+	if !admissionPreserved {
 		if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
 			return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 		}
@@ -318,14 +324,34 @@ func (r *variantReconciler) cleanupParentAndVariants(
 			return ctrl.Result{}, err
 		}
 	}
+
+	// Before deleting an admitted variant, durably record that the parent's
+	// admission is already backed/promoted so a retry after a subsequent
+	// Variant delete or final label Update failure does not evict the parent.
+	if len(admittedVariants) > 0 && workload.IsAdmitted(parent) && !admissionPreserved {
+		if parent.Annotations == nil {
+			parent.Annotations = make(map[string]string, 1)
+		}
+		parent.Annotations[cleanupAdmissionPreservedAnnotation] = "true"
+		if err := r.client.Update(ctx, parent); err != nil {
+			return ctrl.Result{}, fmt.Errorf("marking cleanup admission preserved: %w", err)
+		}
+	}
+
 	for _, v := range admittedVariants {
 		if err := r.deleteVariantForCleanup(ctx, parent, v); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
-	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
+	_, hasParentLabel := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]
+	_, hasCleanupAnnotation := parent.Annotations[cleanupAdmissionPreservedAnnotation]
+	if hasParentLabel || hasCleanupAnnotation {
 		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+		delete(parent.Annotations, cleanupAdmissionPreservedAnnotation)
+		if len(parent.Annotations) == 0 {
+			parent.Annotations = nil
+		}
 		if err := r.client.Update(ctx, parent); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
 		}
