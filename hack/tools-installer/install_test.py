@@ -15,12 +15,15 @@
 """Exercise installer reuse, release formats, and failures without network access."""
 
 import hashlib
-from http.client import IncompleteRead
+from http.client import HTTPResponse, IncompleteRead
 import importlib.util
 import io
+import itertools
 import os
 from pathlib import Path
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -37,6 +40,25 @@ VERSION_SPEC = importlib.util.spec_from_file_location(
 )
 module_version = importlib.util.module_from_spec(VERSION_SPEC)
 VERSION_SPEC.loader.exec_module(module_version)
+
+
+class FakeSocket:
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, *args):
+        return io.BytesIO(self.data)
+
+
+def http_response(body, declared_length=None):
+    """Build a real HTTPResponse; a larger declared length simulates a mid-body close."""
+    if declared_length is None:
+        declared_length = len(body)
+    head = f"HTTP/1.1 200 OK\r\nContent-Length: {declared_length}\r\n\r\n"
+    response = HTTPResponse(FakeSocket(head.encode() + body))
+    response.begin()
+    return response
+
 
 CALLER_MAKE_SETTINGS = ("MAKEFLAGS", "GNUMAKEFLAGS", "MAKELEVEL")
 
@@ -390,7 +412,7 @@ class InstallTest(unittest.TestCase):
     def test_interrupted_response_allows_source_build(self):
         response = unittest.mock.MagicMock()
         failure = installer.HTTPException("interrupted read")
-        response.__enter__.return_value.read.side_effect = failure
+        response.__enter__.return_value.read1.side_effect = failure
         with patch.object(installer, "urlopen", return_value=response) as request:
             with self.assertRaises(installer.NoReleaseBinary) as raised:
                 installer.release_binary("kind", "v1", "linux", "amd64")
@@ -468,20 +490,56 @@ class InstallTest(unittest.TestCase):
                 self.assertNotIsInstance(error.exception, installer.NoReleaseBinary)
                 download.assert_not_called()
 
-    def test_tool_needs_exactly_one_checksum_source(self):
-        base = {"repository": "example/tool", "asset": "tool"}
-        for name, extra in {
-            "neither": {},
-            "both": {"checksum": "sums.txt", "checksums": {"tool": "a" * 64}},
-        }.items():
-            with (
-                self.subTest(name=name),
-                patch.object(installer, "TOOLS", {"tool": {**base, **extra}}),
-                patch.object(installer, "download") as download,
-            ):
-                with self.assertRaisesRegex(ValueError, "exactly one of checksum or checksums"):
-                    installer.release_binary("tool", "v1", "linux", "amd64")
-                download.assert_not_called()
+    def test_data_json_entries_are_well_formed(self):
+        known_keys = {
+            "repository",
+            "tag",
+            "asset",
+            "checksum",
+            "checksums",
+            "targets",
+            "module",
+            "package",
+        }
+        platforms = [
+            (goos, goarch) for goos in ("linux", "darwin") for goarch in ("amd64", "arm64")
+        ]
+        for name, tool in installer.TOOLS.items():
+            with self.subTest(tool=name):
+                self.assertLessEqual(set(tool), known_keys)
+                self.assertEqual(("checksum" in tool) + ("checksums" in tool), 1)
+                for platform in tool.get("targets", {}):
+                    self.assertRegex(platform, r"^(linux|darwin)/(amd64|arm64)$")
+                supported = [
+                    (goos, goarch)
+                    for goos, goarch in platforms
+                    if "targets" not in tool or f"{goos}/{goarch}" in tool["targets"]
+                ]
+                self.assertTrue(supported)
+                assets = set()
+                for goos, goarch in supported:
+                    assets.add(installer.release(name, "v1.2.3", goos, goarch)[2])
+                    if "checksum" in tool:
+                        values = installer.template_values(tool, "v1.2.3", goos, goarch)
+                        tool["checksum"].format(**values, asset="asset")
+                if "checksums" in tool:
+                    self.assertEqual(set(tool["checksums"]), assets)
+                    for digest in tool["checksums"].values():
+                        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_retry_defaults_match_retry_script(self):
+        text = (Path(__file__).resolve().parents[1] / "testing" / "retry.sh").read_text()
+
+        def default(pattern):
+            match = re.search(pattern, text, re.MULTILINE)
+            self.assertIsNotNone(match, f"retry.sh no longer defines {pattern}")
+            return match[1]
+
+        attempts = int(default(r"^attempts=(\d+)$"))
+        delay = int(default(r"^delay=(\d+)$"))
+        self.assertEqual((installer.RETRY_ATTEMPTS, installer.RETRY_DELAY), (attempts, delay))
+        self.assertEqual(default(r"^exponential=(\w+)$"), "true")
+        self.assertEqual(default(r'^max_delay="(.*)"$'), "")
 
     def test_unsupported_target_platform_fails_without_download_or_retry(self):
         for tool, builds_from_source in (({"module": "example.test/tool"}, True), ({}, False)):
@@ -515,7 +573,7 @@ class InstallTest(unittest.TestCase):
                         )
                     else:
                         with self.assertRaisesRegex(
-                            installer.UnsupportedPlatform, r"linux/s390x; supported: linux/amd64"
+                            installer.NoReleaseBinary, r"linux/s390x; supported: linux/amd64"
                         ):
                             installer.install("tool", "v1", binary)
                         source.assert_not_called()
@@ -598,6 +656,171 @@ class InstallTest(unittest.TestCase):
                 source.assert_not_called()
             self.assertFalse(binary.exists())
             self.assertFalse(binary.with_name("tool.release-version").exists())
+
+    def test_download_deadline_bounds_a_trickling_response(self):
+        trickle = unittest.mock.MagicMock()
+        trickle.__enter__.return_value.read1.return_value = b"x"
+        with (
+            patch.object(installer, "urlopen", return_value=trickle),
+            patch("time.monotonic", side_effect=itertools.count(0, 100)),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "exceeded 300s"):
+                installer.download("https://example.test/file")
+
+    def test_download_deadline_applies_to_final_eof(self):
+        stalled = unittest.mock.MagicMock()
+        stalled.__enter__.return_value.read1.side_effect = [b"x", b""]
+        with (
+            patch.object(installer, "urlopen", return_value=stalled),
+            patch("time.monotonic", side_effect=itertools.chain([0, 100], itertools.repeat(400))),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "exceeded 300s"):
+                installer.download("https://example.test/file")
+
+    def test_download_detects_truncated_content_length_response(self):
+        with patch.object(installer, "urlopen", return_value=http_response(b"abcdef")):
+            self.assertEqual(installer.download("https://example.test/file"), b"abcdef")
+        with patch.object(installer, "urlopen", return_value=http_response(b"abc", 6)):
+            with self.assertRaises(IncompleteRead):
+                installer.download("https://example.test/file")
+
+    def test_truncated_download_is_transient(self):
+        content = b"tool binary"
+        tools = {
+            "tool": {
+                "repository": "example/tool",
+                "asset": "tool",
+                "checksums": {"tool": hashlib.sha256(content).hexdigest()},
+            }
+        }
+        truncated = http_response(content[:4], len(content))
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(installer, "TOOLS", tools),
+            patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+            patch.object(installer, "urlopen", side_effect=[truncated, http_response(content)]),
+            patch("time.sleep") as sleep,
+        ):
+            binary = Path(temp) / "tool"
+            installer.install("tool", "v1", binary)
+            sleep.assert_called_once_with(installer.RETRY_DELAY)
+            self.assertEqual(binary.read_bytes(), content)
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+            patch.object(installer, "urlopen", return_value=http_response(b"ab", 9)) as request,
+            patch.object(installer, "install_source") as source,
+            patch("time.sleep") as sleep,
+        ):
+            binary = Path(temp) / "kind"
+            installer.install("kind", "v1", binary)
+            source.assert_called_once_with("kind", "v1", binary)
+            self.assertEqual(request.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_binary_only_tool_retries_after_download_deadline(self):
+        content = b"tool binary"
+        tools = {
+            "tool": {
+                "repository": "example/tool",
+                "asset": "tool",
+                "checksums": {"tool": hashlib.sha256(content).hexdigest()},
+            }
+        }
+        trickle = unittest.mock.MagicMock()
+        trickle.__enter__.return_value.read1.return_value = b"x"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(installer, "TOOLS", tools),
+            patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+            patch.object(installer, "urlopen", side_effect=[trickle, io.BytesIO(content)]),
+            patch("time.monotonic", side_effect=itertools.count(0, 100)),
+            patch("time.sleep") as sleep,
+        ):
+            binary = Path(temp) / "tool"
+            installer.install("tool", "v1", binary)
+            sleep.assert_called_once_with(installer.RETRY_DELAY)
+            self.assertEqual(binary.read_bytes(), content)
+
+    def test_binary_only_tool_retries_tls_failures_after_connect(self):
+        content = b"tool binary"
+        tools = {
+            "tool": {
+                "repository": "example/tool",
+                "asset": "tool",
+                "checksums": {"tool": hashlib.sha256(content).hexdigest()},
+            }
+        }
+        broken_body = unittest.mock.MagicMock()
+        broken_body.__enter__.return_value.read1.side_effect = ssl.SSLError("bad record mac")
+        failures = {
+            "handshake": ssl.SSLError("handshake failure"),
+            "unexpected eof": ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            "body": broken_body,
+        }
+        for name, failure in failures.items():
+            responses = [failure, io.BytesIO(content)]
+            with (
+                self.subTest(failure=name),
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(installer, "TOOLS", tools),
+                patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+                patch.object(installer, "urlopen", side_effect=responses) as request,
+                patch("time.sleep") as sleep,
+            ):
+                binary = Path(temp) / "tool"
+                installer.install("tool", "v1", binary)
+                self.assertEqual(request.call_count, 2)
+                sleep.assert_called_once_with(installer.RETRY_DELAY)
+                self.assertEqual(binary.read_bytes(), content)
+
+    def test_certificate_verification_failure_is_not_retried(self):
+        untrusted = ssl.SSLCertVerificationError("certificate verify failed")
+        binary_only = {
+            "tool": {"repository": "example/tool", "asset": "tool", "checksum": "sums.txt"}
+        }
+        for name, failure in {"direct": untrusted, "wrapped": URLError(untrusted)}.items():
+            with (
+                self.subTest(failure=name),
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+                patch.object(installer, "urlopen", side_effect=failure) as request,
+                patch.object(installer, "install_source") as source,
+                patch("time.sleep") as sleep,
+            ):
+                binary = Path(temp) / "kind"
+                installer.install("kind", "v1", binary)
+                source.assert_called_once_with("kind", "v1", binary)
+                self.assertEqual(request.call_count, 1)
+                with patch.object(installer, "TOOLS", binary_only):
+                    with self.assertRaisesRegex(
+                        installer.NoReleaseBinary,
+                        "certificate verify failed.*tool has no Go module",
+                    ) as raised:
+                        installer.install("tool", "v1", Path(temp) / "tool")
+                    self.assertNotIsInstance(raised.exception, installer.TransientDownloadError)
+                self.assertEqual(request.call_count, 2)
+                source.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_failure_after_replacing_binary_leaves_no_stale_marker(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+        ):
+            binary = Path(temp) / "kind"
+            binary.write_bytes(b"old")
+            binary.chmod(0o755)
+            marker = binary.with_name("kind.release-version")
+            marker.write_text("v1 linux/amd64\n")
+            with (
+                patch.object(installer, "release_binary", return_value=b"new"),
+                patch.object(Path, "write_text", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    installer.install("kind", "v2", binary)
+            self.assertEqual(binary.read_bytes(), b"new")
+            self.assertFalse(marker.exists())
 
     def test_binary_only_tool_fails_fast_on_permanent_errors(self):
         content = b"corrupt"
@@ -688,43 +911,54 @@ class InstallTest(unittest.TestCase):
                         call("https://github.com/example/tool/releases/download/v1/tool-x86_64"),
                     ],
                 )
-            # A manifest without the host asset is a permanent failure for a binary-only tool.
-            with (
-                tempfile.TemporaryDirectory() as temp,
-                patch.object(installer.subprocess, "check_output", return_value="linux\narm64\n"),
-            ):
-                binary = Path(temp) / "tool"
-                with (
-                    patch.object(
-                        installer, "urlopen", return_value=io.BytesIO(manifest)
-                    ) as request,
-                    patch.object(installer, "install_source") as source,
-                    patch("time.sleep") as sleep,
-                ):
-                    with self.assertRaisesRegex(
-                        installer.NoReleaseBinary, "no tool-aarch64.*tool has no Go module"
-                    ):
-                        installer.install("tool", "v1", binary)
-                    self.assertEqual(request.call_count, 1)
-                    source.assert_not_called()
-                    sleep.assert_not_called()
 
-    def test_lychee_uses_static_linux_builds_with_pinned_checksums(self):
-        expected = {
-            ("linux", "amd64"): "lychee-x86_64-unknown-linux-musl.tar.gz",
-            ("linux", "arm64"): "lychee-aarch64-unknown-linux-musl.tar.gz",
-            ("darwin", "amd64"): "lychee-x86_64-apple-darwin.tar.gz",
-            ("darwin", "arm64"): "lychee-aarch64-apple-darwin.tar.gz",
+    def test_binary_only_manifest_without_host_asset_fails_without_retry(self):
+        tools = {
+            "tool": {
+                "repository": "example/tool",
+                "asset": "tool-{target}",
+                "checksum": "sums-{target}.txt",
+                "targets": {"linux/amd64": "x86_64", "linux/arm64": "aarch64"},
+            }
+        }
+        manifest = f"{'a' * 64}  tool-x86_64\n".encode()
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(installer, "TOOLS", tools),
+            patch.object(installer.subprocess, "check_output", return_value="linux\narm64\n"),
+        ):
+            binary = Path(temp) / "tool"
+            with (
+                patch.object(installer, "urlopen", return_value=io.BytesIO(manifest)) as request,
+                patch.object(installer, "install_source") as source,
+                patch("time.sleep") as sleep,
+            ):
+                with self.assertRaisesRegex(
+                    installer.NoReleaseBinary, "no tool-aarch64.*tool has no Go module"
+                ):
+                    installer.install("tool", "v1", binary)
+                self.assertEqual(request.call_count, 1)
+                source.assert_not_called()
+                sleep.assert_not_called()
+
+    def test_lychee_release_assets(self):
+        triples = {
+            ("linux", "amd64"): "x86_64-unknown-linux-musl",
+            ("linux", "arm64"): "aarch64-unknown-linux-musl",
+            ("darwin", "amd64"): "x86_64-apple-darwin",
+            ("darwin", "arm64"): "aarch64-apple-darwin",
         }
         self.assertNotIn("module", installer.TOOLS["lychee"])
-        for (goos, goarch), asset in expected.items():
+        self.assertIn("checksums", installer.TOOLS["lychee"])
+        self.assertEqual(
+            set(installer.TOOLS["lychee"]["targets"]), {f"{os}/{arch}" for os, arch in triples}
+        )
+        for (goos, goarch), triple in triples.items():
             with self.subTest(goos=goos, goarch=goarch):
                 self.assertEqual(
                     installer.release("lychee", "0.24.2", goos, goarch),
-                    ("lycheeverse/lychee", "lychee-v0.24.2", asset),
+                    ("lycheeverse/lychee", "lychee-v0.24.2", f"lychee-{triple}.tar.gz"),
                 )
-                self.assertRegex(installer.TOOLS["lychee"]["checksums"][asset], r"^[a-f0-9]{64}$")
-        self.assertEqual(set(installer.TOOLS["lychee"]["checksums"]), set(expected.values()))
 
     def test_cli_logs_are_separate_from_release_artifacts(self):
         with tempfile.TemporaryDirectory() as temp:
