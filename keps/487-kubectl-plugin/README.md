@@ -382,6 +382,7 @@ kueue watch taco-123
 
 Or a user may want to watch or stream events:
 
+```bash
 kueue watch taco-123 --events
 ```
 ```console
