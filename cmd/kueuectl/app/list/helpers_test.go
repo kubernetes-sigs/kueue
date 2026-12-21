@@ -17,11 +17,17 @@ limitations under the License.
 package list
 
 import (
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestDecodeResourceTypeName(t *testing.T) {
@@ -102,5 +108,187 @@ func TestDecodeResourceTypeName(t *testing.T) {
 				t.Errorf("Unexpected found (-want/+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestPagedListPrinter(t *testing.T) {
+	testCases := map[string]struct {
+		merge       bool
+		pages       []runtime.Object
+		wantPrinted []runtime.Object
+		wantErr     error
+	}{
+		"merge disabled prints each page as it arrives": {
+			merge: false,
+			pages: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
+				},
+			},
+			wantPrinted: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
+				},
+			},
+		},
+		"merge enabled with single page clears pagination metadata and prints once": {
+			merge: true,
+			pages: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
+				},
+			},
+			wantPrinted: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion: "1",
+					Items:           []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
+				},
+			},
+		},
+		"merge enabled with multiple pages merges items once on last page": {
+			merge: true,
+			pages: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "2",
+					Continue:        "tok2",
+					Items:           []kueue.Workload{{Name: "wl-3"}},
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "3",
+					Continue:        "tok3",
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "4",
+					Items:           []kueue.Workload{{Name: "wl-4"}},
+				},
+			},
+			wantPrinted: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion: "1",
+					Items: []kueue.Workload{
+						{Name: "wl-1"},
+						{Name: "wl-2"},
+						{Name: "wl-3"},
+						{Name: "wl-4"},
+					},
+				},
+			},
+		},
+		"merge enabled with non-list first page returns error": {
+			merge: true,
+			pages: []runtime.Object{
+				&kueue.Workload{Name: "not-a-list"},
+				&kueue.WorkloadList{
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
+				},
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		"merge enabled with non-list subsequent page returns error": {
+			merge: true,
+			pages: []runtime.Object{
+				&kueue.WorkloadList{
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
+				},
+				&kueue.Workload{Name: "not-a-list"},
+			},
+			wantErr: cmpopts.AnyError,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			pager := newPagedListPrinter(tc.merge)
+			var printed []runtime.Object
+			printer := func(obj runtime.Object, _ io.Writer) error {
+				printed = append(printed, obj.DeepCopyObject())
+				return nil
+			}
+
+			var gotErr error
+			for i, page := range tc.pages {
+				lastPage := i == len(tc.pages)-1
+				if err := pager.printPage(page, lastPage, printer, io.Discard); err != nil {
+					gotErr = err
+					break
+				}
+			}
+
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantPrinted, printed); diff != "" {
+				t.Errorf("unexpected printed objects (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func BenchmarkPagedListPrinter(b *testing.B) {
+	const (
+		numPages = 20
+		pageSize = 100
+	)
+	basePages := make([]*kueue.WorkloadList, numPages)
+	for p := range numPages {
+		items := make([]kueue.Workload, pageSize)
+		for i := range pageSize {
+			items[i] = kueue.Workload{
+				Name:      fmt.Sprintf("wl-%d-%d", p, i),
+				Namespace: "default",
+			}
+		}
+		cont := ""
+		if p < numPages-1 {
+			cont = fmt.Sprintf("token-%d", p)
+		}
+		basePages[p] = &kueue.WorkloadList{
+			Continue: cont,
+			Items:    items,
+		}
+	}
+
+	noopPrinter := func(_ runtime.Object, _ io.Writer) error { return nil }
+
+	b.ReportAllocs()
+	for b.Loop() {
+		pager := newPagedListPrinter(true)
+		for p := range numPages {
+			// Shallow-copy page metadata and slice header so the first page can be mutated each iteration.
+			page := &kueue.WorkloadList{
+				ListMeta: basePages[p].ListMeta,
+				Items:    basePages[p].Items,
+			}
+			if err := pager.printPage(page, p == numPages-1, noopPrinter, io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }
