@@ -370,7 +370,9 @@ supported with MultiKueue. Both require reading `ResourceSlice` objects on
 the manager cluster to calculate quota charges, and MultiKueue does not sync
 `ResourceSlice` objects from worker clusters. Workloads targeting a MultiKueue
 `ClusterQueue` that reference a counter-backed or capacity-backed `DeviceClass`
-are marked inadmissible with reason `Misconfigured`.
+have `QuotaReserved=False` set with reason `Misconfigured` when
+`UnadmittedWorkloadsObservability` is enabled, or `Inadmissible` when it is
+disabled.
 
 ## Counter-based quota for partitionable devices
 

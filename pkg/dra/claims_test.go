@@ -2690,31 +2690,24 @@ func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
 		return mapper
 	}
 
-	buildWorkload := func(dcName string, adminAccess bool) (*kueue.Workload, *resourcev1.ResourceClaimTemplate) {
-		tmpl := utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
-			DeviceRequest("req", dcName, 1).
-			Obj()
-		if adminAccess {
-			tmpl.Spec.Spec.Devices.Requests[0].Exactly.AdminAccess = new(true)
-		}
-		wl := utiltestingapi.MakeWorkload("wl", "ns").
-			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-				ResourceClaimTemplate("gpu", "tmpl").
-				Obj()).
-			Obj()
-		return wl, tmpl
-	}
+	baseWorkload := utiltestingapi.MakeWorkload("wl", "ns").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			ResourceClaimTemplate("gpu", "tmpl").
+			Obj())
 
 	cases := map[string]struct {
-		dcName       string
-		adminAccess  bool
+		workload     *kueue.Workload
+		tmpl         *resourcev1.ResourceClaimTemplate
 		excluded     []corev1.ResourceName
 		nilMapper    bool
 		featureGates map[featuregate.Feature]bool
 		wantMsg      string
 	}{
 		"counter DeviceClass with gate enabled returns message": {
-			dcName: "mig.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "mig.example.com", 1).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: true,
 				features.KueueDRAIntegrationConsumableCapacity:   false,
@@ -2722,7 +2715,10 @@ func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
 			wantMsg: `DRA counter-based quota (KueueDRAIntegrationPartitionableDevices) is not supported with MultiKueue (DeviceClass "mig.example.com")`,
 		},
 		"capacity DeviceClass with gate enabled returns message": {
-			dcName: "vgpu.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "vgpu.example.com", 1).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: false,
 				features.KueueDRAIntegrationConsumableCapacity:   true,
@@ -2730,28 +2726,40 @@ func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
 			wantMsg: `DRA capacity-based quota (KueueDRAIntegrationConsumableCapacity) is not supported with MultiKueue (DeviceClass "vgpu.example.com")`,
 		},
 		"counter DeviceClass with gate disabled returns empty": {
-			dcName: "mig.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "mig.example.com", 1).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: false,
 				features.KueueDRAIntegrationConsumableCapacity:   true,
 			},
 		},
 		"capacity DeviceClass with gate disabled returns empty": {
-			dcName: "vgpu.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "vgpu.example.com", 1).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: true,
 				features.KueueDRAIntegrationConsumableCapacity:   false,
 			},
 		},
 		"whole-device DeviceClass with both gates enabled returns empty": {
-			dcName: "gpu.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "gpu.example.com", 1).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: true,
 				features.KueueDRAIntegrationConsumableCapacity:   true,
 			},
 		},
 		"excluded counter DeviceClass returns empty": {
-			dcName:   "mig.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "mig.example.com", 1).
+				Obj(),
 			excluded: []corev1.ResourceName{"mig.example.com"},
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAExcludeDeviceClasses:            true,
@@ -2759,14 +2767,20 @@ func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
 			},
 		},
 		"adminAccess counter DeviceClass returns empty": {
-			dcName:      "mig.example.com",
-			adminAccess: true,
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "mig.example.com", 1).
+				WithAdminAccess(true).
+				Obj(),
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: true,
 			},
 		},
 		"nil mapper returns empty": {
-			dcName:    "mig.example.com",
+			workload: baseWorkload.Clone().Obj(),
+			tmpl: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").
+				DeviceRequest("req", "mig.example.com", 1).
+				Obj(),
 			nilMapper: true,
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegrationPartitionableDevices: true,
@@ -2777,14 +2791,13 @@ func TestCheckUnsupportedMultiKueueDRA(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			wl, tmpl := buildWorkload(tc.dcName, tc.adminAccess)
-			cl := utiltesting.NewClientBuilder().WithObjects(tmpl).Build()
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.tmpl).Build()
 			var mapper *ResourceMapper
 			if !tc.nilMapper {
 				mapper = buildMapper(tc.excluded...)
 			}
 			ctx, _ := utiltesting.ContextWithLog(t)
-			gotMsg, err := CheckUnsupportedMultiKueueDRA(ctx, cl, mapper, wl)
+			gotMsg, err := CheckUnsupportedMultiKueueDRA(ctx, cl, mapper, tc.workload)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

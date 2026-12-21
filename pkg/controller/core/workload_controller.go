@@ -177,7 +177,8 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 	}
 
 	sliceCache := dra.NewResourceSliceCache(r.client)
-	skipDeviceCheck := r.hasMultiKueueAdmissionCheck(wl)
+	isMultiKueue := r.hasMultiKueueAdmissionCheck(wl)
+	skipDeviceCheck := isMultiKueue
 
 	// Process ResourceClaimTemplates (existing DRA path)
 	draResources, fieldErrs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
@@ -185,7 +186,7 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 		return true, ctrl.Result{}, nil, r.markDRAInadmissible(ctx, wl, fieldErrs, "Failed to process DRA resources for workload")
 	}
 
-	if skipDeviceCheck {
+	if isMultiKueue {
 		if msg, checkErr := dra.CheckUnsupportedMultiKueueDRA(ctx, r.client, r.draMapper, wl); checkErr != nil {
 			return true, ctrl.Result{}, nil, r.markDRAInadmissible(
 				ctx,
