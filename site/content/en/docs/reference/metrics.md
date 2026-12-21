@@ -180,9 +180,21 @@ worker later restarts.
 
 The intervals use controller observation times. Transitions between observations
 can be missed; if all workers first appear bound together, placement duration
-is zero. Counters reset when the controller restarts. An in-progress partial
-placement resumes accounting from the new leader's first observation; time
-when no controller was observing is not reconstructed.
+is zero. Counters reset on restart or leader change.
+
+Kueue checkpoints each tracked admission in the Workload annotation
+`kueue.x-k8s.io/rayjob-worker-placement`. A new leader resumes a known
+partial placement from its first observation. It does not charge GPU time
+while replacing workers after full placement, or record a readiness latency
+for a job already Ready at takeover. If an admission was recorded before
+the second leadership began and has no matching checkpoint (for example,
+on first installation), the new leader omits it because its history is unknown.
+A later admission starts fresh.
+
+Time without an observer is not added to held GPU-seconds. If full placement
+and worker loss both go unobserved, the checkpoint cannot distinguish replacement
+from an ongoing partial wait. If a leader stops between checkpointing and reporting
+a milestone, that histogram sample can be missed.
 
 Three workers requesting four GPUs each, bound for ten minutes waiting for a
 fourth worker, contribute 7,200 GPU-seconds (2 GPU-hours). To see GPU-hours

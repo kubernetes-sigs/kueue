@@ -42,19 +42,27 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
-const workerClusterUID = "rayjob.workerClusterUID"
+const (
+	workerClusterUID    = "rayjob.workerClusterUID"
+	placementAnnotation = "kueue.x-k8s.io/rayjob-worker-placement"
+	trackingPhase       = "tracking"
+	placedPhase         = "placed"
+	finishedPhase       = "finished"
+)
 
 type placementReconciler struct {
-	client   client.Client
-	clock    clock.PassiveClock
-	metrics  *metrics.RayJobMetrics
-	started  time.Time
-	attempts map[types.NamespacedName]*placementAttempt
+	client        client.Client
+	clock         clock.PassiveClock
+	metrics       *metrics.RayJobMetrics
+	leaderSince   time.Time
+	leaderStarted chan struct{}
+	attempts      map[types.NamespacedName]*placementAttempt
 }
 
 type placementAttempt struct {
@@ -71,7 +79,14 @@ func newPlacementReconciler(ctx context.Context, c client.Client, indexer client
 		return nil, err
 	}
 	cl := jobframework.ProcessOptions(opts...).Clock
-	return &placementReconciler{client: c, clock: cl, metrics: metrics.NewRayJobMetrics(cl), started: cl.Now(), attempts: make(map[types.NamespacedName]*placementAttempt)}, nil
+	return newPlacementObserver(c, cl), nil
+}
+
+func newPlacementObserver(c client.Client, cl clock.PassiveClock) *placementReconciler {
+	return &placementReconciler{
+		client: c, clock: cl, metrics: metrics.NewRayJobMetrics(cl),
+		leaderStarted: make(chan struct{}), attempts: make(map[types.NamespacedName]*placementAttempt),
+	}
 }
 
 func workerOwner(obj client.Object) *metav1.OwnerReference {
@@ -115,21 +130,29 @@ func (r *placementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).Named("rayjob_worker_placement").
 		For(&rayv1.RayJob{}).Owns(&kueue.Workload{}).Owns(&rayv1.RayCluster{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.jobForPod)).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1, NeedLeaderElection: new(true)}).
 		Complete(r)
 }
 
 // Start exposes the observers only while the RayJob integration is running on the leader.
 func (r *placementReconciler) Start(ctx context.Context) error {
+	r.leaderSince = r.clock.Now()
 	if err := ctrlmetrics.Registry.Register(r.metrics); err != nil {
 		return err
 	}
 	defer ctrlmetrics.Registry.Unregister(r.metrics)
+	close(r.leaderStarted)
 	<-ctx.Done()
 	return nil
 }
 
 func (r *placementReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// The manager may schedule the leader-only controller before its metrics runnable.
+	select {
+	case <-r.leaderStarted:
+	case <-ctx.Done():
+		return ctrl.Result{}, nil
+	}
 	var job rayv1.RayJob
 	if err := r.client.Get(ctx, req.NamespacedName, &job); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -159,47 +182,112 @@ func (r *placementReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	if workload.IsEvicted(&wl) {
 		r.end(req.NamespacedName, "evicted")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.saveCheckpoint(ctx, &wl, "")
 	}
 	admission := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
-	if admission == nil || admission.Status != metav1.ConditionTrue || workload.IsFinished(&wl) ||
+	if admission == nil || admission.Status != metav1.ConditionTrue {
+		r.end(req.NamespacedName, "cancelled")
+		return ctrl.Result{}, r.saveCheckpoint(ctx, &wl, "")
+	}
+	if workload.IsFinished(&wl) ||
 		!wl.DeletionTimestamp.IsZero() || !job.DeletionTimestamp.IsZero() || rayv1.IsJobDeploymentTerminal(job.Status.JobDeploymentStatus) {
 		r.end(req.NamespacedName, "cancelled")
 		return ctrl.Result{}, nil
 	}
-	a := r.attempts[req.NamespacedName]
-	admitted := admission.LastTransitionTime.Time
+	return ctrl.Result{}, r.reconcileAdmission(ctx, &job, &wl, admission.LastTransitionTime.Time)
+}
+
+func (r *placementReconciler) reconcileAdmission(ctx context.Context, job *rayv1.RayJob, wl *kueue.Workload, admitted time.Time) error {
+	key := client.ObjectKeyFromObject(job)
+	a := r.attempts[key]
 	if a != nil && (a.workloadUID != wl.UID || !a.admitted.Equal(admitted)) {
-		r.end(req.NamespacedName, "cancelled")
+		r.end(key, "cancelled")
 		a = nil
 	}
-	if job.Spec.Suspend {
-		// Suspension can also precede the initial unsuspend after admission. Only
-		// close an existing attempt; keep its marker until a new admission.
-		if a != nil {
-			r.finishPlacement(a, "cancelled", r.clock.Now())
-			a.done = true
-		}
-		return ctrl.Result{}, nil
-	}
 	if a != nil && a.done {
-		return ctrl.Result{}, nil
+		return nil
+	}
+	// Key the checkpoint to the Workload and the admission, so a copy or a
+	// re-admission cannot inherit the previous attempt's milestones.
+	prefix := string(wl.UID) + "/" + admitted.UTC().Format(time.RFC3339Nano) + "/"
+	restoring := a == nil
+	if restoring {
+		a = &placementAttempt{workloadUID: wl.UID, admitted: admitted}
+	}
+	// Also honor persisted milestones on retries: a patch can commit even
+	// when its response is lost, and workers may be replaced before we retry.
+	switch wl.Annotations[placementAnnotation] {
+	case prefix + finishedPhase:
+		r.markPlaced(a)
+		a.done = true
+		return nil
+	case prefix + placedPhase:
+		r.markPlaced(a)
+	case prefix + trackingPhase:
+		// No observed completion to restore.
+	default:
+		// Admission timestamps have second precision. For older admissions
+		// without a checkpoint, replacement is indistinguishable from startup.
+		if restoring && (job.Spec.Suspend || admitted.Before(r.leaderSince.Truncate(time.Second))) {
+			return nil
+		}
 	}
 
-	s, err := r.readPlacement(ctx, &job, admitted)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if a == nil {
-		a = &placementAttempt{workloadUID: wl.UID, admitted: admitted}
-		r.attempts[req.NamespacedName] = a
-		// Do not replay completed milestones on the initial informer list.
-		if admitted.Before(r.started) {
-			a.placed, a.done = s.allBound, s.allReady
+	if job.Spec.Suspend {
+		if err := r.saveCheckpoint(ctx, wl, prefix+finishedPhase); err != nil {
+			return err
 		}
+		r.finishPlacement(a, "cancelled", r.clock.Now())
+		a.done = true
+		r.attempts[key] = a
+		return nil
 	}
+	s, err := r.readPlacement(ctx, job, admitted)
+	if err != nil {
+		return err
+	}
+	if restoring && admitted.Before(r.leaderSince) {
+		// These milestones were already true on the first observation. Their
+		// transition times are unknown; do not emit samples for them.
+		a.placed = a.placed || s.allBound
+		a.done = s.allReady
+	}
+	phase := trackingPhase
+	switch {
+	case s.allReady:
+		phase = finishedPhase
+	case a.placed || s.allBound:
+		phase = placedPhase
+	}
+	// Held capacity ends at the observed binding, even if persisting the
+	// milestone needs a retry.
+	if s.allBound {
+		r.setHeldGPUs(a, 0)
+	}
+	// Checkpoint before publishing: losing a leader between the two may miss
+	// one sample, but cannot cause the next leader to publish it again.
+	if err := r.saveCheckpoint(ctx, wl, prefix+phase); err != nil {
+		return err
+	}
+	r.attempts[key] = a
 	r.observe(a, s)
-	return ctrl.Result{}, nil
+	return nil
+}
+
+// saveCheckpoint patches only transitions, with a resourceVersion precondition
+// so a stale reconcile cannot overwrite a newer admission's checkpoint.
+func (r *placementReconciler) saveCheckpoint(ctx context.Context, wl *kueue.Workload, value string) error {
+	if wl.Annotations[placementAnnotation] == value {
+		return nil
+	}
+	return clientutil.Patch(ctx, r.client, wl, func() (bool, error) {
+		if value == "" {
+			delete(wl.Annotations, placementAnnotation)
+		} else {
+			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, placementAnnotation, value)
+		}
+		return true, nil
+	})
 }
 
 func (r *placementReconciler) readPlacement(ctx context.Context, job *rayv1.RayJob, admitted time.Time) (placement, error) {
@@ -228,9 +316,8 @@ func (r *placementReconciler) observe(a *placementAttempt, s placement) {
 		}
 		if s.allBound {
 			r.finishPlacement(a, "fully_placed", now)
-		} else if a.held != s.gpus {
-			r.metrics.AddHeldGPUs(s.gpus - a.held)
-			a.held = s.gpus
+		} else {
+			r.setHeldGPUs(a, s.gpus)
 		}
 	}
 	if s.allReady && !a.done {
@@ -253,11 +340,19 @@ func (r *placementReconciler) finishPlacement(a *placementAttempt, outcome strin
 	if !a.firstBound.IsZero() {
 		r.metrics.PartialPlacement.WithLabelValues(outcome).Observe(now.Sub(a.firstBound).Seconds())
 	}
-	if a.held != 0 {
-		r.metrics.AddHeldGPUs(-a.held)
-		a.held = 0
-	}
+	r.markPlaced(a)
+}
+
+func (r *placementReconciler) markPlaced(a *placementAttempt) {
+	r.setHeldGPUs(a, 0)
 	a.placed = true
+}
+
+func (r *placementReconciler) setHeldGPUs(a *placementAttempt, held float64) {
+	if held != a.held {
+		r.metrics.AddHeldGPUs(held - a.held)
+		a.held = held
+	}
 }
 
 type placement struct {
