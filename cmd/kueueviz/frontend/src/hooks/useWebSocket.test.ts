@@ -17,11 +17,11 @@ limitations under the License.
 
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import useWebSocket, { parseWebSocketMessage } from "./useWebSocket";
-import { useAuth } from "../context/AuthContext";
+import useWebSocket, { MALFORMED_MESSAGE_ERROR, parseWebSocketMessage } from "./useWebSocket";
+import { type AuthContextValue, useAuth } from "../context/AuthContext";
 
 vi.mock("../utils/urlHelper", () => ({
-  buildWebSocketUrl: (path) => `ws://backend${path}`,
+  buildWebSocketUrl: (path: string) => `ws://backend${path}`,
 }));
 
 vi.mock("../context/AuthContext", () => ({
@@ -45,108 +45,133 @@ describe("parseWebSocketMessage", () => {
   });
 
   it("parses nested JSON objects", () => {
-    const input = JSON.stringify({
+    const workload = {
       metadata: { name: "test-workload", namespace: "default" },
       spec: { queueName: "test-queue" },
-    });
-    const result = parseWebSocketMessage(input);
-    expect(result.data.metadata.name).toBe("test-workload");
-    expect(result.error).toBeNull();
+    };
+    const result = parseWebSocketMessage(JSON.stringify(workload));
+    expect(result).toEqual({ data: workload, error: null });
   });
 
   it("returns error for plain text", () => {
     const result = parseWebSocketMessage("hello world");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for empty string", () => {
     const result = parseWebSocketMessage("");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for malformed JSON", () => {
     const result = parseWebSocketMessage("{key: value}");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for truncated JSON", () => {
     const result = parseWebSocketMessage('{"key": "val');
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for undefined input", () => {
     const result = parseWebSocketMessage(undefined);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for null input", () => {
     const result = parseWebSocketMessage(null);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for numeric input", () => {
     const result = parseWebSocketMessage(12345);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 });
+
+type ReadyState =
+  typeof FakeWebSocket.CONNECTING | typeof FakeWebSocket.OPEN | typeof FakeWebSocket.CLOSED;
 
 // A minimal WebSocket double that records its instances and lets the tests
 // drive the server side of the connection.
 class FakeWebSocket {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSED = 3;
-  static instances = [];
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
 
-  constructor(url, protocols) {
+  readonly url: string;
+  readonly protocols: string | string[] | undefined;
+  readyState: ReadyState = FakeWebSocket.CONNECTING;
+  readonly close = vi.fn<(code?: number, reason?: string) => void>();
+
+  // Assigned by the hook under test. Like the original double, the methods
+  // below call them unguarded, so an unassigned handler throws.
+  onopen: (() => void) | null = null;
+  onmessage: ((event: Pick<MessageEvent<string>, "data">) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: Pick<CloseEvent, "code" | "reason">) => void) | null = null;
+
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
     this.protocols = protocols;
-    this.readyState = FakeWebSocket.CONNECTING;
-    this.close = vi.fn();
     FakeWebSocket.instances.push(this);
   }
 
-  open() {
+  open(): void {
     this.readyState = FakeWebSocket.OPEN;
-    this.onopen();
+    this.onopen!();
   }
 
-  message(data) {
+  message(data: string): void {
     if (this.readyState !== FakeWebSocket.OPEN) {
       throw new Error("FakeWebSocket: messages can only be delivered on an open socket");
     }
-    this.onmessage({ data });
+    this.onmessage!({ data });
   }
 
   // The handshake fails: the error is raised while the socket is connecting.
-  failHandshake() {
-    this.onerror(new Event("error"));
+  failHandshake(): void {
+    this.onerror!(new Event("error"));
   }
 
   // An established connection fails: browsers report the socket as closed.
-  fail() {
+  fail(): void {
     this.readyState = FakeWebSocket.CLOSED;
-    this.onerror(new Event("error"));
+    this.onerror!(new Event("error"));
   }
 
-  closeWith(code, reason = "") {
-    this.onclose({ code, reason });
+  closeWith(code: number, reason = ""): void {
+    this.onclose!({ code, reason });
   }
 }
 
-const lastSocket = () => FakeWebSocket.instances.at(-1);
+const lastSocket = (): FakeWebSocket => {
+  const socket = FakeWebSocket.instances.at(-1);
+  if (!socket) {
+    throw new Error("FakeWebSocket: no socket has been created");
+  }
+  return socket;
+};
+
+const authContext = (token: string | null): AuthContextValue => ({
+  token,
+  login: vi.fn(),
+  logout: vi.fn(),
+  authMode: "TokenReview",
+});
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
-  vi.mocked(useAuth).mockReturnValue({ token: null });
+  vi.mocked(useAuth).mockReturnValue(authContext(null));
 });
 
 afterEach(() => {
@@ -168,7 +193,7 @@ describe("useWebSocket", () => {
     // btoa(">>>????") is "Pj4+Pz8/Pw==". "+" is a valid subprotocol character
     // but is replaced for URL-safe encoding, "/" is replaced and the "=" padding
     // is stripped.
-    vi.mocked(useAuth).mockReturnValue({ token: ">>>????" });
+    vi.mocked(useAuth).mockReturnValue(authContext(">>>????"));
 
     renderHook(() => useWebSocket("/ws/workloads"));
 
@@ -208,7 +233,7 @@ describe("useWebSocket", () => {
 
     expect(result.current).toEqual({
       data: null,
-      error: "Received malformed data from the server.",
+      error: MALFORMED_MESSAGE_ERROR,
     });
   });
 
@@ -228,7 +253,7 @@ describe("useWebSocket", () => {
     });
     act(() => lastSocket().open());
     act(() => lastSocket().message("not json"));
-    expect(result.current.error).toBe("Received malformed data from the server.");
+    expect(result.current.error).toBe(MALFORMED_MESSAGE_ERROR);
 
     rerender({ url: "/ws/b" });
     act(() => lastSocket().open());
@@ -332,10 +357,10 @@ describe("useWebSocket", () => {
   });
 
   it("reconnects when the token changes", () => {
-    vi.mocked(useAuth).mockReturnValue({ token: "old" });
+    vi.mocked(useAuth).mockReturnValue(authContext("old"));
     const { rerender } = renderHook(() => useWebSocket("/ws/a"));
     const first = lastSocket();
-    vi.mocked(useAuth).mockReturnValue({ token: "new" });
+    vi.mocked(useAuth).mockReturnValue(authContext("new"));
 
     rerender();
 

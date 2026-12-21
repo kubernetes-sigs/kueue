@@ -14,11 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import type { Taint, Toleration } from "../types";
+
 // Taint value, toleration key, value, operator and effect are all optional,
 // and the API omits them when empty. Both helpers follow kubectl describe.
 
 // formatTaint returns key=value:Effect, or key:Effect when there is no value.
-export const formatTaint = (taint) => {
+export const formatTaint = (taint: Taint): string => {
   let text = taint?.key || "";
   if (taint?.value) text += `=${taint.value}`;
   if (taint?.effect) text += `:${taint.effect}`;
@@ -27,7 +29,7 @@ export const formatTaint = (taint) => {
 
 // formatToleration returns key=value:Effect, with " op=Exists" for the
 // Exists operator and " for Ns" when tolerationSeconds is set.
-export const formatToleration = (toleration) => {
+export const formatToleration = (toleration: Toleration): string => {
   const parts = [];
   let text = toleration?.key || "";
   if (toleration?.value) text += `=${toleration.value}`;
