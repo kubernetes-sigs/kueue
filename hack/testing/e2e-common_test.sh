@@ -95,6 +95,23 @@ case "$*" in
     printf 'node/kind-control-plane condition met\n'
     exit 0
     ;;
+  "--kubeconfig="*" get nodes -o name")
+    printf 'node/kind-control-plane\n'
+    printf 'node/kind-worker\n'
+    exit 0
+    ;;
+  "--kubeconfig="*" -n kube-system wait --for=jsonpath={.status.numberAvailable}="*" daemonset/"*)
+    if [[ -n "${DS_WAIT_FAKE_STATE:-}" && "$*" == *" daemonset/kube-proxy "* ]]; then
+      attempts=$(cat "${DS_WAIT_FAKE_STATE}")
+      attempts=$((attempts + 1))
+      printf '%s' "${attempts}" >"${DS_WAIT_FAKE_STATE}"
+      if [[ "${attempts}" -lt "${DS_WAIT_FAKE_READY_AFTER:-2}" ]]; then
+        printf 'error: timed out waiting for the condition on daemonsets/kube-proxy\n'
+        exit 1
+      fi
+    fi
+    exit 0
+    ;;
   "config "*)
     exit 0
     ;;
@@ -324,6 +341,40 @@ if [[ ! -f "${ARTIFACTS}/persistent-test-create.log" ]]; then
   echo "expected the final attempt's log to remain for failure reporting" >&2
   exit 1
 fi
+
+# cluster_create waits for kindnet and kube-proxy on all nodes and retries on a
+# DaemonSet readiness timeout.
+: >"${KIND_FAKE_LOG}"
+: >"${KUBECTL_FAKE_LOG}"
+printf '0' >"${NODE_WAIT_FAKE_STATE}"
+export NODE_WAIT_FAKE_READY_AFTER=1
+DS_WAIT_FAKE_STATE="${test_dir}/ds-wait-state"
+export DS_WAIT_FAKE_STATE
+printf '0' >"${DS_WAIT_FAKE_STATE}"
+export DS_WAIT_FAKE_READY_AFTER=2
+
+cluster_create "ds-flake-test" "unused-kind-config.yaml" ""
+
+unset NODE_WAIT_FAKE_READY_AFTER DS_WAIT_FAKE_STATE DS_WAIT_FAKE_READY_AFTER
+
+create_attempts=$(grep -c "^create cluster" "${KIND_FAKE_LOG}" || true)
+if [[ "${create_attempts}" != "2" ]]; then
+  echo "expected cluster creation to be retried after a kube-proxy DaemonSet timeout; got ${create_attempts} attempt(s)" >&2
+  exit 1
+fi
+
+ds_wait_attempts=$(cat "${test_dir}/ds-wait-state")
+if [[ "${ds_wait_attempts}" != "2" ]]; then
+  echo "expected kube-proxy DaemonSet wait to run once per bring-up attempt; got ${ds_wait_attempts} run(s)" >&2
+  exit 1
+fi
+
+for ds in kindnet kube-proxy; do
+  if ! grep -qF -- "-n kube-system wait --for=jsonpath={.status.numberAvailable}=2 daemonset/${ds} --timeout=5m" "${KUBECTL_FAKE_LOG}"; then
+    echo "expected cluster_create to wait for daemonset/${ds} to be available on all 2 nodes" >&2
+    exit 1
+  fi
+done
 
 # A transient registry error is retried until the pull succeeds.
 DOCKER_FAKE_LOG="${test_dir}/docker.log"

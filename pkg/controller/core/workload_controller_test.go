@@ -1595,6 +1595,124 @@ func TestUpdateRemovesStaleQueueEntryForOnHoldWorkload(t *testing.T) {
 	}
 }
 
+func TestUpdateRemovesStaleQueueEntryForDeletingWorkload(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	oldWl := utiltestingapi.MakeWorkload("wl", "ns").
+		Queue("lq").
+		Active(true).
+		Request(corev1.ResourceCPU, "1").
+		Finalizers("example.com/finalizer").
+		Obj()
+	newWl := oldWl.DeepCopy()
+	newWl.DeletionTimestamp = new(metav1.NewTime(now))
+
+	cl := utiltesting.NewClientBuilder().Build()
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	setupClusterQueue(ctx, t, cl, qManager, cqCache, utiltestingapi.MakeClusterQueue("cq").Obj(), false)
+	setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+
+	if err := qManager.AddOrUpdateWorkload(ctx, log, oldWl); err != nil {
+		t.Fatalf("AddOrUpdateWorkload() error = %v", err)
+	}
+	if pending := qManager.PendingWorkloadsInfo("cq"); len(pending) != 1 {
+		t.Fatalf("expected one pending workload before update, got %d", len(pending))
+	}
+
+	if got := reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+		ObjectOld: oldWl,
+		ObjectNew: newWl,
+	}); !got {
+		t.Fatalf("handleUpdate() = %v, want true", got)
+	}
+
+	if pending := qManager.PendingWorkloadsInfo("cq"); len(pending) != 0 {
+		t.Fatalf("expected no workloads in pending queue, got %d", len(pending))
+	}
+}
+
+func TestUpdateSkipsRequeueForDeletingWorkload(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	cases := map[string]struct {
+		oldWl *kueue.Workload
+	}{
+		"admitted to pending": {
+			oldWl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(true).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmittedAt(true, now).
+				Finalizers("example.com/finalizer").
+				Obj(),
+		},
+		"quota reserved to pending": {
+			oldWl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(true).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Finalizers("example.com/finalizer").
+				Obj(),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fakeClock := testingclock.NewFakeClock(now)
+			newWl := utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(true).
+				Finalizers("example.com/finalizer").
+				DeletionTimestamp(now).
+				Obj()
+
+			cl := utiltesting.NewClientBuilder().Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithClock(fakeClock),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+
+			ctx, log := utiltesting.ContextWithLog(t)
+			setupClusterQueue(ctx, t, cl, qManager, cqCache, utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj(), false)
+			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+			if !cqCache.AddOrUpdateWorkload(ctx, log, tc.oldWl) {
+				t.Fatal("expected old workload to be added to scheduler cache")
+			}
+
+			if got := reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+				ObjectOld: tc.oldWl,
+				ObjectNew: newWl,
+			}); !got {
+				t.Fatalf("handleUpdate() = %v, want true", got)
+			}
+
+			if !cqCache.ClusterQueueEmpty("cq") {
+				t.Fatal("expected workload to be removed from scheduler cache")
+			}
+
+			if pending := qManager.PendingWorkloadsInfo("cq"); len(pending) != 0 {
+				t.Fatalf("expected no workloads in pending queue, got %d", len(pending))
+			}
+
+			fakeClock.Step(time.Second)
+
+			headsCtx, headsCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer headsCancel()
+			go qManager.CleanUpOnContext(headsCtx)
+
+			if heads := qManager.Heads(headsCtx); len(heads) != 0 {
+				t.Fatalf("expected no queued or second-pass workloads, got %d", len(heads))
+			}
+		})
+	}
+}
+
 func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	reserved := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").

@@ -345,7 +345,7 @@ function prepare_local_branch() {
 
   while IFS= read -r name; do
     if should_skip_image "${name}" "${RELEASE_VERSION}" "${IMAGES_FILE}"; then
-      echo "+++ Skipping ${name} on historical branch release v0.${MINOR}"
+      echo "+++ Skipping ${name}, not released in ${RELEASE_VERSION}"
       continue
     fi
 

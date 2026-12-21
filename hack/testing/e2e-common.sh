@@ -661,6 +661,30 @@ function run_with_timeout_and_log {
 }
 export -f run_with_timeout_and_log
 
+# wait_for_cluster_ready waits until all nodes are Ready and the cluster
+# networking DaemonSets (kindnet and kube-proxy) are available on every node.
+# Waiting only for Node Ready is not enough: kindnet can mark a worker node
+# Ready while kube-proxy is still ContainerCreating, leaving in-cluster
+# ClusterIP routing (e.g. 10.96.0.1:443) unavailable for newly deployed
+# operators.
+#
+# $1: kubeconfig path
+function wait_for_cluster_ready {
+    local kubeconfig="$1"
+
+    kubectl wait --kubeconfig="${kubeconfig}" --for=condition=Ready node --all --timeout=5m || return 1
+
+    local node_count ds
+    node_count=$(kubectl --kubeconfig="${kubeconfig}" get nodes -o name | grep -c .) || return 1
+
+    for ds in kindnet kube-proxy; do
+        kubectl --kubeconfig="${kubeconfig}" -n kube-system wait \
+            --for=jsonpath='{.status.numberAvailable}'="${node_count}" \
+            "daemonset/${ds}" --timeout=5m || return 1
+    done
+}
+export -f wait_for_cluster_ready
+
 # $1 cluster name
 # $2 cluster kind config
 # $3 kubeconfig
@@ -688,13 +712,13 @@ function cluster_create {
     fi
 
     local log_file="$ARTIFACTS/$cluster-create.log"
-    # Include node readiness in each cluster bring-up attempt so transient
-    # readiness delays can reuse the existing cleanup and recreation path.
-    local create_cmd="run_with_timeout_and_log 10m \"$log_file\" $KIND create cluster --name \"$cluster\" --image \"$E2E_KIND_VERSION\" --config \"$kind_config\" --kubeconfig=\"$kubeconfig\" --wait 5m -v 5 && kubectl wait --kubeconfig=\"$kubeconfig\" --for=condition=Ready node --all --timeout=5m >> \"$log_file\" 2>&1"
+    # Include node and networking DaemonSet readiness in each cluster bring-up
+    # attempt so transient readiness delays can reuse the existing cleanup and recreation path.
+    local create_cmd="run_with_timeout_and_log 10m \"$log_file\" $KIND create cluster --name \"$cluster\" --image \"$E2E_KIND_VERSION\" --config \"$kind_config\" --kubeconfig=\"$kubeconfig\" --wait 5m -v 5 && wait_for_cluster_ready \"$kubeconfig\" >> \"$log_file\" 2>&1"
     # Retry recognized bring-up failures (#11586, #12307, #12984, #13437). Persistent
     # failures producing a matching error will exhaust the configured retries
     # before failing.
-    local retriable_errors="port is already allocated|error execution phase wait-control-plane|could not find a log line that matches|timed out waiting for the condition on nodes/|command timed out after"
+    local retriable_errors="port is already allocated|error execution phase wait-control-plane|could not find a log line that matches|timed out waiting for the condition|command timed out after"
     local continue_if="grep -qE '${retriable_errors}' \"$log_file\""
     local cleanup_cmd="if [ -f \"$log_file\" ]; then mv \"$log_file\" \"${log_file}.failed-\$(date +%s)\"; fi; $KIND delete cluster --name \"$cluster\" 2>/dev/null || true"
 

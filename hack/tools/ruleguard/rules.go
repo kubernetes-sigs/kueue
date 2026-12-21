@@ -62,8 +62,6 @@ func asyncAssertionFunc(m dsl.Matcher) {
 	m.Match(
 		`$_.Eventually($f, $*_)`,
 		`$_.Consistently($f, $*_)`,
-		`$_.EventuallyWithOffset($_, $f, $*_)`,
-		`$_.ConsistentlyWithOffset($_, $f, $*_)`,
 	).
 		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
 		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)

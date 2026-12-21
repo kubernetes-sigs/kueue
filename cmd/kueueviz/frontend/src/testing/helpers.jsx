@@ -17,7 +17,7 @@ limitations under the License.
 import { render } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { vi } from "vitest";
-import useWebSocket from "../useWebSocket";
+import useWebSocket from "../hooks/useWebSocket";
 
 /**
  * Shared helpers for the component tests.
@@ -25,7 +25,7 @@ import useWebSocket from "../useWebSocket";
  * A test file using them must mock the hook itself, because vi.mock is hoisted
  * per file:
  *
- *   vi.mock('../useWebSocket', () => ({ default: vi.fn() }));
+ *   vi.mock('../hooks/useWebSocket', () => ({ default: vi.fn() }));
  */
 
 /**

@@ -796,6 +796,10 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 			behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, multiKueueAC.Name, kueue.CheckStateReady)
 		})
 
+		ginkgo.By("waiting for the Job on the manager to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(job))
+		})
+
 		// envtest has no Job controller, so the test reports the running Pods of the
 		// remote Job. MultiKueue copies this status to the manager Job, which keeps the
 		// manager quota after an eviction until the remote Pods terminate.

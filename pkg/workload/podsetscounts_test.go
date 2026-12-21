@@ -36,27 +36,19 @@ func testPodSet(name string, count int32) kueue.PodSet {
 }
 
 func TestExtractPodSetCounts(t *testing.T) {
-	type args struct {
-		podSets []kueue.PodSet
-	}
-
 	tests := map[string]struct {
-		args args
-		want PodSetsCounts
+		podSets []kueue.PodSet
+		want    PodSetsCounts
 	}{
 		"EmptyPodSets": {},
 		"SinglePodSet": {
-			args: args{
-				podSets: []kueue.PodSet{testPodSet("test", 10)},
-			},
+			podSets: []kueue.PodSet{testPodSet("test", 10)},
 			want: PodSetsCounts{
 				"test": 10,
 			},
 		},
 		"MultiplePodSets": {
-			args: args{
-				podSets: []kueue.PodSet{testPodSet("test-a", 10), testPodSet("test-b", 11)},
-			},
+			podSets: []kueue.PodSet{testPodSet("test-a", 10), testPodSet("test-b", 11)},
 			want: PodSetsCounts{
 				"test-a": 10,
 				"test-b": 11,
@@ -65,7 +57,7 @@ func TestExtractPodSetCounts(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if diff := cmp.Diff(ExtractPodSetCounts(tt.args.podSets), tt.want); diff != "" {
+			if diff := cmp.Diff(ExtractPodSetCounts(tt.podSets), tt.want); diff != "" {
 				t.Errorf("ExtractPodSetCounts() got(-),want(+): %s", diff)
 			}
 		})
@@ -255,37 +247,28 @@ func TestExtractGrantedPodSetCountsAfterReclaim(t *testing.T) {
 }
 
 func TestExtractPodSetCountsFromWorkload(t *testing.T) {
-	type args struct {
-		workload *kueue.Workload
-	}
 	tests := map[string]struct {
-		args args
-		want PodSetsCounts
+		workload *kueue.Workload
+		want     PodSetsCounts
 	}{
 		"EmptyPodSets": {
-			args: args{
-				workload: &kueue.Workload{},
-			},
-			want: nil,
+			workload: &kueue.Workload{},
+			want:     nil,
 		},
 		"SinglePodSet": {
-			args: args{
-				workload: &kueue.Workload{
-					Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{testPodSet("test", 10)}},
-				},
+			workload: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{testPodSet("test", 10)}},
 			},
 			want: PodSetsCounts{
 				"test": 10,
 			},
 		},
 		"MultiplePodSets": {
-			args: args{
-				workload: &kueue.Workload{
-					Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{
-						testPodSet("test-a", 10),
-						testPodSet("test-b", 11),
-					}},
-				},
+			workload: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{
+					testPodSet("test-a", 10),
+					testPodSet("test-b", 11),
+				}},
 			},
 			want: PodSetsCounts{
 				"test-a": 10,
@@ -295,7 +278,7 @@ func TestExtractPodSetCountsFromWorkload(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if diff := cmp.Diff(ExtractPodSetCountsFromWorkload(tt.args.workload), tt.want); diff != "" {
+			if diff := cmp.Diff(ExtractPodSetCountsFromWorkload(tt.workload), tt.want); diff != "" {
 				t.Errorf("ExtractPodSetCountsFromWorkload() got(-),want(+): %s", diff)
 			}
 		})
@@ -311,33 +294,26 @@ func TestApplyPodSetCounts(t *testing.T) {
 	pendingElasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
 		Annotation(constants.ElasticJobAnnotation, "true")
 
-	type args struct {
-		wl     *kueue.Workload
-		counts PodSetsCounts
-	}
 	tests := map[string]struct {
-		args           args
+		wl             *kueue.Workload
+		counts         PodSetsCounts
 		partialScaleUp bool
 		want           *kueue.Workload
 	}{
 		"EdgeCase_EmptyWorkloadPodsSets": {
-			args: args{
-				wl: &kueue.Workload{},
-				counts: PodSetsCounts{
-					"test": 10,
-				},
+			wl: &kueue.Workload{},
+			counts: PodSetsCounts{
+				"test": 10,
 			},
 			want: &kueue.Workload{},
 		},
 		"EdgeCase_EmptyPodsSetsCounts": {
-			args: args{
-				wl: &kueue.Workload{
-					Spec: kueue.WorkloadSpec{
-						PodSets: []kueue.PodSet{
-							{
-								Name:  "test-a",
-								Count: 10,
-							},
+			wl: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{
+					PodSets: []kueue.PodSet{
+						{
+							Name:  "test-a",
+							Count: 10,
 						},
 					},
 				},
@@ -354,19 +330,17 @@ func TestApplyPodSetCounts(t *testing.T) {
 			},
 		},
 		"ApplyCounts": {
-			args: args{
-				wl: &kueue.Workload{
-					Spec: kueue.WorkloadSpec{
-						PodSets: []kueue.PodSet{
-							{Name: "test-a", Count: 10},
-							{Name: "test-b", Count: 11},
-						},
+			wl: &kueue.Workload{
+				Spec: kueue.WorkloadSpec{
+					PodSets: []kueue.PodSet{
+						{Name: "test-a", Count: 10},
+						{Name: "test-b", Count: 11},
 					},
 				},
-				counts: PodSetsCounts{
-					"test-a": 20,
-					"test-b": 2,
-				},
+			},
+			counts: PodSetsCounts{
+				"test-a": 20,
+				"test-b": 2,
 			},
 			want: &kueue.Workload{
 				Spec: kueue.WorkloadSpec{
@@ -378,17 +352,15 @@ func TestApplyPodSetCounts(t *testing.T) {
 			},
 		},
 		"cap minimums only when necessary": {
-			args: args{
-				wl: elasticWorkload.Clone().PodSets(
-					kueue.PodSet{Name: "shrink-below-min", Count: 4, MinCount: new(int32(4))},
-					kueue.PodSet{Name: "shrink-above-min", Count: 4, MinCount: new(int32(2))},
-					kueue.PodSet{Name: "shrink-to-zero", Count: 4, MinCount: new(int32(4))},
-				).Obj(),
-				counts: PodSetsCounts{
-					"shrink-below-min": 1,
-					"shrink-above-min": 3,
-					"shrink-to-zero":   0,
-				},
+			wl: elasticWorkload.Clone().PodSets(
+				kueue.PodSet{Name: "shrink-below-min", Count: 4, MinCount: new(int32(4))},
+				kueue.PodSet{Name: "shrink-above-min", Count: 4, MinCount: new(int32(2))},
+				kueue.PodSet{Name: "shrink-to-zero", Count: 4, MinCount: new(int32(4))},
+			).Obj(),
+			counts: PodSetsCounts{
+				"shrink-below-min": 1,
+				"shrink-above-min": 3,
+				"shrink-to-zero":   0,
 			},
 			partialScaleUp: true,
 			want: elasticWorkload.Clone().PodSets(
@@ -398,24 +370,20 @@ func TestApplyPodSetCounts(t *testing.T) {
 			).Obj(),
 		},
 		"keep minimum with partial scale-up disabled": {
-			args: args{
-				wl: elasticWorkload.Clone().PodSets(
-					kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))},
-				).Obj(),
-				counts: PodSetsCounts{"workers": 1},
-			},
+			wl: elasticWorkload.Clone().PodSets(
+				kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))},
+			).Obj(),
+			counts: PodSetsCounts{"workers": 1},
 			want: elasticWorkload.Clone().PodSets(
 				kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))},
 			).Obj(),
 		},
 		"cap minimum of a pending scale-up slice": {
-			args: args{
-				wl: pendingElasticWorkload.Clone().
-					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-					PodSets(kueue.PodSet{Name: "workers", Count: 10, MinCount: new(int32(5))}).
-					Obj(),
-				counts: PodSetsCounts{"workers": 2},
-			},
+			wl: pendingElasticWorkload.Clone().
+				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+				PodSets(kueue.PodSet{Name: "workers", Count: 10, MinCount: new(int32(5))}).
+				Obj(),
+			counts:         PodSetsCounts{"workers": 2},
 			partialScaleUp: true,
 			want: pendingElasticWorkload.Clone().
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
@@ -423,14 +391,12 @@ func TestApplyPodSetCounts(t *testing.T) {
 				Obj(),
 		},
 		"cap minimum of a reserved scale-up slice waiting for admission checks": {
-			args: args{
-				wl: pendingElasticWorkload.Clone().
-					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
-					PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(2))}).
-					Obj(),
-				counts: PodSetsCounts{"workers": 1},
-			},
+			wl: pendingElasticWorkload.Clone().
+				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
+				PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(2))}).
+				Obj(),
+			counts:         PodSetsCounts{"workers": 1},
 			partialScaleUp: true,
 			want: pendingElasticWorkload.Clone().
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
@@ -439,12 +405,10 @@ func TestApplyPodSetCounts(t *testing.T) {
 				Obj(),
 		},
 		"keep minimum of a pending initial workload": {
-			args: args{
-				wl: pendingElasticWorkload.Clone().
-					PodSets(kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))}).
-					Obj(),
-				counts: PodSetsCounts{"workers": 1},
-			},
+			wl: pendingElasticWorkload.Clone().
+				PodSets(kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))}).
+				Obj(),
+			counts:         PodSetsCounts{"workers": 1},
 			partialScaleUp: true,
 			want: pendingElasticWorkload.Clone().
 				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))}).
@@ -454,8 +418,8 @@ func TestApplyPodSetCounts(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, tt.partialScaleUp)
-			ApplyPodSetCounts(tt.args.wl, tt.args.counts)
-			if diff := cmp.Diff(tt.args.wl, tt.want); diff != "" {
+			ApplyPodSetCounts(tt.wl, tt.counts)
+			if diff := cmp.Diff(tt.wl, tt.want); diff != "" {
 				t.Errorf("ApplyPodSetCounts() got(-),want(+): %s", diff)
 			}
 		})
@@ -463,12 +427,9 @@ func TestApplyPodSetCounts(t *testing.T) {
 }
 
 func TestPodSetsCounts_HasFewerReplicasThan(t *testing.T) {
-	type args struct {
-		in PodSetsCounts
-	}
 	tests := map[string]struct {
 		c    PodSetsCounts
-		args args
+		in   PodSetsCounts
 		want bool
 	}{
 		"HasFewer": {
@@ -476,11 +437,9 @@ func TestPodSetsCounts_HasFewerReplicasThan(t *testing.T) {
 				"test-a": 11,
 				"test-b": 2,
 			},
-			args: args{
-				in: PodSetsCounts{
-					"test-a": 10,
-					"test-b": 20,
-				},
+			in: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 20,
 			},
 			want: true,
 		},
@@ -489,17 +448,15 @@ func TestPodSetsCounts_HasFewerReplicasThan(t *testing.T) {
 				"test-a": 11,
 				"test-b": 2,
 			},
-			args: args{
-				in: PodSetsCounts{
-					"test-a": 10,
-					"test-b": 2,
-				},
+			in: PodSetsCounts{
+				"test-a": 10,
+				"test-b": 2,
 			},
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := tt.c.HasFewerReplicasThan(tt.args.in); got != tt.want {
+			if got := tt.c.HasFewerReplicasThan(tt.in); got != tt.want {
 				t.Errorf("HasFewerReplicasThan() = %v, want %v", got, tt.want)
 			}
 		})
