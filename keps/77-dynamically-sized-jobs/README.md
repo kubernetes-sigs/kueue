@@ -18,6 +18,8 @@
   - [Processing of Workload Slices](#processing-of-workload-slices)
     - [Creation](#creation)
       - [Naming](#naming)
+    - [Scale-up Batching](#scale-up-batching)
+      - [Spark Batch Size](#spark-batch-size)
     - [Scheduling and Preemption](#scheduling-and-preemption)
       - [Preemption Disambiguation.](#preemption-disambiguation)
       - [Resource Flavors](#resource-flavors)
@@ -47,6 +49,7 @@
     - [Scale-down](#scale-down-4)
     - [Scale-Down](#scale-down-5)
     - [Resource Flavor Handling](#resource-flavor-handling)
+    - [Scale-up Batching Tests](#scale-up-batching-tests)
   - [Graduation Criteria](#graduation-criteria)
   - [PodScheduling Readiness and ResourceQuota](#podscheduling-readiness-and-resourcequota)
 - [Alternatives](#alternatives)
@@ -60,12 +63,24 @@ The primary goal is to allow dynamic adjustment of job parallelism without requi
 In addition, we aim to extend dynamic resizing support to RayCluster workloads. 
 While the initial focus is on batch/v1.Job and RayCluster, the long-term objective is to generalize support for dynamically sized (elastic) workloads across other Kueue-integrated resource types.
 
+Optional scale-up batching reduces replacement WorkloadSlice creation when jobs scale up in small increments.
+
 ## Motivation
 
 Kueue currently lacks native support for resizing jobs. Any change in job size leads to the recreation of the associated Workload, resulting in job suspension and requeueing. 
 This disrupts execution and hinders usability for elastic workloads like RayCluster, which rely on in-place autoscaling. 
 
 To support such scenarios, Kueue must gracefully handle horizontal scale-up and scale-down operations without disrupting admitted jobs or re-acquiring quota.
+
+With WorkloadSlices, each observed increase can create a replacement slice. Spark dynamic allocation adds executor Pods
+incrementally, and Kueue may process each new Pod as a separate scale-up. For a ramp from 0 to 100 executors, if each
+one-executor increase is reconciled and admitted before the next Pod arrives, current behavior creates 100 replacement
+slices, plus the initial slice. This is a count derived from that event sequence, not a cluster benchmark. Faster Pod
+creation or slower admission can combine several increases into one slice, so actual counts depend on event timing.
+
+Frequent slice creation adds API writes and admission cycles, especially when many jobs scale concurrently. Other
+elastic jobs, including Ray jobs, can produce the same pattern when their desired replica count increases in small
+steps.
 
 ### Goals
 
@@ -83,6 +98,7 @@ Update the Job framework reconciler and introduce new controllers to orchestrate
 - Creating WorkloadSlice objects that represent incremental scale up of jobs. This gives us per-replica control of workload admission. Workload Slices will be garbage collected and consolidated with their parent workloads after successful admission.
   - Adding default scheduling gates to control the scheduling of new pods based on their admission status.
   - Dynamically adjust quotas in ClusterQueue based on scaling events.
+  - Optionally batching small scale-up changes before creating a replacement slice.
 
 For the MVP, dynamic resizing will be available through an opt-in mechanism for selected, supported Kueue frameworks—starting with batch/v1.Job and, optionally, RayCluster workloads with autoscaling enabled. 
 Additionally, WorkloadSlice will be supported in the multiKueue context as part of the MVP scope.
@@ -153,10 +169,19 @@ ElasticJobsViaWorkloadSlices featuregate.Feature = "ElasticJobsViaWorkloadSlices
 //
 // Enables elastic SparkApplications with dynamic allocation via workload slices.
 ElasticJobsViaWorkloadSlicesForSparkApplication featuregate.Feature = "ElasticJobsViaWorkloadSlicesForSparkApplication"
+
+// ElasticJobsViaWorkloadSlicesWithScaleUpBatching enables optional batching of
+// small scale-up changes before a replacement WorkloadSlice is created.
+ElasticJobsViaWorkloadSlicesWithScaleUpBatching featuregate.Feature = "ElasticJobsViaWorkloadSlicesWithScaleUpBatching"
 ```
 
 SparkApplication also requires the `ElasticJobsViaWorkloadSlicesForSparkApplication` feature gate,
 see [Phase 4](#phase-4--sparkapplication-workloadslice-support-with-dynamic-allocation).
+
+`ElasticJobsViaWorkloadSlicesWithScaleUpBatching` requires `ElasticJobsViaWorkloadSlices`. Administrators enable it in
+the kueue-controller-manager feature-gate configuration.
+Restarting with the batching gate disabled restores immediate slice creation on the next reconciliation, including for
+jobs whose scale-up was delayed. Existing slices continue through their normal lifecycle.
 
 #### WorkloadSliceAnnotation
 ```golang
@@ -213,6 +238,57 @@ uid: 78d1e61a-c399-4c09-800f-a0bbfb5fe71e
 
 will result in a Workload name similar to: `job-demo-slice-75e0c`
 Whereas, changing `generation: 2`: will result in a different name similar to: `job-demo-slice-e7080`
+
+#### Scale-up Batching
+
+The job framework supports optional batching of scale-up requests. A positive batch size enables batching for a job.
+Integrations can derive the batch size from framework-specific settings or provide a default. Jobs using a prebuilt
+Workload are excluded.
+
+Batching is evaluated when a scale-up would create a replacement slice. The active slice is the newest unfinished,
+non-evicted slice owned by the job with `QuotaReserved=True`. Its granted count for each PodSet is the admission count,
+capped at the slice's current requested count to account for in-place scale-down.
+
+1. Calculate each PodSet's increase as its desired count minus its granted count. Ignore zero and negative increases.
+2. If any increase reaches the batch size, create the replacement immediately with the current desired counts.
+3. Otherwise, wait for the batching timeout (60 seconds by default), measured from the active slice's latest
+   `QuotaReserved=True` transition, then create the replacement with the desired counts observed at that time. Schedule
+   a reconciliation for the deferred request at the deadline so it proceeds even if no further Job or Pod event arrives.
+
+The deadline is based on quota reservation, not the first small increase. Further increases do not reset it. If the
+reservation is already older than the batching timeout, even a one-replica increase proceeds immediately. The timeout
+bounds the batching wait, not the subsequent wait for quota or admission checks.
+
+While waiting, the active slice keeps its counts and reservation, running Pods continue, and additional Pods stay gated.
+An existing replacement without quota is updated in place without a batching delay. Initial Workload creation and
+scale-down are not delayed.
+
+##### Spark Batch Size
+
+Spark supplies a batch size when `ElasticJobsViaWorkloadSlicesForSparkApplication` is enabled, the job is elastic,
+dynamic allocation is enabled, the driver has started. The user must set `spec.sparkConf["spark.kubernetes.allocation.maxPendingPods"]`
+to a positive integer. Missing or unsupported values disable batching for that application; Kueue does not substitute
+Spark's default value or reject the application.
+
+By default, the batch size is `max(1, floor(maxPendingPods * 0.5))`. Using half of Spark's pending-Pod limit allows a
+batch to form before the driver reaches that limit. If a scale-up request remains below the threshold, Kueue creates
+its replacement when the 60-second default timeout expires.
+
+For example, an elastic SparkApplication with dynamic allocation enabled can set:
+
+```yaml
+spec:
+  sparkConf:
+    spark.kubernetes.allocation.maxPendingPods: "100"
+```
+
+With default settings, the batch size is 50. Starting from an admitted driver-only slice, if 50 additional executors
+arrive before each deadline and each replacement is promptly admitted, a ramp from 0 to 100 executors creates two
+replacement slices: at 50 and 100. These are three slices in total, including the initial slice. A slower ramp can reach
+the deadline first and create more slices.
+
+Users select the batch size indirectly through this Spark setting, which also controls how many pending Pods the driver
+allows. The default fraction and timeout are controller behavior, not additional WorkloadSlice API fields.
 
 #### Scheduling and Preemption
 Kueue’s scheduler and preemptor components will be augmented to support workload slice processing, specifically by enforcing 
@@ -631,6 +707,15 @@ Integration tests will be executed against mocked clients for `batchv1/Job` reso
   status: "False"
   type: QuotaReserved 
 ```
+
+#### Scale-up Batching Tests
+
+Unit tests cover batching eligibility, threshold and deadline decisions, granted counts after partial scale-up, and
+deferral while partial preemption is reclaiming Pods. Spark tests cover valid, missing, invalid, and out-of-range
+`maxPendingPods` values.
+
+SparkApplication integration tests verify that a small executor increase keeps the current slice, reaching the threshold
+creates a replacement, and the deadline creates a replacement without another Job or Pod update.
 
 ### Graduation Criteria
 <!--
