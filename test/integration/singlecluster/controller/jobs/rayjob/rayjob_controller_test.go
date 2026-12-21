@@ -484,7 +484,11 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			jobStatus: rayv1.RayJobStatus{
 				JobDeploymentStatus: rayv1.JobDeploymentStatusRunning,
 				RayClusterStatus: rayv1.RayClusterStatus{
-					State:                 rayv1.Ready,
+					State: rayv1.Ready,
+					Conditions: []metav1.Condition{{
+						Type: string(rayv1.HeadPodReady), Status: metav1.ConditionTrue,
+						Reason: "HeadPodRunningAndReady", LastTransitionTime: metav1.Now(),
+					}},
 					ReadyWorkerReplicas:   0,
 					DesiredWorkerReplicas: 1,
 				},

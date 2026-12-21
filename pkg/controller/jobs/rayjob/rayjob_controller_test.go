@@ -1558,8 +1558,23 @@ func TestPodsReadyElastic(t *testing.T) {
 			Obj()
 	}
 
+	// The autoscaler changes the RayCluster, not the RayJob spec.
+	makeRayCluster := func(small, multi int32) *rayv1.RayCluster {
+		return &rayv1.RayCluster{
+			Name: "raycluster", Namespace: "ns",
+			Spec: rayv1.RayClusterSpec{
+				EnableInTreeAutoscaling: new(true),
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{GroupName: "small", Replicas: new(small), NumOfHosts: 1},
+					{GroupName: "multi", Replicas: new(multi), NumOfHosts: 2},
+				},
+			},
+		}
+	}
+
 	testCases := map[string]struct {
 		annotations       map[string]string
+		rayCluster        *rayv1.RayCluster
 		partialPreemption bool
 		workload          *kueue.Workload
 		ready, desired    int32
@@ -1588,6 +1603,20 @@ func TestPodsReadyElastic(t *testing.T) {
 			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
 			ready:       5, desired: 5,
 			want: true,
+		},
+		"one group scales down while another waits to scale up": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			rayCluster:  makeRayCluster(1, 3),
+			ready:       5, desired: 7,
+			want: true,
+		},
+		"a worker lost while one group scales down and another waits to scale up": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			rayCluster:  makeRayCluster(1, 3),
+			ready:       4, desired: 7,
+			want: false,
 		},
 		"partial preemption lowers the target": {
 			annotations:       elastic,
@@ -1631,7 +1660,9 @@ func TestPodsReadyElastic(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.RayJobPodsReadyFromConditions, true)
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			clientBuilder := utiltesting.NewClientBuilder(rayv1.AddToScheme)
 			job := &RayJob{
+				Name: "job", Namespace: "ns",
 				Spec: rayv1.RayJobSpec{RayClusterSpec: rayClusterSpec},
 				Status: rayv1.RayJobStatus{RayClusterStatus: rayv1.RayClusterStatus{
 					State:                 rayv1.Ready,
@@ -1642,7 +1673,11 @@ func TestPodsReadyElastic(t *testing.T) {
 				}},
 			}
 			job.SetAnnotations(tc.annotations)
-			if got := job.PodsReady(t.Context(), nil, jobframework.WithWorkload(tc.workload)); got != tc.want {
+			if tc.rayCluster != nil {
+				clientBuilder = clientBuilder.WithObjects(tc.rayCluster)
+				job.Status.RayClusterName = tc.rayCluster.Name
+			}
+			if got := job.PodsReady(t.Context(), clientBuilder.Build(), jobframework.WithWorkload(tc.workload)); got != tc.want {
 				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
 			}
 		})
