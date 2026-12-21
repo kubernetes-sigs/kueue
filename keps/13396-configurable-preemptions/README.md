@@ -14,9 +14,11 @@
   - [User Stories](#user-stories)
     - [Story 1 - Defragmentation](#story-1---defragmentation)
     - [Story 2 - Hero job](#story-2---hero-job)
+      - [Protecting hero workloads from built-in cohort reclaim (since v0.22)](#protecting-hero-workloads-from-built-in-cohort-reclaim-since-v022)
     - [Story 3 - Business driven preemption rules](#story-3---business-driven-preemption-rules)
       - [Support declarative priority class selection (since v0.21)](#support-declarative-priority-class-selection-since-v021)
-    - [Story 4 - Built-in preemption narrowed and composed with custom rules (since v0.22)](#story-4---built-in-preemption-narrowed-and-composed-with-custom-rules-since-v022)
+    - [Story 4 - Priority threshold for reclaim within Cohort (since v0.22)](#story-4---priority-threshold-for-reclaim-within-cohort-since-v022)
+    - [Story 5 - Nominal-quota reclaim only with Fair Sharing (since v0.22)](#story-5---nominal-quota-reclaim-only-with-fair-sharing-since-v022)
   - [Notes](#notes)
   - [Constraints](#constraints)
   - [Caveats](#caveats)
@@ -228,6 +230,7 @@ Other businesses might need workloads that are not preemptible at all.
 - maxPriorityThreshold for reclaimWithinCohort [#12046](https://github.com/kubernetes-sigs/kueue/issues/12046)
 - using Boosted priorities only for within ClusterQueue preemptions [#13414](https://github.com/kubernetes-sigs/kueue/issues/13414)
 - protecting workloads from cohort reclaim without making reclaim priority based [#20754](https://github.com/kubernetes-sigs/kueue/issues/20754)
+- Fair Sharing admission ordering with nominal-quota reclaim only [#17630](https://github.com/kubernetes-sigs/kueue/issues/17630)
 
 <!--
 This section is for explicitly listing the motivation, goals, and non-goals of
@@ -403,6 +406,52 @@ And then to make sure that the hero job is never preempted, one may:
 
 Thanks to the elevated preemption privileges, the hero job will be able to preempt any workload and borrow quota from other CQs in the cohort tree (this job will still be affected by lending limits — so they have to be set appropriately to allow for gathering quota). It will also effectively lock this quota, as no other workload will be able to preempt it.
 
+##### Protecting hero workloads from built-in cohort reclaim (since v0.22)
+
+When other ClusterQueues in the cohort use `reclaimWithinCohort: Any`, they would otherwise reclaim lent nominal quota back from a running hero workload regardless of priority, causing a reclaim loop ([Issue #20754](https://github.com/kubernetes-sigs/kueue/issues/20754)).
+
+Starting in v0.22, those ClusterQueues can set their `spec.preemption` policies to `Never` and move cohort reclaim into a `PreemptionConfig` using `algorithm: "BuiltIn"` with `clusterQueueSelector` (or workload `labelSelector`) to exclude the hero job's ClusterQueue without making reclaim priority-based:
+
+```yaml
+spec:
+  rules:
+    - name: reclaim
+      algorithm: "BuiltIn"
+      activationPolicy:
+        trigger: "Always"
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "BorrowingFromSharedCohort"
+          clusterQueueSelector:
+            matchExpressions:
+              - key: "example.com/role"
+                operator: "NotIn"
+                values:
+                  - "hero"
+    - name: hierarchical-reclaim
+      algorithm: "BuiltIn"
+      activationPolicy:
+        trigger: "Always"
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "BorrowingFromPreemptorSubtree"
+          clusterQueueSelector:
+            matchExpressions:
+              - key: "example.com/role"
+                operator: "NotIn"
+                values:
+                  - "hero"
+  passes:
+    - name: borrowing
+      preemptorBorrowing: "Allowed"
+      ruleNames: ["hierarchical-reclaim"]
+    - name: non-borrowing
+      preemptorBorrowing: "Forbidden"
+      ruleNames: ["reclaim", "hierarchical-reclaim"]
+```
+
 #### Story 3 - Business driven preemption rules
 
 Requested functionalities from the community can be satisfied with the following configurations:
@@ -451,30 +500,7 @@ Requested functionalities from the community can be satisfied with the following
                      - "dev-preemptible"
    ```
 
-3. **Priority threshold for reclaim within Cohort ([Issue #12046](https://github.com/kubernetes-sigs/kueue/issues/12046)):**
-   Reclaim borrowed capacity within the cohort only from candidates in other ClusterQueues matching specific priority classes using `excludeScope`, `quota`, and `priorityClassSelector`:
-
-   ```yaml
-   spec:
-     rules:
-       - name: reclaim-cohort-quota-from-low-priority
-         activationPolicy:
-           trigger: "InsufficientQuota"
-         candidateSelectors:
-           - scope: "WithinParentCohort"
-             excludeScope: "WithinClusterQueue"
-             quota: "BorrowingFromSharedCohort"
-             priorityClassSelector:
-               sourceRef:
-                 group: kueue.x-k8s.io
-                 kind: WorkloadPriorityClass
-               nameExpressions:
-                 - operator: In
-                   values:
-                     - "batch-low"
-   ```
-
-4. **Minimal execution duration before preemption ([Issue #9596](https://github.com/kubernetes-sigs/kueue/issues/9596) and [Issue #9876](https://github.com/kubernetes-sigs/kueue/issues/9876)):**
+3. **Minimal execution duration before preemption ([Issue #9596](https://github.com/kubernetes-sigs/kueue/issues/9596) and [Issue #9876](https://github.com/kubernetes-sigs/kueue/issues/9876)):**
    Avoid preempting workloads that just started by requiring candidates to have run for a minimum duration (e.g. at least 15 minutes). Available since v0.21:
 
    ```yaml
@@ -493,7 +519,7 @@ Requested functionalities from the community can be satisfied with the following
                  minSeconds: 900
    ```
 
-5. **SLA protection based on workload creation time:**
+4. **SLA protection based on workload creation time:**
 
     * Model SLA requirements by only preempting recently created workloads (e.g., created at most 1 hour ago) to avoid preemption of older workloads nearing SLA completion deadlines. Available since v0.21:
       ```yaml
@@ -528,7 +554,7 @@ Requested functionalities from the community can be satisfied with the following
                     comparison: "LessThan"
       ```
 
-6. **Use boosted priority comparison only within the same ClusterQueue** ([Issue #13414](https://github.com/kubernetes-sigs/kueue/issues/13414))
+5. **Use boosted priority comparison only within the same ClusterQueue** ([Issue #13414](https://github.com/kubernetes-sigs/kueue/issues/13414))
    Use a configuration with two rules: candidates within the same ClusterQueue (`WithinClusterQueue`) compare priorities using `Boosted` mode, while cross-queue candidates (`WithinParentCohort` with `excludeScope: "WithinClusterQueue"`) compare priorities using `Base` mode.
 
    ```yaml
@@ -561,27 +587,17 @@ In Kueue v0.20, filtering preemption candidates or preemptors by priority class 
 
 Starting in v0.21, `priorityClassSelector` and `preemptorPriorityClassSelector` provide declarative priority class selection matched directly against `Workload.spec.priorityClassRef` (supporting both `WorkloadPriorityClass` and Pod `PriorityClass` via `sourceRef` and `nameExpressions`) without requiring label propagation in the Kueue configuration. `labelSelector` remains supported as it enables many other use cases, e.g., filtering workloads by custom user labels.
 
-#### Story 4 - Built-in preemption narrowed and composed with custom rules (since v0.22)
+#### Story 4 - Priority threshold for reclaim within Cohort (since v0.22)
 
-An admin wants to keep the Fair Sharing or classical preemption a ClusterQueue has today, protect some workloads from it, and add topology defragmentation.
-`spec.preemption` has no selectors, and a `PreemptionConfig` rule could only add candidates after it.
+An admin wants to reclaim borrowed capacity within the cohort using Kueue's built-in classical preemption, but only from workloads belonging to specific lower-priority classes ([Issue #12046](https://github.com/kubernetes-sigs/kueue/issues/12046)).
+`spec.preemption` has no selectors to narrow `reclaimWithinCohort` by priority class.
 
-With the `spec.preemption` policies set to `Never`, BuiltIn rules express the existing preemption, their selectors narrow it, and a Configurable rule adds defragmentation.
-This example keeps lower-priority preemption within the ClusterQueue and reclaim from borrowing ClusterQueues, but never reclaims from `hero` workloads ([Issue #20754](https://github.com/kubernetes-sigs/kueue/issues/20754)) or from workloads that ran for less than 15 minutes ([Issue #9876](https://github.com/kubernetes-sigs/kueue/issues/9876)):
+With `spec.preemption` policies set to `Never`, `BuiltIn` rules run the built-in preemption algorithm while `excludeScope`, `quota`, and `priorityClassSelector` narrow their candidates to borrowing workloads in other ClusterQueues matching the selected priority class, grouped into borrowing and non-borrowing passes:
 
 ```yaml
 spec:
   rules:
-    - name: local
-      algorithm: "BuiltIn"
-      activationPolicy:
-        trigger: "Always"
-      candidateSelectors:
-        - scope: "WithinClusterQueue"
-          priority:
-            mode: "Boosted"
-            comparison: "LessThan"
-    - name: reclaim
+    - name: reclaim-cohort-quota-from-low-priority
       algorithm: "BuiltIn"
       activationPolicy:
         trigger: "Always"
@@ -591,28 +607,55 @@ spec:
           quota: "BorrowingFromSharedCohort"
           priorityClassSelector:
             nameExpressions:
-              - operator: NotIn
+              - operator: In
                 values:
-                  - "hero"
-          timeConstraints:
-            execution:
-              minSeconds: 900
-    - name: defrag-smaller-tpu-workloads
+                  - "batch-low"
+    - name: hierarchical-reclaim-from-low-priority
+      algorithm: "BuiltIn"
       activationPolicy:
-        trigger: "QuotaFeasibleAndInsufficientTopology"
+        trigger: "Always"
       candidateSelectors:
-        - scope: "AnyClusterQueue"
-          priority:
-            mode: "Boosted"
-            comparison: "LessThanOrEqual"
-          numericLabels:
-            - key: "example.com/tpus-count"
-              comparison: "LessThan"
-              fallbackValue: 0
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "BorrowingFromPreemptorSubtree"
+          priorityClassSelector:
+            nameExpressions:
+              - operator: In
+                values:
+                  - "batch-low"
+  passes:
+    - name: borrowing
+      preemptorBorrowing: "Allowed"
+      ruleNames: ["hierarchical-reclaim-from-low-priority"]
+    - name: non-borrowing
+      preemptorBorrowing: "Forbidden"
+      ruleNames: ["reclaim-cohort-quota-from-low-priority", "hierarchical-reclaim-from-low-priority"]
 ```
 
-With global Fair Sharing enabled, the two BuiltIn rules run Fair Sharing preemption with its configured strategies; the selectors only decide which workloads it may preempt.
-With classical preemption, the same policy also needs a hierarchical reclaim rule and two passes (see [Isolated Preemption Passes](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022)).
+#### Story 5 - Nominal-quota reclaim only with Fair Sharing (since v0.22)
+
+An admin wants to keep Fair Sharing enabled globally for share-based admission ordering, while limiting cross-ClusterQueue preemption to reclaiming nominal quota without share-based preemption between borrowing ClusterQueues ([Issue #17630](https://github.com/kubernetes-sigs/kueue/issues/17630)).
+
+With global Fair Sharing enabled and the ClusterQueue's `spec.preemption` policies set to `Never`, a single pass with `preemptorBorrowing: "Forbidden"` and a `BuiltIn` rule targeting `quota: "BorrowingFromSharedCohort"` reclaims borrowed capacity only when the preemptor ClusterQueue ends within its own nominal quota (and never preempts when the preemptor ClusterQueue would borrow):
+
+```yaml
+spec:
+  rules:
+    - name: reclaim
+      algorithm: "BuiltIn"
+      activationPolicy:
+        trigger: "Always"
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "BorrowingFromSharedCohort"
+  passes:
+    - name: non-borrowing-reclaim
+      preemptorBorrowing: "Forbidden"
+      ruleNames: ["reclaim"]
+```
+
+For now, `preemptorBorrowing: "Forbidden"` enforces nominal quota at the ClusterQueue level; extending this to Cohort-level nominal reclaim in hierarchical cohorts is future work (see [Passes and Quota Conditions](#passes-and-quota-conditions)).
 
 ### Notes
 
@@ -1382,7 +1425,7 @@ BuiltIn rules use the trigger tiers as follows:
   Backfilling and the Fair Sharing verification of the final targets run once, over the victims of all tiers.
 
 With classical preemption, `spec.preemption` may run up to two attempts (with and without borrowing); in a `PreemptionConfig`, the number of passes is determined by [`spec.passes`](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022), where each pass corresponds to one classical attempt and `preemptorBorrowing` controls whether the preemptor ClusterQueue may borrow in it.
-With Fair Sharing, each pass runs one Fair Sharing search with the global `preemptionStrategies`.
+With Fair Sharing, each pass runs one Fair Sharing search with the global `preemptionStrategies`, and `preemptorBorrowing` controls whether the preemptor ClusterQueue may borrow in the final state.
 
 [Expressing `spec.preemption` in a `PreemptionConfig`](#expressing-specpreemption-in-a-preemptionconfig-since-v022) lists the rules for every `spec.preemption` setting.
 
@@ -1575,7 +1618,7 @@ It still controls cohort admission order, DRS accounting, weights, and metrics a
 | Global Fair Sharing | BuiltIn rules | Configurable rules |
 | ------------------- | ------------- | ------------------ |
 | Off | Classical preemption. Passes with `preemptorBorrowing` express its borrowing and non-borrowing attempts. | Default candidate ordering, in their trigger tiers. |
-| On | Fair Sharing preemption, with the global `preemptionStrategies` and the Fair Sharing feature gates, as for `spec.preemption`. | Default candidate ordering, in their trigger tiers. No share check applies to them. |
+| On | Fair Sharing preemption, with the global `preemptionStrategies` and the Fair Sharing feature gates, as for `spec.preemption`. Passes with `preemptorBorrowing: Forbidden` require the preemptor ClusterQueue to end within its nominal quota. | Default candidate ordering, in their trigger tiers. No share check applies to them. |
 
 When global Fair Sharing is on, a ClusterQueue whose config has no BuiltIn rules and whose `spec.preemption` policies are `Never` does no Fair Sharing preemption.
 Admission order, DRS accounting, and incoming preemptions from other ClusterQueues still work.
@@ -1593,8 +1636,9 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
 - When global Fair Sharing is on:
-  - Rejects `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules, and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
-    Fair Sharing preemption has no borrowing and non-borrowing attempts; what these fields should mean there is left for a later version.
+  - Rejects `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
+    Fair Sharing preemption does not use classical hierarchical reclaim; what this selector should mean there is left for a later version.
+    Passes with `preemptorBorrowing: Forbidden` are allowed with BuiltIn rules and restrict the pass so the preemptor ClusterQueue ends within its nominal quota.
 - The checks that depend on global Fair Sharing run when a config is created and when the checked fields change.
   If the global configuration changes later, the scheduler skips the passes and selectors that the built-in algorithm does not support and logs a warning.
 
@@ -1701,12 +1745,12 @@ to implement this enhancement.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with a Configurable rule in the same pass.
-   - With global Fair Sharing on, reject `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules and `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule.
+   - With global Fair Sharing on, reject `quota: BorrowingFromPreemptorSubtree` on a BuiltIn rule, and allow `preemptorBorrowing: Forbidden` on a pass with BuiltIn rules.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
 7. Isolated passes (`spec.passes`):
    - Passes run in order, and the first one after which the workload fits and the pass-level constraints are satisfied is used; a failed pass rolls back its simulated evictions before the next pass starts.
-   - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Allowed` does not.
+   - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota (under both classical and Fair Sharing preemption), and `Allowed` does not.
    - Omitting `spec.passes` runs all rules in a single pass with `preemptorBorrowing: Allowed`.
    - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass, and duplicate pass names.
 
