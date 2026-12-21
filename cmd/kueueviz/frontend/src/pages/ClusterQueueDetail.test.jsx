@@ -39,6 +39,7 @@ const clusterQueue = (overrides = {}) => ({
     },
     resourceGroups: [
       {
+        coveredResources: ["cpu", "memory"],
         flavors: [
           {
             name: "on-demand",

@@ -31,7 +31,7 @@ import {
   MenuItem,
   Select,
 } from "@mui/material";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast, ToastContainer } from "react-toastify";
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
@@ -69,19 +69,16 @@ export const workloadKey = (workload) =>
   `${workload.metadata?.namespace}/${workload.metadata?.name}`;
 
 const Dashboard = () => {
-  const [queues, setQueues] = useState([]);
-  const [clusterQueues, setClusterQueues] = useState([]);
-  const [workloads, setWorkloads] = useState([]);
   const [expandedRows, setExpandedRows] = useState({});
   const [expandAll, setExpandAll] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [workloadsByUid, setWorkloadsByUid] = useState({});
   const [selectedNamespace, setSelectedNamespace] = useState("");
 
   // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
-  const [namespaces, setNamespaces] = useState([]);
+  const namespaces = useMemo(
+    () => [...(namespacesData?.namespaces || [])].sort(),
+    [namespacesData]
+  );
 
   // Fetch dashboard data with namespace filter
   const dashboardUrl =
@@ -89,47 +86,35 @@ const Dashboard = () => {
       ? "/ws/workloads/dashboard"
       : `/ws/workloads/dashboard?namespace=${selectedNamespace}`;
   const { data: kueueData, error: kueueError } = useWebSocket(dashboardUrl);
+  const error = kueueError || namespacesError;
+  const loading = !kueueData;
+  const queues = kueueData?.queues || [];
+  const clusterQueues = kueueData?.clusterQueues || [];
+  const workloads = useMemo(
+    () =>
+      [...(kueueData?.workloads?.items || [])].sort(
+        (a, b) =>
+          (a.metadata?.namespace || "").localeCompare(b.metadata?.namespace || "") ||
+          (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
+      ),
+    [kueueData]
+  );
+  const workloadsByUid = kueueData?.workloads?.workloads_by_uid || {};
 
   useEffect(() => {
-    if (namespacesData?.namespaces) {
-      // Sort namespaces alphabetically
-      const sortedNamespaces = [...namespacesData.namespaces].sort();
-      setNamespaces(sortedNamespaces);
-    }
-  }, [namespacesData]);
-
-  useEffect(() => {
-    if (kueueData) {
-      setQueues(kueueData.queues || []);
-      setClusterQueues(kueueData.clusterQueues || []);
-      setWorkloads(
-        [...(kueueData.workloads?.items || [])].sort(
-          (a, b) =>
-            (a.metadata?.namespace || "").localeCompare(b.metadata?.namespace || "") ||
-            (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
-        )
-      );
-      setWorkloadsByUid(kueueData.workloads.workloads_by_uid || {});
-
-      kueueData.workloads?.items?.forEach((workload) => {
-        if (workload.preemption?.preempted) {
-          toast.error(
-            `Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`,
-            {
-              toastId:
-                workload.metadata?.uid ||
-                `${workload.metadata?.namespace}/${workload.metadata?.name}`,
-            }
-          );
-        }
-      });
-      setLoading(false);
-    }
-    if (kueueError || namespacesError) {
-      setError(kueueError || namespacesError);
-      setLoading(false);
-    }
-  }, [kueueData, kueueError, namespacesError]);
+    kueueData?.workloads?.items?.forEach((workload) => {
+      if (workload.preemption?.preempted) {
+        toast.error(
+          `Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`,
+          {
+            toastId:
+              workload.metadata?.uid ||
+              `${workload.metadata?.namespace}/${workload.metadata?.name}`,
+          }
+        );
+      }
+    });
+  }, [kueueData]);
 
   if (error) {
     return <ErrorMessage error={error} />;
@@ -160,11 +145,14 @@ const Dashboard = () => {
     return (
       <Tooltip
         title={splitPreemptionMessage(preemptedText, workloadsByUid).map((segment, index) =>
+          // Segments are re-split from a string, so their index is their identity.
           segment.to ? (
+            // eslint-disable-next-line @eslint-react/no-array-index-key
             <Link key={index} to={segment.to}>
               {segment.text}
             </Link>
           ) : (
+            // eslint-disable-next-line @eslint-react/no-array-index-key
             <span key={index}>{segment.text}</span>
           )
         )}
