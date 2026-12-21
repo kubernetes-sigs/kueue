@@ -1137,6 +1137,70 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.It("Should admit a workload once a DeviceClass selector change fixes the CEL device check", func() {
+			ginkgo.By("Creating a ResourceSlice whose dev-a lacks the attribute that the request reads")
+			slice := testingdra.MakeResourceSlice("class-update-slice", "test-driver").
+				Pool("test-pool", 1, 1).
+				Device("dev-a").
+				Attribute("test-driver/id", "a").
+				Device("dev-b").
+				Attribute("test-driver/id", "b").
+				Attribute("test-driver/ready", "yes").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, slice)
+			resourceSlices = append(resourceSlices, slice)
+
+			ginkgo.By("Creating a ResourceClaimTemplate whose CEL selector fails on dev-a")
+			rct := utiltesting.MakeResourceClaimTemplate("class-update-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 1).
+				WithCELSelectors(`device.attributes["test-driver"].ready == "yes"`).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rct)
+
+			ginkgo.By("Creating a workload with the ResourceClaimTemplate")
+			wl := utiltestingapi.MakeWorkload("test-wl-class-update", ns.Name).
+				Queue("test-lq").
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						ResourceClaimTemplate("device-template", "class-update-template").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Verifying the workload is pending with the CEL error")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedWl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeFalse())
+				g.Expect(updatedWl.Status.Conditions).To(gomega.ContainElement(gomega.And(
+					gomega.HaveField("Type", kueue.WorkloadQuotaReserved),
+					gomega.HaveField("Status", metav1.ConditionFalse),
+					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
+					gomega.HaveField("Message", gomega.ContainSubstring("CEL evaluation failed")),
+				)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Adding a DeviceClass selector that keeps only dev-b")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedDC resourcev1.DeviceClass
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deviceClass), &updatedDC)).To(gomega.Succeed())
+				updatedDC.Spec.Selectors = []resourcev1.DeviceSelector{{
+					CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["test-driver"].id == "b"`},
+				}}
+				g.Expect(k8sClient.Update(ctx, &updatedDC)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Verifying the workload is admitted without being changed")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedWl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeTrue())
+				g.Expect(updatedWl.Status.Admission.PodSetAssignments).To(gomega.HaveLen(1))
+				g.Expect(updatedWl.Status.Admission.PodSetAssignments[0].ResourceUsage).To(gomega.HaveKeyWithValue(corev1.ResourceName("foo"), resource.MustParse("1")))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.It("Should reserve quota when the CEL device search runs out of steps", func() {
 			ginkgo.By("Creating a ResourceSlice with nine eligible devices and one more")
 			slice := testingdra.MakeResourceSlice("cel-limit-slice", "test-driver").
