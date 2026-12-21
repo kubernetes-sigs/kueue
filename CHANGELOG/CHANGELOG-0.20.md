@@ -1,3 +1,48 @@
+## v0.20.11
+
+Changes since `v0.20.10`:
+
+## Actions Required Before Upgrading
+
+### (No, really, you MUST read this before you upgrade)
+
+- **Minor releases:** Review the `.0` release notes for each new minor version you cross; see: [`v0.19.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.19.0), [`v0.20.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.0).
+- **Patch releases:** Review the patch release notes leading up to this version, but *only* within this minor release line; see: [`v0.20.1`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.1), [`v0.20.2`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.2), [`v0.20.3`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.3), [`v0.20.4`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.4), [`v0.20.5`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.5), [`v0.20.6`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.6), [`v0.20.7`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.7), [`v0.20.8`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.8), [`v0.20.9`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.9), [`v0.20.10`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.10).
+
+## Changes by Kind
+
+### Feature
+
+- Temporarily reintroduce the `SchedulerLongRequeueInterval` feature gate, allowing to extend the inadmissible workload requeue interval to a fixed 10s. Users of the feature gate still have to migrate to `ConfigurableInadmissibleWorkloadRequeuer` in Kueue 0.21. (#20919, @kshalot)
+
+### Bug or Regression
+
+- CLI: Fixed a bug where `kueuectl list workload` failed when the user had no access to the ClusterQueue pendingworkloads visibility endpoint. The command now lists workloads with an empty `POSITION IN QUEUE` column and prints a warning. (#21217, @DevaanshPathak)
+- CLI: Fixed a bug where the JOB TYPE column of `kueuectl list workload` omitted the API group, for example showing `job` instead of `job.batch`. (#20945, @boaz2026)
+- ConfigurablePreemptions: Kueue now retries inadmissible workloads when their ClusterQueue adds, removes, or changes its PreemptionConfig reference. (#21190, @iluv7)
+- FairSharing: Fix non-deterministic preemption victim selection with AdmissionFairSharing when the classical preemption candidate order cache is disabled. (#21051, @chengjoey)
+- Fixed classical preemption missing a valid combination of same-queue preemption and cohort quota reclamation when the preempting ClusterQueue was already at nominal quota. (#21159, @iluv7)
+- JobFramework: Fixed a bug where Kueue kept retrying a job start, and kept its quota, when the API server rejected the start as invalid, for example when Pod template annotations exceeded the size limit. The Workload now finishes with reason FailedToStart. Pod groups and other composable jobs keep the previous behavior. (#21185, @liurenzhang)
+- KueuePopulator: Fixed a bug where a ClusterQueue without a namespaceSelector was treated as matching all namespaces instead of none, so LocalQueues were created for a ClusterQueue that admits no Workloads from those namespaces. (#21131, @dundysm)
+- KueueViz: Fixed a bug where the Workloads page always showed "No" in the Preempted column and "N/A" in the Preemption Reason column, even for preempted workloads. (#21128, @unaimeds)
+- MultiKueue & TAS: Fixed a bug where a ClusterQueue with a MultiKueue AdmissionCheck reported `Active` with reason `Ready` when the Topology of its TAS flavor was missing on the manager cluster, even though it could not admit any Workload. The ClusterQueue now reports `TopologyNotFound`. (#21166, @nikhil3495)
+- MultiKueue: Allow quota release and reset member Pod status on the manager when a Pod group workload is evicted. (#21039, @vic-comm)
+- MultiKueue: Fixed a bug where Kueue could suspend a running child job, such as the RayCluster of an autoscaled RayJob, on a worker cluster during a workload-slice replacement when `SkipChildJobSuspension` was disabled. `MultiKueueRayInTreeAutoscaling` no longer requires `SkipChildJobSuspension`. (#21172, @kevin85421)
+- Pod, AppWrapper and Kubeflow Jobs: Fixed a bug where a suspended job could change its `kueue.x-k8s.io/max-exec-time-seconds` label to an invalid value, such as `0`, and then run without a maximum execution time. (#21145, @mbobrovskyi)
+- PriorityBooster: Fixed a bug where the controller could overwrite a manually set priority-boost annotation if a Workload moved out of scope during reconciliation. The controller now emits PriorityBoostSet and PriorityBoostCleared only after the update succeeds. (#21062, @rishabhraj1572)
+- ProvisioningRequest: Fixed a bug where, with `podSetMergePolicy` set, only the first PodSet of each merged group got the ProvisioningRequest annotations and the `podSetUpdates` node selector, so Pods of the other PodSets could schedule outside the provisioned capacity. (#21025, @thc1006)
+- Scheduling: Fixed a bug where a ClusterQueue with `stopPolicy: Hold`, or one being deleted, kept the quota its Workloads borrowed from the cohort, so other ClusterQueues could not reclaim it by preemption. (#19068, @lkhun9311)
+- Scheduling: Fixed a bug where a Workload waiting for its requeue backoff could be admitted before the backoff ended when its LocalQueue or ClusterQueue was added, for example after a Kueue restart. (#21154, @Jssim710)
+- Scheduling: Fixed a bug where a `Workload` whose preemption gate opened while inflight in a scheduling cycle could be requeued as inadmissible and remain stuck until another cluster event occurred. (#21256, @kevin85421)
+- Scheduling: Treat deleted workloads (`deletionTimestamp !=0`) as not admissible. This fixes an issue where a deleted workload waiting for its finalizers to finish could trigger unnecessary preemptions or take up quota. (#21283, @kshalot)
+- TAS: Fixed a bug where balanced placement could assign fewer Pods than the PodSet count for a PodSet with a preferred topology and multi-layer slice constraints. (#21267, @dundysm)
+- Workload: Fixed a bug where, with the `WorkloadValidationForPodSetMetadata` feature gate enabled (the default), a Workload that already stored invalid labels or annotations in its PodSet templates could not be evicted or deactivated, and stayed in Terminating after deletion. Kueue now validates that metadata on update only when it changes. (#21033, @panyuti-ai)
+
+### Other (Cleanup or Flake)
+
+- MultiKueue: optimize performance of working with multi-workload Jobs, such as LWS, by only triggering SyncJob for one of them. (#21230, @mbobrovskyi)
+- TAS: Reduced scheduling cycle latency when `TASResidualPodAccounting` is enabled and many TAS Pods are bound, by updating the residual Pod usage on Pod and Workload events instead of checking every bound Pod in each cycle. (#21029, @laxmi-333)
+
 ## v0.20.10
 
 Changes since `v0.20.9`:

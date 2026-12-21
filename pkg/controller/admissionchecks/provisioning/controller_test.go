@@ -1070,33 +1070,49 @@ func TestReqIsNeeded(t *testing.T) {
 		}
 		return builder.ReserveQuotaAt(admission.Obj(), time.Now()).Obj()
 	}
-
-	prc := utiltestingapi.MakeProvisioningRequestConfig("config").
-		ManagedResources([]corev1.ResourceName{corev1.ResourceCPU}).
+	draOnlyWorkload := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		PodSets(*utiltestingapi.MakePodSet("ps", 1).
+			ResourceClaimTemplate("gpu", "gpu-template").
+			Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("q").
+				PodSets(utiltestingapi.MakePodSetAssignment("ps").
+					Assignment("example.com/gpu", "gpu-flavor", "1").
+					Count(1).
+					Obj()).
+				Obj(),
+			time.Now(),
+		).
 		Obj()
 
 	cases := map[string]struct {
-		workload *kueue.Workload
-		want     bool
-		wantErr  error
+		workload         *kueue.Workload
+		managedResources []corev1.ResourceName
+		want             bool
+		wantErr          error
 	}{
 		"positive admitted count needs request": {
-			workload: makeWorkload(1, new(int32(1)), true),
-			want:     true,
+			workload:         makeWorkload(1, new(int32(1)), true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
 		},
 		"missing admitted count falls back to spec count": {
-			workload: makeWorkload(1, nil, true),
-			want:     true,
+			workload:         makeWorkload(1, nil, true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
 		},
 		"zero admitted count does not need request": {
-			workload: makeWorkload(1, new(int32(0)), true),
+			workload:         makeWorkload(1, new(int32(0)), true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 		},
 		"zero spec count does not require assignment": {
-			workload: makeWorkload(0, nil, false),
+			workload:         makeWorkload(0, nil, false),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 		},
 		"missing assignment returns inconsistency error": {
-			workload: makeWorkload(1, nil, false),
-			wantErr:  errInconsistentPodSetAssignments,
+			workload:         makeWorkload(1, nil, false),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			wantErr:          errInconsistentPodSetAssignments,
 		},
 		"missing assignment for a later managed podset is an inconsistency": {
 			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
@@ -1115,12 +1131,64 @@ func TestReqIsNeeded(t *testing.T) {
 					time.Now(),
 				).
 				Obj(),
-			wantErr: errInconsistentPodSetAssignments,
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			wantErr:          errInconsistentPodSetAssignments,
+		},
+		"missing assignment with empty managedResources returns inconsistency error": {
+			workload: makeWorkload(1, nil, false),
+			wantErr:  errInconsistentPodSetAssignments,
+		},
+		"missing assignment for a podset without managed resources is skipped": {
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 1).
+						Request(corev1.ResourceMemory, "1Gi").
+						Obj(),
+					*utiltestingapi.MakePodSet("ps2", 1).
+						Request(corev1.ResourceCPU, "1").
+						Obj(),
+				).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("q").
+						PodSets(kueue.PodSetAssignment{Name: "ps2", Count: new(int32(1))}).
+						Obj(),
+					time.Now(),
+				).
+				Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"DRA-only podset needs request for its logical resource": {
+			workload:         draOnlyWorkload,
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+			want:             true,
+		},
+		"DRA-only podset does not need request for another resource": {
+			workload:         draOnlyWorkload,
+			managedResources: []corev1.ResourceName{"google.com/tpu"},
+		},
+		"podset with zero admitted usage of the managed resource does not need request": {
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				PodSets(*utiltestingapi.MakePodSet("leader", 1).Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("q").
+						PodSets(utiltestingapi.MakePodSetAssignment("leader").
+							Assignment("example.com/gpu", "tas-flavor", "0").
+							Count(1).
+							Obj()).
+						Obj(),
+					time.Now(),
+				).
+				Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			prc := utiltestingapi.MakeProvisioningRequestConfig("config").
+				ManagedResources(tc.managedResources).
+				Obj()
 			got, err := (&Controller{}).reqIsNeeded(t.Context(), tc.workload, prc)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
@@ -1203,8 +1271,7 @@ func TestReconcile(t *testing.T) {
 		PodSet("ppt-wl-check1-1-ps1", 4).
 		PodSet("ppt-wl-check1-1-ps2", 3).
 		ProvisioningClass("class1").
-		WithParameter("p1", "v1").
-		Obj()
+		WithParameter("p1", "v1")
 
 	baseRequestAttempt2 := utiltestingapi.MakeProvisioningRequest("wl-check1-2", TestNamespace).
 		Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
@@ -1259,6 +1326,17 @@ func TestReconcile(t *testing.T) {
 	podLevelTemplate.Template.Spec.Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1M")},
 	}
+
+	draWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("ps1", 4).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("ps2", 3).ResourceClaimTemplate("gpu", "gpu-template").Obj(),
+	).Obj()
+	draWorkload.Status.Admission.PodSetAssignments[1] = utiltestingapi.MakePodSetAssignment("ps2").
+		Assignment("example.com/gpu", "flv2", "3").Count(3).Obj()
+	draTemplate := baseTemplate2.Clone().
+		Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).Obj()).
+		ResourceClaimTemplate("gpu", "gpu-template").
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").Obj()
 
 	// Tenant-precreated PodTemplate at the deterministic name; must be replaced, not reused.
 	foreignTemplate1 := utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
@@ -1576,6 +1654,173 @@ func TestReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"missing config keeps the ready check of an admitted workload and its request": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks: []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+		},
+		"missing config resets the ready check of a workload that is not admitted and deletes its request": {
+			workload: baseWorkloadWithCheck1Ready.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStatePending,
+						Message: CheckInactiveMessage,
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequestsNotFound: []string{baseRequest.Name},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Ready to Pending with message: " + CheckInactiveMessage,
+				},
+			},
+		},
+		"missing config rejects the ready check of an admitted workload whose request reports revoked capacity": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks: []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateRejected,
+						Message: "By test",
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Ready to Rejected with message: By test",
+				},
+			},
+		},
+		"missing config keeps the rejected check of an admitted workload and its request": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:    "check1",
+					State:   kueue.CheckStateRejected,
+					Message: "By test",
+				}, kueue.AdmissionCheckState{
+					Name:  "not-provisioning",
+					State: kueue.CheckStatePending,
+				}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks: []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateRejected,
+						Message: "By test",
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+		},
+		"config that no longer needs a request rejects the ready check of an admitted workload whose request reports revoked capacity": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{
+				*baseConfigWithRetryStrategy.Clone().ManagedResources([]corev1.ResourceName{"example.com/gpu"}).Obj(),
+			},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateRejected,
+						Message: "By test",
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Ready to Rejected with message: By test",
+				},
+			},
+		},
+		"changed config keeps the ready check of an admitted workload and its request": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Clone().WithParameter("p1", "v0").Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequest.Clone().WithParameter("p1", "v0").Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+		},
 		"concurrent admission parent keeps the check mirrored from the variant when the config is missing": {
 			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
@@ -1642,6 +1887,36 @@ func TestReconcile(t *testing.T) {
 					EventType: corev1.EventTypeNormal,
 					Reason:    "ProvisioningRequestCreated",
 					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+				},
+			},
+		},
+		"check added to the ClusterQueue of an admitted workload is ready without a request": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: AdmittedBeforeCheckMessage,
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequestsNotFound: []string{baseRequest.Name},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Pending to Ready with message: " + AdmittedBeforeCheckMessage,
 				},
 			},
 		},
@@ -2393,7 +2668,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest, []metav1.Condition{
+				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{
 					{Type: autoscaling.Provisioned, Status: metav1.ConditionTrue},
 					{Type: autoscaling.BookingExpired, Status: metav1.ConditionTrue},
 				}),
@@ -2424,7 +2699,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates:            []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantRequestsNotFound: []string{baseRequest.Name},
@@ -2448,7 +2723,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates:            []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantRequestsNotFound: []string{baseRequest.Name},
@@ -2468,7 +2743,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Accepted, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Accepted, metav1.ConditionTrue),
 			},
 			templates:            []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantRequestsNotFound: []string{baseRequest.Name},
@@ -2488,7 +2763,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest, []metav1.Condition{
+				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{
 					{Type: autoscaling.Provisioned, Status: metav1.ConditionTrue},
 					{Type: autoscaling.CapacityRevoked, Status: metav1.ConditionTrue},
 				}),
@@ -2514,7 +2789,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates:            []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantRequestsNotFound: []string{baseRequest.Name},
@@ -2622,7 +2897,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().RetryLimit(2).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Failed, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Failed, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2653,7 +2928,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().RetryLimit(0).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Failed, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Failed, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2683,7 +2958,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2729,7 +3004,7 @@ func TestReconcile(t *testing.T) {
 			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2810,7 +3085,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2832,7 +3107,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Accepted, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Accepted, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2863,7 +3138,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().RetryLimit(2).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Failed, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Failed, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2896,7 +3171,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.CapacityRevoked, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.CapacityRevoked, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
@@ -2954,6 +3229,30 @@ func TestReconcile(t *testing.T) {
 			},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       client.ObjectKeyFromObject(podLevelWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    "ProvisioningRequestCreated",
+				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+			}},
+		},
+		"when a PodSet gets the managed resource only from a DRA claim": {
+			workload: draWorkload,
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfig.Clone().WithManagedResource("example.com/gpu").Obj()},
+			wantWorkloads: map[string]*kueue.Workload{
+				draWorkload.Name: draWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					PodSet("ppt-wl-check1-1-ps2", 3).
+					ProvisioningClass("class1").WithParameter("p1", "v1").Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				draTemplate.Name: draTemplate,
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(draWorkload),
 				EventType: corev1.EventTypeNormal,
 				Reason:    "ProvisioningRequestCreated",
 				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
@@ -3158,7 +3457,7 @@ func TestReconcile(t *testing.T) {
 			configs:   []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3196,7 +3495,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3245,7 +3544,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3299,7 +3598,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3340,7 +3639,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3374,7 +3673,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().RetryLimit(1).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3426,7 +3725,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().RetryLimit(0).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest,
+				*requestWithConditions(baseRequest.Obj(),
 					[]metav1.Condition{
 						{
 							Type:   autoscaling.Failed,
@@ -3749,7 +4048,7 @@ func TestReconcile(t *testing.T) {
 			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithConditions(baseRequest, []metav1.Condition{{
+				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{{
 					Type:   autoscaling.Provisioned,
 					Status: metav1.ConditionTrue,
 					Reason: autoscaling.Provisioned,
@@ -3799,7 +4098,7 @@ func TestReconcile(t *testing.T) {
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithPodSetUpdates.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
 				func() autoscaling.ProvisioningRequest {
-					pr := *requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue)
+					pr := *requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue)
 					pr.Status.ProvisioningClassDetails = map[string]autoscaling.Detail{
 						"node-selector-value": "nodes-selector-xyz",
 					}
@@ -3857,7 +4156,7 @@ func TestReconcile(t *testing.T) {
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithPodSetUpdates.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
 				func() autoscaling.ProvisioningRequest {
-					pr := *requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue)
+					pr := *requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue)
 					pr.Status.ProvisioningClassDetails = map[string]autoscaling.Detail{
 						"some-detail": "xyz",
 					}
@@ -4208,7 +4507,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			wantReconcileError: errGetPodTemplate,
 			wantWorkloads: map[string]*kueue.Workload{
@@ -5480,7 +5779,7 @@ func TestReconcile(t *testing.T) {
 			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests: []autoscaling.ProvisioningRequest{
-				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			templates: []corev1.PodTemplate{
 				*baseTemplate1.Clone().
@@ -5494,7 +5793,7 @@ func TestReconcile(t *testing.T) {
 				baseWorkloadWithCheck1Ready.GetName(): baseWorkloadWithCheck1Ready.DeepCopy(),
 			},
 			wantRequests: map[string]*autoscaling.ProvisioningRequest{
-				baseRequest.Name: requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+				baseRequest.Name: requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 			wantTemplates: map[string]*corev1.PodTemplate{
 				baseTemplate1.Name: baseTemplate1.Clone().
@@ -5512,7 +5811,7 @@ func TestReconcile(t *testing.T) {
 	}
 
 	staleOwner := cases["request out of sync"]
-	staleRequest := requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue)
+	staleRequest := requestWithCondition(baseRequest.Obj(), autoscaling.Provisioned, metav1.ConditionTrue)
 	staleRequest.OwnerReferences[0].UID = "previous-workload"
 	staleRequest.Spec.PodSets[0].Count = 1
 	staleOwner.requests = []autoscaling.ProvisioningRequest{*staleRequest}

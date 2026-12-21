@@ -92,6 +92,7 @@ Runs the performance-scheduler with minimalkueue and checks the results against 
 ## Scrape result
 
 The scrape result `metricsDump.tgz` contains a set of `<ts>.prometheus` files, where `ts` is the millisecond representation of the epoch time at the moment each scrape was stared and can be used during the import in a visualization tool.
+The runner also tries one more scrape when the run ends.
 
 If an instance of [VictoriaMetrics](https://docs.victoriametrics.com/) listening at `http://localhost:8428` is used, a metrics dump can be imported like:
 
@@ -228,3 +229,23 @@ make test-afs-performance-scheduler
 ```
 
 Performance thresholds are defined in `configs/afs/rangespec.yaml`. They are provisional until CI history exists.
+
+## Fair Sharing
+
+Setting `SCALABILITY_ENABLE_FAIR_SHARING=1` passes `--enableFairSharing`, which sets the `fairSharing`
+config in minimalkueue so the scheduler orders entries and preempts by fair share. Adding
+`SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1` also enables the `FairSharingRefill` feature gate.
+Without it, Fair Sharing runs with the gate disabled whatever its default, so the two settings stay comparable.
+Refill only applies under Fair Sharing, so minimalkueue refuses to start with the gate but without Fair Sharing.
+Both variables apply to `run-performance-scheduler` and the other `run-<config>-performance-scheduler` targets,
+which start minimalkueue. The `*-in-cluster` and MultiKueue targets ignore them, and the thresholds in
+`rangespec.yaml` were measured without Fair Sharing. Unset the enable variables to disable them; any non-empty value,
+including `0`, enables them.
+
+With refill enabled, `SCALABILITY_REFILL_BUDGET=<n>` overrides the per-cycle refill budget for testing; it is not a
+configuration field. A value of `0` exercises the refill path without pulling in any Workload. If unset, the scheduler
+default is used. For example:
+
+```bash
+SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 SCALABILITY_REFILL_BUDGET=2 make run-tas-performance-scheduler
+```

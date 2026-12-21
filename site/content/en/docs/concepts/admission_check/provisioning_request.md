@@ -20,7 +20,10 @@ Kueue's enhanced admission requires two sequential checks:
       - `BookingExpired=true`: CA stopped booking the capacity, it will scale down if there are no Pods running on it  
       - `CapacityRevoked=true`: CA revokes the capacity, if a Workload is running on it, it will be evicted
   
-    These conditions only affect non-admitted Workloads. Once admitted, they are ignored.
+    These conditions mainly affect non-admitted Workloads. Once a Workload is admitted, `BookingExpired=true` is ignored, but `CapacityRevoked=true` still deactivates the Workload.
+
+    If the check is added to the ClusterQueue of an admitted Workload that uses a resource the check manages, Kueue sets it to `Ready` with "the workload was admitted before the check was added" and creates no ProvisioningRequest. If the Workload uses none of those resources, the check is `Ready` because no ProvisioningRequest is needed.
+    If the ProvisioningRequestConfig is deleted or changed, Kueue keeps the ProvisioningRequest of admitted Workloads and their checks stay `Ready`. The check still follows that request: `CapacityRevoked=true` sets it to `Rejected`, and the Workload is deactivated. After a config change, `Failed=true` retries or rejects the check as configured in `retryStrategy`.
 
 
 Let's understand this with a real-world usage - GPU Workload:
@@ -86,6 +89,7 @@ spec:
 Where:
 - **provisioningClassName** - describes the different modes of provisioning the resources. Supported ProvisioningClasses are listed in [ClusterAutoscaler documentation](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md#supported-provisioningclasses), also check your cloud provider's documentation for other ProvisioningRequest classes they support.
 - **managedResources** -  contains the list of resources managed by the autoscaling.
+  For a device from a [DRA](/docs/tasks/manage/setup_dra/) ResourceClaimTemplate, list the logical resource name from `deviceClassMappings`.
 - **retryStrategy.backoffLimitCount** - indicates how many times ProvisioningRequest should be retried in case of failure. Defaults to 3.
 - **retryStrategy.backoffBaseSeconds** - provides the base for calculating backoff time that ProvisioningRequest waits before being retried. Defaults to 60.
 - **retryStrategy.backoffMaxSeconds** - indicates the maximum backoff time (in seconds) before retrying a ProvisioningRequest. Defaults to 1800.

@@ -34,9 +34,15 @@ matches what it is:
 - `hooks/`: custom React hooks, such as `useWebSocket`.
 - `utils/`: plain functions with no React code, such as `urlHelper` or
   `workloadStatus`.
+- `types/`: TypeScript types for the Kubernetes and Kueue objects the
+  dashboard reads, such as `Workload` and `WorkloadConditionType`.
 - `testing/`: shared test helpers.
 
 Keep each test next to the file it tests.
+
+Write new files in TypeScript: `.ts`, or `.tsx` when the file contains JSX.
+The remaining `.js` and `.jsx` files still build (`allowJs`) until they are
+migrated, but they are not type-checked.
 
 ## Running tests
 
@@ -66,6 +72,11 @@ Check the Prettier formatting (as in CI):
 make format-check
 ```
 
+Type-check the sources with TypeScript (as in CI):
+```
+make typecheck
+```
+
 Format the sources with Prettier:
 ```
 make format
@@ -73,11 +84,11 @@ make format
 
 ### Writing tests
 
-Component tests live next to the component, as `<Component>.test.jsx`, and use
+Component tests live next to the component, as `<Component>.test.tsx`, and use
 [Vitest](https://vitest.dev/) with [Testing Library](https://testing-library.com/docs/react-testing-library/intro/)
 and the `jsdom` environment. Tests that do not render anything can stay as
-`.test.js`. Vite only parses JSX in `.jsx` files, so use that extension for
-every test containing JSX.
+`.test.ts`. Vite only parses JSX in `.jsx` and `.tsx` files, so use `.tsx` for
+every new test containing JSX.
 
 - Start the file with `// @vitest-environment jsdom`. The default environment
   is `node`.

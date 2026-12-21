@@ -287,6 +287,19 @@ func BadPodSetsUpdateError(update string, err error) error {
 	return fmt.Errorf("%w: conflict for %v: %w", ErrInvalidPodSetUpdate, update, err)
 }
 
+type permanentStartError struct {
+	error
+}
+
+func (e *permanentStartError) Unwrap() error {
+	return e.error
+}
+
+func PermanentStartError(err error) error {
+	return &permanentStartError{err}
+}
+
 func IsPermanent(e error) bool {
-	return errors.Is(e, ErrInvalidPodsetInfo) || errors.Is(e, ErrInvalidPodSetUpdate)
+	var startErr *permanentStartError
+	return errors.Is(e, ErrInvalidPodsetInfo) || errors.Is(e, ErrInvalidPodSetUpdate) || errors.As(e, &startErr)
 }

@@ -60,11 +60,14 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 
 	now := time.Now()
 	cases := map[string]struct {
-		clusterQueues []*kueue.ClusterQueue
-		queues        []*kueue.LocalQueue
-		workloads     []*kueue.Workload
-		req           *req
-		wantResp      *resp
+		clusterQueues        []*kueue.ClusterQueue
+		queues               []*kueue.LocalQueue
+		workloads            []*kueue.Workload
+		nsName               string
+		queueName            string
+		queryParams          *visibility.PendingWorkloadOptions
+		wantErr              error
+		wantPendingWorkloads []visibility.PendingWorkload
 	}{
 		"single ClusterQueue and single LocalQueue setup with two workloads and default query parameters": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -77,32 +80,28 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("a", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now).Obj(),
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(lowPrio).Creation(now).Obj(),
 			},
-			req: &req{
-				nsName:      nsNameA,
-				queueName:   lqNameA,
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "a",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "b",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               lowPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					}},
-			},
+			nsName:      nsNameA,
+			queueName:   lqNameA,
+			queryParams: defaultQueryParams,
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "a",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "b",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               lowPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
+				}},
 		},
 		"single ClusterQueue and two LocalQueue setup with four workloads and default query parameters; LocalQueue A request": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -118,32 +117,28 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("lqB-high-prio", nsNameA).Queue(lqNameB).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("lqB-low-prio", nsNameA).Queue(lqNameB).Priority(lowPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:      nsNameA,
-				queueName:   lqNameA,
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "lqA-high-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "lqA-low-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               lowPrio,
-						PositionInClusterQueue: 2,
-						PositionInLocalQueue:   1,
-					}},
-			},
+			nsName:      nsNameA,
+			queueName:   lqNameA,
+			queryParams: defaultQueryParams,
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "lqA-high-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "lqA-low-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               lowPrio,
+					PositionInClusterQueue: 2,
+					PositionInLocalQueue:   1,
+				}},
 		},
 		"single ClusterQueue and two LocalQueue setup with four workloads and default query parameters; LocalQueue B request": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -159,31 +154,27 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("lqB-high-prio", nsNameA).Queue(lqNameB).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("lqB-low-prio", nsNameA).Queue(lqNameB).Priority(lowPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:      nsNameA,
-				queueName:   lqNameB,
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "lqB-high-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameB,
-						Priority:               highPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "lqB-low-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameB,
-						Priority:               lowPrio,
-						PositionInClusterQueue: 3,
-						PositionInLocalQueue:   1,
-					},
+			nsName:      nsNameA,
+			queueName:   lqNameB,
+			queryParams: defaultQueryParams,
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "lqB-high-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameB,
+					Priority:               highPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "lqB-low-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameB,
+					Priority:               lowPrio,
+					PositionInClusterQueue: 3,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
@@ -202,31 +193,27 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("lqB-high-prio", nsNameB).Queue(lqNameB).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("lqB-low-prio", nsNameB).Queue(lqNameB).Priority(lowPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:      nsNameA,
-				queueName:   lqNameA,
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "lqA-high-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "lqA-low-prio",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               lowPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
+			nsName:      nsNameA,
+			queueName:   lqNameA,
+			queryParams: defaultQueryParams,
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "lqA-high-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "lqA-low-prio",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               lowPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
@@ -245,31 +232,27 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("lqB-high-prio", nsNameB).Queue(lqNameB).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("lqB-low-prio", nsNameB).Queue(lqNameB).Priority(lowPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:      nsNameB,
-				queueName:   lqNameB,
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "lqB-high-prio",
-						Namespace:              nsNameB,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameB,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "lqB-low-prio",
-						Namespace:              nsNameB,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameB,
-						Priority:               lowPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
+			nsName:      nsNameB,
+			queueName:   lqNameB,
+			queryParams: defaultQueryParams,
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "lqB-high-prio",
+					Namespace:              nsNameB,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameB,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "lqB-low-prio",
+					Namespace:              nsNameB,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameB,
+					Priority:               lowPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
@@ -285,33 +268,29 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("c", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second * 2)).Obj(),
 			},
-			req: &req{
-				nsName:    nsNameA,
-				queueName: lqNameA,
-				queryParams: &visibility.PendingWorkloadOptions{
-					Limit: 2,
-				},
+			nsName:    nsNameA,
+			queueName: lqNameA,
+			queryParams: &visibility.PendingWorkloadOptions{
+				Limit: 2,
 			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "a",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "b",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "a",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "b",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
@@ -327,34 +306,30 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("c", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second * 2)).Obj(),
 			},
-			req: &req{
-				nsName:    nsNameA,
-				queueName: lqNameA,
-				queryParams: &visibility.PendingWorkloadOptions{
-					Offset: 1,
-					Limit:  constants.DefaultPendingWorkloadsLimit,
-				},
+			nsName:    nsNameA,
+			queueName: lqNameA,
+			queryParams: &visibility.PendingWorkloadOptions{
+				Offset: 1,
+				Limit:  constants.DefaultPendingWorkloadsLimit,
 			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "b",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
-					{
-						Name:                   "c",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second * 2)),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 2,
-						PositionInLocalQueue:   2,
-					},
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "b",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
+				},
+				{
+					Name:                   "c",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second * 2)),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 2,
+					PositionInLocalQueue:   2,
 				},
 			},
 		},
@@ -370,25 +345,21 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 				utiltestingapi.MakeWorkload("c", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second * 2)).Obj(),
 			},
-			req: &req{
-				nsName:    nsNameA,
-				queueName: lqNameA,
-				queryParams: &visibility.PendingWorkloadOptions{
-					Offset: 1,
-					Limit:  1,
-				},
+			nsName:    nsNameA,
+			queueName: lqNameA,
+			queryParams: &visibility.PendingWorkloadOptions{
+				Offset: 1,
+				Limit:  1,
 			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "b",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "b",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
@@ -403,14 +374,11 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("a", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now).Obj(),
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:    nsNameA,
-				queueName: lqNameA,
-				queryParams: &visibility.PendingWorkloadOptions{
-					Limit: -1,
-				},
+			nsName:    nsNameA,
+			queueName: lqNameA,
+			queryParams: &visibility.PendingWorkloadOptions{
+				Limit: -1,
 			},
-			wantResp: &resp{},
 		},
 		"excessive limit returns all pending workloads without over-allocating": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -423,44 +391,36 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				utiltestingapi.MakeWorkload("a", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now).Obj(),
 				utiltestingapi.MakeWorkload("b", nsNameA).Queue(lqNameA).Priority(highPrio).Creation(now.Add(time.Second)).Obj(),
 			},
-			req: &req{
-				nsName:    nsNameA,
-				queueName: lqNameA,
-				queryParams: &visibility.PendingWorkloadOptions{
-					Limit: 2000000000,
-				},
+			nsName:    nsNameA,
+			queueName: lqNameA,
+			queryParams: &visibility.PendingWorkloadOptions{
+				Limit: 2000000000,
 			},
-			wantResp: &resp{
-				wantPendingWorkloads: []visibility.PendingWorkload{
-					{
-						Name:                   "a",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 0,
-						PositionInLocalQueue:   0,
-					},
-					{
-						Name:                   "b",
-						Namespace:              nsNameA,
-						CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
-						LocalQueueName:         lqNameA,
-						Priority:               highPrio,
-						PositionInClusterQueue: 1,
-						PositionInLocalQueue:   1,
-					},
+			wantPendingWorkloads: []visibility.PendingWorkload{
+				{
+					Name:                   "a",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 0,
+					PositionInLocalQueue:   0,
+				},
+				{
+					Name:                   "b",
+					Namespace:              nsNameA,
+					CreationTimestamp:      metav1.NewTime(now.Add(time.Second)),
+					LocalQueueName:         lqNameA,
+					Priority:               highPrio,
+					PositionInClusterQueue: 1,
+					PositionInLocalQueue:   1,
 				},
 			},
 		},
 		"nonexistent queue name": {
-			req: &req{
-				queueName:   "nonexistent-queue",
-				queryParams: defaultQueryParams,
-			},
-			wantResp: &resp{
-				wantErr: apierrors.NewNotFound(visibility.Resource("localqueue"), "nonexistent-queue"),
-			},
+			queueName:   "nonexistent-queue",
+			queryParams: defaultQueryParams,
+			wantErr:     apierrors.NewNotFound(visibility.Resource("localqueue"), "nonexistent-queue"),
 		},
 	}
 	for name, tc := range cases {
@@ -488,13 +448,13 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				}
 			}
 
-			ctx = request.WithNamespace(ctx, tc.req.nsName)
-			info, err := pendingWorkloadsInLqRest.Get(ctx, tc.req.queueName, tc.req.queryParams)
-			if diff := cmp.Diff(tc.wantResp.wantErr, err); diff != "" {
+			ctx = request.WithNamespace(ctx, tc.nsName)
+			info, err := pendingWorkloadsInLqRest.Get(ctx, tc.queueName, tc.queryParams)
+			if diff := cmp.Diff(tc.wantErr, err); diff != "" {
 				t.Errorf("Error differs (-want,+got):\n%s", diff)
 			} else if err == nil {
 				pendingWorkloadsInfo := info.(*visibility.PendingWorkloadsSummary)
-				if diff := cmp.Diff(tc.wantResp.wantPendingWorkloads, pendingWorkloadsInfo.Items, cmpopts.EquateEmpty()); diff != "" {
+				if diff := cmp.Diff(tc.wantPendingWorkloads, pendingWorkloadsInfo.Items, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Pending workloads differ: (-want,+got):\n%s", diff)
 				}
 			}

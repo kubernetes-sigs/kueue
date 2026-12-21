@@ -58,7 +58,8 @@ const (
 // setResizeCount updates the workload's first PodSet spec count, simulating an
 // elastic Job scaling itself up or down.
 func setResizeCount(wl *kueue.Workload, count int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		updated := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), updated)).Should(gomega.Succeed())
 		updated.Spec.PodSets[0].Count = count
@@ -72,7 +73,8 @@ func setResizeCount(wl *kueue.Workload, count int32) {
 // value; effective usage is min(spec, admission), so the effective granted count
 // is what matters here.
 func expectAdmittedCount(wl *kueue.Workload, want int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		got := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).Should(gomega.Succeed())
 		g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
@@ -87,7 +89,8 @@ func expectAdmittedCount(wl *kueue.Workload, want int32) {
 // assignment carries the given partial-preemption target (nil means no target
 // is set: retainedCount stays in place after release and is never cleared).
 func expectPreemptionRetainedCount(wl *kueue.Workload, want *int32) {
-	gomega.EventuallyWithOffset(1, func(g gomega.Gomega) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
 		got := &kueue.Workload{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).Should(gomega.Succeed())
 		g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())

@@ -40,6 +40,7 @@ func TestPodUsesResources(t *testing.T) {
 	cases := map[string]struct {
 		podSet           *kueue.PodSet
 		managedResources []corev1.ResourceName
+		assignment       kueue.PodSetAssignment
 		want             bool
 	}{
 		"pod-level CPU request": {
@@ -105,11 +106,31 @@ func TestPodUsesResources(t *testing.T) {
 			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 			want:             true,
 		},
+		"DRA logical resource in resource usage": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "gpu-template").Obj(),
+			assignment:       utiltestingapi.MakePodSetAssignment("main").ResourceUsage("example.com/gpu", "1").Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+			want:             true,
+		},
+		"non-matching resource usage": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "gpu-template").Obj(),
+			assignment:       utiltestingapi.MakePodSetAssignment("main").ResourceUsage("example.com/gpu", "1").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+		},
+		"zero quantity in resource usage without the resource in the spec": {
+			podSet:           utiltestingapi.MakePodSet("leader", 1).Obj(),
+			assignment:       utiltestingapi.MakePodSetAssignment("leader").ResourceUsage("example.com/gpu", "0").Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+		},
+		"resource usage with empty resource set": {
+			podSet:     utiltestingapi.MakePodSet("main", 1).Obj(),
+			assignment: utiltestingapi.MakePodSetAssignment("main").ResourceUsage("example.com/gpu", "1").Obj(),
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := PodUsesResources(&tc.podSet.Template.Spec, sets.New(tc.managedResources...))
+			got := PodUsesResources(&tc.podSet.Template.Spec, tc.assignment.ResourceUsage, sets.New(tc.managedResources...))
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected managed resource match (-want/+got):\n%s", diff)
 			}

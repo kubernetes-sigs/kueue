@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -156,6 +158,7 @@ verify-checks: \
 	verify-npm-depcheck \
 	verify-npm-lint \
 	verify-npm-format-check \
+	verify-npm-typecheck \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
@@ -302,6 +305,10 @@ $(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/cmd/kueuev
 $(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
+define _npm_typecheck_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh typecheck $(PROJECT_DIR)/cmd/kueueviz/frontend
+endef
+
 define _kustomize_build_verify_recipe
 $(KUBECTL) kustomize config/alpha-enabled > /dev/null
 $(KUBECTL) kustomize config/components/crd/alpha > /dev/null
@@ -405,6 +412,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
 
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
+
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
 	$(_kustomization_set_image_test_recipe)
@@ -460,6 +475,10 @@ verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks aft
 .PHONY: verify-npm-format-check
 verify-npm-format-check: verify-tree-prereqs prepare-release-branch ## Prettier checks after generation
 	$(_npm_format_check_recipe)
+
+.PHONY: verify-npm-typecheck
+verify-npm-typecheck: verify-tree-prereqs prepare-release-branch ## TypeScript type checks after generation
+	$(_npm_typecheck_recipe)
 
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
@@ -567,6 +586,10 @@ npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
 .PHONY: npm-format-check
 npm-format-check: ## Run Prettier checks for the KueueViz frontend and e2e tests.
 	$(_npm_format_check_recipe)
+
+.PHONY: npm-typecheck
+npm-typecheck: ## Run TypeScript type checks for the KueueViz frontend.
+	$(_npm_typecheck_recipe)
 
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.

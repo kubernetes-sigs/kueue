@@ -62,8 +62,6 @@ func asyncAssertionFunc(m dsl.Matcher) {
 	m.Match(
 		`$_.Eventually($f, $*_)`,
 		`$_.Consistently($f, $*_)`,
-		`$_.EventuallyWithOffset($_, $f, $*_)`,
-		`$_.ConsistentlyWithOffset($_, $f, $*_)`,
 	).
 		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
 		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
@@ -115,4 +113,18 @@ func errorMatcherWithMessage(m dsl.Matcher) {
 		`$g.Expect($err).Should($_.BeInvalidError()); $g.Expect($err.Error()).Should($_.ContainSubstring($_))`,
 	).
 		Report(`use BeInvalidErrorWithMessage instead of a separate message check`)
+}
+
+// flatTableCases reports grouping structs in table-driven test cases: a field
+// named args, fields, want, req or resp whose type is an anonymous struct, or a
+// struct type with one of these names declared in a test file. Move their
+// fields into the case struct instead, and prefix expected values with want.
+func flatTableCases(m dsl.Matcher) {
+	m.Match(`struct{$*_; $name struct{$*_}; $*_}`).
+		Where(m.File().Name.Matches(`_test\.go$`) && m["name"].Text.Matches(`^(args|fields|want|req|resp)$`)).
+		Report(`move the fields of $name into the test case struct instead of nesting them`).
+		At(m["name"])
+	m.Match(`type $name struct{$*_}`).
+		Where(m.File().Name.Matches(`_test\.go$`) && m["name"].Text.Matches(`^(args|fields|want|req|resp)$`)).
+		Report(`move the fields of $name into the test case struct instead of declaring a grouping struct`)
 }
