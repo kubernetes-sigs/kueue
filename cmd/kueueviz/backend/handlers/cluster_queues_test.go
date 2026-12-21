@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -143,7 +144,7 @@ func TestFetchClusterQueuesFields(t *testing.T) {
 
 func TestFetchClusterQueueDetails(t *testing.T) {
 	objs := []ctrlclient.Object{
-		makeClusterQueue("cq-a", "team", "on-demand"),
+		makeClusterQueue("cq-a", "team"),
 		makeLocalQueue("ns-1", "lq-1", "cq-a"),
 		makeLocalQueue("ns-1", "lq-2", "cq-a"),
 		makeLocalQueue("ns-2", "lq-3", "cq-a"),
@@ -240,5 +241,33 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 				t.Errorf("authorizer called %d times, want %d", authCalls, tc.wantAuthCalls)
 			}
 		})
+	}
+}
+
+func TestClusterQueueReferencedFlavorPlacement(t *testing.T) {
+	cq := makeClusterQueue("cq", "", "training", "hidden", "missing", "training")
+	labels := map[string]string{"pool": "gpu"}
+	taints := []corev1.Taint{{Key: "dedicated", Value: "training", Effect: corev1.TaintEffectNoSchedule}}
+	training := makeResourceFlavor("training", labels)
+	training.Spec.NodeTaints = taints
+	client := newFakeClient(t, nil, cq, training, makeResourceFlavor("hidden", labels), makeResourceFlavor("other", labels))
+	var checks []string
+	h := New(client, nil, authorizerFunc(func(a authorizationv1.ResourceAttributes) (bool, error) {
+		checks = append(checks, a.Verb+" "+a.Resource+"/"+a.Name)
+		return a.Name != "hidden", nil
+	}))
+	got, err := h.fetchClusterQueueDetails(t.Context(), cq.Name, middleware.Identity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := got.(map[string]any)
+	if diff := cmp.Diff(map[string]flavorPlacement{"training": {NodeLabels: labels, NodeTaints: taints}}, response["flavorPlacement"]); diff != "" {
+		t.Errorf("placement (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"flavorPlacement"}, response["omittedPanels"]); diff != "" {
+		t.Errorf("omitted panels (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"get resourceflavors/training", "get resourceflavors/hidden", "get resourceflavors/missing"}, checks); diff != "" {
+		t.Errorf("authorization checks (-want,+got):\n%s", diff)
 	}
 }

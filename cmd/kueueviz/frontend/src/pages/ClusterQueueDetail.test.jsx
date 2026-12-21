@@ -67,6 +67,7 @@ const clusterQueue = (overrides = {}) => ({
     ],
     flavorsReservation: [{ name: "on-demand", resources: [{ name: "cpu", total: 3 }] }],
   },
+  flavorPlacement: { "on-demand": {} },
   queues: [
     {
       namespace: "ns-1",
@@ -91,11 +92,8 @@ const clusterQueue = (overrides = {}) => ({
   ...overrides,
 });
 
-const render = (
-  response,
-  flavors = { data: [{ name: "on-demand", details: {} }], error: null }
-) => {
-  mockWebSocket({ "/ws/cluster-queue/cq-1": response, "/ws/resource-flavors": flavors });
+const render = (response) => {
+  mockWebSocket({ "/ws/cluster-queue/cq-1": response });
   return renderAtRoute(
     <ClusterQueueDetail />,
     "/cluster-queue/:clusterQueueName",
@@ -228,25 +226,17 @@ describe("ClusterQueueDetail", () => {
       name: "spot",
       resources: [{ name: "gpu", nominalQuota: 1 }],
     });
-    render(
-      { data: queue, error: null },
-      {
-        data: [
-          { name: "spot", details: { nodeLabels: { pool: "spot" } } },
-          {
-            name: "on-demand",
-            details: {
-              nodeLabels: { pool: "gpu", arch: "arm64" },
-              nodeTaints: [
-                { key: "dedicated", value: "training", effect: "NoSchedule" },
-                { key: "accelerator", effect: "NoExecute" },
-              ],
-            },
-          },
+    queue.flavorPlacement = {
+      spot: { nodeLabels: { pool: "spot" } },
+      "on-demand": {
+        nodeLabels: { pool: "gpu", arch: "arm64" },
+        nodeTaints: [
+          { key: "dedicated", value: "training", effect: "NoSchedule" },
+          { key: "accelerator", effect: "NoExecute" },
         ],
-        error: null,
-      }
-    );
+      },
+    };
+    render({ data: queue, error: null });
     const table = within(quotaTable());
     expect(table.getByRole("columnheader", { name: "Node Labels" })).toBeVisible();
     expect(table.getByRole("columnheader", { name: "Node Taints" })).toBeVisible();
@@ -263,14 +253,13 @@ describe("ClusterQueueDetail", () => {
     expect(within(quotaRow("gpu")).getByRole("cell", { name: "None" })).toBeVisible();
   });
 
-  it.each([
-    [{ data: null, error: null }, "Loading flavor details…"],
-    [{ data: [], error: null }, "Flavor details unavailable"],
-    [{ data: null, error: "Forbidden" }, "Flavor details unavailable"],
-  ])("keeps quotas visible when flavor data is not available (%j)", (flavors, message) => {
-    render({ data: clusterQueue(), error: null }, flavors);
+  it("keeps quotas visible when referenced placement is omitted", () => {
+    render({ data: clusterQueue({ flavorPlacement: {}, omittedPanels: ["flavorPlacement"] }) });
     const row = within(quotaRow("cpu"));
-    expect(row.getByRole("cell", { name: message })).toHaveAttribute("colspan", "2");
+    expect(row.getByRole("cell", { name: "Flavor details unavailable" })).toHaveAttribute(
+      "colspan",
+      "2"
+    );
     expect(row.getByRole("cell", { name: "4" })).toBeVisible();
   });
 

@@ -42,11 +42,11 @@ import UsageBar, {
 } from "../components/UsageBar";
 import { NodeLabelChips, NodeTaintChips } from "../components/FlavorPlacementChips";
 
-const FlavorPlacementCells = ({ details, rowSpan, loading }) => {
+const FlavorPlacementCells = ({ details, rowSpan }) => {
   if (!details) {
     return (
       <TableCell rowSpan={rowSpan} colSpan={2}>
-        {loading ? "Loading flavor details…" : "Flavor details unavailable"}
+        Flavor details unavailable
       </TableCell>
     );
   }
@@ -67,12 +67,6 @@ const ClusterQueueDetail = () => {
   const { clusterQueueName } = useParams();
   const url = `/ws/cluster-queue/${clusterQueueName}`;
   const { data: clusterQueueData, error } = useWebSocket(url);
-
-  const { data: flavors, error: flavorsError } = useWebSocket("/ws/resource-flavors");
-  const flavorDetails = React.useMemo(
-    () => new Map((flavors ?? []).map(({ name, details }) => [name, details])),
-    [flavors]
-  );
 
   const [showReservation, setShowReservation] = useState(false);
 
@@ -300,11 +294,8 @@ const ClusterQueueDetail = () => {
                                     </Link>
                                   </TableCell>
                                   <FlavorPlacementCells
-                                    details={
-                                      flavorsError ? undefined : flavorDetails.get(flavor.name)
-                                    }
+                                    details={clusterQueue.flavorPlacement?.[flavor.name]}
                                     rowSpan={flavor.resources.length}
-                                    loading={!flavorsError && flavors === null}
                                   />
                                 </>
                               )}
