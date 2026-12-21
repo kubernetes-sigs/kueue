@@ -30,6 +30,9 @@ GOJQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/itchyny/gojq)
 KIND_VERSION ?= $(call module_version,$(TOOLS_DIR),sigs.k8s.io/kind)
 KUBECTL_VERSION ?= v$(E2E_K8S_FULL_VERSION)
 KUBECTL_DOWNLOAD_TIMEOUT ?= 300
+# Update the per-platform archive checksums in the lychee target together with this version.
+# Linux uses the static musl builds, which run on any glibc or musl distribution.
+LYCHEE_VERSION ?= 0.24.2
 YQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/mikefarah/yq/v4)
 HELM_VERSION ?= $(call module_version,$(TOOLS_DIR),helm.sh/helm/v4)
 HELM_UNITTEST_PLUGIN_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/helm-unittest/helm-unittest)
@@ -63,6 +66,7 @@ GOPHERAGE = $(BIN_DIR)/gopherage
 GOJQ = $(BIN_DIR)/gojq
 KIND = $(BIN_DIR)/kind
 KUBECTL = $(BIN_DIR)/kubectl
+LYCHEE = $(BIN_DIR)/lychee
 ENVTEST = $(BIN_DIR)/setup-envtest
 YQ = $(BIN_DIR)/yq
 HELM = $(BIN_DIR)/helm
@@ -159,6 +163,32 @@ kubectl: ## Download kubectl locally if necessary.
 	fi; \
 	mkdir -p "$(BIN_DIR)"; \
 	install -m 0755 "$$tmp_dir/kubectl" "$(KUBECTL)"
+
+.PHONY: lychee
+lychee: ## Download the pinned lychee link checker if necessary.
+	@if [ "$$($(LYCHEE) --version 2>/dev/null)" = "lychee $(LYCHEE_VERSION)" ]; then exit 0; fi; \
+	echo "Downloading lychee $(LYCHEE_VERSION) locally..."; \
+	case "$$($(GO_CMD) env GOOS)/$$($(GO_CMD) env GOARCH)" in \
+		linux/amd64) target=x86_64-unknown-linux-musl; sha256=73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5 ;; \
+		linux/arm64) target=aarch64-unknown-linux-musl; sha256=5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535 ;; \
+		darwin/amd64) target=x86_64-apple-darwin; sha256=887503a9cff667d322b8d0892b40bf49976eb9507af8483220a3706cdad55978 ;; \
+		darwin/arm64) target=aarch64-apple-darwin; sha256=c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977 ;; \
+		*) echo "Unsupported lychee platform: $$($(GO_CMD) env GOOS)/$$($(GO_CMD) env GOARCH)" >&2; exit 1 ;; \
+	esac; \
+	command -v curl >/dev/null || { echo "curl is required to download lychee" >&2; exit 1; }; \
+	{ command -v sha256sum >/dev/null || command -v shasum >/dev/null; } || { echo "sha256sum or shasum is required to verify lychee" >&2; exit 1; }; \
+	tmp_dir=$$(mktemp -d); \
+	trap 'rm -r "$$tmp_dir"' EXIT; \
+	archive="lychee-$$target.tar.gz"; \
+	$(NETWORK_RETRY) curl -fsSL --connect-timeout 10 --max-time 300 -o "$$tmp_dir/$$archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v$(LYCHEE_VERSION)/$$archive" || exit 1; \
+	if command -v sha256sum >/dev/null; then \
+		(cd "$$tmp_dir" && echo "$$sha256  $$archive" | sha256sum --check -); \
+	else \
+		(cd "$$tmp_dir" && echo "$$sha256  $$archive" | shasum -a 256 --check -); \
+	fi || exit 1; \
+	tar -xzf "$$tmp_dir/$$archive" -C "$$tmp_dir" || exit 1; \
+	mkdir -p "$(BIN_DIR)"; \
+	install -m 0755 "$$tmp_dir/lychee-$$target/lychee" "$(LYCHEE)" || exit 1
 
 .PHONY: yq
 yq: ## Download the pinned upstream yq binary if necessary.
@@ -260,7 +290,7 @@ kf-trainer-runtimes: gomod-download
 	mkdir -p $(EXTERNAL_CRDS_DIR)/kf-trainer-runtimes/
 	cp -rf $(KF_TRAINER_ROOT)/manifests/base/runtimes/*_distributed.yaml $(EXTERNAL_CRDS_DIR)/kf-trainer-runtimes/
 
-.PHONY: kf-trainer-crd 
+.PHONY: kf-trainer-crd
 kf-trainer-crd: ## Copy the CRDs of the kubeflow trainer to the dep-crds directory.
 kf-trainer-crd: gomod-download
 	@echo "→ Copying the CRDs of the kubeflow trainer to the dep-crds directory..."
