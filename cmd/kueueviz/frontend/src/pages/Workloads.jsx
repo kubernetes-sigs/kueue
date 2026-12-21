@@ -38,6 +38,7 @@ import "react-toastify/dist/ReactToastify.css";
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
+import UnschedulablePodStatus from "../components/UnschedulablePodStatus";
 import ViewYamlButton from "../components/ViewYamlButton";
 import {
   getPreemptionReason,
@@ -57,8 +58,9 @@ const Workloads = () => {
   }, [namespacesData]);
 
   // Fetch workloads with namespace filter
-  const workloadsUrl =
-    selectedNamespace === "" ? "/ws/workloads" : `/ws/workloads?namespace=${selectedNamespace}`;
+  const workloadsUrl = selectedNamespace
+    ? `/ws/workloads?${new URLSearchParams({ includePodCounts: "true", namespace: selectedNamespace })}`
+    : "/ws/workloads";
   const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
 
   const workloads = React.useMemo(() => {
@@ -102,6 +104,9 @@ const Workloads = () => {
         </Select>
       </FormControl>
 
+      {workloadsData?.podCountsOmitted && (
+        <Alert severity="info">Pod scheduling counts are unavailable for this namespace.</Alert>
+      )}
       {error ? (
         <ErrorMessage error={error} />
       ) : workloadsData === null ? (
@@ -188,7 +193,14 @@ const Workloads = () => {
                         {workload.spec.queueName}
                       </Link>
                     </TableCell>
-                    <TableCell>{getWorkloadStatus(workload)}</TableCell>
+                    <TableCell>
+                      <UnschedulablePodStatus
+                        workload={workload}
+                        count={workloadsData?.unschedulablePodCounts?.[workload.metadata.uid]}
+                      >
+                        {getWorkloadStatus(workload)}
+                      </UnschedulablePodStatus>
+                    </TableCell>
                     <TableCell>
                       {hasTrueCondition(workload, WorkloadConditionType.Preempted) ? "Yes" : "No"}
                     </TableCell>

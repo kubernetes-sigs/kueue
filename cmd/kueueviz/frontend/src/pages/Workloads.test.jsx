@@ -135,6 +135,28 @@ describe("Workloads", () => {
     expect(within(row).getByText("yaml:workload:ns-1/wl-1")).toBeInTheDocument();
   });
 
+  it.each([
+    [{ unschedulablePodCounts: { "train-uid": 1 } }, "Admitted · 1 pod unschedulable", false],
+    [{ podCountsOmitted: true }, "Admitted", true],
+  ])("shows namespace pod counts or their omission (%j)", (counts, status, omitted) => {
+    const train = wl("ns-2", "train", {
+      metadata: { namespace: "ns-2", name: "train", uid: "train-uid" },
+      status: { conditions: [{ type: "Admitted", status: "True" }] },
+    });
+    renderPage(
+      { data: { workloads: { items: [] } } },
+      {
+        "/ws/workloads?includePodCounts=true&namespace=ns-2": {
+          data: { workloads: { items: [train] }, ...counts },
+        },
+      }
+    );
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /filter by namespace/i }));
+    fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
+    expect(screen.getByRole("cell", { name: status })).toBeVisible();
+    expect(!!screen.queryByText(/Pod scheduling counts are unavailable/)).toBe(omitted);
+  });
+
   it('shows "No" and "N/A" for a workload that was not preempted', () => {
     renderPage({ data: { workloads: { items: [wl("ns-1", "wl-1")] } }, error: null });
 
@@ -192,13 +214,20 @@ describe("Workloads", () => {
     ]);
     fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
 
-    expect(vi.mocked(useWebSocket)).toHaveBeenLastCalledWith("/ws/workloads?namespace=ns-2");
+    expect(vi.mocked(useWebSocket)).toHaveBeenLastCalledWith(
+      "/ws/workloads?includePodCounts=true&namespace=ns-2"
+    );
   });
 
   it("names the namespace in the empty message of a filtered view", () => {
     renderPage(
       { data: { workloads: { items: [wl("ns-1", "a")] } }, error: null },
-      { "/ws/workloads?namespace=ns-2": { data: { workloads: { items: [] } }, error: null } }
+      {
+        "/ws/workloads?includePodCounts=true&namespace=ns-2": {
+          data: { workloads: { items: [] } },
+          error: null,
+        },
+      }
     );
 
     fireEvent.mouseDown(screen.getByRole("combobox"));
