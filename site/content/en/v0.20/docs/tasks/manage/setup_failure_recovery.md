@@ -42,7 +42,7 @@ spec:
   template:
     metadata:
       annotations:
-        kueue.x-k8s.io/safe-to-forcefully-delete: true
+        kueue.x-k8s.io/safe-to-forcefully-delete: "true"
     spec:
       # ...
 ```
@@ -71,7 +71,7 @@ kind create cluster --config hack/kind-cluster.yaml
 To install Kueue into the cluster and enable the `FailureRecoveryPolicy` feature gate, follow the Kueue [Installation](/v0.20/docs/installation) guide.
 The guide assumes a single `ClusterQueue` and single `ResourceFlavor` setup, as described in the [Administer Cluster Quotas](/v0.20/docs/tasks/manage/administer_cluster_quotas/#single-clusterqueue-and-single-resourceflavor-setup) guide.
 
-## 1. Create a Job with `podReplacementPolicy: Failed` and `kueue.x-k8s.io/safe-to-forcefully-delete: true`
+## 1. Create a Job with `podReplacementPolicy: Failed` and `kueue.x-k8s.io/safe-to-forcefully-delete: "true"`
 
 As an example, a `Job` with `podReplacementPolicy: Failed` will be used to clearly demonstrate how the mechanism benefits certain workload types.
 
