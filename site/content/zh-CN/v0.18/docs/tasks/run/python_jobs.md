@@ -25,7 +25,7 @@ pip install kubernetes requests
  - **kubernetes**: 26.1.0
  - **requests**: 2.31.0
 
-你可以按照 [Kueue 安装说明](/zh-cn/v0.21/docs/installation/)安装 Kueue，或者使用下面的安装示例。
+你可以按照 [Kueue 安装说明](/zh-cn/v0.18/docs/installation/)安装 Kueue，或者使用下面的安装示例。
 
 ## Kueue 在 Python 中 {#kueue-in-python}
 

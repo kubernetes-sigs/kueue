@@ -17,8 +17,6 @@ From the repository root:
 make site-server
 ```
 
-See [`site/README.md`](https://github.com/kubernetes-sigs/kueue/blob/main/site/README.md) for Hugo version requirements and Netlify parity notes.
-
 Hugo and Node.js versions and Netlify build settings are configured in [`netlify.toml`](https://github.com/kubernetes-sigs/kueue/blob/main/netlify.toml).
 
 ## Netlify deploy previews

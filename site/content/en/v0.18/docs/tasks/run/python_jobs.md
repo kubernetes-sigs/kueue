@@ -26,7 +26,7 @@ Note that the following versions were used for developing these examples:
  - **kubernetes**: 26.1.0
  - **requests**: 2.31.0
 
-You can either follow the [install instructions](/v0.20/docs/getting-started/installation/) for Kueue, or use the install example, below.
+You can either follow the [install instructions](/v0.18/docs/getting-started/installation/) for Kueue, or use the install example, below.
 
 ## Kueue in Python
 
