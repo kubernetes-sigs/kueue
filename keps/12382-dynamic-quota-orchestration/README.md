@@ -34,6 +34,7 @@
   - [Source of Truth for Quotas](#source-of-truth-for-quotas)
   - [Proportional distribution and rounding](#proportional-distribution-and-rounding)
   - [Effective quota construction](#effective-quota-construction)
+  - [Order of effective quota updates](#order-of-effective-quota-updates)
   - [Resource transformations and DRA resource mappings](#resource-transformations-and-dra-resource-mappings)
   - [Stale Effective Quota](#stale-effective-quota)
     - [Expiration with <code>expirationTime</code> (since v0.21)](#expiration-with-expirationtime-since-v021)
@@ -680,7 +681,8 @@ stateDiagram-v2
 Kueue continues using any persisted `status.effectiveQuotas` values, which may
 represent different allocation versions until a retry succeeds. In particular,
 this status change alone does not prevent transient overcommit during
-redistribution.
+redistribution. See [Order of effective quota updates](#order-of-effective-quota-updates)
+for the values that Kueue can use in the meantime.
 
 This set of condition types and reasons is provisional for Alpha and will be re-evaluated in Beta based on user and operational feedback.
 
@@ -921,6 +923,27 @@ More precisely, borrowingLimit is copied unchanged. A non-null lendingLimit is c
 for Cohorts, but capped at the effective nominalQuota for ClusterQueues.
 
 This behavior is subject to be re-evaluated in the later releases.
+
+### Order of effective quota updates
+
+DQO updates `status.effectiveQuotas` one ClusterQueue or Cohort at a time.
+If the scheduler sees a decrease before the corresponding increase, total
+quota can fall below usage and trigger unnecessary preemptions.
+
+For Alpha, DQO writes each object's quotas together at most once per
+reconciliation. Changes to `nominalQuota` determine the write order.
+Removing a positive quota counts as a decrease.
+
+1. Increases only.
+2. Mixed changes (both increases and decreases).
+3. Decreases only or unchanged quotas, including expirationTime renewals.
+
+If an increase-only or mixed update fails, DQO stops applying quota changes
+for the remainder of the reconciliation. If a decrease-only update fails, DQO
+continues with the remaining updates.
+
+DQO retries failed reconciliations by recomputing the distribution from the
+current state. Successful updates remain in effect.
 
 ### Resource transformations and DRA resource mappings
 
@@ -1196,6 +1219,10 @@ Unit tests will cover:
   and the requeue for `expirationTime` (with a fake clock)
 - the source of truth helpers ignoring `status.effectiveQuotas` with
   `EffectiveQuotaActive=False`, and never expiring it without `expirationTime`
+- the order of `status.effectiveQuotas` updates in a redistribution: objects
+  that only increase, then objects with mixed changes, then objects that only
+  decrease or renew, each updated at most once; and after a failed update with
+  an increase, no further quota change and only renewals of the current quotas
 
 #### Integration Tests
 
@@ -1266,6 +1293,7 @@ Integration tests do not wait for a real TTL, since the minimum is 1m. They move
 - 2026 Nov 05: Make expiration opt-in for Alpha with no default `effectiveQuotaTTLSeconds`, and raise its maximum to 7 days.
 - 2026 Nov 06: Rename the condition to `EffectiveQuotaActive`, with reasons `Ready` and `Expired`, and set it to `True` also when `validUntil` is not set.
 - 2026 Nov 19: Rename `validUntil` to `expirationTime` and `effectiveQuotaTTLSeconds` to `effectiveQuotasTTLSeconds`, and replace the reason `Ready` with `Issued` and `Renewed`.
+- 2026 Dec 16: Describe the order of effective quota updates: increases before decreases.
 
 ## Drawbacks
 

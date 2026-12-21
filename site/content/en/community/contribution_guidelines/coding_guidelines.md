@@ -113,8 +113,8 @@ Controllers follow the controller-runtime reconciler pattern:
 - Define domain-specific error types with constructor, type, and predicate:
 
   ```go
-  func UnretryableError(msg string) error       { return &unretryableError{msg: msg} }
-  func IsUnretryableError(e error) bool          { var target *unretryableError; return errors.As(e, &target) }
+  func UnretryableError(format string, args ...any) error { return &unretryableError{msg: fmt.Sprintf(format, args...)} }
+  func IsUnretryableError(e error) bool                   { var target *unretryableError; return errors.As(e, &target) }
   ```
 
 - Expose errors that callers or tests need to distinguish as structured values,
@@ -306,7 +306,7 @@ cases := map[string]struct {
     localQueue     *kueue.LocalQueue
     clusterQueue   *kueue.ClusterQueue
     wantLocalQueue *kueue.LocalQueue
-    wantError      error
+    wantErr        error
 }{
     "local queue with Hold StopPolicy": {
         // setup ...
@@ -325,8 +325,16 @@ for name, tc := range cases {
 
 Conventions:
 - Use `tc` as the variable name for the test case.
-- Prefix expected-value fields with `want` (e.g. `wantError`,
+- Prefix expected-value fields with `want` (e.g. `wantErr`,
   `wantLocalQueue`).
+- Keep the case struct flat: put inputs and expected values directly in it,
+  not in nested `args`, `fields`, `want`, `req` or `resp` structs. A struct
+  type is fine when it is one compared value or a list of steps, such as
+  `wantEvents []Event` or `steps []switchStep`.
+- Name the expected error `wantErr error` and compare it with
+  `cmpopts.EquateErrors()`, as shown in
+  [Unit Test Assertions](#unit-test-assertions). You do not need to rename an
+  existing `wantError` field only for the name.
 - Set feature gates through a `featureGates map[featuregate.Feature]bool`
   field applied with `features.SetFeatureGatesDuringTest(t, tc.featureGates)`,
   not through a boolean field per gate. Only list a gate in a case that needs
@@ -430,7 +438,7 @@ direct comparison when it checks something that `cmp.Diff` ignores, such as
 pointer identity or the location of a `time.Time`.
 
 Compare errors by identity, not by message. `cmpopts.EquateErrors()` uses
-`errors.Is`, so `wantError` is a sentinel or a typed error with an `Is` method:
+`errors.Is`, so `wantErr` is a sentinel or a typed error with an `Is` method:
 
 ```go
 // Avoid: breaks on any rewording of the message.
@@ -439,8 +447,8 @@ if err == nil || !strings.Contains(err.Error(), "cluster queue not found") {
 }
 
 // Prefer.
-tc := testCase{wantError: ErrCqNotFound}
-if diff := cmp.Diff(tc.wantError, gotError, cmpopts.EquateErrors()); diff != "" {
+tc := testCase{wantErr: ErrCqNotFound}
+if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
     t.Errorf("unexpected error (-want,+got):\n%s", diff)
 }
 ```

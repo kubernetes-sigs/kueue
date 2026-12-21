@@ -51,7 +51,7 @@ elif args[:2] == ["buildx", "build"]:
             sys.exit("Overlapping image build")
         # Keep simulated builds active long enough to detect overlapping recipes.
         time.sleep(0.2)
-        if os.environ["IMAGE_TEST_FAIL"] == "build" and "./cmd/importer/Dockerfile" in args:
+        if os.environ["IMAGE_TEST_FAIL"] == "build" and "./cmd/kueueviz/backend/Dockerfile" in args:
             sys.exit(1)
 elif args == ["buildx", "rm", "test-builder"]:
     if os.environ["IMAGE_TEST_FAIL"] == "cleanup":
@@ -85,11 +85,11 @@ else:
         self.assertEqual(commands[0]["args"], ["buildx", "create", "--driver", "docker-container"])
         self.assertEqual(commands[-1]["args"], ["buildx", "rm", "test-builder"])
         builds = commands[1:-1]
-        self.assertEqual(len(builds), 6)
-        dockerfiles = ["Dockerfile", "./cmd/importer/Dockerfile", "./cmd/kueueviz/backend/Dockerfile",
-                       "./cmd/kueueviz/frontend/Dockerfile", "Dockerfile", "Dockerfile"]
-        images = ["kueue", "importer", "kueueviz-backend", "kueueviz-frontend",
-                  "kueue-populator", "kueue-priority-booster"]
+        self.assertEqual(len(builds), 4)
+        dockerfiles = ["Dockerfile", "./cmd/kueueviz/backend/Dockerfile",
+                       "./cmd/kueueviz/frontend/Dockerfile", "Dockerfile"]
+        images = ["kueue", "kueueviz-backend", "kueueviz-frontend",
+                  "kueue-priority-booster"]
         for index, (command, dockerfile) in enumerate(zip(builds, dockerfiles)):
             with self.subTest(image=index):
                 self.assertEqual(command["builder"], "test-builder")

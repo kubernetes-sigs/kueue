@@ -148,8 +148,10 @@ list_builds() {
 # Returns 1 if the listing or a prowjob.json read or parse fails. A build without
 # prowjob.json (HTTP 404; crier writes it minutes after the build starts) is
 # left out, except the newest, which is printed as `unknown <prefix><build>`.
+# A build superseded by a newer build of the same ProwJob is left out too.
 scan() {
-  local job=$1 prefix=$2 build builds pj newest=1 rc
+  local job=$1 prefix=$2 build builds pj newest=1 rc name
+  local -A seen=()
   builds=$(list_builds "${prefix}") || return 1
   for build in ${builds}; do
     rc=0 && pj=$(read_prowjob "${prefix}${build}") || rc=$?
@@ -159,6 +161,14 @@ scan() {
       newest=0 && continue
     fi
     newest=0
+    # When plank finds the pod of a pending ProwJob missing, it starts a new
+    # pod under a new build ID. The old build keeps its pending prowjob.json
+    # forever, so keep only the newest build of each ProwJob.
+    name=$("${JQ}" -r '.metadata.name // empty' <<<"${pj}") || return 1
+    if [[ -n "${name}" ]]; then
+      [[ -z "${seen[${name}]:-}" ]] || continue
+      seen[${name}]=1
+    fi
     # shellcheck disable=SC2016 # jq variables
     "${JQ}" -r --arg job "${job}" --arg path "${prefix}${build}" '
       select(.spec.job == $job)

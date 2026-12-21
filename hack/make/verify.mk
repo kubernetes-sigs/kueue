@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -190,7 +192,7 @@ _ls_repo_files = $(1)=$$(git -c core.quotePath=false ls-files --cached --others 
 	$(1)=$$(printf '%s\n' "$$$(1)" | while IFS= read -r f; do if [ -e "$$f" ]; then printf '%s\n' "$$f"; fi; done); \
 	if [ -z "$$$(1)" ]; then echo "No files match: $(2)" >&2; exit 1; fi
 
-# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/)
+# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/) and vendored npm packages (node_modules/)
 # from the target list — golangci-lint's path/generated exclusions only filter reported
 # issues, not the analysis work, so they must be excluded before the linter runs.
 # Label module totals and command timings so parallel workers remain distinguishable.
@@ -207,7 +209,7 @@ define _ci_lint_recipe
 			exec "$(PROJECT_DIR)/hack/make-timed-shell.sh" -c "$$1" sh "$$2"' sh ' \
 		cd "$$1" || exit 1; \
 		dirs=$$($(GO_CMD) list -f "{{.Dir}}" ./... \
-			| grep -vE "/(client-go|internal/mocks)(/|$$)" \
+			| grep -vE "/(client-go|internal/mocks|node_modules)(/|$$)" \
 			| sed "s|^$$(pwd)/|./|"); \
 		[ -n "$$dirs" ] || exit 0; \
 		$(GOLANGCI_LINT) run -v $(GOLANGCI_LINT_FIX) \
@@ -404,6 +406,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 .PHONY: verify-retry-test
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
+
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
 
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation

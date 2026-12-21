@@ -289,7 +289,7 @@ func findBestDomainsForBalancedPlacement(s *TASFlavorSnapshot, params *topologyA
 			thresholdWithLeaderReservation = min(threshold, s.domainStateOf(lastDomain).sliceCount[obligationLeader])
 		}
 		if threshold >= bestThreshold {
-			s.pruneDomainsBelowThreshold(candidateDomains, threshold, params.sliceSize, params.sliceLevelIdx, params.requestedLevelIdx, params.leaderCount > 0)
+			s.pruneDomainsBelowThreshold(candidateDomains, threshold, params.sliceSize, params.sliceLevelIdx, params.requestedLevelIdx, params.sliceSizeAtLevel, params.leaderCount > 0)
 			fitsAfterPruning, requestedLevelDomainCount, _, _ := evaluateGreedyAssignment(s, candidateDomains, sliceCount, params.leaderCount)
 			if !fitsAfterPruning && params.leaderCount > 0 && thresholdWithLeaderReservation < threshold {
 				// Retry with a lower threshold that reserves leader capacity.
@@ -298,7 +298,7 @@ func findBestDomainsForBalancedPlacement(s *TASFlavorSnapshot, params *topologyA
 				}
 				threshold = thresholdWithLeaderReservation
 				candidateDomains = s.cloneDomains(requestedLevelSiblingDomains)
-				s.pruneDomainsBelowThreshold(candidateDomains, threshold, params.sliceSize, params.sliceLevelIdx, params.requestedLevelIdx, params.leaderCount > 0)
+				s.pruneDomainsBelowThreshold(candidateDomains, threshold, params.sliceSize, params.sliceLevelIdx, params.requestedLevelIdx, params.sliceSizeAtLevel, params.leaderCount > 0)
 				fitsAfterPruning, requestedLevelDomainCount, _, _ = evaluateGreedyAssignment(s, candidateDomains, sliceCount, params.leaderCount)
 			}
 			if !fitsAfterPruning {
@@ -398,7 +398,7 @@ func (s *TASFlavorSnapshot) pruneDomainNodeBelowThreshold(d *domain, threshold i
 	}
 }
 
-func (s *TASFlavorSnapshot) pruneDomainsBelowThreshold(domains []*domain, threshold int32, sliceSize int32, sliceLevelIdx int, level int, leaderRequired bool) {
+func (s *TASFlavorSnapshot) pruneDomainsBelowThreshold(domains []*domain, threshold int32, sliceSize int32, sliceLevelIdx int, level int, sliceSizeAtLevel map[int]int32, leaderRequired bool) {
 	// An injected hostname level sits below the level slices are counted at, so
 	// its leaves carry no sliceCount and pruning would clear every one of them.
 	// The check is scoped to that case so topologies declaring hostname keep
@@ -412,8 +412,11 @@ func (s *TASFlavorSnapshot) pruneDomainsBelowThreshold(domains []*domain, thresh
 	}
 	for _, d := range domains {
 		// Balanced placement runs on a count padded to whole slices, so there
-		// is no partial slice to reserve room for here.
-		s.fillInCountsHelper(d, sliceShape{size: sliceSize}, sliceLevelIdx, level, nil, leaderRequired)
+		// is no partial slice to reserve room for here. The inner slice
+		// layers still have to round the children down, as fillInCounts
+		// does, or the recomputed counts include pods the inner layers
+		// cannot group.
+		s.fillInCountsHelper(d, sliceShape{size: sliceSize}, sliceLevelIdx, level, sliceSizeAtLevel, leaderRequired)
 		s.pruneDomainNodeBelowThreshold(d, threshold, leaderRequired)
 	}
 }

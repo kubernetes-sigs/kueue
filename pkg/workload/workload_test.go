@@ -138,6 +138,85 @@ func TestIsOnHold(t *testing.T) {
 	}
 }
 
+func TestIsAdmissible(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		wl           *kueue.Workload
+		want         bool
+	}{
+		"pending active workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj(),
+			want: true,
+		},
+		"deleting workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").DeletionTimestamp(now).Obj(),
+			want: false,
+		},
+		"finished workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Finished().Obj(),
+			want: false,
+		},
+		"inactive workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Active(false).Obj(),
+			want: false,
+		},
+		"quota reserved workload": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Obj(),
+			want: false,
+		},
+		"on-hold workload": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadOnHold,
+				}).
+				Obj(),
+			want: false,
+		},
+		"admission gated workload": {
+			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Annotation(constants.AdmissionGatedByAnnotation, "example.com/gate").
+				Obj(),
+			want: false,
+		},
+		"admission gated workload with feature disabled": {
+			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: false},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Annotation(constants.AdmissionGatedByAnnotation, "example.com/gate").
+				Obj(),
+			want: true,
+		},
+		"waiting for replacement pods": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadWaitingForReplacementPods,
+					Status: metav1.ConditionTrue,
+				}).
+				Obj(),
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			if got := IsAdmissible(tc.wl); got != tc.want {
+				t.Fatalf("IsAdmissible() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewInfo(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
@@ -3135,6 +3214,54 @@ func TestNeedsSecondPass(t *testing.T) {
 				Obj(),
 			want: false,
 		},
+		"deleting workload with UnhealthyNode": {
+			wl: utiltestingapi.MakeWorkload("foo", "default").
+				UnhealthyNodes("x0").
+				Queue("tas-main").
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					PreferredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("tas-main").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"x0"}, 1).Obj()).
+								Obj()).
+							Obj()).
+						Obj(), now,
+				).
+				AdmittedAt(true, now).
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
+		},
+		"deleting workload with delayedTopologyRequest=Pending": {
+			wl: utiltestingapi.MakeWorkload("foo", "default").
+				Queue("tas-main").
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("tas-main").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("one").
+								Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+								DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+								Obj(),
+						).
+						Obj(), now,
+				).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "prov-check",
+					State: kueue.CheckStateReady,
+				}).
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -3445,34 +3572,27 @@ func TestSetQuotaReservation(t *testing.T) {
 	}
 
 	// test cases.
-	type args struct {
+	tests := map[string]struct {
 		workload  *kueue.Workload
 		admission *kueue.Admission
-	}
-	tests := map[string]struct {
-		args args
-		want *kueue.Workload
+		want      *kueue.Workload
 	}{
 		"WorkloadWithoutConditions": {
-			args: args{
-				workload:  baseWorkload.Clone().Obj(),
-				admission: admission,
-			},
+			workload:  baseWorkload.Clone().Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Condition(newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionTrue, quotaReservedReason, quotaReservedMessage, now)).
 				Obj(),
 		},
 		"WorkloadWithActiveConditions": {
-			args: args{
-				workload: baseWorkload.Clone().
-					Conditions(
-						newCondition(kueue.WorkloadEvicted, metav1.ConditionTrue, "TestEvictedReason", "test evicted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadPreempted, metav1.ConditionTrue, "TestPreemptedReason", "test preempted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, "TestReason", "test message", fiveMinutesAgo),
-					).Obj(),
-				admission: admission,
-			},
+			workload: baseWorkload.Clone().
+				Conditions(
+					newCondition(kueue.WorkloadEvicted, metav1.ConditionTrue, "TestEvictedReason", "test evicted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadPreempted, metav1.ConditionTrue, "TestPreemptedReason", "test preempted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, "TestReason", "test message", fiveMinutesAgo),
+				).Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
@@ -3483,15 +3603,13 @@ func TestSetQuotaReservation(t *testing.T) {
 				Obj(),
 		},
 		"WorkloadWithInactiveConditions": {
-			args: args{
-				workload: baseWorkload.Clone().
-					Conditions(
-						newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadPreempted, metav1.ConditionFalse, quotaReservedReason, "Previously: test preempted message", fiveMinutesAgo),
-						newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, quotaReservedReason, quotaReservedMessage, fiveMinutesAgo),
-					).Obj(),
-				admission: admission,
-			},
+			workload: baseWorkload.Clone().
+				Conditions(
+					newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadPreempted, metav1.ConditionFalse, quotaReservedReason, "Previously: test preempted message", fiveMinutesAgo),
+					newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionFalse, quotaReservedReason, quotaReservedMessage, fiveMinutesAgo),
+				).Obj(),
+			admission: admission,
 			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
@@ -3504,8 +3622,8 @@ func TestSetQuotaReservation(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			SetQuotaReservation(tt.args.workload, tt.args.admission, testClock)
-			if diff := cmp.Diff(tt.want, tt.args.workload); diff != "" {
+			SetQuotaReservation(tt.workload, tt.admission, testClock)
+			if diff := cmp.Diff(tt.want, tt.workload); diff != "" {
 				t.Errorf("SetQuotaReservation() (-want +got):\n%s", diff)
 			}
 		})

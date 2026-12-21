@@ -1,16 +1,16 @@
 # Helm upgrade tests
 
-These tests run Helm's install and upgrade actions on `charts/kueue` and the
-experimental Kueue Populator and Priority Booster charts, using in-memory
-release storage and a fake Kubernetes client. They check the values Helm saves
-for each release, rendered manager configuration and container images across
-upgrades with and without `--reuse-values`, `--reset-values` and
-`--reset-then-reuse-values`. Single renders stay in the charts' `helm unittest`
-suites.
+These tests run Helm's install and upgrade actions on `charts/kueue`, the
+experimental Kueue Priority Booster chart and a wrapper chart that depends on
+`charts/kueue`, using in-memory release storage and a fake Kubernetes client.
+They check the values Helm saves for each release, rendered manager
+configuration and container images across upgrades with and without
+`--reuse-values`, `--reset-values` and `--reset-then-reuse-values`. Single
+renders stay in the charts' `helm unittest` suites.
 
 - `harness_test.go`: the Helm setup, chart builders and helpers.
 - `kueue_test.go`: upgrade flags, migration from YAML, and `null` removal.
-- `populator_test.go`: the Populator and wrapper chart defaults.
+- `wrapper_test.go`: `charts/kueue` as a dependency of a wrapper chart.
 - `image_test.go`: default and explicit image tags across upgrades, including
   upgrades from releases published before the image tag fix.
 - `packaging_test.go`: the real packaging script, embedded chart versions and

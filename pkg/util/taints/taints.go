@@ -16,7 +16,11 @@ limitations under the License.
 
 package taints
 
-import corev1 "k8s.io/api/core/v1"
+import (
+	corev1 "k8s.io/api/core/v1"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
+	"k8s.io/klog/v2"
+)
 
 // TaintKeyExists checks if the given taint key exists in list of taints. Returns true if exists false otherwise.
 func TaintKeyExists(taints []corev1.Taint, taintKeyToMatch string) bool {
@@ -31,4 +35,20 @@ func TaintKeyExists(taints []corev1.Taint, taintKeyToMatch string) bool {
 // IsSchedulingTaint checks if the taint effect is NoSchedule or NoExecute.
 func IsSchedulingTaint(t *corev1.Taint) bool {
 	return t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectNoExecute
+}
+
+// FindUntoleratedSchedulingTaint returns a pointer to the first untolerated
+// scheduling taint (NoSchedule or NoExecute) in taints, or nil if all
+// scheduling taints are tolerated. Unlike corev1helpers.FindMatchingUntoleratedTaint,
+// it filters inline without allocating a filtered taint slice.
+func FindUntoleratedSchedulingTaint(logger klog.Logger, taints []corev1.Taint, tolerations []corev1.Toleration, enableComparisonOperators bool) *corev1.Taint {
+	for i := range taints {
+		if !IsSchedulingTaint(&taints[i]) {
+			continue
+		}
+		if !corev1helpers.TolerationsTolerateTaint(logger, tolerations, &taints[i], enableComparisonOperators) {
+			return &taints[i]
+		}
+	}
+	return nil
 }
