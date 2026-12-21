@@ -41,6 +41,11 @@ func IsE2EModeDev() bool {
 	return os.Getenv("E2E_MODE") == "dev"
 }
 
+// IsE2EModeCI returns true when E2E_MODE is set to "ci".
+func IsE2EModeCI() bool {
+	return os.Getenv("E2E_MODE") == "ci"
+}
+
 func GetKueueNamespace() string {
 	if ns := os.Getenv("KUEUE_NAMESPACE"); ns != "" {
 		return ns
