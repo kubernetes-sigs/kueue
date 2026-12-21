@@ -300,6 +300,25 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 	}
 
+	// Delete non-admitted variants first so a transient delete failure leaves
+	// any admitted variant intact for retry without triggering parent eviction.
+	var admittedVariants []*kueue.Workload
+	for i := range variants {
+		v := &variants[i]
+		if workload.IsAdmitted(v) {
+			admittedVariants = append(admittedVariants, v)
+			continue
+		}
+		if err := r.deleteVariantForCleanup(ctx, parent, v); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	for _, v := range admittedVariants {
+		if err := r.deleteVariantForCleanup(ctx, parent, v); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
 		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
 		if err := r.client.Update(ctx, parent); err != nil {
@@ -307,19 +326,19 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		}
 	}
 
-	for i := range variants {
-		v := &variants[i]
-		deleted, err := workload.Delete(ctx, r.client, v)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
-		}
-		if deleted {
-			r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
-				"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
-		}
-	}
-
 	return ctrl.Result{}, nil
+}
+
+func (r *variantReconciler) deleteVariantForCleanup(ctx context.Context, parent, v *kueue.Workload) error {
+	deleted, err := workload.Delete(ctx, r.client, v)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
+	}
+	if deleted {
+		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
+			"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
+	}
+	return nil
 }
 
 func (r *variantReconciler) getFamilyAndClusterQueue(ctx context.Context, req ctrl.Request) (*kueue.Workload, []kueue.Workload, *kueue.ClusterQueue, error) {

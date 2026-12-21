@@ -3552,3 +3552,107 @@ func TestGenerateVariantDoesNotShareMetadata(t *testing.T) {
 		t.Errorf("spot variant has the %q label", constants.ConcurrentAdmissionParentLabelKey)
 	}
 }
+
+// TestCleanupParentAndVariantsRetriesFailedDelete verifies that if deleting a
+// Variant fails transiently during cleanup, the parent retains its tracking
+// label so a subsequent reconcile retries and completes Variant deletion.
+func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-parent", "default").
+		UID("parent-uid").
+		Queue("lq-no-policy").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+	admittedVariant := utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+		Queue("lq-no-policy").
+		AllowedFlavors("on-demand").
+		Request(corev1.ResourceCPU, "1").
+		PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid").
+		SimpleReserveQuota("cq-no-policy", "on-demand", metav1.Now().Time).
+		AdmittedAt(true, metav1.Now().Time).
+		Obj()
+	unadmittedVariant := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+		Queue("lq-no-policy").
+		AllowedFlavors("spot").
+		Request(corev1.ResourceCPU, "1").
+		PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid").
+		Obj()
+
+	failFirstDelete := true
+	objects := []client.Object{cq, lq, parent, admittedVariant, unadmittedVariant}
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(objects...).
+		WithStatusSubresource(parent, admittedVariant, unadmittedVariant).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if failFirstDelete {
+					failFirstDelete = false
+					return errors.New("transient delete failure")
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := &utiltesting.EventRecorder{}
+	r := newVariantReconciler(cl, qManager, recorder, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+
+	// First reconcile fails on Variant deletion; parent must keep its label so cleanup retries.
+	if _, err := r.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("first Reconcile() expected error on failed variant delete, got nil")
+	}
+
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatalf("failed to get parent after first reconcile: %v", err)
+	}
+	if !concurrentadmission.IsParent(gotParent) {
+		t.Errorf("parent lost %q label after failed variant delete", constants.ConcurrentAdmissionParentLabelKey)
+	}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(unadmittedVariant), &kueue.Workload{}); err != nil {
+		t.Errorf("failed-to-delete variant should still exist: %v", err)
+	}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(admittedVariant), &kueue.Workload{}); err != nil {
+		t.Errorf("admitted variant should still exist after non-admitted delete failure: %v", err)
+	}
+
+	// Second reconcile retries, deletes all variants, and removes the parent label.
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("second Reconcile() unexpected error: %v", err)
+	}
+
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatalf("failed to get parent after second reconcile: %v", err)
+	}
+	if concurrentadmission.IsParent(gotParent) {
+		t.Errorf("parent still has %q label after successful cleanup", constants.ConcurrentAdmissionParentLabelKey)
+	}
+	if !workload.IsAdmitted(gotParent) || workload.IsEvicted(gotParent) {
+		t.Errorf("parent should remain admitted and not evicted after cleanup retry, conditions: %+v", gotParent.Status.Conditions)
+	}
+	for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+			t.Errorf("variant %s should be deleted after second reconcile, got err: %v", v.Name, err)
+		}
+	}
+}
