@@ -12,7 +12,7 @@ export default defineConfig({
     sourcemap: true,
   },
   resolve: {
-    extensions: [".js", ".jsx", ".json"],
+    extensions: [".ts", ".tsx", ".js", ".jsx", ".json"],
     alias: {
       // MUI 9.1.1 imports react-transition-group as a directory which is not
       // supported in ES modules. Redirect to the CJS version for Vitest compatibility.

@@ -34,9 +34,15 @@ matches what it is:
 - `hooks/`: custom React hooks, such as `useWebSocket`.
 - `utils/`: plain functions with no React code, such as `urlHelper` or
   `workloadStatus`.
+- `types/`: TypeScript types for the Kubernetes and Kueue objects the
+  dashboard reads, such as `Workload` and `WorkloadConditionType`.
 - `testing/`: shared test helpers.
 
 Keep each test next to the file it tests.
+
+Write new files in TypeScript: `.ts`, or `.tsx` when the file contains JSX.
+The remaining `.js` and `.jsx` files still build (`allowJs`) until they are
+migrated, but they are not type-checked.
 
 ## Running tests
 
@@ -58,6 +64,11 @@ npm run lint:fix
 Check the Prettier formatting (as in CI):
 ```
 make format-check
+```
+
+Type-check the sources with TypeScript (as in CI):
+```
+make typecheck
 ```
 
 Format the sources with Prettier:

@@ -19,9 +19,8 @@ import { env } from "../env";
 /**
  * Gets the backend WebSocket URL from the environment variables. If neither
  * one is set, it falls back to the origin the page was served from.
- * @returns {string} The WebSocket URL
  */
-export const getBackendWebSocketUrl = () => {
+export const getBackendWebSocketUrl = (): string => {
   const backendUrl = env.REACT_APP_WEBSOCKET_URL || env.VITE_WEBSOCKET_URL;
   // The Helm chart builds "<scheme>://<host>", so an empty backend ingress
   // host leaves just "wss://". That string is not empty, but it has no host
@@ -36,41 +35,34 @@ export const getBackendWebSocketUrl = () => {
   return `${protocol === "https:" ? "wss" : "ws"}://${host}`;
 };
 
-/**
- * Converts a WebSocket URL to HTTP/HTTPS URL
- * @param {string} wsUrl - The WebSocket URL
- * @returns {string} The HTTP/HTTPS URL
- */
-export const convertWebSocketToHttp = (wsUrl) => {
+/** Converts a ws:// or wss:// URL to the matching http:// or https:// URL. */
+export const convertWebSocketToHttp = (wsUrl: string): string => {
   return wsUrl.replace("ws://", "http://").replace("wss://", "https://");
 };
 
-/**
- * Gets the backend HTTP URL for API calls
- * @returns {string} The HTTP URL
- */
-export const getBackendHttpUrl = () => {
+/** Gets the backend HTTP URL for API calls. */
+export const getBackendHttpUrl = (): string => {
   const wsUrl = getBackendWebSocketUrl();
   return convertWebSocketToHttp(wsUrl);
 };
 
 /**
- * Builds a complete WebSocket URL with the given path
- * @param {string} path - The WebSocket path (e.g., '/ws/workloads')
- * @returns {string} The complete WebSocket URL
+ * Builds a complete WebSocket URL with the given path.
+ * @param path - The WebSocket path, for example `/ws/workloads`.
  */
-export const buildWebSocketUrl = (path) => {
+export const buildWebSocketUrl = (path: string): string => {
   const baseUrl = getBackendWebSocketUrl();
   return `${baseUrl}${path}`;
 };
 
+type QueryParameters = Record<string, string | null | undefined>;
+
 /**
- * Builds a complete API URL with the given path and optional query parameters
- * @param {string} path - The API path (e.g., '/api/workload/my-workload')
- * @param {Object} params - Optional query parameters as key-value pairs
- * @returns {string} The complete API URL
+ * Builds a complete API URL with the given path and query parameters.
+ * @param path - The API path, for example `/api/workload/my-workload`.
+ * @param params - Query parameters; null and undefined values are omitted.
  */
-export const buildApiUrl = (path, params = {}) => {
+export const buildApiUrl = (path: string, params: QueryParameters = {}): string => {
   const baseUrl = getBackendHttpUrl();
   const url = new URL(path, baseUrl);
 
@@ -83,20 +75,30 @@ export const buildApiUrl = (path, params = {}) => {
   return url.toString();
 };
 
-/**
- * Builds a resource API URL for YAML format
- * @param {string} resourceType - The resource type (e.g., 'workload', 'clusterqueue')
- * @param {string} resourceName - The resource name
- * @param {Object} options - Optional parameters
- * @param {string} options.namespace - The namespace (for namespaced resources)
- * @param {string} options.output - The output format (currently only 'yaml' is supported)
- * @returns {string} The complete resource API URL
- */
-export const buildResourceUrl = (resourceType, resourceName, options = {}) => {
-  const { namespace, output } = options;
+export enum ResourceType {
+  Workload = "workload",
+  ClusterQueue = "clusterqueue",
+  LocalQueue = "localqueue",
+  Cohort = "cohort",
+  ResourceFlavor = "resourceflavor",
+}
+
+type BuildResourceUrlOptions = {
+  /** Namespace of the resource; omit for cluster-scoped resources. */
+  namespace?: string;
+  /** Output format of the response. */
+  output?: "yaml";
+};
+
+/** Builds the backend API URL of a single resource. */
+export const buildResourceUrl = (
+  resourceType: ResourceType,
+  resourceName: string,
+  { namespace, output }: BuildResourceUrlOptions = {}
+): string => {
   const path = `/api/${resourceType}/${resourceName}`;
 
-  const params = {};
+  const params: QueryParameters = {};
   if (namespace) {
     params.namespace = namespace;
   }

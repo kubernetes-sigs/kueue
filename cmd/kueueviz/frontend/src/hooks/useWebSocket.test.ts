@@ -19,7 +19,7 @@ import { describe, it, expect, vi } from "vitest";
 // Mock modules that depend on browser globals so the pure parsing
 // function can be imported in the "node" test environment.
 vi.mock("../utils/urlHelper", () => ({
-  buildWebSocketUrl: vi.fn((path) => `ws://localhost${path}`),
+  buildWebSocketUrl: vi.fn((path: string) => `ws://localhost${path}`),
 }));
 
 vi.mock("../context/AuthContext", () => ({
@@ -30,7 +30,7 @@ vi.mock("../env", () => ({
   env: {},
 }));
 
-import { parseWebSocketMessage } from "./useWebSocket";
+import { MALFORMED_MESSAGE_ERROR, parseWebSocketMessage } from "./useWebSocket";
 
 // ---------------------------------------------------------------------------
 // parseWebSocketMessage
@@ -49,54 +49,53 @@ describe("parseWebSocketMessage", () => {
   });
 
   it("parses nested JSON objects", () => {
-    const input = JSON.stringify({
+    const workload = {
       metadata: { name: "test-workload", namespace: "default" },
       spec: { queueName: "test-queue" },
-    });
-    const result = parseWebSocketMessage(input);
-    expect(result.data.metadata.name).toBe("test-workload");
-    expect(result.error).toBeNull();
+    };
+    const result = parseWebSocketMessage(JSON.stringify(workload));
+    expect(result).toEqual({ data: workload, error: null });
   });
 
   it("returns error for plain text", () => {
     const result = parseWebSocketMessage("hello world");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for empty string", () => {
     const result = parseWebSocketMessage("");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for malformed JSON", () => {
     const result = parseWebSocketMessage("{key: value}");
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for truncated JSON", () => {
     const result = parseWebSocketMessage('{"key": "val');
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for undefined input", () => {
     const result = parseWebSocketMessage(undefined);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for null input", () => {
     const result = parseWebSocketMessage(null);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 
   it("returns error for numeric input", () => {
     const result = parseWebSocketMessage(12345);
     expect(result.data).toBeNull();
-    expect(result.error).toBe("Received malformed data from the server.");
+    expect(result.error).toBe(MALFORMED_MESSAGE_ERROR);
   });
 });
