@@ -916,6 +916,8 @@ files:
   - path: ./config/components/prometheus-scraper/*.yaml
     outputDir: ./charts/kueue/templates/prometheus
     removeComments: true
+    excludes:
+      - kustomization.yaml
     continueOnError: true
     operations:
       - type: APPEND
@@ -924,6 +926,10 @@ files:
       - type: UPDATE
         key: .metadata.namespace
         value: '"{{ .Release.Namespace }}"'
+      - type: UPDATE
+        key: .metadata.annotations
+        value: '.metadata.annotations * {"kubernetes.io/service-account.name": .metadata.name}'
+        onFileCondition: '.kind == "Secret"'
       - type: APPEND
         key: .roleRef.name
         value: '"{{ include \"kueue.fullname\" . }}-"'
@@ -943,16 +949,6 @@ files:
           labels:
           {{- include "kueue.labels" . | nindent 4 }}
         indentation: 2
-        onFileCondition: '.kind != "Secret"'
-      - type: INSERT_TEXT
-        key: .metadata
-        value: |
-          labels:
-          {{- include "kueue.labels" . | nindent 4 }}
-          annotations:
-            kubernetes.io/service-account.name: '{{ include "kueue.fullname" . }}-metrics-scraper'
-        indentation: 2
-        onFileCondition: '.kind == "Secret"'
       - type: INSERT_TEXT
         position: START
         value: |
