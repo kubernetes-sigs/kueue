@@ -7367,7 +7367,7 @@ func TestSchedule(t *testing.T) {
 					Obj(),
 			},
 		},
-		"workload-slice with partial replica scale up keeps the live grant when the predecessor is a replacement that only holds quota": {
+		"workload-slice with partial replica scale up stays pending without progress when the predecessor is a replacement that only holds quota": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -7414,9 +7414,119 @@ func TestSchedule(t *testing.T) {
 						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
 					).
 					Obj(),
-				"sales/foo-3": *utiltestingapi.MakeAdmission("partial-cq").
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo-2", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
+					Queue("partial-lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 3).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 4).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj(),
+							utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
+						).
+						Obj(), now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("foo-3", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-2").
+					Queue("partial-lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            "couldn't assign flavors to pod set workers-a: insufficient unused quota for cpu in flavor default, 3 more needed; couldn't assign flavors to pod set workers-b: insufficient unused quota for cpu in flavor default, 4 more needed",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(
+						kueue.PodSetRequest{
+							Name: "workers-a",
+							Resources: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse("5"),
+							},
+						},
+						kueue.PodSetRequest{
+							Name: "workers-b",
+							Resources: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse("5"),
+							},
+						},
+					).
+					Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"partial-cq": {"sales/foo-3"},
+			},
+			eventCmpOpts: ignoreEventMessageCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("sales", "foo-3", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload-slice with partial replica scale up keeps the live grant and grows when the predecessor is a replacement that only holds quota": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialAdmission:                                      false,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("partial-cq").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "7").Obj()).
+					Obj(),
+			},
+			additionalLocalQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("partial-lq", "sales").ClusterQueue("partial-cq").Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo-2", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
+					Queue("partial-lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 3).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 4).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj(),
+							utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
+						).
+						Obj(), now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("foo-3", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-2").
+					Queue("partial-lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"sales/foo-2": *utiltestingapi.MakeAdmission("partial-cq").
 					PodSets(
 						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
+					).
+					Obj(),
+				"sales/foo-3": *utiltestingapi.MakeAdmission("partial-cq").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "3").Count(3).Obj(),
 						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
 					).
 					Obj(),
@@ -7454,7 +7564,7 @@ func TestSchedule(t *testing.T) {
 					).
 					Admission(utiltestingapi.MakeAdmission("partial-cq").
 						PodSets(
-							utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj(),
+							utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, "default", "3").Count(3).Obj(),
 							utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj(),
 						).
 						Obj()).

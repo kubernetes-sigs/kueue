@@ -1952,11 +1952,11 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 			}
 			return false
 		}
-		// A result left at an admitted predecessor's grant is no progress.
-		// A predecessor that only holds quota may still be waiting for admission checks
-		// and needs the baseline back.
-		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
-		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice), fitsFn)
+		// A replacement that holds quota has already finished the slice it replaced,
+		// and that slice's Pods may still run.
+		mustGrow := replaceableWorkloadSlice != nil && (workload.IsAdmitted(replaceableWorkloadSlice.Obj) ||
+			(workload.HasQuotaReservation(replaceableWorkloadSlice.Obj) && workloadslicing.ScaledUp(replaceableWorkloadSlice.Obj)))
+		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), fitsFn)
 		if _, found := reducer.Reduce(mustGrow); found {
 			assignmentPlan = *bestPartialPlan
 		}
@@ -1971,17 +1971,10 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	return assignmentPlan, assignmentPlan.Error
 }
 
-// effectiveReducerPodSets swaps in the predecessor's granted count (by PodSet name) as the
-// baseline, capped at the new count, when Pods may already run against that grant.
-func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *workload.Info) []kueue.PodSet {
-	if replaceableWorkloadSlice == nil {
-		return podSets
-	}
-	// A replacement that holds quota may replace an admitted slice whose Pods keep running
-	// against that grant.
-	preserveGrant := workload.IsAdmitted(replaceableWorkloadSlice.Obj) ||
-		(workload.HasQuotaReservation(replaceableWorkloadSlice.Obj) && workloadslicing.ScaledUp(replaceableWorkloadSlice.Obj))
-	if !preserveGrant {
+// effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the
+// baseline, capped at the new count, while that predecessor is around.
+func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *workload.Info, mustGrow bool) []kueue.PodSet {
+	if !mustGrow {
 		return podSets
 	}
 	liveGrants := workload.ExtractGrantedPodSetCounts(replaceableWorkloadSlice.Obj)

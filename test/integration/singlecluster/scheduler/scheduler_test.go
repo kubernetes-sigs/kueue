@@ -4892,15 +4892,9 @@ var _ = ginkgo.Describe("Scheduler", func() {
 
 			resourceFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, resourceFlavor)
-			ginkgo.DeferCleanup(func() {
-				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
-			})
 
 			admissionCheck = utiltestingapi.MakeAdmissionCheck("check").ControllerName("ctrl").Obj()
 			behavioral.MustCreate(ctx, k8sClient, admissionCheck)
-			ginkgo.DeferCleanup(func() {
-				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, admissionCheck, true)
-			})
 			behavioral.SetAdmissionCheckActive(ctx, k8sClient, admissionCheck, metav1.ConditionTrue)
 
 			clusterQueue = utiltestingapi.MakeClusterQueue("partial-cq").
@@ -4908,20 +4902,20 @@ var _ = ginkgo.Describe("Scheduler", func() {
 					Resource(corev1.ResourceCPU, "6").Obj()).
 				AdmissionChecks(kueue.AdmissionCheckReference(admissionCheck.Name)).
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, clusterQueue)
-			ginkgo.DeferCleanup(func() {
-				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
-			})
-			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
 
 			localQueue = utiltestingapi.MakeLocalQueue("partial-lq", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
-			behavioral.MustCreate(ctx, k8sClient, localQueue)
-			ginkgo.DeferCleanup(func() {
-				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
-			})
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
 		})
 
-		ginkgo.It("should keep the live grant when the predecessor is a replacement that only holds quota", func() {
+		ginkgo.AfterEach(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, admissionCheck, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
+		})
+
+		ginkgo.It("should keep the live grant and require progress when the predecessor is a replacement that only holds quota", func() {
 			var wl1 *kueue.Workload
 			ginkgo.By("admitting the initial slice with (1, 4)", func() {
 				wl1 = utiltestingapi.MakeWorkload("wl-1", ns.Name).
@@ -4978,8 +4972,9 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
 			})
 
-			ginkgo.By("replacing the reserved replacement slice without dropping below its (2, 4) grant", func() {
-				wl3 := utiltestingapi.MakeWorkload("wl-3", ns.Name).
+			var wl3 *kueue.Workload
+			ginkgo.By("keeping the next replacement pending when no extra quota is available above (2, 4)", func() {
+				wl3 = utiltestingapi.MakeWorkload("wl-3", ns.Name).
 					Queue(kueue.LocalQueueName(localQueue.Name)).
 					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(wl2))).
@@ -4989,6 +4984,19 @@ var _ = ginkgo.Describe("Scheduler", func() {
 					).
 					Obj()
 				behavioral.MustCreate(ctx, k8sClient, wl3)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl3)
+				behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 1)
+				behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			})
+
+			ginkgo.By("growing to (3, 4) without dropping below the (2, 4) grant once 1 extra CPU is available", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cq kueue.ClusterQueue
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &cq)).To(gomega.Succeed())
+					cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota = resource.MustParse("7")
+					g.Expect(k8sClient.Update(ctx, &cq)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
 				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl3)
 				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl2), metav1.Condition{
 					Type:   kueue.WorkloadFinished,
@@ -4997,7 +5005,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				})
 				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl3, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
 					PodSets(
-						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "2").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "3").Count(3).Obj(),
 						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "4").Count(4).Obj(),
 					).
 					Obj())
@@ -5009,7 +5017,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			})
 		})
 
-		ginkgo.It("should admit from the minimum count when the predecessor is an initial slice that only holds quota", func() {
+		ginkgo.It("should reserve quota from the minimum count when the predecessor is an initial slice that only holds quota", func() {
 			var wl1 *kueue.Workload
 			ginkgo.By("reserving quota for an initial slice at (2, 4) while leaving its admission check pending", func() {
 				wl1 = utiltestingapi.MakeWorkload("wl-1", ns.Name).
