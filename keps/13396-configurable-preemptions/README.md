@@ -666,7 +666,8 @@ One inherent risk is users deploying ill-defined preemption configs that could l
 
 A config with BuiltIn rules must list every part of the policy it replaces.
 If it leaves out the hierarchical reclaim rule or the classical passes, it reclaims less, or in another order, than the `spec.preemption` it was meant to match.
-Kueue does not reject such configs, including ones that can loop: for example, a `quota: BorrowingFromSharedCohort` selector without `priority.comparison: LessThan` in a pass with `preemptorBorrowing: Allowed` lets two borrowing ClusterQueues preempt each other (see [Caveats](#caveats)).
+Kueue intentionally does not reject such configs, including ones that can loop (for example, a `quota: BorrowingFromSharedCohort` selector without `priority.comparison: LessThan` in a pass with `preemptorBorrowing: Allowed` lets two borrowing ClusterQueues preempt each other), because stricter validation would narrow the ability to express more advanced rules with the `BuiltIn` algorithm.
+Similarly, `spec.preemption` already allows preemption loops when `Any` is used (see [Caveats](#caveats)).
 
 Mitigation: [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) gives the rules and passes for every `spec.preemption` setting.
 
@@ -807,12 +808,15 @@ const (
 type PreemptionAlgorithm string
 
 const (
-  // PreemptionAlgorithmBuiltIn sends the candidates of the rule through classical preemption,
-  // or through Fair Sharing preemption when global Fair Sharing is enabled.
+  // PreemptionAlgorithmBuiltIn first filters candidates via candidateSelectors, then uses
+  // the built-in classical or Fair Sharing preemption algorithm to further narrow them down
+  // and order them, preserving that algorithm's candidate order, Fair Sharing checks, and
+  // preemption reasons. Fair Sharing is used when global Fair Sharing is enabled.
   PreemptionAlgorithmBuiltIn PreemptionAlgorithm = "BuiltIn"
 
-  // PreemptionAlgorithmConfigurable orders the candidates of the rule with the default
-  // candidate ordering and evaluates them in trigger tiers.
+  // PreemptionAlgorithmConfigurable evaluates candidates according to the candidateSelectors
+  // of this rule only, and orders candidates using the default ordering for each trigger tier
+  // separately.
   PreemptionAlgorithmConfigurable PreemptionAlgorithm = "Configurable"
 )
 
@@ -828,12 +832,13 @@ type PreemptionConfigPreemptionRule struct {
   Name string `json:"name"`
 
   // algorithm selects how the candidates of this rule are searched.
-  // - Configurable (default): the candidates are ordered with the default candidate ordering
-  //   and evaluated in trigger tiers.
-  // - BuiltIn: the candidates go through classical preemption, or through Fair Sharing
-  //   preemption when global Fair Sharing is enabled. The candidate selectors narrow the
-  //   workloads that the algorithm may preempt. The algorithm keeps its own candidate order,
-  //   its Fair Sharing checks, and its preemption reasons.
+  // - Configurable (default): evaluates candidates according to the candidateSelectors of
+  //   this rule only, and orders candidates using the default ordering for each trigger tier
+  //   separately.
+  // - BuiltIn: first filters candidates via candidateSelectors, then uses the built-in
+  //   classical or Fair Sharing preemption algorithm to further narrow them down and order
+  //   them, preserving that algorithm's candidate order, Fair Sharing checks, and preemption
+  //   reasons. Fair Sharing is used when global Fair Sharing is enabled.
   //
   // +optional
   // +kubebuilder:default=Configurable
