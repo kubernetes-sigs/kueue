@@ -24,7 +24,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -123,22 +122,26 @@ func TestPagedListPrinter(t *testing.T) {
 			merge: false,
 			pages: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
 				},
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
 				},
 			},
 			wantPrinted: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
 				},
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
 				},
 			},
 		},
@@ -146,20 +149,16 @@ func TestPagedListPrinter(t *testing.T) {
 			merge: true,
 			pages: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
-					Items: []kueue.Workload{
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
-					},
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
 				},
 			},
 			wantPrinted: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1"},
-					Items: []kueue.Workload{
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
-					},
+					ResourceVersion: "1",
+					Items:           []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
 				},
 			},
 		},
@@ -167,27 +166,33 @@ func TestPagedListPrinter(t *testing.T) {
 			merge: true,
 			pages: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
-					Items: []kueue.Workload{
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
-					},
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}, {Name: "wl-2"}},
 				},
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "2", Continue: "tok2"},
+					ResourceVersion: "2",
+					Continue:        "tok2",
+					Items:           []kueue.Workload{{Name: "wl-3"}},
 				},
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "3"},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-3"}}},
+					ResourceVersion: "3",
+					Continue:        "tok3",
+				},
+				&kueue.WorkloadList{
+					ResourceVersion: "4",
+					Items:           []kueue.Workload{{Name: "wl-4"}},
 				},
 			},
 			wantPrinted: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+					ResourceVersion: "1",
 					Items: []kueue.Workload{
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}},
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}},
-						{ObjectMeta: metav1.ObjectMeta{Name: "wl-3"}},
+						{Name: "wl-1"},
+						{Name: "wl-2"},
+						{Name: "wl-3"},
+						{Name: "wl-4"},
 					},
 				},
 			},
@@ -195,10 +200,10 @@ func TestPagedListPrinter(t *testing.T) {
 		"merge enabled with non-list first page returns error": {
 			merge: true,
 			pages: []runtime.Object{
-				&kueue.Workload{ObjectMeta: metav1.ObjectMeta{Name: "not-a-list"}},
+				&kueue.Workload{Name: "not-a-list"},
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-2"}}},
+					ResourceVersion: "2",
+					Items:           []kueue.Workload{{Name: "wl-2"}},
 				},
 			},
 			wantErr: cmpopts.AnyError,
@@ -207,10 +212,12 @@ func TestPagedListPrinter(t *testing.T) {
 			merge: true,
 			pages: []runtime.Object{
 				&kueue.WorkloadList{
-					ListMeta: metav1.ListMeta{ResourceVersion: "1", Continue: "tok1", RemainingItemCount: new(int64(5))},
-					Items:    []kueue.Workload{{ObjectMeta: metav1.ObjectMeta{Name: "wl-1"}}},
+					ResourceVersion:    "1",
+					Continue:           "tok1",
+					RemainingItemCount: new(int64(5)),
+					Items:              []kueue.Workload{{Name: "wl-1"}},
 				},
-				&kueue.Workload{ObjectMeta: metav1.ObjectMeta{Name: "not-a-list"}},
+				&kueue.Workload{Name: "not-a-list"},
 			},
 			wantErr: cmpopts.AnyError,
 		},
@@ -254,10 +261,8 @@ func BenchmarkPagedListPrinter(b *testing.B) {
 		items := make([]kueue.Workload, pageSize)
 		for i := range pageSize {
 			items[i] = kueue.Workload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      fmt.Sprintf("wl-%d-%d", p, i),
-					Namespace: "default",
-				},
+				Name:      fmt.Sprintf("wl-%d-%d", p, i),
+				Namespace: "default",
 			}
 		}
 		cont := ""
@@ -265,7 +270,7 @@ func BenchmarkPagedListPrinter(b *testing.B) {
 			cont = fmt.Sprintf("token-%d", p)
 		}
 		basePages[p] = &kueue.WorkloadList{
-			ListMeta: metav1.ListMeta{Continue: cont},
+			Continue: cont,
 			Items:    items,
 		}
 	}
