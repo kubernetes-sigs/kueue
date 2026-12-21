@@ -45,7 +45,7 @@ import {
   hasTrueCondition,
   podCount,
 } from "../utils/workloadStatus";
-import { WorkloadConditionType } from "../constants/workloadConditions";
+import { WorkloadConditionType } from "../types";
 
 const Workloads = () => {
   const [selectedNamespace, setSelectedNamespace] = useState("");

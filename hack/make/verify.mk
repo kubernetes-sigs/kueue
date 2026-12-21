@@ -158,6 +158,7 @@ verify-checks: \
 	verify-npm-depcheck \
 	verify-npm-lint \
 	verify-npm-format-check \
+	verify-npm-typecheck \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
@@ -302,6 +303,10 @@ endef
 define _npm_format_check_recipe
 $(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/cmd/kueueviz/frontend
 $(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_typecheck_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh typecheck $(PROJECT_DIR)/cmd/kueueviz/frontend
 endef
 
 define _kustomize_build_verify_recipe
@@ -471,6 +476,10 @@ verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks aft
 verify-npm-format-check: verify-tree-prereqs prepare-release-branch ## Prettier checks after generation
 	$(_npm_format_check_recipe)
 
+.PHONY: verify-npm-typecheck
+verify-npm-typecheck: verify-tree-prereqs prepare-release-branch ## TypeScript type checks after generation
+	$(_npm_typecheck_recipe)
+
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
 	$(_kustomize_build_verify_recipe)
@@ -577,6 +586,10 @@ npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
 .PHONY: npm-format-check
 npm-format-check: ## Run Prettier checks for the KueueViz frontend and e2e tests.
 	$(_npm_format_check_recipe)
+
+.PHONY: npm-typecheck
+npm-typecheck: ## Run TypeScript type checks for the KueueViz frontend.
+	$(_npm_typecheck_recipe)
 
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.

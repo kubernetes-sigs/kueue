@@ -14,9 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-export const WorkloadConditionType = Object.freeze({
-  Admitted: "Admitted",
-  QuotaReserved: "QuotaReserved",
-  Finished: "Finished",
-  Preempted: "Preempted",
-});
+import type { Condition } from "./kubernetes";
+
+export enum WorkloadConditionType {
+  Admitted = "Admitted",
+  QuotaReserved = "QuotaReserved",
+  Finished = "Finished",
+  Preempted = "Preempted",
+  Evicted = "Evicted",
+}
+
+export type PodSet = {
+  count?: number;
+};
+
+export type WorkloadSpec = {
+  podSets?: PodSet[];
+};
+
+export type WorkloadStatus = {
+  conditions?: Condition[];
+};
+
+export type Workload = {
+  spec?: WorkloadSpec;
+  status?: WorkloadStatus;
+};
