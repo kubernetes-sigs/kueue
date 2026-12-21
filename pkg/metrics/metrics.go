@@ -1136,7 +1136,7 @@ If the Cohort has a weight of zero and is borrowing, this will return NaN.`,
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
 			Name:      "cohort_lendable_unused_quota",
-			Help:      `Reports the unused quota that the Cohort can lend, per flavor-resource pair: the quota shared within its subtree minus the quota reservations charged against it, capped by the Cohort's lending limit. For a Cohort without a parent, this is the unused quota its ClusterQueues can still borrow, excluding inactive (pending/stopped/terminating) ClusterQueues as lenders. For inactive ClusterQueues, only reservations above nominal quota count. Quota left in ancestor Cohorts is not included. Series is absent when the value is zero.`,
+			Help:      `Reports the unused quota that the Cohort can lend, per flavor-resource pair: the quota shared within its subtree minus the quota reservations charged against it. For a Cohort with a parent, the value is capped by its lending limit, and quota that ClusterQueues outside its subtree already borrow is not subtracted. Quota left in ancestor Cohorts is not included. For a Cohort without a parent, this is the unused quota its ClusterQueues can still borrow. Inactive (pending/stopped/terminating) ClusterQueues are excluded as lenders at every level of the subtree. For inactive ClusterQueues, only reservations above nominal quota count. Series is absent when the value is zero.`,
 		}, append([]string{"cohort", "flavor", "resource", "replica_role"}, cohortMetricLabels...),
 	)
 	trackGaugeVec(CohortLendableUnusedQuota, gaugeCleanupScopeCohort)

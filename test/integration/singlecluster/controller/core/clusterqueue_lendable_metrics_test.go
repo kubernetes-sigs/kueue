@@ -43,25 +43,31 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MetricsForCohorts, true)
 		fwk.StartManagerForSpec(ctx, cfg, managerSetup)
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-clusterqueue-lendable-")
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		})
 
 		flavor = utiltestingapi.MakeResourceFlavor("lendable-flavor").Obj()
 		behavioral.MustCreate(ctx, k8sClient, flavor)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
+		})
 
 		clusterQueue = utiltestingapi.MakeClusterQueue("lendable-cq").
 			Cohort("lendable-cohort").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "10", "", "6").Obj()).
 			Obj()
-		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+		behavioral.MustCreate(ctx, k8sClient, clusterQueue)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+		})
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
 
 		localQueue = utiltestingapi.MakeLocalQueue("lendable-lq", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, localQueue)
-	})
-
-	ginkgo.AfterEach(func() {
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
-		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
+		})
 	})
 
 	ginkgo.It("tracks lendable unused quota across reservation and stop", framework.SlowSpec, func() {
@@ -73,6 +79,9 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			Request(corev1.ResourceCPU, "6").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+		})
 
 		ginkgo.By("Reserving 6 CPU consumes 2 CPU of lendable quota")
 		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
@@ -103,10 +112,17 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			Cohort("lendable-cohort").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "8", "", "5").Obj()).
 			Obj()
-		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, secondCQ)
+		behavioral.MustCreate(ctx, k8sClient, secondCQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, secondCQ, true)
+		})
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, secondCQ)
 
 		secondLQ := utiltestingapi.MakeLocalQueue("lendable-lq-2", ns.Name).ClusterQueue(secondCQ.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, secondLQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, secondLQ, true)
+		})
 
 		ginkgo.By("Expecting cohort lendable metric to aggregate both clusterqueues", func() {
 			behavioral.ExpectCohortLendableUnusedQuota("lendable-cohort", "lendable-flavor", string(corev1.ResourceCPU), 11)
@@ -117,12 +133,18 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			Request(corev1.ResourceCPU, "6").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl1)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, true)
+		})
 
 		wl2 := utiltestingapi.MakeWorkload("lendable-wl-2", ns.Name).
 			Queue(kueue.LocalQueueName(secondLQ.Name)).
 			Request(corev1.ResourceCPU, "4").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl2)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl2, true)
+		})
 
 		ginkgo.By("Admitting workloads in both clusterqueues updates the cohort lendable total", func() {
 			admission1 := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
@@ -155,8 +177,6 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl2, true)
 		behavioral.ExpectCohortLendableUnusedQuota("lendable-cohort", "lendable-flavor", string(corev1.ResourceCPU), 6)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, secondLQ, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, secondCQ, true)
 	})
 
 	ginkgo.It("keeps cohort lendable unused quota when holding a clusterqueue that uses only its own quota", framework.SlowSpec, func() {
@@ -164,16 +184,26 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			Cohort("lendable-cohort").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "4").Obj()).
 			Obj()
-		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, heldCQ)
+		behavioral.MustCreate(ctx, k8sClient, heldCQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, heldCQ, true)
+		})
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, heldCQ)
 
 		heldLQ := utiltestingapi.MakeLocalQueue("lendable-lq-held", ns.Name).ClusterQueue(heldCQ.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, heldLQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, heldLQ, true)
+		})
 
 		wl := utiltestingapi.MakeWorkload("lendable-wl-held", ns.Name).
 			Queue(kueue.LocalQueueName(heldLQ.Name)).
 			Request(corev1.ResourceCPU, "4").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+		})
 
 		ginkgo.By("Reserving the whole nominal quota of the clusterqueue", func() {
 			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(heldCQ.Name)).
@@ -198,10 +228,6 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectCohortLendableUnusedQuota("lendable-cohort", "lendable-flavor", string(corev1.ResourceCPU), 6)
 		})
-
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, heldLQ, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, heldCQ, true)
 	})
 
 	ginkgo.It("reports zero lendable unused quota for a terminating clusterqueue", framework.SlowSpec, func() {
@@ -209,16 +235,26 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			Cohort("lendable-cohort").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "4").Obj()).
 			Obj()
-		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, deletedCQ)
+		behavioral.MustCreate(ctx, k8sClient, deletedCQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, deletedCQ, true)
+		})
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, deletedCQ)
 
 		deletedLQ := utiltestingapi.MakeLocalQueue("lendable-lq-deleted", ns.Name).ClusterQueue(deletedCQ.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, deletedLQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, deletedLQ, true)
+		})
 
 		wl := utiltestingapi.MakeWorkload("lendable-wl-deleted", ns.Name).
 			Queue(kueue.LocalQueueName(deletedLQ.Name)).
 			Request(corev1.ResourceCPU, "2").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+		})
 
 		ginkgo.By("Reserving part of the quota of the clusterqueue", func() {
 			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(deletedCQ.Name)).
@@ -240,10 +276,6 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			behavioral.ExpectCQLendableUnusedQuota(deletedCQ, "lendable-flavor", string(corev1.ResourceCPU), 0)
 			behavioral.ExpectCohortLendableUnusedQuota("lendable-cohort", "lendable-flavor", string(corev1.ResourceCPU), 6)
 		})
-
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, deletedLQ, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, deletedCQ, false)
 	})
 
 	ginkgo.It("refreshes lendable unused quota in every ancestor cohort while a clusterqueue in a nested cohort is terminating", framework.SlowSpec, func() {
@@ -252,21 +284,34 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "3").Obj()).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, childCohort)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, childCohort, true)
+		})
 
 		nestedCQ := utiltestingapi.MakeClusterQueue("lendable-cq-nested").
 			Cohort(kueue.CohortReference(childCohort.Name)).
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("lendable-flavor").Resource(corev1.ResourceCPU, "4").Obj()).
 			Obj()
-		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, nestedCQ)
+		behavioral.MustCreate(ctx, k8sClient, nestedCQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nestedCQ, true)
+		})
+		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, nestedCQ)
 
 		nestedLQ := utiltestingapi.MakeLocalQueue("lendable-lq-nested", ns.Name).ClusterQueue(nestedCQ.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, nestedLQ)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nestedLQ, true)
+		})
 
 		wl := utiltestingapi.MakeWorkload("lendable-wl-nested", ns.Name).
 			Queue(kueue.LocalQueueName(nestedLQ.Name)).
 			Request(corev1.ResourceCPU, "2").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, wl)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+		})
 
 		ginkgo.By("Admitting a workload within the nominal quota of the clusterqueue", func() {
 			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(nestedCQ.Name)).
@@ -291,10 +336,5 @@ var _ = ginkgo.Describe("ClusterQueue lendable unused quota metrics", ginkgo.Lab
 			behavioral.ExpectCohortLendableUnusedQuota("lendable-child", "lendable-flavor", string(corev1.ResourceCPU), 3)
 			behavioral.ExpectCohortLendableUnusedQuota("lendable-cohort", "lendable-flavor", string(corev1.ResourceCPU), 9)
 		})
-
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nestedLQ, true)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nestedCQ, false)
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, childCohort, true)
 	})
 })

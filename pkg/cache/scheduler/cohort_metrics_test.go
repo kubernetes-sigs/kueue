@@ -2243,6 +2243,15 @@ func TestRecordCohortMetrics_LendableUnusedQuotaAcrossNestedCohorts(t *testing.T
 			want:        map[kueue.CohortReference]float64{"nested": 4, "root": 4},
 			comparePeer: true,
 		},
+		"borrowing outside nested cohort does not reduce nested lendable": {
+			queues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			},
+			usage:       []usageChange{{cqName: "peer", fr: fr, val: 6_000}},
+			want:        map[kueue.CohortReference]float64{"nested": 10, "root": 4},
+			comparePeer: true,
+		},
 		"cohort nominal quota is consumed by a child": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("nested").Parent("root").
