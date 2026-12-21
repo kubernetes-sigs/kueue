@@ -265,8 +265,11 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 		workloadName := leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "0")
 		pod := testingjobspod.MakePod(createdLWS.Name+"-0", ns.Name).
 			OwnerReference(createdSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
+			Queue("lq").
 			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
 			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
+			Annotation(constants.GroupServingAnnotationKey, constants.GroupServingAnnotationValue).
 			Gate(constants.SchedulingGateName).
 			KueueFinalizer().
 			Obj()
@@ -316,8 +319,11 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 		workloadName := leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "0")
 		pod := testingjobspod.MakePod(createdLWS.Name+"-0", ns.Name).
 			OwnerReference(createdSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
+			Queue("lq").
 			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
 			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
+			Annotation(constants.GroupServingAnnotationKey, constants.GroupServingAnnotationValue).
 			Gate(constants.SchedulingGateName).
 			KueueFinalizer().
 			Obj()
