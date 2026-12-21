@@ -2,6 +2,8 @@
 
 Kueue documentation is published at [kueue.sigs.k8s.io](https://kueue.sigs.k8s.io/) and built by Netlify. This directory contains scripts that crawl the site and report broken links.
 
+Repository Markdown links and the inbound links in `hack/testing/markdown-links/inbound-links.txt` are checked offline by `make markdown-links`, which runs [lychee](https://github.com/lycheeverse/lychee).
+
 ## Targets
 
 | Make target | Script | URL checked |
@@ -71,3 +73,4 @@ Prow job definitions live in [kubernetes/test-infra](https://github.com/kubernet
 | `GH_TOKEN` | `verify-preview.sh` | Optional GitHub API token (raises rate limits) |
 | `PREVIEW_WAIT_ATTEMPTS` | `verify-preview.sh` | Poll attempts for `deploy/netlify` (default: 20) |
 | `PREVIEW_WAIT_DELAY` | `verify-preview.sh` | Seconds between polls (default: 30) |
+| `NETLIFY_MAX_PAGES` | `verify-preview.sh` | Pages of 100 Netlify deploys to search for the commit (default: 3) |
