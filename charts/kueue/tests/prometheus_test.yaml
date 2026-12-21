@@ -172,3 +172,87 @@ tests:
       - equal:
           path: spec.endpoints[0].tlsConfig.ca.secret.name
           value: RELEASE-NAME-kueue-metrics-server-cert
+
+  - it: should reference the metrics scraper token Secret when createServiceAccount is enabled
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: RELEASE-NAME-kueue-metrics-scraper
+              key: token
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
+
+  - it: should name the scraper token Secret after the fullnameOverride
+    set:
+      enablePrometheus: true
+      fullnameOverride: custom-kueue
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization.credentials.name
+          value: custom-kueue-metrics-scraper
+
+  - it: should render authorization alongside cert-manager tlsConfig when createServiceAccount is enabled
+    set:
+      enablePrometheus: true
+      enableCertManager: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization.credentials.name
+          value: RELEASE-NAME-kueue-metrics-scraper
+      - equal:
+          path: spec.endpoints[0].tlsConfig.insecureSkipVerify
+          value: false
+
+  - it: should keep bearerTokenFile when createServiceAccount is explicitly disabled
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: false
+    asserts:
+      - equal:
+          path: spec.endpoints[0].bearerTokenFile
+          value: /var/run/secrets/kubernetes.io/serviceaccount/token
+      - notExists:
+          path: spec.endpoints[0].authorization
+
+  - it: should reject createServiceAccount combined with a non-empty authorization
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+          authorization:
+            type: Bearer
+            credentials:
+              name: kueue-metrics-token
+              key: token
+    asserts:
+      - failedTemplate:
+          errorPattern: "(?s)createServiceAccount.*authorization"
+
+  - it: should accept createServiceAccount with an empty authorization
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+          authorization: {}
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization.credentials.name
+          value: RELEASE-NAME-kueue-metrics-scraper
