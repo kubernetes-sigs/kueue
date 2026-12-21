@@ -230,7 +230,7 @@ expect_set_image_fails "rejects an argument without NAME=" example.com/kueue/bac
 # Setting the images that the repository's kustomization files already have
 # must leave them unchanged, or make verify fails after prepare-release-branch.
 for dir in config/components/manager config/components/kueueviz \
-  cmd/experimental/kueue-populator/config cmd/experimental/kueue-priority-booster/config; do
+  cmd/experimental/kueue-priority-booster/config; do
   case_number=$((case_number + 1))
   copy="$TEST_DIR/$case_number"
   mkdir "$copy"

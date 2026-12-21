@@ -1779,47 +1779,40 @@ func newTestIntegrationManager(t *testing.T) *jobframework.IntegrationManager {
 }
 
 func Test_applyWorkloadSliceSchedulingGate(t *testing.T) {
-	type args struct {
-		job *Job
-	}
 	// Test case matrix covers combinations of:
 	//   - WorkloadSlice feature enabled: true or false
 	//   - Job opt-in via annotation: present or absent
 	tests := map[string]struct {
 		featureGates map[featuregate.Feature]bool
-		args         args
+		job          *Job
 		want         []corev1.PodSchedulingGate
 	}{
 		"FeatureDisabledAndNotOptIn": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
-			args:         args{job: &Job{}},
+			job:          &Job{},
 		},
 		"FeatureDisabledAndOptIn": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
-			args: args{
-				job: &Job{
-					Annotations: map[string]string{
-						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-					},
+			job: &Job{
+				Annotations: map[string]string{
+					workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
 				},
 			},
 		},
 		"FeatureEnabledButNotOptIn": {
-			args: args{job: &Job{}},
+			job: &Job{},
 		},
 		"FeatureEnabledAndOptIn": {
-			args: args{
-				job: &Job{
-					Annotations: map[string]string{
-						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-					},
-					Spec: batchv1.JobSpec{
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								SchedulingGates: []corev1.PodSchedulingGate{
-									// To assert that other gates are not removed as a side effect.
-									{Name: "SomeOtherGate"},
-								},
+			job: &Job{
+				Annotations: map[string]string{
+					workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+				},
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							SchedulingGates: []corev1.PodSchedulingGate{
+								// To assert that other gates are not removed as a side effect.
+								{Name: "SomeOtherGate"},
 							},
 						},
 					},
@@ -1831,17 +1824,15 @@ func Test_applyWorkloadSliceSchedulingGate(t *testing.T) {
 			},
 		},
 		"FeatureEnabledAndOptIn_SpecAlreadyContainsWorkloadSliceGate": {
-			args: args{
-				job: &Job{
-					Annotations: map[string]string{
-						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
-					},
-					Spec: batchv1.JobSpec{
-						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								SchedulingGates: []corev1.PodSchedulingGate{
-									{Name: kueue.ElasticJobSchedulingGate},
-								},
+			job: &Job{
+				Annotations: map[string]string{
+					workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+				},
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							SchedulingGates: []corev1.PodSchedulingGate{
+								{Name: kueue.ElasticJobSchedulingGate},
 							},
 						},
 					},
@@ -1855,8 +1846,8 @@ func Test_applyWorkloadSliceSchedulingGate(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
-			applyWorkloadSliceSchedulingGate(tt.args.job)
-			if diff := cmp.Diff(tt.args.job.Spec.Template.Spec.SchedulingGates, tt.want); diff != "" {
+			applyWorkloadSliceSchedulingGate(tt.job)
+			if diff := cmp.Diff(tt.job.Spec.Template.Spec.SchedulingGates, tt.want); diff != "" {
 				t.Errorf("applyWorkloadSliceSchedulingGate() got(-),want(+): %s", diff)
 			}
 		})

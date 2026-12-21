@@ -78,6 +78,9 @@ var (
 	enableTAS            = flag.Bool("enableTAS", false, "enable TAS controllers and indexers in minimalkueue")
 	enableDRA            = flag.Bool("enableDRA", false, "enable the DRA device feasibility check in minimalkueue")
 	enableAFS            = flag.Bool("enableAdmissionFairSharing", false, "set the admissionFairSharing config in minimalkueue")
+	enableFS             = flag.Bool("enableFairSharing", false, "set the fairSharing config in minimalkueue")
+	enableFSRefill       = flag.Bool("enableFairSharingRefill", false, "enable the FairSharingRefill feature gate in minimalkueue, requires --enableFairSharing")
+	refillBudget         = flag.Int("refillBudget", -1, "per-cycle refill budget in minimalkueue (-1 uses the default; non-negative values require --enableFairSharingRefill)")
 	workloadConcurrency  = flag.Int("workloadConcurrency", 5, "maximum number of concurrent Workload reconciles in minimalkueue")
 	cpuProfileStartDelay = flag.Duration("cpuProfileStartDelay", 0, "delay before the first scheduled CPU profile")
 	cpuProfileCount      = flag.Int("cpuProfileCount", 0, "number of scheduled CPU profiles")
@@ -108,6 +111,15 @@ func main() {
 	log := zap.New(zap.UseFlagOptions(&opts))
 
 	ctrl.SetLogger(log)
+
+	if *enableFSRefill && !*enableFS {
+		log.Error(nil, "--enableFairSharingRefill requires --enableFairSharing")
+		os.Exit(1)
+	}
+	if *refillBudget < -1 || (*refillBudget >= 0 && !*enableFSRefill) {
+		log.Error(nil, "--refillBudget must be -1, or non-negative with --enableFairSharingRefill")
+		os.Exit(1)
+	}
 
 	// Register Gomega fail handler to allow test utilities to work in standalone binary
 	gomega.RegisterFailHandler(func(message string, callerSkip ...int) {
@@ -190,6 +202,9 @@ func main() {
 			enableTAS:            *enableTAS,
 			enableDRA:            *enableDRA,
 			enableAFS:            *enableAFS,
+			enableFS:             *enableFS,
+			enableFSRefill:       *enableFSRefill,
+			refillBudget:         *refillBudget,
 			qps:                  *qps,
 			burst:                *burst,
 			workloadConcurrency:  *workloadConcurrency,
@@ -295,9 +310,9 @@ type minimalKueueConfig struct {
 	withCPUProf, withMemProfile, withLogs, logToFile             bool
 	cpuProfileStartDelay, cpuProfileDuration, cpuProfileInterval time.Duration
 	cpuProfileCount, logLevel                                    int
-	enableTAS, enableDRA, enableAFS                              bool
+	enableTAS, enableDRA, enableAFS, enableFS, enableFSRefill    bool
 	qps                                                          float64
-	burst, workloadConcurrency, metricsPort                      int
+	burst, workloadConcurrency, metricsPort, refillBudget        int
 }
 
 func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error, wg *sync.WaitGroup) error {
@@ -358,6 +373,15 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 	}
 	if cfg.enableAFS {
 		cmd.Args = append(cmd.Args, "--enableAdmissionFairSharing")
+	}
+	if cfg.enableFS {
+		cmd.Args = append(cmd.Args, "--enableFairSharing")
+	}
+	if cfg.enableFSRefill {
+		cmd.Args = append(cmd.Args, "--enableFairSharingRefill")
+	}
+	if cfg.refillBudget >= 0 {
+		cmd.Args = append(cmd.Args, "--refillBudget", strconv.Itoa(cfg.refillBudget))
 	}
 	if cfg.qps > 0 {
 		cmd.Args = append(cmd.Args, "--qps", strconv.FormatFloat(cfg.qps, 'f', -1, 64))
