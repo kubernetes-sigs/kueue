@@ -328,6 +328,22 @@ split: it is chosen or not as a whole, as today.
   handling:** unchanged. They do not choose victims.
 - **MultiKueue:** preemption on a worker cluster is done by the worker's Kueue;
   the manager is unaffected.
+- **Partial preemption (KEP-975) and native Deployments (KEP-6334):** each
+  applies its own PDB contract to a different set of Workloads, on purpose.
+  KEP-975 evicts through the Eviction API when it shrinks an opted-in elastic
+  Workload. KEP-6334 proposes enforcing PDBs for Deployments that opt in to
+  native mode, except when Kueue reclaims borrowed quota, for `HoldAndDrain`
+  and for deactivation. This KEP covers Pod integration Workloads, which Kueue
+  stops by deleting their Pods; enforcing PDBs there would change behavior for
+  every existing user (see "Evict and wait" in [Alternatives](#alternatives)).
+  A Workload follows only one contract: the Pod integration skips the Pods of
+  native-mode Deployments, and this KEP counts only Workloads owned by a Pod.
+  This KEP also applies when Kueue reclaims borrowed quota. KEP-6334 exempts
+  reclaim so that a PDB cannot keep borrowed quota; this KEP never refuses or
+  delays an eviction, so that cannot happen, and reclaim is the case in
+  [Story 1](#story-1-serving-tenants-sharing-a-cohort). In both this KEP and
+  KEP-6334, a PDB never stops borrowed quota from being reclaimed. Owners who
+  need their PDBs enforced can opt in to native mode.
 
 ### Test Plan
 
@@ -412,6 +428,10 @@ priority has budget.
   were chosen within budget (see "Evict and wait" in
   [Alternatives](#alternatives)), so that stale PDB status cannot lead to a PDB
   being exceeded?
+- **Shared budget with KEP-6334.** One preemption can have candidates from
+  both native-mode Deployments and Pod integration Workloads, and one PDB can
+  select Pods of both. Should both count against one PDB budget per attempt,
+  so that evictions chosen by one are charged against the other?
 
 ## Implementation History
 
