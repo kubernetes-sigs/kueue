@@ -39,11 +39,39 @@ import UsageBar, {
   formatResourceValue,
   computeEffectiveQuota,
 } from "../components/UsageBar";
+import { NodeLabelChips, NodeTaintChips } from "../components/FlavorPlacementChips";
+
+const FlavorPlacementCells = ({ details, rowSpan, loading }) => {
+  if (!details) {
+    return (
+      <TableCell rowSpan={rowSpan} colSpan={2}>
+        {loading ? "Loading flavor details…" : "Flavor details unavailable"}
+      </TableCell>
+    );
+  }
+
+  return (
+    <>
+      <TableCell rowSpan={rowSpan}>
+        <NodeLabelChips labels={details.nodeLabels} />
+      </TableCell>
+      <TableCell rowSpan={rowSpan}>
+        <NodeTaintChips taints={details.nodeTaints} />
+      </TableCell>
+    </>
+  );
+};
 
 const ClusterQueueDetail = () => {
   const { clusterQueueName } = useParams();
   const url = `/ws/cluster-queue/${clusterQueueName}`;
   const { data: clusterQueueData, error } = useWebSocket(url);
+
+  const { data: flavors, error: flavorsError } = useWebSocket("/ws/resource-flavors");
+  const flavorDetails = React.useMemo(
+    () => new Map((flavors ?? []).map(({ name, details }) => [name, details])),
+    [flavors]
+  );
 
   const [showReservation, setShowReservation] = useState(false);
 
@@ -185,6 +213,8 @@ const ClusterQueueDetail = () => {
               <TableHead>
                 <TableRow>
                   <TableCell>Flavor</TableCell>
+                  <TableCell>Node Labels</TableCell>
+                  <TableCell>Node Taints</TableCell>
                   <TableCell>Resource</TableCell>
                   <TableCell>Nominal Quota</TableCell>
                   <TableCell>Usage</TableCell>
@@ -255,9 +285,20 @@ const ClusterQueueDetail = () => {
                           return (
                             <TableRow key={resource.name}>
                               {resourceIndex === 0 && (
-                                <TableCell rowSpan={flavor.resources.length}>
-                                  <Link to={`/resource-flavor/${flavor.name}`}>{flavor.name}</Link>
-                                </TableCell>
+                                <>
+                                  <TableCell rowSpan={flavor.resources.length}>
+                                    <Link to={`/resource-flavor/${flavor.name}`}>
+                                      {flavor.name}
+                                    </Link>
+                                  </TableCell>
+                                  <FlavorPlacementCells
+                                    details={
+                                      flavorsError ? undefined : flavorDetails.get(flavor.name)
+                                    }
+                                    rowSpan={flavor.resources.length}
+                                    loading={!flavorsError && flavors === null}
+                                  />
+                                </>
                               )}
                               <TableCell>{resource.name}</TableCell>
                               <TableCell>{formatVal(quotaVal)}</TableCell>

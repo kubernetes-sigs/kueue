@@ -91,8 +91,11 @@ const clusterQueue = (overrides = {}) => ({
   ...overrides,
 });
 
-const render = (response) => {
-  mockWebSocket({ "/ws/cluster-queue/cq-1": response });
+const render = (
+  response,
+  flavors = { data: [{ name: "on-demand", details: {} }], error: null }
+) => {
+  mockWebSocket({ "/ws/cluster-queue/cq-1": response, "/ws/resource-flavors": flavors });
   return renderAtRoute(
     <ClusterQueueDetail />,
     "/cluster-queue/:clusterQueueName",
@@ -197,15 +200,78 @@ describe("ClusterQueueDetail", () => {
   it("renders quota, usage, borrowing and lending per resource", () => {
     render({ data: clusterQueue(), error: null });
 
-    // Flavor (rowspan, first row only), resource, quota, usage, borrowed,
+    // Flavor and placement (rowspan, first row only), resource, quota, usage, borrowed,
     // borrowing limit, lending limit and the utilization bar.
-    expect(cells(quotaRow("cpu"))).toEqual(["on-demand", "cpu", "4", "5", "1", "2", "1", "125%"]);
+    expect(cells(quotaRow("cpu"))).toEqual([
+      "on-demand",
+      "None",
+      "None",
+      "cpu",
+      "4",
+      "5",
+      "1",
+      "2",
+      "1",
+      "125%",
+    ]);
     // The second resource shares the flavor cell and has no limits.
     expect(cells(quotaRow("memory"))).toEqual(["memory", "2Gi", "1Gi", "0", "", "", "50%"]);
     expect(within(quotaRow("cpu")).getByRole("link", { name: "on-demand" })).toHaveAttribute(
       "href",
       "/resource-flavor/on-demand"
     );
+  });
+
+  it("shows each flavor's node labels and taints once across its quota rows", () => {
+    const queue = clusterQueue();
+    queue.spec.resourceGroups[0].flavors.push({
+      name: "spot",
+      resources: [{ name: "gpu", nominalQuota: 1 }],
+    });
+    render(
+      { data: queue, error: null },
+      {
+        data: [
+          { name: "spot", details: { nodeLabels: { pool: "spot" } } },
+          {
+            name: "on-demand",
+            details: {
+              nodeLabels: { pool: "gpu", arch: "arm64" },
+              nodeTaints: [
+                { key: "dedicated", value: "training", effect: "NoSchedule" },
+                { key: "accelerator", effect: "NoExecute" },
+              ],
+            },
+          },
+        ],
+        error: null,
+      }
+    );
+    const table = within(quotaTable());
+    expect(table.getByRole("columnheader", { name: "Node Labels" })).toBeVisible();
+    expect(table.getByRole("columnheader", { name: "Node Taints" })).toBeVisible();
+    const row = within(quotaRow("cpu"));
+    expect(row.getByRole("cell", { name: /arch: arm64\s+pool: gpu/ })).toHaveAttribute(
+      "rowspan",
+      "2"
+    );
+    expect(
+      row.getByRole("cell", { name: /accelerator:NoExecute\s+dedicated=training:NoSchedule/ })
+    ).toHaveAttribute("rowspan", "2");
+    expect(within(quotaRow("memory")).queryByText(/pool: gpu/)).not.toBeInTheDocument();
+    expect(within(quotaRow("gpu")).getByRole("cell", { name: "pool: spot" })).toBeVisible();
+    expect(within(quotaRow("gpu")).getByRole("cell", { name: "None" })).toBeVisible();
+  });
+
+  it.each([
+    [{ data: null, error: null }, "Loading flavor details…"],
+    [{ data: [], error: null }, "Flavor details unavailable"],
+    [{ data: null, error: "Forbidden" }, "Flavor details unavailable"],
+  ])("keeps quotas visible when flavor data is not available (%j)", (flavors, message) => {
+    render({ data: clusterQueue(), error: null }, flavors);
+    const row = within(quotaRow("cpu"));
+    expect(row.getByRole("cell", { name: message })).toHaveAttribute("colspan", "2");
+    expect(row.getByRole("cell", { name: "4" })).toBeVisible();
   });
 
   it("shows the reservation column only on request", () => {
@@ -232,7 +298,10 @@ describe("ClusterQueueDetail", () => {
     data.status.flavorsUsage = [];
     render({ data, error: null });
 
-    expect(cells(quotaRow("cpu")).slice(2, 4)).toEqual(["500m", "0"]);
+    const row = cells(quotaRow("cpu"));
+    const columns = headers(quotaTable());
+    expect(row[columns.indexOf("Nominal Quota")]).toBe("500m");
+    expect(row[columns.indexOf("Usage")]).toBe("0");
   });
 
   it("lists the local queues sorted by name with their namespace, reservation and usage", () => {

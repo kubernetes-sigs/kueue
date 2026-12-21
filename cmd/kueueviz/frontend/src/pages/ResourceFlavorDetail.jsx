@@ -34,6 +34,7 @@ import {
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
+import { NodeLabelChips, NodeTaintChips } from "../components/FlavorPlacementChips";
 import { formatTaint, formatToleration } from "../utils/taints";
 
 const ResourceFlavorDetail = () => {
@@ -76,39 +77,13 @@ const ResourceFlavorDetail = () => {
             <Typography variant="body2" color="text.secondary" gutterBottom>
               <strong>Node Labels</strong>
             </Typography>
-            {details.nodeLabels && Object.keys(details.nodeLabels).length > 0 ? (
-              <Box display="flex" flexWrap="wrap" gap={0.5}>
-                {Object.entries(details.nodeLabels).map(([key, value]) => (
-                  <Chip key={key} label={`${key}: ${value}`} size="small" variant="outlined" />
-                ))}
-              </Box>
-            ) : (
-              <Typography variant="body2" color="text.secondary">
-                None
-              </Typography>
-            )}
+            <NodeLabelChips labels={details.nodeLabels} />
           </Box>
           <Box>
             <Typography variant="body2" color="text.secondary" gutterBottom>
               <strong>Node Taints</strong>
             </Typography>
-            {details.nodeTaints?.length ? (
-              <Box display="flex" flexWrap="wrap" gap={0.5}>
-                {details.nodeTaints.map((taint) => (
-                  <Chip
-                    key={`${taint.key}-${taint.effect}`}
-                    label={formatTaint(taint)}
-                    size="small"
-                    color="warning"
-                    variant="outlined"
-                  />
-                ))}
-              </Box>
-            ) : (
-              <Typography variant="body2" color="text.secondary">
-                None
-              </Typography>
-            )}
+            <NodeTaintChips taints={details.nodeTaints} />
           </Box>
           <Box>
             <Typography variant="body2" color="text.secondary" gutterBottom>
