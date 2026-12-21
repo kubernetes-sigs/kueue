@@ -99,5 +99,5 @@ directs compatible agents to the skills index. The detailed runbooks are maintai
 skills:
 
 - [`cmd/experimental/skills/README.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/README.md)
-- [`cmd/experimental/skills/kueue-lineage.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-lineage.md)
-- [`cmd/experimental/skills/kueue-who-preempted.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-who-preempted.md)
+- [`cmd/experimental/skills/kueue-lineage/SKILL.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-lineage/SKILL.md)
+- [`cmd/experimental/skills/kueue-who-preempted/SKILL.md`](https://github.com/kubernetes-sigs/kueue/blob/main/cmd/experimental/skills/kueue-who-preempted/SKILL.md)
