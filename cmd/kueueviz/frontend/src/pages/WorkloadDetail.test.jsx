@@ -308,6 +308,28 @@ describe("WorkloadDetail", () => {
     expect(summary.getByText(message)).toBeInTheDocument();
   });
 
+  it.each([
+    [
+      [
+        { type: "Admitted", status: "True" },
+        { type: "QuotaReserved", status: "True" },
+      ],
+      "Evicted · Preempted",
+    ],
+    [
+      [{ type: "QuotaReserved", status: "False", reason: "WaitingForQuota" }],
+      "Pending · WaitingForQuota",
+    ],
+    [[{ type: "Finished", status: "True", reason: "Succeeded" }], "Finished · Succeeded"],
+  ])("explains the current outcome when Evicted remains true (%j)", (other, title) => {
+    const conditions = [...other, { type: "Evicted", status: "True", reason: "Preempted" }];
+    renderPage({ workloadResponse: { data: workload({ status: { conditions } }) } });
+    const summary = within(screen.getByRole("region", { name: "Workload status" }));
+    expect(summary.getByRole("heading", { name: title })).toBeVisible();
+    if (!title.startsWith("Evicted"))
+      expect(summary.getByText(/Previously evicted: Preempted/)).toBeVisible();
+  });
+
   it("keeps recorded evictions visible after readmission and completion, without retained events", () => {
     renderPage({
       workloadResponse: {

@@ -39,19 +39,16 @@ import WorkloadQuota from "../components/WorkloadQuota";
 import { WorkloadConditionType } from "../types";
 import { getWorkloadStatus, podCount } from "../utils/workloadStatus";
 
+import { getOutcomeCondition } from "../utils/workloadOutcome";
+
 const WorkloadOutcome = ({ workload }) => {
   const status = getWorkloadStatus(workload);
-  const conditions = workload.status?.conditions ?? [];
-  const find = (type, value) => conditions.find((c) => c.type === type && c.status === value);
-  let condition = find(status, "True");
-  if (status === "Pending") {
-    condition =
-      find(WorkloadConditionType.Evicted, "True") ??
-      find(WorkloadConditionType.QuotaReserved, "False") ??
-      find(WorkloadConditionType.Admitted, "False");
-  } else if (status === WorkloadConditionType.QuotaReserved) {
-    condition = find(WorkloadConditionType.Admitted, "False") ?? condition;
-  }
+  const condition = getOutcomeCondition(workload);
+  const priorEviction =
+    condition?.type !== WorkloadConditionType.Evicted &&
+    workload.status?.conditions?.find(
+      (c) => c.type === WorkloadConditionType.Evicted && c.status === "True"
+    );
   const label = condition?.type === WorkloadConditionType.Evicted ? condition.type : status;
   const stale =
     condition?.observedGeneration > 0 &&
@@ -67,6 +64,12 @@ const WorkloadOutcome = ({ workload }) => {
       {condition?.lastTransitionTime && (
         <Typography variant="body2" color="text.secondary">
           Last transition: {formatEventTimestamp(condition.lastTransitionTime)}
+        </Typography>
+      )}
+      {priorEviction && (
+        <Typography variant="body2">
+          Previously evicted: {priorEviction.reason}
+          {priorEviction.message && ` · ${priorEviction.message}`}
         </Typography>
       )}
       {stale && (
