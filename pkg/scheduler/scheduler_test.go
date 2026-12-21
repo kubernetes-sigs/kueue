@@ -30,6 +30,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -69,8 +70,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -12880,5 +12883,146 @@ func TestFitsDedupsOverlappingVictims(t *testing.T) {
 	got := fits(snapshot, cq, &incomingUsage, preempted, targets)
 	if got != schdcache.FitsCheckNoQuota {
 		t.Fatalf("fits() = %v, want %v (overlapping victim must be subtracted once)", got, schdcache.FitsCheckNoQuota)
+	}
+}
+
+func TestRecordWorkloadAdmissionEvents(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	cq := utiltestingapi.MakeClusterQueue("test-cq").Obj()
+	admission := utiltestingapi.MakeAdmission("test-cq").Obj()
+
+	admittedWorkload := utiltestingapi.MakeWorkload("wl", "ns").
+		Queue("test-lq").
+		Admission(admission).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadQuotaReserved,
+			Status:             metav1.ConditionTrue,
+			Reason:             "QuotaReserved",
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadAdmitted,
+			Status:             metav1.ConditionTrue,
+			Reason:             "Admitted",
+			LastTransitionTime: metav1.NewTime(now),
+		})
+	ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Labels(map[string]string{"app": "test"}).Obj()
+	ps.Template.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+			TopologyKey:   corev1.LabelHostname,
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test"}},
+		}},
+	}}
+	singleHostnameWorkload := admittedWorkload.Clone().PodSets(*ps).Admission(
+		utiltestingapi.MakeAdmission("test-cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(ps.Name).TopologyAssignment(
+				utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domain(
+					utiltas.TopologyDomainAssignment{Values: []string{"node-a"}, Count: 2}).Obj(),
+			).Obj(),
+		).Obj(),
+	).Obj()
+	pinnedWorkload := (&utiltestingapi.WorkloadWrapper{Workload: *singleHostnameWorkload.DeepCopy()}).
+		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job", "uid").Obj()
+	pinnedWorkload.Spec.PodSets[0].Template.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+	controllerUIDJob := testingjob.MakeJob("job", "ns").UID("uid").
+		PodLabel(batchv1.ControllerUidLabel, "uid").Obj()
+	controllerUIDWorkload := pinnedWorkload.DeepCopy()
+	controllerUIDWorkload.Spec.PodSets[0].Template.Labels = nil
+	controllerUIDWorkload.Spec.PodSets[0].Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].LabelSelector.MatchLabels =
+		map[string]string{batchv1.ControllerUidLabel: "uid"}
+	pinnedUnownedWorkload := singleHostnameWorkload.DeepCopy()
+	pinnedUnownedWorkload.Spec.PodSets[0].Template.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+	unpinnedBatchWorkload := (&utiltestingapi.WorkloadWrapper{Workload: *singleHostnameWorkload.DeepCopy()}).
+		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job", "uid").Obj()
+	splitHostnameWorkload := unpinnedBatchWorkload.DeepCopy()
+	splitHostnameWorkload.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(
+			utiltas.TopologyDomainAssignment{Values: []string{"node-a"}, Count: 1},
+			utiltas.TopologyDomainAssignment{Values: []string{"node-b"}, Count: 1},
+		).Obj()
+
+	cases := map[string]struct {
+		newWorkload    *kueue.Workload
+		job            *batchv1.Job
+		disableTAS     bool
+		wantEventMsg   string
+		wantWarningMsg string
+	}{
+		"unowned Workload has no special warning": {
+			newWorkload:  singleHostnameWorkload,
+			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+		},
+		"batch Job without a hostname pin has no special warning": {
+			newWorkload:  unpinnedBatchWorkload,
+			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+		},
+		"pinned self anti-affinity warns conditionally without a configured timeout": {
+			newWorkload:    pinnedWorkload,
+			wantEventMsg:   "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+			wantWarningMsg: "PodSet main is pinned to hostname node-a, where required Pod anti-affinity prevents its Pods from running concurrently; if a PodsReady timeout is configured and reached, Kueue will deactivate this Workload",
+		},
+		"TAS disabled does not warn for a persisted assignment": {
+			newWorkload:  pinnedWorkload,
+			disableTAS:   true,
+			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+		},
+		"controller UID selector warns using owning Job Pod labels": {
+			newWorkload:    controllerUIDWorkload,
+			job:            controllerUIDJob,
+			wantEventMsg:   "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+			wantWarningMsg: "PodSet main is pinned to hostname node-a, where required Pod anti-affinity prevents its Pods from running concurrently; if a PodsReady timeout is configured and reached, Kueue will deactivate this Workload",
+		},
+		"pinned Workload without a batch Job owner has no special warning": {
+			newWorkload:  pinnedUnownedWorkload,
+			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+		},
+		"self anti-affinity assigned to different hostnames does not warn": {
+			newWorkload:  splitHostnameWorkload,
+			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if tc.disableTAS {
+				features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, false)
+			}
+			ctx, log := utiltesting.ContextWithLog(t)
+			objs := []client.Object{utiltesting.MakeNamespace("ns")}
+			if tc.job != nil {
+				objs = append(objs, tc.job)
+			}
+			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()
+			recorder := &utiltesting.EventRecorder{}
+			fakeClock := testingclock.NewFakeClock(now)
+			cqCache := schdcache.New(cl)
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue to cache: %v", err)
+			}
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			scheduler := New(qManager, cqCache, cl, recorder, WithClock(t, fakeClock), WithPreemptionExpectations(preemptexpectations.New()))
+
+			originalWorkload := utiltestingapi.MakeWorkload("wl", "ns").Obj()
+			scheduler.recordWorkloadAdmissionEvents(ctx, log, tc.newWorkload, originalWorkload, tc.newWorkload.Status.Admission, 0)
+
+			wantCount := 1
+			if tc.wantWarningMsg != "" {
+				wantCount++
+			}
+			if len(recorder.RecordedEvents) != wantCount {
+				t.Fatalf("expected %d events, got %d: %v", wantCount, len(recorder.RecordedEvents), recorder.RecordedEvents)
+			}
+			gotMsg := recorder.RecordedEvents[0].Message
+			if gotMsg != tc.wantEventMsg {
+				t.Errorf("event message:\n  got:  %q\n  want: %q", gotMsg, tc.wantEventMsg)
+			}
+			if tc.wantWarningMsg != "" {
+				warning := recorder.RecordedEvents[1]
+				if warning.EventType != corev1.EventTypeWarning || warning.Reason != kueue.WorkloadPodAntiAffinityTopologyConflict || warning.Message != tc.wantWarningMsg {
+					t.Errorf("warning event = %#v, want Warning/PodAntiAffinityTopologyConflict: %q", warning, tc.wantWarningMsg)
+				}
+			}
+		})
 	}
 }
