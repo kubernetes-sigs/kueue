@@ -1687,14 +1687,14 @@ to implement this enhancement.
 1. Preemption Evaluator:
    - Uses only rules that are applicable according to the trigger.
    - Collects candidates from multiple rules and deduplicates.
-   - Tests each candidate selector: `priority.maxValue` (with base and boosted priority), `excludeScope` (all scope pairs), `quota: BorrowingFromSharedCohort` (flat and hierarchical cohorts, per-resource check, candidates skipped once their ClusterQueue is back within nominal quota), `quota: BorrowingFromPreemptorSubtree` (fit within the nominal quota of a preemptor subtree while the preemptor ClusterQueue borrows, decided at the start of the pass), and `timeConstraints.sinceQueueOrder` (bounds and comparison against the preemptor, including after PodsReady-timeout and AdmissionCheck requeues).
+   - Tests each candidate selector.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules, and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
 5. BuiltIn rules (`algorithm: BuiltIn`):
    - The existing classical, hierarchical, and Fair Sharing preemption test tables also run with the equivalent `PreemptionConfig` from the [mapping file](SPEC_PREEMPTION_TRANSLATION.md) instead of `spec.preemption`.
      A case affected by a listed difference states that difference next to its expectation, rather than being skipped.
-   - Selectors on BuiltIn rules (priority class, labels, time constraints) remove candidates without changing the order or the reasons of the remaining ones, and a time constraint sets the retry time.
+   - Selectors on BuiltIn rules remove candidates without changing the order or the reasons of the remaining ones, and time constraints set the retry time.
    - In a pass, candidates are taken tier by tier, and a tier with BuiltIn rules can come before or after a tier with Configurable rules.
    - A BuiltIn rule in a later tier runs only when its trigger holds, on top of the victims of earlier tiers, and in the order of the built-in algorithm.
    - Victims of BuiltIn rules keep today's preemption reasons, and partial preemption still applies to them.
