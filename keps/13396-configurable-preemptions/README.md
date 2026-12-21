@@ -1039,9 +1039,11 @@ type PreemptionConfigPreemptionCandidateSelector struct {
 //   that quota.
 //   The preemptor workload fits within the nominal quota of the preemptor's ClusterQueue, or of
 //   one of the preemptor's Cohorts that the candidate is not part of.
-//   The candidate can then be preempted even if the preemptor's ClusterQueue ends up
-//   borrowing. This is the same mechanism used by `reclaimWithinCohort`, known as hierarchical
-//   reclaim.
+//   This selector matches even if the preemptor's ClusterQueue would exceed its own nominal
+//   quota; whether the candidate is actually preempted when the preemptor's ClusterQueue
+//   borrows depends on the rest of the configuration (such as pass-level preemptorBorrowing
+//   and other selectors). This is the same mechanism used by `reclaimWithinCohort`, known as
+//   hierarchical reclaim.
 //
 // +enum
 // +kubebuilder:validation:Enum=BorrowingFromSharedCohort;BorrowingFromPreemptorSubtree
