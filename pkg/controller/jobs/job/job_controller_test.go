@@ -500,6 +500,18 @@ func TestPodSetsInfo(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "2").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
 			restoreInfo: []podset.PodSetInfo{{Count: 4}},
 		},
+		"does not set Keep for an elastic Job": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices: true,
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 4, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
 		"preserves the user value for a failed node with succeeded Pods": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASKeepNodeWithSucceededPods: true,

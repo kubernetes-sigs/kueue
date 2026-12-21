@@ -529,7 +529,8 @@ type podIndex struct {
 // Pods created for the same index), and only one success counts. When a Pod's
 // index cannot be determined, the node is conservatively treated as still needed.
 //
-// Only Pods scheduled since the current quota reservation count. A Pod that
+// Only Pods scheduled since the current quota reservation count, together with
+// Pods that Kueue failed since then before they were bound. A Pod that
 // succeeded before the workload was evicted and admitted again does not fill a
 // slot of the current TopologyAssignment, so it must not keep the node.
 //
@@ -551,7 +552,8 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		if isProgressingPod(pod) {
 			return false
 		}
-		if !scheduledSince(pod, quotaReserved.LastTransitionTime.Time) {
+		if !scheduledSince(pod, quotaReserved.LastTransitionTime.Time) &&
+			!terminatedByKueueSince(pod, quotaReserved.LastTransitionTime.Time) {
 			continue
 		}
 		// For example, a JobSet that can restart recreates its Jobs together with
@@ -593,6 +595,19 @@ func scheduledSince(pod *corev1.Pod, t time.Time) bool {
 	for i := range pod.Status.Conditions {
 		cond := &pod.Status.Conditions[i]
 		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue {
+			return !cond.LastTransitionTime.Time.Before(t)
+		}
+	}
+	return false
+}
+
+// terminatedByKueueSince reports whether Kueue failed the Pod at or after t.
+// Kueue fails a Pod that cannot be scheduled on its assigned node, so the Pod
+// is never bound and scheduledSince does not count it.
+func terminatedByKueueSince(pod *corev1.Pod, t time.Time) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == podTerminatedByKueueConditionType && cond.Status == corev1.ConditionTrue {
 			return !cond.LastTransitionTime.Time.Before(t)
 		}
 	}

@@ -1442,6 +1442,50 @@ func TestNodeFailureReconciler(t *testing.T) {
 				features.TASKeepNodeWithSucceededPods:   true,
 			},
 		},
+		"Node NotReady, PodSet count 1, index 0 succeeded and index 1 was failed by Kueue before it was bound -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				workloadWithParallelismOne.DeepCopy(),
+				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).StatusConditions(scheduledInCurrentAdmission).Obj(),
+				indexedPod("pod-1", "1", corev1.PodFailed).StatusConditions(corev1.PodCondition{
+					Type:               podTerminatedByKueueConditionType,
+					Status:             corev1.ConditionTrue,
+					Reason:             podTerminatedByKueueConditionReason,
+					LastTransitionTime: metav1.NewTime(testStartTime),
+				}).Obj(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASKeepNodeWithSucceededPods:   true,
+			},
+		},
+		"Node NotReady, PodSet count 1, index 0 succeeded and a Pod failed by Kueue in an earlier admission -> Healthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				workloadWithParallelismOne.DeepCopy(),
+				indexedPod("pod-0", "0", corev1.PodSucceeded).NodeName(nodeName).StatusConditions(scheduledInCurrentAdmission).Obj(),
+				indexedPod("pod-1", "1", corev1.PodFailed).StatusConditions(corev1.PodCondition{
+					Type:               podTerminatedByKueueConditionType,
+					Status:             corev1.ConditionTrue,
+					Reason:             podTerminatedByKueueConditionReason,
+					LastTransitionTime: metav1.NewTime(testStartTime.Add(-time.Hour)),
+				}).Obj(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnPodTermination: true,
+				features.TASKeepNodeWithSucceededPods:   true,
+			},
+		},
 		"Node has untolerated NoSchedule taint, PodSet count 1, index 0 failed and its retry succeeded -> Healthy": {
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
