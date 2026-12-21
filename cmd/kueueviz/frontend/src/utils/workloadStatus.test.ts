@@ -14,38 +14,62 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { getWorkloadStatus, podCount } from "./workloadStatus";
+import {
+  type Condition,
+  type ConditionStatus,
+  WorkloadConditionType,
+  type Workload,
+} from "../types";
 
-const withConditions = (...conditions) => ({ status: { conditions } });
-const condition = (type, status) => ({ type, status });
+const condition = (type: WorkloadConditionType, status: ConditionStatus): Condition => ({
+  type,
+  status,
+  reason: "",
+  message: "",
+});
+const withConditions = (...conditions: Condition[]): Workload => ({
+  status: { conditions },
+});
 
 describe("getWorkloadStatus", () => {
-  it.each([
+  it.each<[name: string, workload: Workload, want: string]>([
     ["no status", {}, "Pending"],
     ["no conditions", withConditions(), "Pending"],
-    ["quota not reserved yet", withConditions(condition("QuotaReserved", "False")), "Pending"],
-    ["quota reserved", withConditions(condition("QuotaReserved", "True")), "QuotaReserved"],
+    [
+      "quota not reserved yet",
+      withConditions(condition(WorkloadConditionType.QuotaReserved, "False")),
+      "Pending",
+    ],
+    [
+      "quota reserved",
+      withConditions(condition(WorkloadConditionType.QuotaReserved, "True")),
+      "QuotaReserved",
+    ],
     [
       "admitted",
-      withConditions(condition("QuotaReserved", "True"), condition("Admitted", "True")),
+      withConditions(
+        condition(WorkloadConditionType.QuotaReserved, "True"),
+        condition(WorkloadConditionType.Admitted, "True")
+      ),
       "Admitted",
     ],
     [
       "finished after admission",
       withConditions(
-        condition("QuotaReserved", "True"),
-        condition("Admitted", "True"),
-        condition("Finished", "True")
+        condition(WorkloadConditionType.QuotaReserved, "True"),
+        condition(WorkloadConditionType.Admitted, "True"),
+        condition(WorkloadConditionType.Finished, "True")
       ),
       "Finished",
     ],
     [
       "evicted and back to pending",
       withConditions(
-        condition("QuotaReserved", "False"),
-        condition("Admitted", "False"),
-        condition("Evicted", "True")
+        condition(WorkloadConditionType.QuotaReserved, "False"),
+        condition(WorkloadConditionType.Admitted, "False"),
+        condition(WorkloadConditionType.Evicted, "True")
       ),
       "Pending",
     ],
