@@ -504,3 +504,21 @@ func (p *PodWrapper) TerminationGracePeriod(seconds int64) *PodWrapper {
 	p.Spec.TerminationGracePeriodSeconds = &seconds
 	return p
 }
+
+// RestrictedSecurityContext makes the first container comply with the restricted
+// Pod Security Standard. It sets a non-root UID because the kubelet refuses to
+// start an image that runs as root when only runAsNonRoot is set.
+func (p *PodWrapper) RestrictedSecurityContext() *PodWrapper {
+	p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+		AllowPrivilegeEscalation: new(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
+		RunAsNonRoot: new(true),
+		RunAsUser:    new(int64(65534)),
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
+	}
+	return p
+}
