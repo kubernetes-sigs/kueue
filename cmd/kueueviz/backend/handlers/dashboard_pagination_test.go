@@ -43,6 +43,13 @@ func TestDashboardPaginationQuery(t *testing.T) {
 	objects := make([]ctrlclient.Object, 0, 101)
 	for i := range 101 {
 		workload := makeDashboardWorkload(fmt.Sprintf("wl-%03d", i), "ns", fmt.Sprintf("uid-%d", i), fmt.Sprintf("job-%d", i))
+		workload.CreationTimestamp = metav1.NewTime(time.Unix(int64(i), 0))
+		if i == 99 || i == 100 {
+			workload.OwnerReferences = []metav1.OwnerReference{{Kind: "RayJob", Name: "train"}}
+			workload.Spec.QueueName = "batch"
+			workload.Status.Admission = &kueue.Admission{ClusterQueue: "gpu"}
+			workload.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadPreempted, Status: metav1.ConditionTrue}}
+		}
 		objects = append(objects, &workload)
 	}
 	router := gin.New()
@@ -54,22 +61,32 @@ func TestDashboardPaginationQuery(t *testing.T) {
 		query     string
 		want      *dashboardPagination
 		wantError string
+		wantFirst string
 	}{
-		"legacy":         {query: "namespace=ns"},
-		"default size":   {query: "page=2", want: &dashboardPagination{Page: 2, PageSize: 25, TotalCount: 101}},
-		"default page":   {query: "pageSize=50", want: &dashboardPagination{PageSize: 50, TotalCount: 101}},
-		"both":           {query: "page=1&pageSize=100", want: &dashboardPagination{Page: 1, PageSize: 100, TotalCount: 101}},
-		"empty page":     {query: "page=", wantError: "page must be a non-negative integer"},
-		"empty size":     {query: "pageSize=", wantError: "pageSize must be a non-negative integer"},
-		"negative page":  {query: "page=-1", wantError: "page must be a non-negative integer"},
-		"negative size":  {query: "pageSize=-1", wantError: "pageSize must be a non-negative integer"},
-		"zero size":      {query: "pageSize=0", wantError: "pageSize must be between 1 and 100"},
-		"oversized":      {query: "pageSize=101", wantError: "pageSize must be between 1 and 100"},
-		"fractional":     {query: "page=1.5", wantError: "page must be a non-negative integer"},
-		"not integer":    {query: "page=abc", wantError: "page must be a non-negative integer"},
-		"overflow":       {query: "page=99999999999999999999", wantError: "page must be a non-negative integer"},
-		"duplicate page": {query: "page=0&page=1", wantError: "page must be supplied once"},
-		"duplicate size": {query: "pageSize=25&pageSize=50", wantError: "pageSize must be supplied once"},
+		"legacy":          {query: "namespace=ns"},
+		"default size":    {query: "page=2", want: &dashboardPagination{Page: 2, PageSize: 25, TotalCount: 101}},
+		"default page":    {query: "pageSize=50", want: &dashboardPagination{PageSize: 50, TotalCount: 101}},
+		"both":            {query: "page=1&pageSize=100", want: &dashboardPagination{Page: 1, PageSize: 100, TotalCount: 101}},
+		"newest globally": {query: "pageSize=1", want: &dashboardPagination{PageSize: 1, TotalCount: 101}, wantFirst: "wl-100"},
+		"combined filters before paging": {
+			query:     "pageSize=1&page=1&search=RAYJOB%2FTRAIN&localQueue=batch&clusterQueue=gpu&status=Pending&preempted=true",
+			want:      &dashboardPagination{Page: 1, PageSize: 1, TotalCount: 2},
+			wantFirst: "wl-099",
+		},
+		"no matching rows":  {query: "page=2&status=Admitted", want: &dashboardPagination{PageSize: 25}},
+		"unknown status":    {query: "page=0&status=Running", wantError: "status must be Pending, QuotaReserved, Admitted, or Finished"},
+		"invalid preempted": {query: "page=0&preempted=perhaps", wantError: "preempted must be true or false"},
+		"empty page":        {query: "page=", wantError: "page must be a non-negative integer"},
+		"empty size":        {query: "pageSize=", wantError: "pageSize must be a non-negative integer"},
+		"negative page":     {query: "page=-1", wantError: "page must be a non-negative integer"},
+		"negative size":     {query: "pageSize=-1", wantError: "pageSize must be a non-negative integer"},
+		"zero size":         {query: "pageSize=0", wantError: "pageSize must be between 1 and 100"},
+		"oversized":         {query: "pageSize=101", wantError: "pageSize must be between 1 and 100"},
+		"fractional":        {query: "page=1.5", wantError: "page must be a non-negative integer"},
+		"not integer":       {query: "page=abc", wantError: "page must be a non-negative integer"},
+		"overflow":          {query: "page=99999999999999999999", wantError: "page must be a non-negative integer"},
+		"duplicate page":    {query: "page=0&page=1", wantError: "page must be supplied once"},
+		"duplicate size":    {query: "pageSize=25&pageSize=50", wantError: "pageSize must be supplied once"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -109,8 +126,10 @@ func TestDashboardPaginationQuery(t *testing.T) {
 			}
 			var result struct {
 				Workloads struct {
-					Pagination *dashboardPagination `json:"pagination"`
-					Items      []json.RawMessage    `json:"items"`
+					Pagination    *dashboardPagination `json:"pagination"`
+					Items         []kueue.Workload     `json:"items"`
+					FilterOptions workloadFilterOptions
+					TotalCount    int
 				} `json:"workloads"`
 			}
 			if err := conn.ReadJSON(&result); err != nil {
@@ -121,7 +140,18 @@ func TestDashboardPaginationQuery(t *testing.T) {
 			}
 			wantCount := 101
 			if tc.want != nil {
-				wantCount = min(tc.want.PageSize, 101-tc.want.Page*tc.want.PageSize)
+				wantCount = min(tc.want.PageSize, tc.want.TotalCount-tc.want.Page*tc.want.PageSize)
+			}
+			if tc.want != nil {
+				if result.Workloads.TotalCount != 101 {
+					t.Errorf("namespace total = %d, want 101", result.Workloads.TotalCount)
+				}
+				if diff := cmp.Diff([]string{"gpu"}, result.Workloads.FilterOptions.ClusterQueues); diff != "" {
+					t.Errorf("unexpected cluster queue choices (-want,+got):\n%s", diff)
+				}
+			}
+			if tc.wantFirst != "" && (len(result.Workloads.Items) == 0 || result.Workloads.Items[0].Name != tc.wantFirst) {
+				t.Errorf("first row should be %s", tc.wantFirst)
 			}
 			if len(result.Workloads.Items) != wantCount {
 				t.Errorf("got %d rows, want %d", len(result.Workloads.Items), wantCount)
@@ -157,7 +187,7 @@ func TestDashboardPagination(t *testing.T) {
 				finished,
 			}}
 			h := &Handlers{client: client}
-			data, _, err := h.fetchWorkloadsDashboardData(t.Context(), tc.namespace, middleware.Identity{}, tc.pagination)
+			data, _, err := h.fetchWorkloadsDashboardData(t.Context(), tc.namespace, middleware.Identity{}, tc.pagination, workloadFilters{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -206,7 +236,7 @@ func TestPaginatedDashboardLinksOffPagePreemptor(t *testing.T) {
 		makeDashboardWorkload("preemptor", "ns-b", "abc-2", "job-preemptor"),
 		makeDashboardWorkload("unrelated", "ns-b", "abc-3", "job-unrelated"),
 	}}
-	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{}, &dashboardPagination{PageSize: 1})
+	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "", middleware.Identity{}, &dashboardPagination{PageSize: 1}, workloadFilters{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +244,7 @@ func TestPaginatedDashboardLinksOffPagePreemptor(t *testing.T) {
 	if diff := cmp.Diff(want, data.(map[string]any)["workloads_by_uid"]); diff != "" {
 		t.Errorf("unexpected links (-want,+got):\n%s", diff)
 	}
-	data, _, err = (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1})
+	data, _, err = (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1}, workloadFilters{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +270,7 @@ func BenchmarkDashboardPagination(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					data, _, err := h.fetchWorkloadsDashboardData(b.Context(), "", middleware.Identity{}, pagination)
+					data, _, err := h.fetchWorkloadsDashboardData(b.Context(), "", middleware.Identity{}, pagination, workloadFilters{})
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -260,7 +290,7 @@ func TestPaginatedDashboardOmitsUnauthorizedPods(t *testing.T) {
 	h := &Handlers{client: client, authorizer: authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
 		return attrs.Resource != "pods", nil
 	})}
-	data, omitted, err := h.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{PageSize: 25})
+	data, omitted, err := h.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{PageSize: 25}, workloadFilters{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +378,7 @@ func TestDashboardPreemptionsIncludeOtherPages(t *testing.T) {
 	otherNamespace := makeDashboardWorkload("c", "ns-b", "uid-c", "job-c")
 	otherNamespace.Status.Conditions = victim.Status.Conditions
 	client := &fakeDashboardClient{workloads: []kueue.Workload{visible, victim, otherNamespace}}
-	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1})
+	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1}, workloadFilters{})
 	if err != nil {
 		t.Fatal(err)
 	}
