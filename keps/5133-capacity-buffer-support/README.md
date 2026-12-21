@@ -263,6 +263,7 @@ This section describes how Kueue integrates with the CapacityBuffer API to pre-p
 Alpha supports Karpenter only.
 The reasons below are set by Karpenter; the CapacityBuffer API does not define them.
 Cluster Autoscaler sets `Provisioning=True` with reason `FakePodsInjected` when it adds the virtual pods to its simulation, which does not mean the capacity exists, so the check stays `Pending` there.
+With Cluster Autoscaler, the check never becomes `Ready`: after each `timeoutSeconds`, it is set to `Retry` and the workload is evicted and requeued.
 
 Kueue reads the `Provisioning` condition that Karpenter sets:
 
@@ -278,7 +279,7 @@ Kueue maps these to AdmissionCheck states:
 * `Provisioning=True` with reason `FitsExistingCapacity` - AdmissionCheck `Ready`
 * While the check is `Pending`, any other `Provisioning` condition, or none, keeps it `Pending`
 * Timeout expires (`timeoutSeconds` exceeded) - AdmissionCheck `Retry` (workload evicted and re-enters queue)
-* Infeasibility signal from autoscaler (Milestone 2, exact condition TBD per [#3223](https://github.com/kubernetes-sigs/karpenter/issues/3223)) - AdmissionCheck `Rejected` (workload deactivated, admin must fix)
+* Infeasibility signal from autoscaler (Milestone 2, exact condition TBD per [#3223](https://github.com/kubernetes-sigs/karpenter/issues/3223); [kubernetes/autoscaler#10484](https://github.com/kubernetes/autoscaler/pull/10484) proposes an `Unsatisfiable` reason) - AdmissionCheck `Rejected` (workload deactivated, admin must fix)
 
 ### CapacityBuffer lifecycle
 
@@ -462,7 +463,7 @@ The table lists the proposed behavior for each case.
 | No podset of the workload requests a managed resource | No CapacityBuffer is created. | Check `Ready`: "the workload has no podsets requesting managed resources" |
 | The check is added to the ClusterQueue of an admitted workload | No CapacityBuffer is created and the timeout does not apply, so the workload keeps running. | Check `Ready`: "the workload was admitted before the check was added" |
 | CapacityBuffers are created | Kueue waits for every buffer of the check to reach `Provisioning=True` with reason `FitsExistingCapacity`. | Event `CapacityBufferCreated`; check `Pending`: "waiting for CapacityBuffers to fit existing capacity" |
-| Every buffer fits existing capacity | The check is `Ready`. Kueue does not check the buffers' condition again, so a buffer that stops fitting later does not set the check back to `Pending` or `Retry`. The check marks the PodSets that have a buffer to be gated. After admission, each PodSet's buffer is deleted once all its Pods exist, and its Pods are ungated. | Check `Ready`: "CapacityBuffers fit existing capacity"; Pods have the `kueue.x-k8s.io/capacity-buffer` scheduling gate until their buffer is deleted |
+| Every buffer fits existing capacity | The check is `Ready`. Kueue does not read the buffers' condition again, so a buffer that stops fitting later does not change the check. The check marks the PodSets that have a buffer to be gated. After admission, each PodSet's buffer is deleted once all its Pods exist, and its Pods are ungated. | Check `Ready`: "CapacityBuffers fit existing capacity"; Pods have the `kueue.x-k8s.io/capacity-buffer` scheduling gate until their buffer is deleted |
 | `timeoutSeconds` passes before every buffer fits | The check is `Retry`, so the workload is evicted and requeued after a backoff of about `backoffBaseSeconds * 2^(n-1)`, capped at `backoffMaxSeconds` (by default 60s, 120s, 240s, … up to 1800s). Kueue keeps retrying at the cap. The buffers are deleted. | Check `Retry` with `requeueAfterSeconds`: "CapacityBuffers did not fit existing capacity within `<n>`s"; the workload's `Evicted` condition |
 | `timeoutSeconds` passes after the check became `Ready`, but before the delayed topology is assigned (TAS) | The check is `Retry`, with the same eviction, backoff and buffer deletion as above. This also applies to a check that is `Ready` because no PodSet needs a buffer. | Check `Retry` with `requeueAfterSeconds`: "the topology was not assigned within `<n>`s after the check became Ready"; the workload's `Evicted` condition |
 | The `CapacityBufferACC` gate is disabled on a cluster that serves the CapacityBuffer API | The controller is not started, so the AdmissionCheck never becomes active and its ClusterQueues are inactive. Kueue removes the scheduling gate from Pods that still have it, including Pods created later from Pod templates that Kueue gated. Kueue keeps the existing CapacityBuffers, so that enabling the gate again resumes where it stopped. They keep their capacity provisioned until their workloads are deleted. To release it sooner, delete them by label. | ClusterQueue `Active=False`: "references inactive AdmissionCheck(s): `<name>`"; the gated Pods are scheduled; `kubectl delete capacitybuffers -A -l kueue.x-k8s.io/managed=true` releases the capacity |
@@ -479,7 +480,7 @@ Every change of the check state will also emit an `UpdatedAdmissionCheck` event 
 | Elastic jobs | Not supported in alpha. |
 | DRA and PersistentVolumeClaims | Not supported in alpha: Karpenter does not add a Pod's ResourceClaims or volumes to the virtual Pods of a CapacityBuffer, so their device and volume needs are not considered ([karpenter#3189](https://github.com/kubernetes-sigs/karpenter/issues/3189)). DRA support can be revisited after Karpenter fixes this, and may need changes on the Kueue side. |
 | MultiKueue | Not supported in alpha. |
-| ConcurrentAdmission | Not supported in alpha. |
+| ConcurrentAdmission | Not supported in alpha. Nothing enforces this yet, so each variant creates its own CapacityBuffers. |
 | Partial admission | Each CapacityBuffer uses the PodSet's admitted count. |
 
 ### Worked example: heterogeneous JobSet
@@ -640,7 +641,7 @@ Between the buffer capacity being provisioned and the workload pods being schedu
 
 - If sniping occurs **after** the buffer is deleted: the ungated workload Pods are pending, and Karpenter provisions new nodes through normal autoscaling.
 - If sniping occurs **before the check is `Ready`**: Karpenter can set the buffer back to `RequiresNewCapacity` and add capacity, and the check stays `Pending` until the buffer fits again. If Kueue read `FitsExistingCapacity` just before the buffer changed, it can still set the check to `Ready`, and the next case applies.
-- If sniping occurs **after the check is `Ready`**: Kueue does not re-evaluate the check, so the workload is admitted and its Pods fall back to normal autoscaling recovery.
+- If sniping occurs **after the check is `Ready`**: Kueue does not read the buffer's condition again, so the workload is admitted and its Pods fall back to normal autoscaling recovery.
 
 Preventing sniping entirely requires node-level exclusion. One approach is using a dedicated NodePool with static taints. The admin creates a NodePool with a taint (e.g., `dedicated=ml-buffer:NoSchedule`), and the buffer's PodTemplate includes a matching toleration and nodeSelector targeting that NodePool. Kueue would inject the same toleration into workload pods via `podSetUpdates`. This works with existing Karpenter machinery but has trade-offs:
 
