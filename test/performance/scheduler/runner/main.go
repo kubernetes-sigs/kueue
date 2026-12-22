@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/onsi/gomega"
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -128,13 +129,19 @@ func main() {
 		os.Exit(1)
 	})
 
+	os.Exit(run(log))
+}
+
+func run(log logr.Logger) int {
 	log.Info("Start runner", "outputDir", outputDir, "crdsPath", crdsPath)
-	// One slot per sender, so that no sender blocks once main stops reading.
+	// One slot per sender, so that no sender blocks once run stops reading.
 	errCh := make(chan error, 5)
 	wg := &sync.WaitGroup{}
 	ctx, ctxCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	defer ctxCancel()
 	// minimalkueue has its own context so that it outlives the final scrape.
 	cmdCtx, cmdCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	defer cmdCancel()
 	cmdWG := &sync.WaitGroup{}
 	// cmdErr is set when minimalkueue fails, and read after cmdWG.Wait.
 	var cmdErr error
@@ -158,29 +165,30 @@ func main() {
 
 		var err error
 		cfg, err = testEnv.Start()
-		if err != nil {
-			log.Error(err, "Starting test env")
-			os.Exit(1)
-		}
+		// Start does not stop the control plane when it fails after starting it.
 		defer func() {
 			err := testEnv.Stop()
 			if err != nil {
 				log.Error(err, "Stopping test env")
 			}
 		}()
+		if err != nil {
+			log.Error(err, "Starting test env")
+			return 1
+		}
 
 		// prepare the kubeconfig
 		kubeconfig, err := utiltesting.RestConfigToKubeConfig(cfg)
 		if err != nil {
 			log.Error(err, "Generate kubeconfig")
-			os.Exit(1)
+			return 1
 		}
 
 		kubeconfigPath := filepath.Join(*outputDir, "kubeconfig")
 		err = os.WriteFile(kubeconfigPath, kubeconfig, 00660)
 		if err != nil {
 			log.Error(err, "Write kubeconfig")
-			os.Exit(1)
+			return 1
 		}
 
 		metricsPort := 0
@@ -220,14 +228,14 @@ func main() {
 		err = runCommand(cmdCtx, cfg, errCh, cmdWG, &cmdErr)
 		if err != nil {
 			log.Error(err, "MinimalKueue start")
-			os.Exit(1)
+			return 1
 		}
 	} else {
 		var err error
 		cfg, err = ctrl.GetConfig()
 		if err != nil {
 			log.Error(err, "Get config")
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -239,17 +247,27 @@ func main() {
 		cfg.Burst = *burst
 	}
 
+	// A failed final scrape is only logged.
+	stopWorkersAndCommand := func() {
+		ctxCancel()
+		wg.Wait()
+		cmdCancel()
+		cmdWG.Wait()
+	}
+	// Deferred after testEnv.Stop, so that envtest stops last.
+	defer stopWorkersAndCommand()
+
 	generationDoneCh := make(chan struct{})
 	err := runGenerator(ctx, cfg, *generatorConfig, errCh, wg, generationDoneCh)
 	if err != nil {
 		log.Error(err, "Generator start")
-		os.Exit(1)
+		return 1
 	}
 
 	recorder, err := startRecorder(ctx, errCh, wg, generationDoneCh, *timeout)
 	if err != nil {
 		log.Error(err, "Recorder start")
-		os.Exit(1)
+		return 1
 	}
 
 	if *metricsScrapeInterval != 0 && *metricsScrapeURL != "" {
@@ -257,14 +275,14 @@ func main() {
 		err := runScraper(ctx, *metricsScrapeInterval, dumpTar, *metricsScrapeURL, errCh, wg)
 		if err != nil {
 			log.Error(err, "Scraper start")
-			os.Exit(1)
+			return 1
 		}
 	}
 
 	err = runManager(ctx, cfg, errCh, wg, recorder)
 	if err != nil {
 		log.Error(err, "Failed to start manager")
-		os.Exit(1)
+		return 1
 	}
 
 	done := make(chan os.Signal, 1)
@@ -279,35 +297,31 @@ func main() {
 			endWithError = true
 		}
 	}
-	// A failed final scrape is only logged.
-	ctxCancel()
-	wg.Wait()
-	cmdCancel()
-	cmdWG.Wait()
-	// main stops reading errCh before minimalkueue is stopped.
+	stopWorkersAndCommand()
+	// run stops reading errCh before minimalkueue is stopped.
 	if cmdErr != nil && !endWithError {
 		log.Error(cmdErr, "Error")
 		endWithError = true
 	}
 
 	if endWithError {
-		os.Exit(1)
+		return 1
 	}
 
 	err = recorder.WriteSummary(filepath.Join(*outputDir, "summary.yaml"))
 	if err != nil {
 		log.Error(err, "Writing summary")
-		os.Exit(1)
+		return 1
 	}
 	err = recorder.WriteCQCsv(filepath.Join(*outputDir, "cqStates.csv"))
 	if err != nil {
 		log.Error(err, "Writing cq csv")
-		os.Exit(1)
+		return 1
 	}
 	err = recorder.WriteWLCsv(filepath.Join(*outputDir, "wlStates.csv"))
 	if err != nil {
 		log.Error(err, "Writing wl csv")
-		os.Exit(1)
+		return 1
 	}
 
 	if *minimalKueuePath == "" {
@@ -318,6 +332,7 @@ func main() {
 			generator.Cleanup(context.Background(), c)
 		}
 	}
+	return 0
 }
 
 type minimalKueueConfig struct {
