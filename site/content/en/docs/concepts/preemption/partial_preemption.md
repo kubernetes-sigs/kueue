@@ -127,8 +127,12 @@ Kueue releases the quota of a Pod only after the Pod terminates (enters the
 until enough quota is available; evicted Pods can take up to their termination
 grace period to terminate. If a PodDisruptionBudget blocks an eviction, Kueue
 retries the eviction. While an eviction is blocked or an evicted Pod stays
-terminating, that Pod keeps its quota and Kueue does not fall back to evicting the
-whole Workload.
+terminating, that Pod keeps its quota. That delay alone does not cause Kueue to
+evict the whole Workload, though a later scheduling cycle can still evict it as a
+whole if any case in
+[When Kueue evicts the whole Workload](#when-kueue-evicts-the-whole-workload)
+applies, such as when shrinking candidates to their minimum retained counts is not
+enough.
 
 ### Growing back
 
