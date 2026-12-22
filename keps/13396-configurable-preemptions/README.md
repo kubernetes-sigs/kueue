@@ -1469,26 +1469,26 @@ In a flat cohort (with no intermediate Cohort `c`), `BorrowingFromPreemptorSubtr
 #### Isolated Preemption Passes (`spec.passes`) and Non-Borrowing Reclaim (since v0.22)
 
 Trigger tiers (`Always` → `InsufficientQuota` → `QuotaFeasibleAndInsufficientTopology`) are cumulative: candidates selected in an earlier tier remain removed from the scheduling snapshot (simulating eviction) when the next tier runs.
-Some policies instead need an all-or-nothing attempt that rolls back if the final state breaks a rule—for example:
+Some preemption policies instead require an all-or-nothing attempt that rolls back completely if the resulting state does not satisfy a pass-level goal, for example:
 
 - **Non-borrowing reclaim:** Reclaim borrowed quota only if the preemptor ClusterQueue ends up within its own nominal quota.
-- **Optimistic resource/cache reuse:** Preempt lower-priority workloads that would allow preemptor to start sooner if fully run on resources prepared by the candidates. Example of such situations: pre-downloaded container image, TPU slice reuse, GPU Compute Domains. Usually this resources can be utilized only if all workload pods land on the preprepared nodes, or workload will still wait due to Admission Check or pod syncronization requirements. Thereby, all preemption candidates have to match specific requirements or there will be no gain and "regular" preemption rules can be followed.
-- **Partial preemptions** - Avoid preempting workloads if quota can be acquired just be shirinking existing elastic workloads.
+- **Optimistic resource/cache reuse:** First try preempting only lower-priority workloads whose freed nodes allow the preemptor to start sooner—for example, reusing pre-downloaded container images, TPU slices, or GPU Compute Domains. Because these benefits often apply only if all pods of the preemptor land on such prepared nodes (otherwise the workload still waits on Admission Checks or pod synchronization), the pass should either succeed using only matching candidates or roll back and fall back to general preemption rules.
+- **Partial preemptions:** Try acquiring quota by shrinking existing elastic workloads first, falling back to full evictions only if shrinking is not enough.
 
-`spec.rules` stays flat (preserving `v1alpha1` compatibility), and `spec.passes` adds an optional ordered list of isolated passes:
+**How passes work:**
 
-- Passes run in the order they are listed.
-  A validation rule keeps pass names unique.
-- Each pass runs the rules listed in its `ruleNames`, tier by tier.
-- The first pass after which the workload fits and the pass-level constraints are satisfied is used as the preemption plan, and later passes are not evaluated.
-  If a pass fails, all its simulated evictions roll back before the next pass starts.
-- `preemptorBorrowing` is the pass-level constraint on the final post-preemption state:
-  - `Allowed` (default): the pass succeeds once preemptor workload can be scheduled after issueing planned preemptions, even if the preemptor ClusterQueue borrows.
-  Borrowing of quota still follows regular borrowing/lending rules, so workload has to be able to borrowing the quota according to cohort tree quota specification.
-  - `Forbidden`: the pass succeeds only if the preemptor ClusterQueue's final usage (with the preemptor workload) fits within its own nominal quota on all requested resources.
-- If `spec.passes` is omitted, a single default pass runs all `spec.rules` with `preemptorBorrowing: Allowed`.
+`spec.rules` list all of the available preemption rules, while `spec.passes` adds an optional ordered list of isolated passes with unique names:
 
-Classical preemption makes up to two attempts, which is equivalent to the following passes setup:
+- **Ordered execution:** Passes run in the order they are listed, and each pass evaluates only the rules referenced in its `ruleNames`, tier by tier.
+- **Rollback on failure:** The first pass after which the preemptor workload can be scheduled and all pass-level constraints are satisfied becomes the preemption plan, and later passes are not evaluated. If a pass fails, all of its simulated evictions roll back before the next pass starts.
+- **Default pass:** If `spec.passes` is omitted, a single default pass runs all rules in `spec.rules` with `preemptorBorrowing: Allowed`.
+- **Pass-level `preemptorBorrowing` constraint:**
+  - `Allowed` (default): The pass succeeds once the preemptor workload can be scheduled after the planned preemptions, even if the preemptor ClusterQueue borrows. Regular cohort borrowing and lending rules still apply, so the workload must still be permitted to borrow according to the cohort tree's quota configuration.
+  - `Forbidden`: The pass succeeds only if the preemptor ClusterQueue's final usage (including the preemptor workload) fits within its own nominal quota on all requested resources; the quota of its Cohorts is not checked.
+
+**Classical preemption as passes:**
+
+Classical preemption makes up to two attempts, which map to the following two passes:
 
 | Attempt of classical preemption | Candidates in other ClusterQueues | Pass |
 | ------------------------------- | --------------------------------- | ---- |
@@ -1545,8 +1545,8 @@ spec:
       preemptorBorrowing: "Forbidden"
 ```
 
-With the default `borrowWithinCohort: Never`, there is no `borrow` rule.
-The passes always run in the listed order (see [Known Differences](#known-differences-from-specpreemption)).
+With the default `borrowWithinCohort.policy: Never`, the `borrow` rule is omitted.
+Passes always run in the listed order (see [Known Differences](#known-differences-from-specpreemption)).
 
 #### Known Differences from `spec.preemption`
 
