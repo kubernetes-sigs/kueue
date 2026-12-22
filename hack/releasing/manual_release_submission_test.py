@@ -59,6 +59,7 @@ class SubmissionCase:
     want_prepare_calls: tuple[str, ...] | None = None
     want_edit: bool = False
     want_stdout: tuple[str, ...] = ()
+    want_stderr: tuple[str, ...] = ()
     want_body_contains: tuple[str, ...] = ()
     want_body_excludes: tuple[str, ...] = ()
 
@@ -201,7 +202,7 @@ function make_pr() { gh pr create; }
                 env={"EXISTING_PR": "1"},
                 answers="o\no\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("git push", "issue view", "issue edit"),
+                want_calls=prepare_checked + ("git push", "pr list", "issue view", "issue edit"),
                 want_edit=True,
                 want_stdout=(REUSE_PR_MSG,),
             ),
@@ -209,7 +210,7 @@ function make_pr() { gh pr create; }
                 env={"EXISTING_PR": "1"},
                 answers="O\nO\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("git push", "issue view", "issue edit"),
+                want_calls=prepare_checked + ("git push", "pr list", "issue view", "issue edit"),
                 want_edit=True,
                 want_stdout=(REUSE_PR_MSG,),
             ),
@@ -217,7 +218,7 @@ function make_pr() { gh pr create; }
                 env={"EXISTING_PR": "1"},
                 answers="r\nr\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("issue view", "issue edit"),
+                want_calls=prepare_checked + ("pr list", "issue view", "issue edit"),
                 want_edit=True,
                 want_stdout=(REUSE_PR_MSG,),
             ),
@@ -225,7 +226,7 @@ function make_pr() { gh pr create; }
                 env={"EXISTING_PR": "1", "EXISTING_PR_OWNER": "Release-Test"},
                 answers="R\nR\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("issue view", "issue edit"),
+                want_calls=prepare_checked + ("pr list", "issue view", "issue edit"),
                 want_edit=True,
                 want_stdout=(REUSE_PR_MSG,),
             ),
@@ -247,7 +248,7 @@ function make_pr() { gh pr create; }
                 env={"EXISTING_PR": "1", "RELEASE_ISSUE_BODY": already_linked_body},
                 answers="r\nr\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("issue view",),
+                want_calls=prepare_checked + ("pr list", "issue view"),
                 want_stdout=(REUSE_PR_MSG,),
             ),
             "other contributor PR not reused": SubmissionCase(
@@ -263,11 +264,19 @@ function make_pr() { gh pr create; }
                 env={"DELETED_FORK_PR": "1", "EXISTING_PR": "1"},
                 answers="r\nr\n",
                 scripts=PREPARE_ONLY,
-                want_calls=prepare_checked + ("issue view", "issue edit"),
+                want_calls=prepare_checked + ("pr list", "issue view", "issue edit"),
                 want_edit=True,
                 want_stdout=(REUSE_PR_MSG,),
                 want_body_contains=("#42",),
                 want_body_excludes=("#98",),
+            ),
+            "PR list failed": SubmissionCase(
+                env={"LIST_STATUS": "1"},
+                answers="y\n",
+                scripts=PREPARE_ONLY,
+                want_status=1,
+                want_calls=prepare_checked,
+                want_stderr=("gh pr list error: auth/network failed",),
             ),
         }
         for script_case, target_cfg in scripts.items():
@@ -335,6 +344,10 @@ if args[:2] == ["pr", "create"]:
             fh.write(branch + "\\n")
     sys.exit(status)
 if args[:2] == ["pr", "list"]:
+    list_status = int(os.environ.get("LIST_STATUS", "0"))
+    if list_status != 0:
+        print("gh pr list error: auth/network failed", file=sys.stderr)
+        sys.exit(list_status)
     if "--json" in args:
         head = args[args.index("--head") + 1] if "--head" in args else ""
         assert ":" not in head, f"gh pr list --head does not accept owner:branch syntax: {head!r}"
@@ -391,6 +404,7 @@ if args[:2] == ["pr", "list"]:
                         "DRY_RUN": "",
                         "PUSH_STATUS": "0",
                         "CREATE_STATUS": "0",
+                        "LIST_STATUS": "0",
                         "NO_PR": "",
                         "EXISTING_PR": "",
                         "OTHER_PR_OWNER": "",
@@ -411,7 +425,14 @@ if args[:2] == ["pr", "list"]:
                                      phases if test_env["DRY_RUN"] else 0)
                     for snippet in case.want_stdout:
                         self.assertIn(snippet, result.stdout)
-                    if script_name == "prepare_pull.sh" and not test_env["DRY_RUN"] and not test_env["EXISTING_PR"]:
+                    for snippet in case.want_stderr:
+                        self.assertIn(snippet, result.stderr)
+                    if (
+                        script_name == "prepare_pull.sh"
+                        and not test_env["DRY_RUN"]
+                        and not test_env["EXISTING_PR"]
+                        and test_env["LIST_STATUS"] == "0"
+                    ):
                         self.assertIn("git push origin -f ", result.stdout)
                     recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                     expected_calls = phase_calls * phases if case.want_status == 0 else phase_calls
