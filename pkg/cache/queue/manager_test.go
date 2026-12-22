@@ -3495,7 +3495,9 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
 		fakeClock.Step(initialBackoff / 2)
 		// The Workload lost its reservation and got a new one before the first timer fired.
+		manager.Lock()
 		manager.DeleteSecondPassWithoutLock(workload.Key(wl))
+		manager.Unlock()
 		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
 
 		fakeClock.Step(initialBackoff / 2)
