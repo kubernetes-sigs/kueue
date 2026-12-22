@@ -18,12 +18,12 @@ package list
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	testingclock "k8s.io/utils/clock/testing"
@@ -40,59 +40,40 @@ func TestWorkloadPrint(t *testing.T) {
 	admittedTime := testStartTime.Add(-30 * time.Minute).Truncate(time.Second)
 	finishedTime := testStartTime.Add(-10 * time.Minute).Truncate(time.Second)
 
-	pendingWl := utiltestingapi.MakeWorkload("wl-pending", "ns1").
-		Queue("lq1").
-		Creation(creationTime).
-		OwnerReference(metav1.SchemeGroupVersion.WithKind("Job"), "job1", "uid-1").
-		Obj()
-	pendingWl.OwnerReferences[0].APIVersion = "batch/v1"
-
-	admittedWl := utiltestingapi.MakeWorkload("wl-admitted", "ns1").
-		Queue("lq1").
-		Creation(creationTime).
-		Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-		Condition(metav1.Condition{
-			Type:               kueue.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			LastTransitionTime: metav1.NewTime(admittedTime),
-		}).
-		Obj()
-
-	finishedWl := utiltestingapi.MakeWorkload("wl-finished", "ns1").
-		Queue("lq1").
-		Creation(creationTime).
-		Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-		Condition(metav1.Condition{
-			Type:               kueue.WorkloadAdmitted,
-			Status:             metav1.ConditionTrue,
-			LastTransitionTime: metav1.NewTime(admittedTime),
-		}).
-		Condition(metav1.Condition{
-			Type:               kueue.WorkloadFinished,
-			Status:             metav1.ConditionTrue,
-			LastTransitionTime: metav1.NewTime(finishedTime),
-		}).
-		Obj()
-
-	resources := newListWorkloadResources()
-	resources.localQueues[localQueueKeyForWorkload(pendingWl)] = utiltestingapi.MakeLocalQueue("lq1", "ns1").
-		ClusterQueue("cq-from-lq").
-		Obj()
-	resources.pendingWorkloads[workload.Key(pendingWl)] = &visibility.PendingWorkload{
-		PositionInLocalQueue: 4,
-	}
-	resources.apiResourceLists["batch/v1"] = &metav1.APIResourceList{
-		APIResources: []metav1.APIResource{
-			{Kind: "Job", SingularName: "job"},
-		},
-	}
-
 	testCases := map[string]struct {
-		in  *kueue.WorkloadList
-		out []metav1.TableRow
+		in        *kueue.WorkloadList
+		resources *listWorkloadResources
+		out       []metav1.TableRow
 	}{
 		"should print pending workload with owner crd and queue position": {
-			in: &kueue.WorkloadList{Items: []kueue.Workload{*pendingWl}},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl-pending", "ns1").
+						Queue("lq1").
+						Creation(creationTime).
+						OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid-1").
+						Obj(),
+				},
+			},
+			resources: &listWorkloadResources{
+				localQueues: map[string]*kueue.LocalQueue{
+					"ns1/lq1": utiltestingapi.MakeLocalQueue("lq1", "ns1").
+						ClusterQueue("cq-from-lq").
+						Obj(),
+				},
+				pendingWorkloads: map[workload.Reference]*visibility.PendingWorkload{
+					workload.NewReference("ns1", "wl-pending"): {
+						PositionInLocalQueue: 4,
+					},
+				},
+				apiResourceLists: map[string]*metav1.APIResourceList{
+					"batch/v1": {
+						APIResources: []metav1.APIResource{
+							{Kind: "Job", SingularName: "job"},
+						},
+					},
+				},
+			},
 			out: []metav1.TableRow{
 				{
 					Cells: []any{
@@ -101,17 +82,36 @@ func TestWorkloadPrint(t *testing.T) {
 						"job1",
 						kueue.LocalQueueName("lq1"),
 						"cq-from-lq",
-						strings.ToUpper(workload.Status(pendingWl)),
+						"PENDING",
 						"4",
 						"",
 						"60m",
 					},
-					Object: runtime.RawExtension{Object: pendingWl},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeWorkload("wl-pending", "ns1").
+							Queue("lq1").
+							Creation(creationTime).
+							OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid-1").
+							Obj(),
+					},
 				},
 			},
 		},
 		"should print admitted workload with running exec time": {
-			in: &kueue.WorkloadList{Items: []kueue.Workload{*admittedWl}},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl-admitted", "ns1").
+						Queue("lq1").
+						Creation(creationTime).
+						Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+						Condition(metav1.Condition{
+							Type:               kueue.WorkloadAdmitted,
+							Status:             metav1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(admittedTime),
+						}).
+						Obj(),
+				},
+			},
 			out: []metav1.TableRow{
 				{
 					Cells: []any{
@@ -120,17 +120,46 @@ func TestWorkloadPrint(t *testing.T) {
 						"",
 						kueue.LocalQueueName("lq1"),
 						"cq1",
-						strings.ToUpper(workload.Status(admittedWl)),
+						"ADMITTED",
 						"",
 						"30m",
 						"60m",
 					},
-					Object: runtime.RawExtension{Object: admittedWl},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeWorkload("wl-admitted", "ns1").
+							Queue("lq1").
+							Creation(creationTime).
+							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+							Condition(metav1.Condition{
+								Type:               kueue.WorkloadAdmitted,
+								Status:             metav1.ConditionTrue,
+								LastTransitionTime: metav1.NewTime(admittedTime),
+							}).
+							Obj(),
+					},
 				},
 			},
 		},
 		"should print finished workload with bounded exec time": {
-			in: &kueue.WorkloadList{Items: []kueue.Workload{*finishedWl}},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl-finished", "ns1").
+						Queue("lq1").
+						Creation(creationTime).
+						Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+						Condition(metav1.Condition{
+							Type:               kueue.WorkloadAdmitted,
+							Status:             metav1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(admittedTime),
+						}).
+						Condition(metav1.Condition{
+							Type:               kueue.WorkloadFinished,
+							Status:             metav1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(finishedTime),
+						}).
+						Obj(),
+				},
+			},
 			out: []metav1.TableRow{
 				{
 					Cells: []any{
@@ -139,12 +168,28 @@ func TestWorkloadPrint(t *testing.T) {
 						"",
 						kueue.LocalQueueName("lq1"),
 						"cq1",
-						strings.ToUpper(workload.Status(finishedWl)),
+						"FINISHED",
 						"",
 						"20m",
 						"60m",
 					},
-					Object: runtime.RawExtension{Object: finishedWl},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeWorkload("wl-finished", "ns1").
+							Queue("lq1").
+							Creation(creationTime).
+							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+							Condition(metav1.Condition{
+								Type:               kueue.WorkloadAdmitted,
+								Status:             metav1.ConditionTrue,
+								LastTransitionTime: metav1.NewTime(admittedTime),
+							}).
+							Condition(metav1.Condition{
+								Type:               kueue.WorkloadFinished,
+								Status:             metav1.ConditionTrue,
+								LastTransitionTime: metav1.NewTime(finishedTime),
+							}).
+							Obj(),
+					},
 				},
 			},
 		},
@@ -154,7 +199,7 @@ func TestWorkloadPrint(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newWorkloadTablePrinter().
 				WithClock(testingclock.NewFakeClock(testStartTime)).
-				WithResources(resources)
+				WithResources(tc.resources)
 			out := p.printWorkloadList(tc.in)
 			if diff := cmp.Diff(tc.out, out, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
 				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
@@ -166,8 +211,9 @@ func TestWorkloadPrint(t *testing.T) {
 func TestWorkloadPrintApiResourceTypeTruncation(t *testing.T) {
 	p := newWorkloadTablePrinter()
 	got := p.apiResourceType("verylongcustomresourcename", "example.kueue.x-k8s.io")
-	if !strings.HasSuffix(got, "...") || len(got) != crdTypeMaxLength+3 {
-		t.Errorf("Expected truncated type of length %d ending in '...', got %q", crdTypeMaxLength+3, got)
+	want := "verylongcustomresourcename.example.kueue..."
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected truncated type (-want,+got):\n%s", diff)
 	}
 }
 

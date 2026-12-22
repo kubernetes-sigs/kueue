@@ -18,7 +18,6 @@ package list
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 	"time"
 
@@ -36,52 +35,76 @@ func TestClusterQueuePrint(t *testing.T) {
 	testStartTime := time.Now()
 	creationTime := testStartTime.Add(-time.Hour).Truncate(time.Second)
 
-	activeCQ := utiltestingapi.MakeClusterQueue("cq1").
-		Cohort("cohort1").
-		Creation(creationTime).
-		PendingWorkloads(3).
-		AdmittedWorkloads(2).
-		Active(metav1.ConditionTrue).
-		Obj()
-
-	inactiveCQ := utiltestingapi.MakeClusterQueue("cq2").
-		Cohort("cohort2").
-		Creation(creationTime).
-		Active(metav1.ConditionFalse).
-		Obj()
-
-	noConditionCQ := utiltestingapi.MakeClusterQueue("cq3").
-		Creation(creationTime).
-		Obj()
-
 	testCases := map[string]struct {
 		in  *kueue.ClusterQueueList
 		out []metav1.TableRow
 	}{
 		"should print active cluster queue": {
-			in: &kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*activeCQ}},
+			in: &kueue.ClusterQueueList{
+				Items: []kueue.ClusterQueue{
+					*utiltestingapi.MakeClusterQueue("cq1").
+						Cohort("cohort1").
+						Creation(creationTime).
+						PendingWorkloads(3).
+						AdmittedWorkloads(2).
+						Active(metav1.ConditionTrue).
+						Obj(),
+				},
+			},
 			out: []metav1.TableRow{
 				{
-					Cells:  []any{"cq1", kueue.CohortReference("cohort1"), int32(3), int32(2), true, "60m"},
-					Object: runtime.RawExtension{Object: activeCQ},
+					Cells: []any{"cq1", kueue.CohortReference("cohort1"), int32(3), int32(2), true, "60m"},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeClusterQueue("cq1").
+							Cohort("cohort1").
+							Creation(creationTime).
+							PendingWorkloads(3).
+							AdmittedWorkloads(2).
+							Active(metav1.ConditionTrue).
+							Obj(),
+					},
 				},
 			},
 		},
 		"should print inactive cluster queue": {
-			in: &kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*inactiveCQ}},
+			in: &kueue.ClusterQueueList{
+				Items: []kueue.ClusterQueue{
+					*utiltestingapi.MakeClusterQueue("cq2").
+						Cohort("cohort2").
+						Creation(creationTime).
+						Active(metav1.ConditionFalse).
+						Obj(),
+				},
+			},
 			out: []metav1.TableRow{
 				{
-					Cells:  []any{"cq2", kueue.CohortReference("cohort2"), int32(0), int32(0), false, "60m"},
-					Object: runtime.RawExtension{Object: inactiveCQ},
+					Cells: []any{"cq2", kueue.CohortReference("cohort2"), int32(0), int32(0), false, "60m"},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeClusterQueue("cq2").
+							Cohort("cohort2").
+							Creation(creationTime).
+							Active(metav1.ConditionFalse).
+							Obj(),
+					},
 				},
 			},
 		},
 		"should print cluster queue without active condition as inactive": {
-			in: &kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*noConditionCQ}},
+			in: &kueue.ClusterQueueList{
+				Items: []kueue.ClusterQueue{
+					*utiltestingapi.MakeClusterQueue("cq3").
+						Creation(creationTime).
+						Obj(),
+				},
+			},
 			out: []metav1.TableRow{
 				{
-					Cells:  []any{"cq3", kueue.CohortReference(""), int32(0), int32(0), false, "60m"},
-					Object: runtime.RawExtension{Object: noConditionCQ},
+					Cells: []any{"cq3", kueue.CohortReference(""), int32(0), int32(0), false, "60m"},
+					Object: runtime.RawExtension{
+						Object: utiltestingapi.MakeClusterQueue("cq3").
+							Creation(creationTime).
+							Obj(),
+					},
 				},
 			},
 		},
@@ -102,23 +125,23 @@ func TestClusterQueuePrintObj(t *testing.T) {
 	testStartTime := time.Now()
 	creationTime := testStartTime.Add(-time.Hour).Truncate(time.Second)
 
-	cq := utiltestingapi.MakeClusterQueue("cq1").
-		Cohort("cohort1").
-		Creation(creationTime).
-		Active(metav1.ConditionTrue).
-		Obj()
-
 	t.Run("should print table output", func(t *testing.T) {
+		cq := utiltestingapi.MakeClusterQueue("cq1").
+			Cohort("cohort1").
+			Creation(creationTime).
+			Active(metav1.ConditionTrue).
+			Obj()
+
 		var buf bytes.Buffer
 		p := newClusterQueueTablePrinter().WithClock(testingclock.NewFakeClock(testStartTime)).WithHeaders(true)
 		if err := p.PrintObj(&kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*cq}}, &buf); err != nil {
 			t.Fatalf("PrintObj returned unexpected error: %v", err)
 		}
-		got := buf.String()
-		for _, want := range []string{"NAME", "COHORT", "cq1", "cohort1", "true", "60m"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("Expected output %q to contain %q", got, want)
-			}
+		want := `NAME   COHORT    PENDING WORKLOADS   ADMITTED WORKLOADS   ACTIVE   AGE
+cq1    cohort1   0                   0                    true     60m
+`
+		if diff := cmp.Diff(want, buf.String()); diff != "" {
+			t.Errorf("Unexpected output (-want,+got):\n%s", diff)
 		}
 	})
 
