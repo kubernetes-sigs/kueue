@@ -171,12 +171,13 @@ following cases:
   [Topology-Aware Scheduling](/docs/concepts/topology_aware_scheduling).
 - The Workload is a copy that [MultiKueue](/docs/concepts/multikueue) created in a
   worker cluster.
-- The Workload has not had all of its Pods ready yet, so its `PodsReady` condition
-  has not been `True`. This rule applies when
+- The Workload's `PodsReady` condition has not reached `True` since it was admitted
+  (once it reaches `True`, the Workload stays shrinkable even if it later loses
+  readiness). This rule applies when
   [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready) is enabled,
   which is the default. Kueue tracks the condition for each Workload slice, so the
-  rule applies again after the job scales up or grows back, until the new slice is
-  ready.
+  rule can apply again after the job scales up or grows back until the new slice
+  reaches `PodsReady=True`.
 - A [Configurable Preemptions](/docs/concepts/preemption/configurable_preemption)
   rule selected the Workload.
 - Shrinking the candidates does not make enough room for the pending Workload, or
