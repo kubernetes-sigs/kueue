@@ -17,38 +17,42 @@ limitations under the License.
 package listlimit
 
 import (
+	"os"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestListRequestLimit(t *testing.T) {
 	testCases := map[string]struct {
 		envValue *string
 		want     int64
-		wantErr  bool
+		wantErr  error
 	}{
 		"unset env var returns default limit": {
 			envValue: nil,
 			want:     DefaultListRequestLimit,
 		},
 		"empty env var returns default limit": {
-			envValue: new(string),
+			envValue: new(""),
 			want:     DefaultListRequestLimit,
 		},
 		"zero returns zero": {
-			envValue: strPtr("0"),
+			envValue: new("0"),
 			want:     0,
 		},
 		"positive integer returns parsed value": {
-			envValue: strPtr("250"),
+			envValue: new("250"),
 			want:     250,
 		},
 		"negative integer returns error": {
-			envValue: strPtr("-1"),
-			wantErr:  true,
+			envValue: new("-1"),
+			wantErr:  cmpopts.AnyError,
 		},
 		"non-integer returns error": {
-			envValue: strPtr("abc"),
-			wantErr:  true,
+			envValue: new("abc"),
+			wantErr:  cmpopts.AnyError,
 		},
 	}
 
@@ -56,21 +60,20 @@ func TestListRequestLimit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if tc.envValue == nil {
 				t.Setenv(KueuectlListRequestLimitEnvName, "")
+				if err := os.Unsetenv(KueuectlListRequestLimitEnvName); err != nil {
+					t.Fatalf("Failed to unset %s: %v", KueuectlListRequestLimitEnvName, err)
+				}
 			} else {
 				t.Setenv(KueuectlListRequestLimitEnvName, *tc.envValue)
 			}
 
-			got, err := ListRequestLimit()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("ListRequestLimit() error = %v, wantErr %v", err, tc.wantErr)
+			got, gotErr := ListRequestLimit()
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
-			if !tc.wantErr && got != tc.want {
-				t.Errorf("ListRequestLimit() = %d, want %d", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected limit (-want,+got):\n%s", diff)
 			}
 		})
 	}
-}
-
-func strPtr(s string) *string {
-	return &s
 }
