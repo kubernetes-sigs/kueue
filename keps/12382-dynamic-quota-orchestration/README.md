@@ -603,7 +603,8 @@ type CapacityDistribution struct {
 
     // excludedSubtreeRootQuotaRefs lists the ClusterQueues and Cohorts in the
     // subtree that keep the quota from spec.resourceGroups. An entry for a
-    // Cohort also excludes all ClusterQueues and Cohorts below that Cohort.
+    // Cohort in the subtree also excludes all ClusterQueues and Cohorts below
+    // that Cohort.
     // DQO does not write status.effectiveQuotas of an excluded object, and
     // removes the status.effectiveQuotas that it owns or can take over. DQO
     // does not distribute while another orchestrator owns
