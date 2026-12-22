@@ -43,10 +43,9 @@ var (
 
 var _ simulator.ClusterState = (*clusterStateAdapter)(nil)
 
-// clusterStateAdapter manages up to three instances of the scheduler-library cluster state:
-// - deep (created only when SchedulerLibraryDeepIntegration is enabled), providing a faithful representation of the cluster for deep integration,
-// - shallow, matching deep, meant to provide a separate Snapshot to be used in shallow integration,
-// - empty, representing the baseline state of the cluster without any Kueue-managed Pods present.
+// clusterStateAdapter for the scheduler-library ClusterState.
+// Manages separate, synchronized instances of ClusterState.
+//
 // Because the state objects can be accessed only by clusterStateAdapter and under a mutex lock,
 // the states should never become out-of-sync with respect to the Nodes and Pods shared between them.
 type clusterStateAdapter struct {
@@ -70,9 +69,9 @@ type managedState struct {
 // The adapter holds up to three instances of state.ClusterState:
 //   - shallow, approximating the cluster for shallow integration,
 //   - deep (created only when SchedulerLibraryDeepIntegration is enabled), approximating the cluster for deep integration, and
-//   - empty, simulating the state of the cluster without any Kueue-managed workloads, shared by both.
+//   - empty, simulating the state of the cluster without any Kueue-managed workloads, shared by both integration modes.
 //
-// Each is used to maintain a persistent snapshot of the state of the cluster,
+// Each is used to maintain a reusable snapshot of the state of the cluster,
 // synced on demand when NewSimulators is called.
 //
 // The adapter considers Pods as managed by Kueue only if they hold a non-empty
@@ -129,6 +128,10 @@ func newManagedState(ctx context.Context, sim *schedLibSimulator.SchedulingSimul
 }
 
 func (cs *clusterStateAdapter) NewSimulators(ctx context.Context, options ...simulator.Option) (simulator.Simulators, error) {
+	// TODO(#20928): implement once the adapter is populated via pkg/cache/scheduler.Cache from
+	// the TAS Node (SyncNodes/DeleteNodes) and PodUsage (SyncPods/DeletePods for real Pods)
+	// controllers, as well as the Workload and ClusterQueue controllers and Scheduler
+	// (SyncPods/DeletePods for virtual Pods).
 	return simulator.Simulators{}, errors.ErrUnsupported
 }
 
