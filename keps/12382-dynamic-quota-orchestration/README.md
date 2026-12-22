@@ -334,9 +334,11 @@ ClusterQueues that borrow from the excluded objects, above the capacity.
   `Distributed=True`.
   This condition can be stale, see
   [Condition `Distributed`](#condition-distributed-phase-2-quota-distribution).
-  After the change, check that the sum of the quotas in the subtree is not
-  above the aggregated capacity.
-  If the sum stays above the capacity, lower the quota of the excluded object
+  After the change, for each `(ResourceFlavor, resource)` pair of an
+  orchestrated flavor, check that the sum of the nominal quotas that Kueue uses
+  in the subtree (active `status.effectiveQuotas`, or `spec.resourceGroups`
+  when absent or inactive) is not above the aggregated capacity for that pair.
+  If a sum stays above the capacity, lower the quota of the excluded object
   again.
 
 #### An entry that matches no object has no effect
