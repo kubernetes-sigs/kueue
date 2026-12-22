@@ -136,7 +136,7 @@ func TestReconcileNodeFailureRecovery(t *testing.T) {
 			if !tc.noObservation {
 				cq.Status.EffectiveQuotas = &kueue.EffectiveQuotaStatus{
 					OrchestratorRef:          kueue.EffectiveQuotaStatusOrchestratorRef{Name: "dqo"},
-					LocalCapacityObservation: &kueue.LocalCapacityObservation{ProviderUID: "provider", NodeListResourceVersion: "100"},
+					LocalCapacityObservation: &kueue.LocalCapacityObservation{NodeListResourceVersion: "100"},
 				}
 			}
 			setupClusterQueue(ctx, t, cl, queues, cache, cq, false)

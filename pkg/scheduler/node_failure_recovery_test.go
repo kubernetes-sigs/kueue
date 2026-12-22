@@ -55,7 +55,6 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 		observation  string
 		nodeReady    corev1.ConditionStatus
 		nodeUID      string
-		providerUID  string
 		nodeMissing  bool
 		readerError  error
 		readerStalls bool
@@ -68,9 +67,6 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 		},
 		"an observation of the failed node allows normal assignment": {
 			observation: "101", nodeReady: corev1.ConditionUnknown, deadline: now.Add(time.Minute),
-		},
-		"a different provider can confirm the same failure": {
-			observation: "101", nodeReady: corev1.ConditionUnknown, providerUID: "new-provider", deadline: now.Add(time.Minute),
 		},
 		"a healthy predecessor with the same name keeps the workload pending": {
 			observation: "100", nodeReady: corev1.ConditionTrue, nodeUID: "old-worker-uid", deadline: now.Add(time.Minute), wantWait: true,
@@ -110,7 +106,7 @@ func TestWaitForNodeFailureQuota(t *testing.T) {
 			cq := &schdcache.ClusterQueueSnapshot{}
 			if tc.observation != "" {
 				cq.LocalCapacityObservation = &kueue.LocalCapacityObservation{
-					ProviderUID: cmp.Or(tc.providerUID, "provider"), NodeListResourceVersion: tc.observation,
+					NodeListResourceVersion: tc.observation,
 				}
 			}
 			var listCalled bool

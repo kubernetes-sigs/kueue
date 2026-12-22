@@ -98,10 +98,9 @@ func (r *Reconciler) reconcileDiscovery(ctx context.Context, orchestrator *kueue
 		capacity := capacityProvider.Status.Capacity
 		aggregateProviderCapacity(capacity, capacityProvider.Spec.OrchestratedFlavors, providerContribution.EffectiveCapacityMultiplier, aggregatedCapacity)
 		if observeLocalCapacity && capacityProvider.Spec.ControllerName == localcapacity.ControllerName &&
-			capacityProvider.UID != "" && capacity != nil && capacity.NodeListResourceVersion != nil &&
+			capacity != nil && capacity.NodeListResourceVersion != nil &&
 			*capacity.NodeListResourceVersion != "" {
 			observation = &kueue.LocalCapacityObservation{
-				ProviderUID:             string(capacityProvider.UID),
 				NodeListResourceVersion: *capacity.NodeListResourceVersion,
 			}
 		}

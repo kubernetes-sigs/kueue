@@ -1002,7 +1002,6 @@ func TestClusterQueueLocalCapacityObservation(t *testing.T) {
 	quota := &kueue.EffectiveQuotaStatus{
 		OrchestratorRef: kueue.EffectiveQuotaStatusOrchestratorRef{Name: "dqo"},
 		LocalCapacityObservation: &kueue.LocalCapacityObservation{
-			ProviderUID:             "local-provider",
 			NodeListResourceVersion: "100",
 		},
 	}

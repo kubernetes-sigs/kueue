@@ -40,8 +40,8 @@ import (
 
 func TestEffectiveQuotaUpdatePlanLocalCapacityObservation(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, true)
-	oldObservation := &kueue.LocalCapacityObservation{ProviderUID: "provider", NodeListResourceVersion: "10"}
-	newObservation := &kueue.LocalCapacityObservation{ProviderUID: "provider", NodeListResourceVersion: "11"}
+	oldObservation := &kueue.LocalCapacityObservation{NodeListResourceVersion: "10"}
+	newObservation := &kueue.LocalCapacityObservation{NodeListResourceVersion: "11"}
 	flavor := utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()
 	oldQuotas := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*flavor)).Obj()
 	oldQuotas.LocalCapacityObservation = oldObservation

@@ -693,15 +693,8 @@ spec:
                         maxLength: 128
                         minLength: 1
                         type: string
-                      providerUID:
-                        description: providerUID identifies the local CapacityProvider
-                          instance.
-                        maxLength: 128
-                        minLength: 1
-                        type: string
                     required:
                     - nodeListResourceVersion
-                    - providerUID
                     type: object
                   orchestratorRef:
                     description: orchestratorRef identifies the component managing

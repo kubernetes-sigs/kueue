@@ -417,14 +417,8 @@ type EffectiveQuotaStatus struct {
 	LocalCapacityObservation *LocalCapacityObservation `json:"localCapacityObservation,omitempty"`
 }
 
-// LocalCapacityObservation identifies the provider and its capacity input.
+// LocalCapacityObservation identifies the Node snapshot used to compute effective quota.
 type LocalCapacityObservation struct {
-	// providerUID identifies the local CapacityProvider instance.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=128
-	ProviderUID string `json:"providerUID,omitempty"`
-
 	// nodeListResourceVersion is the opaque resource version of the Node list
 	// used to compute effective quota.
 	// +required

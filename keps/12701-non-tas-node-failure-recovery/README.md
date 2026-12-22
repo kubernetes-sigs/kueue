@@ -188,7 +188,7 @@ failure. The presence of effective quota on the ClusterQueue API is also
 insufficient because the scheduler cache updates independently.
 
 The proposed Alpha design is to carry the opaque Node LIST resource version
-and provider identity through the effective quota. This requires a consistent
+through the effective quota. This requires a consistent
 Node LIST with a resource version supplied by the API server. Before using
 the early path, verify in that exact Node snapshot that the node has the
 recorded UID and the recorded unhealthy Ready transition. An absent node or
@@ -263,12 +263,6 @@ The v1beta2 `ClusterQueue.status.effectiveQuotas` gains:
 LocalCapacityObservation *LocalCapacityObservation `json:"localCapacityObservation,omitempty"`
 
 type LocalCapacityObservation struct {
-	// providerUID identifies the local CapacityProvider instance.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=128
-	ProviderUID string `json:"providerUID,omitempty"`
-
 	// nodeListResourceVersion is the opaque resource version of the Node list
 	// used to compute effective quota.
 	// +required

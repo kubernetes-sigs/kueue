@@ -1817,7 +1817,7 @@ which the kueue controller manager is running. The config should be stored in th
 - [EffectiveQuotaStatus](#kueue-x-k8s-io-v1beta2-EffectiveQuotaStatus)
 
 
-<p>LocalCapacityObservation identifies the provider and its capacity input.</p>
+<p>LocalCapacityObservation identifies the Node snapshot used to compute effective quota.</p>
 
 
 <table class="table">
@@ -1825,13 +1825,6 @@ which the kueue controller manager is running. The config should be stored in th
 <tbody>
     
   
-<tr><td><code>providerUID</code> <B>[Required]</B><br/>
-<code>string</code>
-</td>
-<td>
-   <p>providerUID identifies the local CapacityProvider instance.</p>
-</td>
-</tr>
 <tr><td><code>nodeListResourceVersion</code> <B>[Required]</B><br/>
 <code>string</code>
 </td>

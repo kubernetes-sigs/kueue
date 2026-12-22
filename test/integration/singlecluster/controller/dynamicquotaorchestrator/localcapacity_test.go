@@ -411,7 +411,6 @@ var _ = ginkgo.Describe("Local-capacity CapacityProvider controller", ginkgo.Lab
 			g.Expect(effectiveGPUQuota(g, cq)).To(gomega.Equal("16"))
 			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
 			g.Expect(observation).NotTo(gomega.BeNil())
-			g.Expect(observation.ProviderUID).To(gomega.Equal(string(provider.UID)))
 			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.BeEmpty())
 			beforeFailure = observation.NodeListResourceVersion
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())

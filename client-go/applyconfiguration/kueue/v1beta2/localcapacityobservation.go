@@ -21,10 +21,8 @@ package v1beta2
 // LocalCapacityObservationApplyConfiguration represents a declarative configuration of the LocalCapacityObservation type for use
 // with apply.
 //
-// LocalCapacityObservation identifies the provider and its capacity input.
+// LocalCapacityObservation identifies the Node snapshot used to compute effective quota.
 type LocalCapacityObservationApplyConfiguration struct {
-	// providerUID identifies the local CapacityProvider instance.
-	ProviderUID *string `json:"providerUID,omitempty"`
 	// nodeListResourceVersion is the opaque resource version of the Node list
 	// used to compute effective quota.
 	NodeListResourceVersion *string `json:"nodeListResourceVersion,omitempty"`
@@ -34,14 +32,6 @@ type LocalCapacityObservationApplyConfiguration struct {
 // apply.
 func LocalCapacityObservation() *LocalCapacityObservationApplyConfiguration {
 	return &LocalCapacityObservationApplyConfiguration{}
-}
-
-// WithProviderUID sets the ProviderUID field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the ProviderUID field is set to the value of the last call.
-func (b *LocalCapacityObservationApplyConfiguration) WithProviderUID(value string) *LocalCapacityObservationApplyConfiguration {
-	b.ProviderUID = &value
-	return b
 }
 
 // WithNodeListResourceVersion sets the NodeListResourceVersion field in the declarative configuration to the given value
