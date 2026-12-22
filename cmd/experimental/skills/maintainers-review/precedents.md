@@ -249,7 +249,7 @@ Raised by: mimowo, tenzen-y, sohankunkerkar.
 - tenzen-y on [#17781](https://github.com/kubernetes-sigs/kueue/pull/17781#discussion_r4645895869): "To clarify, all new alpha logic should be guarded by a feature gate."
 - mimowo on [#5861](https://github.com/kubernetes-sigs/kueue/pull/5861#discussion_r2184621304): "nit, First check feature gate to ensure any "new" functions are not called when disabled"
 - sohankunkerkar on [#14802](https://github.com/kubernetes-sigs/kueue/issues/14802#issuecomment-5479169504): "behind a gate since it changes assignment for existing pod groups."
-### MR-G2 [simple] Standard gate stages and entries
+### MR-G2 Standard gate stages and entries
 
 Raised by: mimowo, tenzen-y.
 

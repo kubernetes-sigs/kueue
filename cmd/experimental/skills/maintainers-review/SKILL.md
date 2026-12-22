@@ -1,6 +1,6 @@
 ---
 name: maintainers-review
-description: Write and self-review Kueue changes against the review bar of Kueue maintainers, distilled from their real review comments. Use before pushing or opening a PR, when addressing review comments, or when asked to review a PR "like a maintainer".
+description: Write and self-review Kueue changes against the review bar of Kueue maintainers, distilled from their real review comments. Use before pushing or opening a PR, or when addressing review comments on your own PR.
 license: Apache-2.0
 metadata:
   copyright: The Kubernetes Authors
@@ -36,10 +36,6 @@ rule. You don't need it to apply a rule.
 - **When a checklist line is not enough.** Open only the file for that section (for
   example [rules/K.md](rules/K.md)) and read only the rule's entry. Search for its heading,
   for example `### MR-K4`.
-- **Reviewing a PR.** Report a violation with its rule ID (for example `MR-H4`) and the file
-  and line, only where the diff breaks the rule. Cite the rule and its precedent in place of
-  claiming that a named maintainer would object. Don't read all of
-  [precedents.md](precedents.md): search it for the rule's heading, for example `### MR-H4`.
 - **Checks.** Run [kueue-go-lint](../kueue-go-lint/SKILL.md) and
   [kueue-verify](../kueue-verify/SKILL.md). The checklist leaves out what they already
   check.
@@ -120,7 +116,7 @@ ask for it in two or more PRs, or when it states an explicit project policy.
 ### G. Feature gates, API, upgrades
 
 - [ ] `MR-G1` Gate new Alpha logic and changes to existing objects; check the gate first. See [feature-gated-code](../reviewer/feature-gated-code/SKILL.md).
-- [ ] `MR-G2` [simple] Alpha off, Beta on; one versioned gate line named by scope.
+- [ ] `MR-G2` Alpha off, Beta on; agree on the stage of a bug-fix gate; one versioned gate line named by scope.
 - [ ] `MR-G3` Add the smallest API a user story needs; one mechanism per user story.
 - [ ] `MR-G4` Follow Kubernetes API conventions; one representation per Workload state.
 - [ ] `MR-G5` Validate strictly; rejecting what worked before needs a restoring gate (CRDs: in the webhook; configuration: in startup validation) and ACTION REQUIRED.

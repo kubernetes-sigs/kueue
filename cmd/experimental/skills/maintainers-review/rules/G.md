@@ -17,12 +17,12 @@ inside an Alpha feature, unless the KEP gives the sub-feature its own lifecycle,
 example because it follows a Kubernetes feature that graduates separately. Then declare
 the dependency in `defaultFeatureGateDependencies`.
 
-### MR-G2 [simple] Standard gate stages and entries
+### MR-G2 Standard gate stages and entries
 
-Alpha is off by default, Beta is on. On main, a bug-fix gate is Beta, on by default. A
-cherry-pick can switch the gate to Alpha, off, on the release branches; maintainers ask
-for this for risky fixes. Agree on the stage for each branch in the cherry-pick plan
-(MR-I5). In `pkg/features/kube_features.go`, add one versioned line
+Alpha is off by default, Beta is on. A bug-fix gate is often Beta, on by default, but a
+risky fix can stay Alpha, off, also on main (for example `PrioritizePreemptorWorkloads`).
+A cherry-pick can switch the gate to Alpha, off, on the release branches. Agree on the
+stage for each branch with the reviewer and in the cherry-pick plan (MR-I5). In `pkg/features/kube_features.go`, add one versioned line
 with the next unreleased minor version, `// owner:` and `// kep:` (or `// issue:`)
 comments, and name the gate
 after its real scope with the area prefix (`TAS…`, `MultiKueue…`).
