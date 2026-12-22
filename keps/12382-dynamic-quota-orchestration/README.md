@@ -1088,7 +1088,7 @@ current state. Successful updates remain in effect.
 
 `spec.capacityDistribution.excludedSubtreeRootQuotaRefs` lists the ClusterQueues
 and Cohorts in the subtree that keep the quota from `spec.resourceGroups`.
-An entry for a Cohort also excludes all ClusterQueues and Cohorts below it.
+An entry for a Cohort in the subtree also excludes all ClusterQueues and Cohorts below it.
 The excluded objects stay in the Cohort tree, so they borrow and lend as before.
 
 #### Validation
