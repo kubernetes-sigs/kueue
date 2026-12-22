@@ -1131,6 +1131,9 @@ It distributes the rest to the other objects in the subtree, see
 [Proportional distribution and rounding](#proportional-distribution-and-rounding).
 If the excluded quotas are higher than the aggregated capacity, the other
 objects get zero.
+A successful distribution still reports `Distributed=True` in this case.
+Beta re-evaluates reporting when excluded quotas exceed the aggregated
+capacity.
 
 For example, the aggregated capacity is `15000`, and the nominal quotas are
 `10000` for `critical`, `6000` for `cq1` and `4000` for `cq2`.
@@ -1532,8 +1535,9 @@ exclusion adds no dependency on the kubelet or on a Job controller.
   single positive reason, based on user feedback.
 - Re-evaluate the idea for DQO scaling borrowing or lending limit.
 - Re-evaluate the exclusion API with user feedback: selecting objects by
-  labels, reporting entries that match no object, and letting another
-  orchestrator manage an excluded subtree.
+  labels, reporting entries that match no object, reporting when excluded
+  quotas exceed the aggregated capacity, and letting another orchestrator
+  manage an excluded subtree.
 - Revisit and refine the condition types, reasons, and state transitions across `CapacityProvider` and `DynamicQuotaOrchestrator` (and evaluate introducing dedicated `ClusterQueue`/`Cohort` status conditions) based on operational feedback.
 
 #### Stable
