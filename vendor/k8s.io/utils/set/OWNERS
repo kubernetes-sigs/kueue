@@ -1,8 +1,10 @@
 # See the OWNERS docs at https://go.k8s.io/owners
 
 reviewers:
-  - logicalhan
+  - skitt
   - thockin
 approvers:
-  - logicalhan
+  - skitt
   - thockin
+emeritus_approvers:
+  - logicalhan
