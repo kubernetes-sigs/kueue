@@ -50,12 +50,16 @@ type celDeviceMatcher struct {
 }
 
 func newCELDeviceMatcher(cl client.Client, devices []dracel.Device, requests []celDeviceRequest, basePath *field.Path) *celDeviceMatcher {
+	return newCELDeviceMatcherWithCache(cl, devices, requests, basePath, make(map[string]*resourcev1.DeviceClass))
+}
+
+func newCELDeviceMatcherWithCache(cl client.Client, devices []dracel.Device, requests []celDeviceRequest, basePath *field.Path, classCache map[string]*resourcev1.DeviceClass) *celDeviceMatcher {
 	m := &celDeviceMatcher{
 		cl:           cl,
 		devices:      devices,
 		requests:     requests,
 		basePath:     basePath,
-		classCache:   make(map[string]*resourcev1.DeviceClass),
+		classCache:   classCache,
 		alternatives: make([][]*celAlternativeMatcher, len(requests)),
 		used:         make([]bool, len(devices)),
 	}
@@ -89,25 +93,36 @@ const (
 // or when it reaches maxCELSearchSteps: kube-scheduler still decides per node, and a
 // retry would stop at the same limit.
 func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
+	_, shortage, errs := m.checkNode(ctx)
+	if shortage != nil {
+		return append(errs, shortage)
+	}
+	return errs
+}
+
+// checkNode evaluates the claim against this matcher's device slice and separates
+// real errors (CEL evaluation, compilation, or DeviceClass lookup failures) from
+// a device shortage so callers can check multiple candidate nodes independently.
+func (m *celDeviceMatcher) checkNode(ctx context.Context) (bool, *field.Error, field.ErrorList) {
 	shortage, errs := m.takeFirstMatches(ctx)
 	if shortage == nil {
-		return errs
+		return len(errs) == 0, nil, errs
 	}
 	// The search would stop at the same error.
 	if errs != nil {
-		return append(errs, shortage)
+		return false, shortage, errs
 	}
 	clear(m.used)
 	found, errs := m.search(ctx, 0)
 	if found {
-		return nil
+		return true, nil, nil
 	}
 	if m.outOfSteps() {
 		ctrl.LoggerFrom(ctx).V(3).Info("CEL device search reached its step limit, letting the claim through",
 			"maxSteps", maxCELSearchSteps, "shortage", shortage.Field)
-		return nil
+		return true, nil, nil
 	}
-	return append(errs, shortage)
+	return false, shortage, errs
 }
 
 // takeFirstMatches gives each request in turn its first matching devices. It

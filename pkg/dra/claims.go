@@ -27,13 +27,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
+	"sigs.k8s.io/kueue/pkg/util/taints"
 )
 
 // celCache is a package-level CEL compilation cache that avoids recompiling
@@ -342,7 +345,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 				claimPath := field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j)
 				deviceErrs := validateDeviceClassesExist(ctx, cl, spec, claimPath)
 				if len(deviceErrs) == 0 {
-					deviceErrs = validateCELSelectorsAgainstDevices(ctx, cl, sliceCache, mapper, spec, claimPath)
+					deviceErrs = validateCELSelectorsAgainstDevices(ctx, cl, sliceCache, mapper, &ps.Template.Spec, spec, claimPath)
 				}
 				if len(deviceErrs) > 0 {
 					for _, deviceErr := range deviceErrs {
@@ -506,22 +509,169 @@ func evaluateSelectorsOnDevice(ctx context.Context, selectors []dracel.Compilati
 	return true, nil
 }
 
+func toCELDevice(driver string, dev *resourcev1.Device) dracel.Device {
+	return dracel.Device{
+		Driver:                   driver,
+		AllowMultipleAllocations: dev.AllowMultipleAllocations,
+		Attributes:               dev.Attributes,
+		Capacity:                 dev.Capacity,
+	}
+}
+
 // buildDeviceListFromSlices extracts, in listing order, the devices from the
 // pools that the DRA allocator can allocate from.
 func buildDeviceListFromSlices(ctx context.Context, slices []resourcev1.ResourceSlice) []dracel.Device {
+	return buildDeviceListForPodSpec(eligibleSlices(ctx, slices), nil)
+}
+
+// buildDeviceListForPodSpec extracts devices from eligible slices, excluding
+// devices explicitly bound to another node when podSpec.NodeName is set.
+func buildDeviceListForPodSpec(eligible []*resourcev1.ResourceSlice, podSpec *corev1.PodSpec) []dracel.Device {
+	pinnedNode := ""
+	if podSpec != nil {
+		pinnedNode = podSpec.NodeName
+	}
 	var devices []dracel.Device
-	for _, slice := range eligibleSlices(ctx, slices) {
+	for _, slice := range eligible {
+		perDevice := slice.Spec.PerDeviceNodeSelection != nil && *slice.Spec.PerDeviceNodeSelection
+		if !perDevice && pinnedNode != "" && slice.Spec.NodeName != nil && *slice.Spec.NodeName != "" && *slice.Spec.NodeName != pinnedNode {
+			continue
+		}
 		for j := range slice.Spec.Devices {
 			dev := &slice.Spec.Devices[j]
-			devices = append(devices, dracel.Device{
-				Driver:                   slice.Spec.Driver,
-				AllowMultipleAllocations: dev.AllowMultipleAllocations,
-				Attributes:               dev.Attributes,
-				Capacity:                 dev.Capacity,
-			})
+			if perDevice && pinnedNode != "" && dev.NodeName != nil && *dev.NodeName != "" && *dev.NodeName != pinnedNode {
+				continue
+			}
+			devices = append(devices, toCELDevice(slice.Spec.Driver, dev))
 		}
 	}
 	return devices
+}
+
+// filterNodesForPodSpec returns the subset of nodes that satisfy the PodSpec's
+// NodeName, NodeSelector, required NodeAffinity, and Tolerations constraints.
+func filterNodesForPodSpec(ctx context.Context, nodes []corev1.Node, podSpec *corev1.PodSpec) []corev1.Node {
+	if podSpec == nil {
+		return nodes
+	}
+	logger := ctrl.LoggerFrom(ctx)
+	reqAffinity := nodeaffinity.GetRequiredNodeAffinity(&corev1.Pod{Spec: *podSpec})
+	allowed := make([]corev1.Node, 0, len(nodes))
+	for i := range nodes {
+		node := &nodes[i]
+		if podSpec.NodeName != "" && node.Name != podSpec.NodeName {
+			continue
+		}
+		if match, err := reqAffinity.Match(node); err != nil || !match {
+			continue
+		}
+		if taints.FindUntoleratedSchedulingTaint(logger, node.Spec.Taints, podSpec.Tolerations, false) != nil {
+			continue
+		}
+		allowed = append(allowed, *node)
+	}
+	return allowed
+}
+
+func nodeSelectionMatches(
+	node *corev1.Node,
+	nodeName *string,
+	allNodes *bool,
+	nodeSelector *corev1.NodeSelector,
+	selectorCache map[*corev1.NodeSelector]*nodeaffinity.NodeSelector,
+) bool {
+	if nodeName != nil && *nodeName != "" {
+		return *nodeName == node.Name
+	}
+	if allNodes != nil && *allNodes {
+		return true
+	}
+	if nodeSelector != nil {
+		ns, ok := selectorCache[nodeSelector]
+		if !ok {
+			compiled, err := nodeaffinity.NewNodeSelector(nodeSelector)
+			if err != nil {
+				selectorCache[nodeSelector] = nil
+				return false
+			}
+			ns = compiled
+			selectorCache[nodeSelector] = ns
+		}
+		if ns == nil {
+			return false
+		}
+		return ns.Match(node)
+	}
+	return true
+}
+
+func devicesForNode(
+	eligible []*resourcev1.ResourceSlice,
+	node *corev1.Node,
+	selectorCache map[*corev1.NodeSelector]*nodeaffinity.NodeSelector,
+) []dracel.Device {
+	var devices []dracel.Device
+	for _, slice := range eligible {
+		if slice.Spec.PerDeviceNodeSelection != nil && *slice.Spec.PerDeviceNodeSelection {
+			for j := range slice.Spec.Devices {
+				dev := &slice.Spec.Devices[j]
+				if nodeSelectionMatches(node, dev.NodeName, dev.AllNodes, dev.NodeSelector, selectorCache) {
+					devices = append(devices, toCELDevice(slice.Spec.Driver, dev))
+				}
+			}
+			continue
+		}
+		if !nodeSelectionMatches(node, slice.Spec.NodeName, slice.Spec.AllNodes, slice.Spec.NodeSelector, selectorCache) {
+			continue
+		}
+		for j := range slice.Spec.Devices {
+			devices = append(devices, toCELDevice(slice.Spec.Driver, &slice.Spec.Devices[j]))
+		}
+	}
+	return devices
+}
+
+// checkCELPerNode evaluates the claim's CEL requests on each allowed node.
+// A CEL runtime error on any allowed node is preserved because kube-scheduler
+// aborts scheduling when its DRA filter errors on a node it evaluates.
+func checkCELPerNode(
+	ctx context.Context,
+	cl client.Client,
+	eligible []*resourcev1.ResourceSlice,
+	allowedNodes []corev1.Node,
+	celReqs []celDeviceRequest,
+	basePath *field.Path,
+) field.ErrorList {
+	classCache := make(map[string]*resourcev1.DeviceClass)
+	selectorCache := make(map[*corev1.NodeSelector]*nodeaffinity.NodeSelector)
+
+	anyNodeFits := false
+	var firstShortage *field.Error
+	for i := range allowedNodes {
+		nodeDevices := devicesForNode(eligible, &allowedNodes[i], selectorCache)
+		if len(nodeDevices) == 0 {
+			continue
+		}
+		matched, shortage, errs := newCELDeviceMatcherWithCache(cl, nodeDevices, celReqs, basePath, classCache).checkNode(ctx)
+		if len(errs) > 0 {
+			if shortage != nil {
+				return append(errs, shortage)
+			}
+			return errs
+		}
+		if matched {
+			anyNodeFits = true
+		} else if firstShortage == nil {
+			firstShortage = shortage
+		}
+	}
+	if anyNodeFits {
+		return nil
+	}
+	if firstShortage != nil {
+		return field.ErrorList{firstShortage}
+	}
+	return newCELDeviceMatcherWithCache(cl, nil, celReqs, basePath, classCache).check(ctx)
 }
 
 // resolveAndCompileDeviceClass fetches and compiles selectors for a DeviceClass, using cache.
@@ -577,6 +727,7 @@ func validateCELSelectorsAgainstDevices(
 	cl client.Client,
 	sliceCache *ResourceSliceCache,
 	mapper *ResourceMapper,
+	podSpec *corev1.PodSpec,
 	claimSpec *resourcev1.ResourceClaimSpec,
 	basePath *field.Path,
 ) field.ErrorList {
@@ -633,7 +784,16 @@ func validateCELSelectorsAgainstDevices(
 		}
 	}
 
-	return newCELDeviceMatcher(cl, buildDeviceListFromSlices(ctx, collectedSlices), celReqs, basePath).check(ctx)
+	eligible := eligibleSlices(ctx, collectedSlices)
+	nodes, err := sliceCache.ListNodes(ctx)
+	if err != nil {
+		return field.ErrorList{field.InternalError(basePath, fmt.Errorf("failed to list Nodes: %w", err))}
+	}
+	if len(nodes) == 0 {
+		return newCELDeviceMatcher(cl, buildDeviceListForPodSpec(eligible, podSpec), celReqs, basePath).check(ctx)
+	}
+	allowedNodes := filterNodesForPodSpec(ctx, nodes, podSpec)
+	return checkCELPerNode(ctx, cl, eligible, allowedNodes, celReqs, basePath)
 }
 
 // MergeDRAResources merges src into dst, summing resource quantities for

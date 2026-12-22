@@ -19,6 +19,7 @@ package dra
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -29,16 +30,18 @@ type DriverReference string
 
 const allDriversKey DriverReference = ""
 
-// ResourceSliceCache is a request-scoped cache for ResourceSlice listings.
+// ResourceSliceCache is a request-scoped cache for ResourceSlice and Node listings.
 // It is created once per workload reconciliation and passed to both the CEL
 // validation and counter processing paths to avoid duplicate API calls and
-// ensure a consistent snapshot of ResourceSlices within a single reconciliation.
+// ensure a consistent snapshot within a single reconciliation.
 type ResourceSliceCache struct {
 	client client.Client
 	// cachedSlices maps a DriverReference to its cached ResourceSlice listing.
 	// The sentinel key allDriversKey ("") stores the result of an unfiltered
 	// listing used as a fallback for DeviceClasses without counter sources.
 	cachedSlices map[DriverReference][]resourcev1.ResourceSlice
+	cachedNodes  []corev1.Node
+	nodesLoaded  bool
 }
 
 // NewResourceSliceCache creates a new ResourceSliceCache.
@@ -88,4 +91,19 @@ func (c *ResourceSliceCache) ListAll(ctx context.Context) ([]resourcev1.Resource
 	}
 	c.cachedSlices[allDriversKey] = sliceList.Items
 	return sliceList.Items, nil
+}
+
+// ListNodes returns all Nodes in the cluster. Results are cached for subsequent
+// calls within the same reconciliation.
+func (c *ResourceSliceCache) ListNodes(ctx context.Context) ([]corev1.Node, error) {
+	if c.nodesLoaded {
+		return c.cachedNodes, nil
+	}
+	var nodeList corev1.NodeList
+	if err := c.client.List(ctx, &nodeList); err != nil {
+		return nil, err
+	}
+	c.cachedNodes = nodeList.Items
+	c.nodesLoaded = true
+	return c.cachedNodes, nil
 }

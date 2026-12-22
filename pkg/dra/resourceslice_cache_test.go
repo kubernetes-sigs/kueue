@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -205,5 +206,45 @@ func TestResourceSliceCache_ListByDriverThenListByDriverDifferent(t *testing.T) 
 	}
 	if listCallCount != 2 {
 		t.Errorf("expected still 2 API calls (gpu cached), got %d", listCallCount)
+	}
+}
+
+func TestResourceSliceCache_ListNodes(t *testing.T) {
+	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
+	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}
+
+	var listCalls int
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(node1, node2).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.NodeList); ok {
+					listCalls++
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	ctx := t.Context()
+	cache := NewResourceSliceCache(cl)
+
+	got1, err := cache.ListNodes(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error on first ListNodes: %v", err)
+	}
+	if len(got1) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(got1))
+	}
+
+	got2, err := cache.ListNodes(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error on second ListNodes: %v", err)
+	}
+	if diff := cmp.Diff(got1, got2, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+		t.Errorf("cached nodes mismatch (-first +second):\n%s", diff)
+	}
+	if listCalls != 1 {
+		t.Errorf("expected 1 Node List API call, got %d", listCalls)
 	}
 }
