@@ -80,12 +80,12 @@ func NewWASClusterStateAdapter(
 	ctx context.Context,
 	restConfig *rest.Config,
 ) (simulator.ClusterState, error) {
-	if adapter, err := newWASClusterStateAdapter(ctx, restConfig); err != nil {
+	adapter, err := newWASClusterStateAdapter(ctx, restConfig)
+	if err != nil {
 		// Return interface-typed ClusterState to enable nil-safe operations.
 		return nil, err
-	} else {
-		return adapter, nil
 	}
+	return adapter, nil
 }
 
 func newWASClusterStateAdapter(
@@ -251,11 +251,11 @@ func (ms *managedState) syncNode(ctx context.Context, old, new *corev1.Node) (er
 	log := ctrl.LoggerFrom(ctx)
 	switch {
 	case old != nil && new != nil:
-		ms.ClusterState.Cache.UpdateNode(log, old, new)
+		ms.Cache.UpdateNode(log, old, new)
 	case old == nil && new != nil:
-		ms.ClusterState.Cache.AddNode(log, new)
+		ms.Cache.AddNode(log, new)
 	case old != nil && new == nil:
-		err = ms.ClusterState.Cache.RemoveNode(log, old)
+		err = ms.Cache.RemoveNode(log, old)
 	}
 	return
 }
@@ -273,21 +273,21 @@ func (ms *managedState) syncPod(ctx context.Context, old, new *corev1.Pod) error
 		new = nil
 	}
 	if old != nil && new != nil && old.Spec.NodeName == new.Spec.NodeName && old.UID == new.UID {
-		return ms.ClusterState.Cache.UpdatePod(log, old, new)
+		return ms.Cache.UpdatePod(log, old, new)
 	}
 
 	if old != nil {
-		if err := ms.ClusterState.Cache.RemovePod(log, old); err != nil {
+		if err := ms.Cache.RemovePod(log, old); err != nil {
 			return err
 		}
 	}
 	if new != nil {
-		if err := ms.ClusterState.Cache.AddPod(log, new); err != nil {
+		if err := ms.Cache.AddPod(log, new); err != nil {
 			if old != nil {
 				// Re-adding old should never fail due to
 				// - ClusterState access restrictions on clusterStateAdapter,
 				// - the fact that at this point the removal of old has succeeded.
-				err = errors.Join(err, ms.ClusterState.Cache.AddPod(log, old))
+				err = errors.Join(err, ms.Cache.AddPod(log, old))
 			}
 			return err
 		}

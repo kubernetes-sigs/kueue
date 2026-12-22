@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -781,7 +782,7 @@ func TestClusterStateAdapter_ConcurrentAccess(t *testing.T) {
 		wg.Go(func() {
 			nodeName := fmt.Sprintf("node-%d", w)
 			for i := range iterations {
-				node := makeTestNode(nodeName, "zone-a", fmt.Sprintf("%d", i+1), "10")
+				node := makeTestNode(nodeName, "zone-a", strconv.Itoa(i+1), "10")
 				if err := cs.SyncNodes(ctx, node); err != nil {
 					t.Errorf("SyncNodes() unexpected error: %v", err)
 				}
