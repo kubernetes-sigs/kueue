@@ -816,7 +816,8 @@ const (
 
   // PreemptionAlgorithmConfigurable evaluates candidates according to the candidateSelectors
   // of this rule only, and orders candidates using the default ordering for each trigger tier
-  // separately.
+  // separately. Dynamic selectors (such as quota) are re-evaluated after each picked
+  // preemption candidate so that all subsequent candidates are still valid.
   PreemptionAlgorithmConfigurable PreemptionAlgorithm = "Configurable"
 )
 
@@ -834,7 +835,8 @@ type PreemptionConfigPreemptionRule struct {
   // algorithm selects how the candidates of this rule are searched.
   // - Configurable (default): evaluates candidates according to the candidateSelectors of
   //   this rule only, and orders candidates using the default ordering for each trigger tier
-  //   separately.
+  //   separately. Dynamic selectors (such as quota) are re-evaluated after each picked
+  //   preemption candidate so that all subsequent candidates are still valid.
   // - BuiltIn: first filters candidates via candidateSelectors, then uses the built-in
   //   classical or Fair Sharing preemption algorithm to further narrow them down and order
   //   them, preserving that algorithm's candidate order, Fair Sharing checks, and preemption
@@ -908,7 +910,8 @@ Rules extend the pool of preemption candidates incrementally in tiers based on t
 After evaluating each tier, the scheduler simulates whether the preemptor workload can be scheduled with the accumulated candidate pool. If scheduling succeeds, evaluation stops and preemption proceeds using the minimal candidate set. Otherwise, the pool is expanded with candidates from the next trigger tier.
 
 For an attempt that rolls back instead of accumulating victims across tiers, group rules into [isolated passes](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022).
-BuiltIn rules follow the same tiers, and no tier mixes BuiltIn and Configurable rules (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
+BuiltIn rules follow the same tiers, and no tier mixes BuiltIn and Configurable rules.
+If multiple trigger tiers contain BuiltIn rules, the built-in algorithm runs separately for each such tier to select candidates (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
 
 > [!NOTE]
 > **Relationship with Dynamic Resource Allocation (DRA)**:
@@ -1619,7 +1622,6 @@ Admission order, DRS accounting, and incoming preemptions from other ClusterQueu
     The default pass counts as a pass.
 - Passes:
   - Rejects `passes[].ruleNames` entries that are not defined in `spec.rules`.
-- Both `quota: BorrowingFromPreemptorSubtree` on BuiltIn rules and `preemptorBorrowing: Forbidden` on passes with BuiltIn rules are allowed when global Fair Sharing is on.
 
 **`ClusterQueue` validating webhook:**
 
@@ -1724,7 +1726,6 @@ to implement this enhancement.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with a Configurable rule in the same pass.
-   - With global Fair Sharing on, allow both `quota: BorrowingFromPreemptorSubtree` on BuiltIn rules and `preemptorBorrowing: Forbidden` on passes with BuiltIn rules.
    - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
 7. Isolated passes (`spec.passes`):
