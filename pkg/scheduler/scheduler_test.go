@@ -73,6 +73,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -561,6 +562,19 @@ func TestReservationRetryChecks(t *testing.T) {
 				wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionCheck(retry).Obj()
 				cl := newSchedulerClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
 				s := &Scheduler{client: cl, clock: testingclock.NewFakeClock(now)}
+				// Simulate a no-fit cycle so the scheduler owns resourceRequests under SSA.
+				if err := workloadpatching.PatchAdmissionStatus(ctx, cl, wl, s.clock, func(w *kueue.Workload) (bool, error) {
+					w.Status.ResourceRequests = []kueue.PodSetRequest{{
+						Name:      kueue.DefaultPodSetName,
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+					}}
+					return true, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if len(wl.Status.ResourceRequests) == 0 {
+					t.Fatal("Expected pending resource requests before reservation")
+				}
 				admission := utiltestingapi.MakeAdmission("cq").PodSets(
 					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, tc.flavor, "1").Obj(),
 				).Obj()
@@ -576,6 +590,9 @@ func TestReservationRetryChecks(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, got := range []*kueue.Workload{assumed, &stored} {
+					if len(got.Status.ResourceRequests) != 0 {
+						t.Errorf("Expected empty resource requests after reservation, got %v", got.Status.ResourceRequests)
+					}
 					if diff := cmp.Diff(tc.wantChecks, got.Status.AdmissionChecks, cmpopts.EquateEmpty()); diff != "" {
 						t.Errorf("Unexpected checks (-want +got):\n%s", diff)
 					}
