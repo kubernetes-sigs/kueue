@@ -1394,8 +1394,8 @@ Within a `BuiltIn` tier, evaluation proceeds in two steps:
 1. **Filter candidates:** Only workloads matching the tier's `candidateSelectors` are passed to the built-in algorithm.
 2. **Run the built-in algorithm:** The algorithm then narrows, orders, and selects victims just as it does for `spec.preemption`, preserving its candidate order, Fair Sharing strategies and verification, partial preemption, and preemption reasons (such as `InClusterQueue` or `InCohortReclamation`).
 
-After each candidate is picked, only properties updated by the built-in algorithm itself are recomputed: DRS-related properties under Fair Sharing preemption, and borrowing state under classical preemption.
-Other selector conditions are not re-evaluated per candidate choice; in particular, when global Fair Sharing is enabled, borrowing-related `quota` selectors are not updated after each candidate pick.
+After each candidate is picked, only properties updated by the built-in algorithm itself are recomputed: DRS-related properties and per-resource borrowing from a shared ancestor Cohort under Fair Sharing preemption, and borrowing state under classical preemption.
+Other selector conditions—including the preemptor-side subtree nominal check of `quota: BorrowingFromPreemptorSubtree`—are evaluated before the search and are not re-evaluated after each candidate pick.
 
 **Trigger tiers and passes:**
 
@@ -1424,28 +1424,34 @@ See [Expressing `spec.preemption` in a `PreemptionConfig`](#expressing-specpreem
 
 #### Quota Selectors (`quota`) (since v0.22)
 
-`quota` selects candidates in other ClusterQueues by the quota they use.
-It uses these terms:
+The `quota` selector filters preemption candidates in other ClusterQueues based on whether they are using borrowed quota in the cohort hierarchy.
 
-- **Borrowing:** A ClusterQueue or Cohort borrows a resource when it uses more of it than its nominal quota.
-- **Needed resource:** A resource that the preemptor workload cannot get without preemption.
-  If the workload has enough quota and only lacks a topology placement, these are all resources requested by the PodSet that could not be placed.
-  For example, if its Pods request TPUs, CPU, and memory, a workload that only uses CPU or memory of the same flavors can be a candidate too.
-  Classical and Fair Sharing preemption select candidates this way today.
-- **Lowest Common Ancestor (LCA):** The closest Cohort that contains both the preemptor's and the candidate's ClusterQueue.
-- **Preemptor subtree:** The preemptor's ClusterQueue, or one of its Cohorts below the LCA.
-  It contains the preemptor's ClusterQueue but not the candidate's.
+**Key terms:**
+
+- **Borrowing:** A ClusterQueue or Cohort is borrowing a resource when its usage exceeds its nominal quota.
+- **Needed resource:** A resource the preemptor workload cannot obtain without preemption.
+  When quota is sufficient and only topology placement fails, every resource requested by the unplaceable PodSet counts as needed (for example, if a Pod requests TPUs, CPU, and memory, a workload using only CPU or memory of those flavors can also be a candidate—matching classical and Fair Sharing preemption today).
+- **Lowest Common Ancestor (LCA):** The nearest Cohort that contains both the preemptor's and the candidate's ClusterQueue.
+- **Preemptor subtree:** The preemptor's ClusterQueue, or any of its ancestor Cohorts below the LCA (containing the preemptor's ClusterQueue, but not the candidate's).
+
+**Supported values:**
 
 | Value | Selects | `spec.preemption` counterpart |
 | ----- | ------- | ----------------------------- |
-| `BorrowingFromSharedCohort` | Workloads using a needed resource that their ClusterQueue, and every Cohort between it and the LCA, is borrowing. | The candidates of `reclaimWithinCohort` in non-borrowing run. The candidates of `borrowWithinCohort` in borrowing run|
-| `BorrowingFromPreemptorSubtree` | `BorrowingFromSharedCohort` workloads, when the preemptor workload fits within the nominal quota of a preemptor subtree. | Hierarchical reclaim: the preemptor takes back quota that its subtree lent out. |
+| `BorrowingFromSharedCohort` | Workloads using a needed resource that their ClusterQueue—and every Cohort between it and the LCA—is borrowing. | Candidates of `reclaimWithinCohort` in a non-borrowing run, and candidates of `borrowWithinCohort` in a borrowing run. |
+| `BorrowingFromPreemptorSubtree` | `BorrowingFromSharedCohort` workloads when the preemptor workload fits within the nominal quota of a preemptor subtree. | Hierarchical reclaim: the preemptor reclaims quota that its subtree lent out. |
 
-- **`BorrowingFromSharedCohort` follows the simulation (except with `BuiltIn` under Fair Sharing):** Under `Configurable` rules and `BuiltIn` classical preemption, it is checked when each candidate is picked, so once evictions bring a ClusterQueue (or a Cohort between it and the LCA) back within its nominal quota, its remaining workloads are no longer candidates. With `BuiltIn` rules under global Fair Sharing, borrowing-related selectors are not re-evaluated after each candidate choice (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
-- **The preemptor part is decided once:** Whether the preemptor workload fits within the nominal quota of a preemptor subtree is decided at the start of each pass, before any simulated eviction, as classical preemption decides it at the start of its search today.
-- **The preemptor ClusterQueue may still borrow:** A `BorrowingFromPreemptorSubtree` candidate can be preempted in a pass with `preemptorBorrowing: Allowed`, because the workload fits within the nominal quota of a preemptor subtree.
+**Evaluation details:**
 
-In this cohort tree, ClusterQueue `q` has no nominal quota and its Cohort `c` has 2:
+- **Candidate borrowing follows the simulation:** `BorrowingFromSharedCohort` is re-checked as each candidate is picked for both `Configurable` and `BuiltIn` rules (classical and Fair Sharing)—once simulated evictions bring a ClusterQueue (or any Cohort between it and the LCA) back within its nominal quota, its remaining workloads stop matching.
+  Under `BuiltIn` Fair Sharing (as with `Configurable` rules), this re-evaluation checks per-resource borrowing from a shared ancestor Cohort; under `BuiltIn` classical preemption, it checks that the workload uses a needed resource and that its ClusterQueue (and Cohorts below the LCA) borrows a needed resource.
+- **Preemptor subtree fit evaluation:** For `BuiltIn` rules (both classical and Fair Sharing), whether the preemptor workload fits within the nominal quota of a preemptor subtree (`BorrowingFromPreemptorSubtree`) is decided once at the start of each pass before any simulated eviction.
+  For `Configurable` rules, it is re-checked after each picked candidate against the updated simulated state.
+- **Preemptor ClusterQueue borrowing:** Matching `BorrowingFromPreemptorSubtree` does not require the preemptor's own ClusterQueue to stay within its nominal quota when an ancestor Cohort below the LCA covers the workload; whether preemption is allowed when the preemptor ClusterQueue borrows depends on the pass's `preemptorBorrowing` policy (for example, `preemptorBorrowing: Allowed`).
+
+**Example (`BorrowingFromPreemptorSubtree`):**
+
+Consider a cohort tree where ClusterQueue `q` has nominal quota `0`, its parent Cohort `c` has nominal quota `2`, and another ClusterQueue `q_borrowing` (nominal quota `0`) is using `2` borrowed from root Cohort `r`:
 
 ```
         r
@@ -1455,10 +1461,10 @@ In this cohort tree, ClusterQueue `q` has no nominal quota and its Cohort `c` ha
   q (0)
 ```
 
-A workload that needs 2 arrives in `q`.
-`q` borrows from `c`, but the workload fits within the nominal quota of `c`, a preemptor subtree, so the workload in `q_borrowing` matches `BorrowingFromPreemptorSubtree` and can be preempted whatever its priority, as with `reclaimWithinCohort: Any` today.
+When a workload requiring `2` arrives in `q`, `q` itself must borrow from `c`, but the workload fits within the nominal quota of `c` (a preemptor subtree below the LCA `r`).
+The workload in `q_borrowing` therefore matches `BorrowingFromPreemptorSubtree`, mirroring hierarchical reclaim under `reclaimWithinCohort`.
 
-In a flat cohort, `BorrowingFromPreemptorSubtree` matches the borrowers only when the preemptor workload fits within the nominal quota of the preemptor's ClusterQueue.
+In a flat cohort (with no intermediate Cohort `c`), `BorrowingFromPreemptorSubtree` matches borrowing candidates only when the preemptor workload fits within the nominal quota of the preemptor's own ClusterQueue.
 
 #### Isolated Preemption Passes (`spec.passes`) and Non-Borrowing Reclaim (since v0.22)
 
