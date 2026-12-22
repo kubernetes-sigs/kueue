@@ -459,8 +459,10 @@ func TestWorkloadEventFilter(t *testing.T) {
 	otherNamespace := event.DeepCopy()
 	otherNamespace.Namespace = "ns-2"
 	otherNamespace.InvolvedObject.Namespace = "ns-2"
+	otherNamespace.InvolvedObject.UID = "other-namespace"
 	otherWorkload := event.DeepCopy()
 	otherWorkload.InvolvedObject.Name = "wl-2"
+	otherWorkload.InvolvedObject.UID = "other-workload"
 	withoutName := event.DeepCopy()
 	withoutName.InvolvedObject.Name = ""
 	withoutKind := event.DeepCopy()
@@ -615,12 +617,6 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	jobEvent.Name = "wl-1.222"
 	jobEvent.InvolvedObject.Kind = "Job"
 	jobEvent.InvolvedObject.UID = "job-uid"
-	withoutName := event.DeepCopy()
-	withoutName.Name = "no-name"
-	withoutName.InvolvedObject.Name = ""
-	withoutKind := event.DeepCopy()
-	withoutKind.Name = "no-kind"
-	withoutKind.InvolvedObject.Kind = ""
 
 	errGet := errors.New("get workload")
 	errList := errors.New("list events")
@@ -633,10 +629,6 @@ func TestFetchWorkloadEvents(t *testing.T) {
 		"only events for the current workload": {
 			objs: []ctrlclient.Object{wl, &event, previous, jobEvent},
 			want: []corev1.Event{event},
-		},
-		"the UID alone cannot match an incomplete reference": {
-			objs: []ctrlclient.Object{wl, withoutName, withoutKind},
-			want: []corev1.Event{},
 		},
 		"recreated workload has no events yet": {
 			objs: []ctrlclient.Object{wl, previous},

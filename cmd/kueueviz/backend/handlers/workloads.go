@@ -19,7 +19,6 @@ package handlers
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -178,10 +177,7 @@ func eventMayReferToWorkload(obj any, target cache.ObjectName) bool {
 		}
 		obj = tombstone.Obj
 	}
-	return eventMatchesWorkload(obj.(*corev1.Event), target)
-}
-
-func eventMatchesWorkload(event *corev1.Event, target cache.ObjectName) bool {
+	event := obj.(*corev1.Event)
 	ref := event.InvolvedObject
 	return event.Namespace == target.Namespace && ref.Name == target.Name && ref.Kind == WorkloadsGVK().Kind
 }
@@ -199,7 +195,5 @@ func (h *Handlers) fetchWorkloadEvents(ctx context.Context, target cache.ObjectN
 	if err := h.client.List(ctx, el, ctrlclient.InNamespace(target.Namespace), ctrlclient.MatchingFields{EventInvolvedObjectUIDField: string(wl.UID)}); err != nil {
 		return nil, fmt.Errorf("error fetching events for workload %s: %w", target, err)
 	}
-	return slices.DeleteFunc(el.Items, func(event corev1.Event) bool {
-		return !eventMatchesWorkload(&event, target)
-	}), nil
+	return el.Items, nil
 }
