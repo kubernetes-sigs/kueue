@@ -3284,7 +3284,7 @@ func TestGetPendingWorkloadsInfo(t *testing.T) {
 }
 
 func TestQueueSecondPassIfNeeded(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
+	now := time.Now()
 
 	baseWorkloadBuilder := utiltestingapi.MakeWorkload("foo", "default").
 		Queue("tas-main").
@@ -3317,6 +3317,8 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 		clientWorkloads  []*kueue.Workload
 		updateWorkload   *kueue.Workload
 		wantUpdateQueued *bool
+		cancelAfter      time.Duration
+		requeueWorkload  *kueue.Workload
 		passTime         time.Duration
 		wantReady        sets.Set[workload.Reference]
 		wantNoTimers     bool
@@ -3433,22 +3435,44 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 			wantReady:        sets.New(workload.Key(baseWorkloadNeedingSecondPass.Obj())),
 			wantNoTimers:     true,
 		},
+		"cancelled pass does not make a new reservation ready early": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			cancelAfter:     initialBackoff / 2,
+			requeueWorkload: baseWorkloadNeedingSecondPass.Clone().Obj(),
+			passTime:        initialBackoff / 2,
+			wantReady:       nil,
+		},
+		"new reservation is ready when its own backoff expires": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			cancelAfter:     initialBackoff / 2,
+			requeueWorkload: baseWorkloadNeedingSecondPass.Clone().Obj(),
+			passTime:        initialBackoff,
+			wantReady:       sets.New(workload.Key(baseWorkloadNeedingSecondPass.Obj())),
+			wantNoTimers:    true,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 
-			opts := make([]client.Object, 0, len(tc.clientWorkloads))
+			builder := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType)
 			for _, wl := range tc.clientWorkloads {
-				opts = append(opts, wl)
+				builder.WithObjects(wl)
 			}
 			fakeClock := testingclock.NewFakeClock(now)
-			manager := NewManagerForUnitTests(
-				utiltesting.NewFakeClient(opts...),
-				nil,
-				WithClock(fakeClock),
-			)
+			manager := NewManagerForUnitTests(builder.Build(), nil, WithClock(fakeClock))
 
 			for _, wl := range tc.workloads {
 				manager.QueueSecondPassIfNeeded(ctx, wl, 0)
@@ -3459,6 +3483,14 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 				if tc.wantUpdateQueued != nil && got != *tc.wantUpdateQueued {
 					t.Errorf("Unexpected return from QueueSecondPassIfNeeded for updateWorkload: want %v, got %v", *tc.wantUpdateQueued, got)
 				}
+			}
+
+			if tc.requeueWorkload != nil {
+				fakeClock.Step(tc.cancelAfter)
+				manager.Lock()
+				manager.DeleteSecondPassWithoutLock(workload.Key(tc.requeueWorkload))
+				manager.Unlock()
+				manager.QueueSecondPassIfNeeded(ctx, tc.requeueWorkload, 0)
 			}
 
 			fakeClock.Step(tc.passTime)
@@ -3482,37 +3514,6 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("a cancelled pass does not shorten the backoff for a new reservation", func(t *testing.T) {
-		ctx, _ := utiltesting.ContextWithLog(t)
-		wl := baseWorkloadNeedingSecondPass.Clone().Obj()
-		fakeClock := testingclock.NewFakeClock(now)
-		cl := utiltesting.NewClientBuilder().WithObjects(wl).
-			WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
-			Build()
-		manager := NewManagerForUnitTests(cl, nil, WithClock(fakeClock))
-
-		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
-		fakeClock.Step(initialBackoff / 2)
-		// The Workload lost its reservation and got a new one before the first timer fired.
-		manager.Lock()
-		manager.DeleteSecondPassWithoutLock(workload.Key(wl))
-		manager.Unlock()
-		manager.QueueSecondPassIfNeeded(ctx, wl, 0)
-
-		fakeClock.Step(initialBackoff / 2)
-		if early := manager.secondPassQueue.takeAllReady(); len(early) != 0 {
-			t.Error("the cancelled pass made the new reservation ready before its backoff elapsed")
-		}
-		fakeClock.Step(initialBackoff / 2)
-		ready := manager.secondPassQueue.takeAllReady()
-		if len(ready) != 1 {
-			t.Fatalf("Expected one ready workload after the new backoff, got %d", len(ready))
-		}
-		if diff := gocmp.Diff(wl, ready[0].Obj); diff != "" {
-			t.Errorf("Unexpected ready workload (-want,+got):\n%s", diff)
-		}
-	})
 }
 
 func TestQueueSecondPassRefreshesMultipleNodeReplacementWorkload(t *testing.T) {
