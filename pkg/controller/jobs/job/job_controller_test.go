@@ -467,6 +467,82 @@ func TestPodSetsInfo(t *testing.T) {
 				},
 			},
 		},
+		"sets Keep for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when completions exceed parallelism": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Completions(2).Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Completions(2).SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when partial admission lowers parallelism below completions": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 2, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(2).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
+		"does not set Keep for an elastic Job": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices: true,
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 4, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
+		"preserves the user value for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1, Annotations: map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace}}},
+		},
+		"does not set Keep when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: false,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when the PodSet does not use TAS": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
 		"noInfoOnRun": {
 			job: (*Job)(utiltestingjob.MakeJob("job", "ns").
 				Parallelism(5).
