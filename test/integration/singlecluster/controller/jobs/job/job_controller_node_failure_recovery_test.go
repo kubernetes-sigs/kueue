@@ -79,10 +79,10 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 			nodes = append(nodes, *testingnode.MakeNode(name).Label("pool", "recovery").
 				StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("2")}).Ready().Obj())
 		}
-		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
 		for i := range nodes {
 			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true) })
 		}
+		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
 		flavor := utiltestingapi.MakeResourceFlavor("recovery").NodeLabel("pool", "recovery").Obj()
 		behavioral.MustCreate(ctx, k8sClient, flavor)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true) })
@@ -232,6 +232,17 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 			g.Expect(pending.Status.Admission).To(gomega.BeNil())
 			g.Expect(pending.Status.NodeFailureRecovery).To(gomega.BeComparableTo(recovery))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("keeping the Workload pending across a scheduler retry on the stale snapshot")
+		// Span the five-second quota retry interval, well before the two-minute fallback.
+		const holdWindow = 6 * time.Second
+		gomega.Consistently(func(g gomega.Gomega) {
+			var pending kueue.Workload
+			g.Expect(k8sClient.Get(ctx, key, &pending)).To(gomega.Succeed())
+			g.Expect(pending.Status.Conditions).To(utiltesting.HaveConditionStatusFalse(kueue.WorkloadQuotaReserved))
+			g.Expect(pending.Status.Admission).To(gomega.BeNil())
+			g.Expect(pending.Status.NodeFailureRecovery).To(gomega.BeComparableTo(recovery))
+		}, holdWindow, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("publishing the matching failure and waiting for readmission before fallback")
 		behavioral.SetNodeCondition(ctx, k8sClient, &node, &corev1.NodeCondition{
