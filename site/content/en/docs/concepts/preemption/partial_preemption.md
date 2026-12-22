@@ -117,16 +117,17 @@ For each Workload that it shrinks, Kueue does the following:
    Pods with the `kueue.x-k8s.io/elastic-job` scheduling gate, so they stay
    `SchedulingGated` and use no quota.
 4. When evicted Pods finish terminating, Kueue lowers the admitted Pod count of the
-   PodSet and releases their quota. When no Pod above the recorded number is left,
-   including Pods that are still terminating, Kueue sets the `PartiallyPreempted`
-   condition to `False` with the `QuotaReleased` reason.
+   PodSet and releases their quota. When the number of ungated Pods that have not
+   terminated (including Pods that are still terminating) is at or below the
+   recorded number, Kueue sets the `PartiallyPreempted` condition to `False` with
+   the `QuotaReleased` reason.
 
-Kueue releases the quota of a Pod only after the Pod is gone. The pending Workload
-therefore waits for the evicted Pods to terminate, which can take up to their
-termination grace period. If a PodDisruptionBudget blocks an eviction, Kueue retries
-the eviction and the pending Workload stays pending. The same happens while an
-evicted Pod stays terminating. Kueue does not fall back to evicting the whole
-Workload.
+Kueue releases the quota of a Pod only after the Pod terminates (enters the
+`Succeeded` or `Failed` phase) or is deleted. The pending Workload therefore waits
+for the evicted Pods to terminate, which can take up to their termination grace
+period. If a PodDisruptionBudget blocks an eviction, Kueue retries the eviction.
+While an eviction is blocked or an evicted Pod stays terminating, the pending
+Workload stays pending, and Kueue does not fall back to evicting the whole Workload.
 
 ### Growing back
 
