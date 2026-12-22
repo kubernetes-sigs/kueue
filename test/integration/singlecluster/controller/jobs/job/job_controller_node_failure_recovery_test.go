@@ -43,18 +43,29 @@ import (
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
-	ginkgo.It("evicts and readmits the same Workload before the ordinary recovery timeout", func() {
+	const gpu corev1.ResourceName = "nvidia.com/gpu"
+	var (
+		nodes     []corev1.Node
+		cq        *kueue.ClusterQueue
+		flavorRef kueue.ResourceFlavorReference
+		ns        *corev1.Namespace
+		lq        *kueue.LocalQueue
+		wait      *configapi.WaitForPodsReady
+	)
+
+	ginkgo.BeforeEach(func() {
 		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 			features.DynamicQuotaOrchestration: true,
 			features.DQOLocalCapacityProvider:  true,
 			features.NonTASNodeFailureRecovery: true,
 		})
-		wait := &configapi.WaitForPodsReady{
+		wait = &configapi.WaitForPodsReady{
 			Timeout:                        metav1.Duration{Duration: time.Minute},
 			RecoveryTimeout:                &metav1.Duration{Duration: 2 * time.Minute},
 			NodeFailureRecoveryGracePeriod: &metav1.Duration{Duration: 2 * time.Second},
@@ -62,9 +73,8 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 		fwk.StartManagerForSpec(ctx, cfg, managerAndControllersSetup(false, true,
 			&configapi.Configuration{WaitForPodsReady: wait}, jobframework.WithWaitForPodsReady(wait)))
 
-		const gpu corev1.ResourceName = "nvidia.com/gpu"
 		ginkgo.By("observing capacity from two healthy nodes in a standalone ClusterQueue")
-		var nodes []corev1.Node
+		nodes = nil
 		for _, name := range []string{"recovery-a", "recovery-b"} {
 			nodes = append(nodes, *testingnode.MakeNode(name).Label("pool", "recovery").
 				StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("2")}).Ready().Obj())
@@ -76,7 +86,7 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 		flavor := utiltestingapi.MakeResourceFlavor("recovery").NodeLabel("pool", "recovery").Obj()
 		behavioral.MustCreate(ctx, k8sClient, flavor)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true) })
-		cq := utiltestingapi.MakeClusterQueue("recovery").
+		cq = utiltestingapi.MakeClusterQueue("recovery").
 			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).Resource(gpu, "1").Obj()).Obj()
 		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true) })
@@ -88,20 +98,24 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 			SubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, cq.Name).Obj()
 		behavioral.MustCreate(ctx, k8sClient, dqo)
 		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqo, true) })
-		flavorRef := kueue.ResourceFlavorReference(flavor.Name)
+		flavorRef = kueue.ResourceFlavorReference(flavor.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
 			g.Expect(cq.Status.EffectiveQuotas).NotTo(gomega.BeNil())
+			g.Expect(cq.Status.EffectiveQuotas.LocalCapacityObservation).NotTo(gomega.BeNil())
 			g.Expect(behavioral.EffectiveNominalQuotas(cq.Status.EffectiveQuotas, flavorRef)[gpu]).To(gomega.Equal("4"))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "recovery-")
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "recovery-")
 		ginkgo.DeferCleanup(func() {
 			gomega.Expect(behavioral.DeleteAllJobsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		})
-		lq := utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+		lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+	})
+
+	ginkgo.It("evicts and readmits the same Workload before the ordinary recovery timeout", func() {
 		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
 		ginkgo.By("admitting a Job and simulating its running Pod on the first node")
 		job := testingjob.MakeJob("job", ns.Name).Queue(kueue.LocalQueueName(lq.Name)).RequestAndLimit(gpu, "2").Obj()
@@ -174,6 +188,69 @@ var _ = ginkgo.Describe("Non-TAS Job node failure recovery", func() {
 			admitted := apimeta.FindStatusCondition(current.Status.Conditions, kueue.WorkloadAdmitted)
 			g.Expect(admitted.LastTransitionTime.Time).To(gomega.BeTemporally("<", wl.Status.NodeFailureRecovery.RecoveryDeadline.Time))
 			g.Expect(admitted.LastTransitionTime.Time).To(gomega.BeTemporally("<", earliestTimeout))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("holds readmission until the effective quota snapshot includes the failed node", func() {
+		// Model the controller handing off a recovery while the scheduler still sees
+		// the pre-failure snapshot. Both the old and new quotas fit this Workload.
+		ginkgo.By("recording the recovery before opening the LocalQueue")
+		var node corev1.Node
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&nodes[0]), &node)).To(gomega.Succeed())
+		beforeFailure := cq.Status.EffectiveQuotas.LocalCapacityObservation.NodeListResourceVersion
+		failedSince := metav1.NewTime(time.Now().Truncate(time.Second))
+		recovery := &kueue.NodeFailureRecoveryStatus{
+			NodeName: node.Name, NodeUID: string(node.UID), FailedSince: failedSince,
+			RecoveryDeadline: metav1.NewTime(failedSince.Add(wait.RecoveryTimeout.Duration)),
+		}
+		wl := utiltestingapi.MakeWorkload("recovering", ns.Name).Queue(kueue.LocalQueueName(lq.Name)).Request(gpu, "2").Obj()
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		key := client.ObjectKeyFromObject(wl)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, key, wl)).To(gomega.Succeed())
+			// Use the eviction field manager so admission can clear the status via SSA.
+			g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, wl, behavioral.RealClock, func(w *kueue.Workload) (bool, error) {
+				w.Status.NodeFailureRecovery = recovery
+				return true, nil
+			})).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var cached kueue.Workload
+			g.Expect(managerClient.Get(ctx, key, &cached)).To(gomega.Succeed())
+			g.Expect(cached.Status.NodeFailureRecovery).To(gomega.BeComparableTo(recovery))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+		ginkgo.By("waiting for the scheduler to defer quota reservation despite sufficient GPUs")
+		gomega.Eventually(func(g gomega.Gomega) {
+			var pending kueue.Workload
+			g.Expect(k8sClient.Get(ctx, key, &pending)).To(gomega.Succeed())
+			reserved := apimeta.FindStatusCondition(pending.Status.Conditions, kueue.WorkloadQuotaReserved)
+			g.Expect(reserved).NotTo(gomega.BeNil())
+			g.Expect(reserved.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(reserved.Message).To(gomega.ContainSubstring("Waiting for effective quota"))
+			g.Expect(pending.Status.Admission).To(gomega.BeNil())
+			g.Expect(pending.Status.NodeFailureRecovery).To(gomega.BeComparableTo(recovery))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("publishing the matching failure and waiting for readmission before fallback")
+		behavioral.SetNodeCondition(ctx, k8sClient, &node, &corev1.NodeCondition{
+			Type: corev1.NodeReady, Status: corev1.ConditionUnknown, LastTransitionTime: failedSince,
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			g.Expect(cq.Status.EffectiveQuotas).NotTo(gomega.BeNil())
+			observation := cq.Status.EffectiveQuotas.LocalCapacityObservation
+			g.Expect(observation).NotTo(gomega.BeNil())
+			g.Expect(observation.NodeListResourceVersion).NotTo(gomega.Equal(beforeFailure))
+			g.Expect(behavioral.EffectiveNominalQuotas(cq.Status.EffectiveQuotas, flavorRef)[gpu]).To(gomega.Equal("2"))
+			var current kueue.Workload
+			g.Expect(k8sClient.Get(ctx, key, &current)).To(gomega.Succeed())
+			g.Expect(current.UID).To(gomega.Equal(wl.UID))
+			g.Expect(workload.IsAdmitted(&current)).To(gomega.BeTrue())
+			g.Expect(current.Status.NodeFailureRecovery).To(gomega.BeNil())
+			admitted := apimeta.FindStatusCondition(current.Status.Conditions, kueue.WorkloadAdmitted)
+			g.Expect(admitted.LastTransitionTime.Time).To(gomega.BeTemporally("<", recovery.RecoveryDeadline.Time))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 })
