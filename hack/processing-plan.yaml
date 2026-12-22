@@ -918,6 +918,7 @@ files:
     removeComments: true
     excludes:
       - kustomization.yaml
+      - name_reference.yaml
     continueOnError: true
     operations:
       - type: APPEND

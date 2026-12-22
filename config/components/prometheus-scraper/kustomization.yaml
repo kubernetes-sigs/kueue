@@ -2,3 +2,6 @@ resources:
 - metrics_scraper_service_account.yaml
 - metrics_scraper_role_binding.yaml
 - metrics_scraper_secret.yaml
+
+configurations:
+- name_reference.yaml
