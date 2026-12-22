@@ -228,11 +228,11 @@ func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 	}
 	allErrors = append(allErrors, validationErrs...)
 	if (w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != "") && IsAnElasticJob(newObj) {
-		nsManaged, err := jobframework.NamespaceMatchesSelector(ctx, w.client, newObj.GetNamespace(), w.managedJobsNamespaceSelector)
+		shouldGate, err := w.shouldGateElasticJob(ctx, newObj)
 		if err != nil {
 			return nil, err
 		}
-		if nsManaged {
+		if shouldGate {
 			allErrors = append(allErrors, ValidateElasticJobSchedulingGatesUpdate(&oldObj.Spec, &newObj.Spec, field.NewPath("spec"))...)
 		}
 	}

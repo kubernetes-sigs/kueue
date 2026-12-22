@@ -612,21 +612,31 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"removing ElasticJobSchedulingGate from elastic rayservice on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+		},
 		"adding new ungated worker group to legacy elastic rayservice on update is rejected": {
 			oldService: testingrayservice.MakeService("rayservice", "ns").
 				Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
-			newService: func() *rayv1.RayService {
-				s := testingrayservice.MakeService("rayservice", "ns").
-					Queue("queue").
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					Obj()
-				wg := s.Spec.RayClusterSpec.WorkerGroupSpecs[0].DeepCopy()
-				wg.GroupName = "new-worker-group"
-				s.Spec.RayClusterSpec.WorkerGroupSpecs = append(s.Spec.RayClusterSpec.WorkerGroupSpecs, *wg)
-				return s
-			}(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingraycluster.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(
 					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
@@ -634,6 +644,21 @@ func TestValidateUpdate(t *testing.T) {
 					"an elastic job must have the ElasticJobSchedulingGate",
 				),
 			}.ToAggregate(),
+		},
+		"adding new ungated worker group to legacy elastic rayservice on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingraycluster.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
 	}
 

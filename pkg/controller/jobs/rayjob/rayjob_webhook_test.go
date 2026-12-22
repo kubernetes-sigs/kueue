@@ -923,23 +923,26 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"removing ElasticJobSchedulingGate from elastic job on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldJob:       elasticJobWithSubmitterRequiredTopology,
+			newJob:       ungatedElasticJob,
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+		},
 		"adding new ungated worker group to legacy elastic job on update is rejected": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
 				Queue("queue").
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				ShutdownAfterJobFinishes(true).
 				Obj(),
-			newJob: func() *rayv1.RayJob {
-				j := testingrayutil.MakeJob("job", "ns").
-					Queue("queue").
-					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-					ShutdownAfterJobFinishes(true).
-					Obj()
-				wg := j.Spec.RayClusterSpec.WorkerGroupSpecs[0].DeepCopy()
-				wg.GroupName = "new-worker-group"
-				j.Spec.RayClusterSpec.WorkerGroupSpecs = append(j.Spec.RayClusterSpec.WorkerGroupSpecs, *wg)
-				return j
-			}(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ShutdownAfterJobFinishes(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingraycluster.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(
 					workerGroupSpecsPath.Index(1).Child("template", "spec", "schedulingGates"),
@@ -947,6 +950,23 @@ func TestValidateUpdate(t *testing.T) {
 					"an elastic job must have the ElasticJobSchedulingGate",
 				),
 			}.ToAggregate(),
+		},
+		"adding new ungated worker group to legacy elastic job on update is allowed when ElasticJobsViaWorkloadSlices is disabled": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ShutdownAfterJobFinishes(true).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ShutdownAfterJobFinishes(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers-group-0", 1).Obj(),
+					*testingraycluster.MakeWorkerGroup("new-worker-group", 1).Obj(),
+				).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
 		"invalid unmanaged": {
 			oldJob: testingrayutil.MakeJob("job", "ns").
