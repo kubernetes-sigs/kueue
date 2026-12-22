@@ -88,8 +88,8 @@ kubectl get workloads -n default
 The output is similar to the following:
 
 ```
-NAME          QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
-sample-job    user-queue   cluster-queue   True                  10s
+NAME                  QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-<id>   user-queue   cluster-queue   True                  10s
 ```
 
 Once admitted, the Job's pods start running. Check their status:
