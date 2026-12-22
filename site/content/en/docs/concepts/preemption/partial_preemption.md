@@ -33,7 +33,8 @@ To use partial preemption, enable the `PartialPreemption`
 [feature gate](/docs/installation/#change-the-feature-gates-configuration), which is
 disabled by default. Partial preemption builds on elastic Workloads, so keep the
 `ElasticJobsViaWorkloadSlices` feature gate enabled. For a SparkApplication, also
-enable the `ElasticJobsViaWorkloadSlicesForSparkApplication` feature gate.
+enable the `SparkApplicationIntegration` and
+`ElasticJobsViaWorkloadSlicesForSparkApplication` feature gates.
 
 The preempting Workload needs no configuration. Kueue applies partial preemption to the
 candidates that [Classic Preemption](/docs/concepts/preemption/#classic-preemption) and
@@ -59,9 +60,10 @@ The minimum retained count works as follows:
   [When Kueue evicts the whole Workload](#when-kueue-evicts-the-whole-workload).
 - The count is independent of the minimum of the framework's own autoscaler, such as
   `minReplicas` of a Ray worker group.
-- Kueue copies the count to the Workload when it creates the Workload. If you
-  change the annotation on an existing job, where the API of the job allows it, the
-  current Workload keeps the old count. The new count applies from the next
+- Kueue copies the count to `spec.podSets[].partialPreemption.minRetainedCount` of
+  the Workload when it creates the Workload. If you change the annotation on an
+  existing job, where the API of the job allows it, the current Workload keeps the
+  old count. The new count applies from the next
   [Workload slice](/docs/concepts/elastic_workload/#dynamic-scaling) that Kueue
   creates for the job, for example when the job scales up or grows back after a
   shrink.
@@ -83,8 +85,8 @@ preemption algorithm allows. Before it evicts anything, Kueue plans how to take 
 from the candidates, in this order:
 
 1. Kueue checks whether the pending Workload fits when every candidate that can
-   shrink keeps only its minimum retained count. If it fits, Kueue does not evict
-   any Workload as a whole.
+   shrink keeps only its minimum retained count. If it fits and the preemption
+   strategy accepts the result, Kueue does not evict any Workload as a whole.
 2. If shrinking is not enough, Kueue adds candidates to evict as a whole, until the
    pending Workload fits.
 3. Kueue gives back what the pending Workload does not need. It drops the candidates
@@ -143,13 +145,12 @@ size, as it does when you scale up an elastic job. By default, Kueue admits the
 slice when all the missing Pods fit in the quota, and then removes the scheduling
 gate from the waiting Pods.
 
-Kueue can instead admit the missing Pods as quota becomes available. For this, enable
-the `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate, which is
-disabled by default, and set the
-`kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"` annotation on the job. A
+Kueue can instead admit the missing Pods as quota becomes available using the
+partial scale-up strategy configured in
+[Elastic Workloads](/docs/concepts/elastic_workload/#feature-gate). A
 SparkApplication also needs
 [dynamic allocation](/docs/tasks/run/kubeflow/sparkapplications/#d-dynamic-allocation)
-for this. See [elastic Workloads](/docs/concepts/elastic_workload).
+for this.
 
 The slice competes for quota like any pending Workload. Depending on the preemption
 policies of the ClusterQueue, it can preempt lower-priority Workloads.
@@ -167,8 +168,10 @@ following cases:
   is lower than its current Pod count.
 - More than one PodSet of the Workload has a minimum retained count and is above
   it. Kueue shrinks at most one PodSet of a Workload.
-- The PodSet that could shrink uses
-  [Topology-Aware Scheduling](/docs/concepts/topology_aware_scheduling).
+- The PodSet that could shrink was admitted with a topology assignment from
+  [Topology-Aware Scheduling](/docs/concepts/topology_aware_scheduling), including
+  [implicit TAS](/docs/concepts/topology_aware_scheduling/#implicit-tas-and-mixed-flavor-clusterqueues)
+  for a PodSet without a TAS annotation.
 - The Workload is a copy that [MultiKueue](/docs/concepts/multikueue) created in a
   worker cluster.
 - The Workload's `PodsReady` condition has not reached `True` since it was admitted
@@ -219,8 +222,9 @@ status:
     message: Partial-preemption request satisfied; quota released
 ```
 
-The `retainedCount` field stays set after the shrink is complete and has no further
-effect.
+The `retainedCount` field stays set after the shrink is complete. Kueue stops
+requesting evictions once the PodSet's admitted Pod count (or its spec count minus
+reclaimable Pods, if lower) is at or below it.
 
 The replacement Pods that wait for quota have the `SchedulingGated` status in the
 output of `kubectl get pods`.

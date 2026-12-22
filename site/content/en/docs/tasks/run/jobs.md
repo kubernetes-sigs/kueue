@@ -359,8 +359,10 @@ To use partial preemption, set up the Job as an ElasticJob as described above, a
   lowest number of Pods that Kueue leaves running. The value must be lower than the number of Pods of the Job,
   which is `parallelism`, or `completions` if it is lower.
 * Set `completionMode: Indexed` and `restartPolicy: Never`, and add a `podFailurePolicy` rule that ignores the
-  `DisruptionTarget` Pod condition. Kueue rejects a Job that opts in without these settings. With them, the
-  Pods that Kueue evicts do not count toward `backoffLimit`.
+  `DisruptionTarget` Pod condition. Kueue rejects a Job that opts in without these settings. Put the
+  `DisruptionTarget` rule before any other rule that can match an evicted Pod, because Kubernetes applies the
+  first matching rule (Kueue checks only that the rule is present, not its order). With that rule matched first,
+  the Pods that Kueue evicts do not count toward `backoffLimit`.
 
 {{< include "examples/jobs/sample-job-partial-preemption.yaml" "yaml" >}}
 
