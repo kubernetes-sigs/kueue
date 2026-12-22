@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import {
   Typography,
@@ -61,21 +61,27 @@ const TopologyAssignmentCell = memo(({ topologyAssignment }) => {
     return { ...clamped, effectivePage: maxPage };
   }, [topologyAssignment, page]);
 
-  useEffect(() => {
-    if (effectivePage !== page) {
-      setPage(effectivePage);
-    }
-  }, [effectivePage, page]);
+  if (effectivePage !== page) {
+    setPage(effectivePage);
+  }
 
   if (totalRows === 0) {
     return "-";
   }
 
+  const seenLabels = new Map();
+  const keyedRows = rows.map((row) => {
+    const label = levels.map((level, lvlIdx) => `${level}=${row.values[lvlIdx]}`).join(", ");
+    const occurrence = (seenLabels.get(label) ?? 0) + 1;
+    seenLabels.set(label, occurrence);
+    return { row, label, key: occurrence === 1 ? label : `${label}#${occurrence}` };
+  });
+
   return (
     <Box display="flex" flexDirection="column" gap={0.5}>
-      {rows.map((row, idx) => (
-        <Typography variant="body2" key={effectivePage * TOPOLOGY_PAGE_SIZE + idx}>
-          {levels.map((level, lvlIdx) => `${level}=${row.values[lvlIdx]}`).join(", ")} ({row.count})
+      {keyedRows.map(({ row, label, key }) => (
+        <Typography variant="body2" key={key}>
+          {label} ({row.count})
         </Typography>
       ))}
       {totalRows > TOPOLOGY_PAGE_SIZE && (

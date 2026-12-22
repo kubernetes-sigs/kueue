@@ -57,8 +57,10 @@ describe("parseWebSocketMessage", () => {
     const result = parseWebSocketMessage(
       '{"status":{"fairSharing":{"weightedShare":"9223372036854775807"}}}'
     );
-    expect(result.error).toBeNull();
-    expect(result.data.status.fairSharing.weightedShare).toBe("9223372036854775807");
+    expect(result).toEqual({
+      data: { status: { fairSharing: { weightedShare: "9223372036854775807" } } },
+      error: null,
+    });
   });
 
   it("returns error for plain text", () => {
