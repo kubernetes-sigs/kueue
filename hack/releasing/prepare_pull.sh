@@ -408,7 +408,7 @@ function update_release_issue() {
   fi
   local orig_body body
   orig_body=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
-  body="${orig_body//${marker}/#${pr_number}}"
+  body=${orig_body//"${marker}"/#${pr_number}}
   body=$(printf '%s' "${body}" | python3 -c "${MARK_STEP_DONE_PY}" "${step}")
   if [[ "${body}" != "${orig_body}" ]]; then
     printf '%s' "${body}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
@@ -431,7 +431,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
-    PREPARE_RELEASE_PR_NUMBER=$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")
+    PREPARE_RELEASE_PR_NUMBER=$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" || true)
     update_release_issue "<!-- PREPARE_PULL_RELEASE -->" "${PREPARE_RELEASE_PR_NUMBER}" prepare-pull-release
   else
     echo "!!! Skipping git push, PR creation and issue update because you set DRY_RUN."
@@ -454,6 +454,6 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   fi
 
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
-  PREPARE_MAIN_PR_NUMBER=$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")
+  PREPARE_MAIN_PR_NUMBER=$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" || true)
   update_release_issue "<!-- PREPARE_PULL_MAIN -->" "${PREPARE_MAIN_PR_NUMBER}" prepare-pull-main
 fi
