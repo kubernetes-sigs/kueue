@@ -123,6 +123,9 @@ func (w *RayClusterWebhook) shouldGateElasticJob(ctx context.Context, obj *rayv1
 	if err != nil || managed {
 		return managed, err
 	}
+	if jobframework.SkipCheckForDeletedObject(obj) {
+		return false, nil
+	}
 	// Child RayClusters created from a Kueue-managed RayJob/RayService return
 	// managed=false from ShouldManageJob, but their templates still need the
 	// gate when the ancestor is elastic so they satisfy validation and get

@@ -131,7 +131,7 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 	for _, opt := range opts {
 		opt(&options)
 	}
-	if options.deletingObjectTolerance && skipCheckForDeletedObject(jobObj) {
+	if options.deletingObjectTolerance && SkipCheckForDeletedObject(jobObj) {
 		ctrl.LoggerFrom(ctx).V(3).Info("Skipping suspend check for an object that is being deleted", "object", klog.KObj(jobObj))
 		return false, nil
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package raycluster
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -872,13 +873,16 @@ func TestValidateUpdateChildRayClusterWithManagedAncestor(t *testing.T) {
 	t.Cleanup(im.EnableIntegrationsForTest(t, FrameworkName))
 
 	parentGVK := rayv1.GroupVersion.WithKind("RayCluster")
+	deletionTime := time.Now()
 
 	testcases := map[string]struct {
-		parent    *rayv1.RayCluster
-		oldChild  *rayv1.RayCluster
-		newChild  *rayv1.RayCluster
-		manageAll bool
-		wantErr   error
+		parent       *rayv1.RayCluster
+		oldChild     *rayv1.RayCluster
+		newChild     *rayv1.RayCluster
+		manageAll    bool
+		featureGates map[featuregate.Feature]bool
+		wantErr      error
+		wantErrIs    error
 	}{
 		"elastic child of non-elastic managed ancestor can add ungated worker group on update": {
 			parent: testingrayutil.MakeCluster("parent-cluster", "ns").
@@ -928,12 +932,51 @@ func TestValidateUpdateChildRayClusterWithManagedAncestor(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"deleting elastic child with missing owner allows finalizer removal": {
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Finalizers("ray.io/test-finalizer").
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Obj(),
+			manageAll: true,
+		},
+		"deleting elastic child with missing owner fails when SkipAncestorCheckForDeletedWorkloads is disabled": {
+			oldChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Finalizers("ray.io/test-finalizer").
+				Obj(),
+			newChild: testingrayutil.MakeCluster("child-cluster", "ns").
+				OwnerReferenceWithUID("missing-parent", parentGVK, "missing-uid").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SchedulingGate(kueue.ElasticJobSchedulingGate).
+				DeletionTimestamp(deletionTime).
+				Obj(),
+			manageAll:    true,
+			featureGates: map[featuregate.Feature]bool{features.SkipAncestorCheckForDeletedWorkloads: false},
+			wantErrIs:    jobframework.ErrWorkloadOwnerNotFound,
+		},
 	}
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
-			cli := utiltesting.NewClientBuilder(rayv1.AddToScheme).WithObjects(utiltesting.MakeNamespace("ns"), tc.parent).Build()
+			builder := utiltesting.NewClientBuilder(rayv1.AddToScheme).WithObjects(utiltesting.MakeNamespace("ns"))
+			if tc.parent != nil {
+				builder = builder.WithObjects(tc.parent)
+			}
+			cli := builder.Build()
 			cqCache := schdcache.New(cli)
 			queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
 			wh := &RayClusterWebhook{
@@ -945,7 +988,11 @@ func TestValidateUpdateChildRayClusterWithManagedAncestor(t *testing.T) {
 			}
 
 			warns, err := wh.ValidateUpdate(ctx, tc.oldChild, tc.newChild)
-			if diff := cmp.Diff(tc.wantErr, err); diff != "" {
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Errorf("ValidateUpdate() error = %v, want %v", err, tc.wantErrIs)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err); diff != "" {
 				t.Errorf("ValidateUpdate() error mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warns); diff != "" {

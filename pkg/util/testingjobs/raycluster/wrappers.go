@@ -18,6 +18,7 @@ package raycluster
 
 import (
 	"fmt"
+	"time"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -251,6 +252,18 @@ func (j *ClusterWrapper) UID(uid string) *ClusterWrapper {
 // OwnerReferenceWithUID adds a controller ownerReference with a custom UID.
 func (j *ClusterWrapper) OwnerReferenceWithUID(ownerName string, ownerGVK schema.GroupVersionKind, uid string) *ClusterWrapper {
 	utiltesting.AppendOwnerReference(&j.RayCluster, ownerGVK, ownerName, uid, new(true), new(true))
+	return j
+}
+
+// DeletionTimestamp sets the deletionTimestamp of the RayCluster.
+func (j *ClusterWrapper) DeletionTimestamp(t time.Time) *ClusterWrapper {
+	j.ObjectMeta.DeletionTimestamp = &metav1.Time{Time: t}
+	return j
+}
+
+// Finalizers sets the finalizers of the RayCluster.
+func (j *ClusterWrapper) Finalizers(finalizers ...string) *ClusterWrapper {
+	j.ObjectMeta.Finalizers = finalizers
 	return j
 }
 

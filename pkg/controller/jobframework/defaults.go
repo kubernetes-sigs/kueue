@@ -203,10 +203,10 @@ func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, cache *schdca
 	return nil
 }
 
-// skipCheckForDeletedObject reports whether suspend/ancestry processing should be skipped
+// SkipCheckForDeletedObject reports whether suspend/ancestry processing should be skipped
 // for an object that is already being deleted (e.g. during GC teardown, where owners may
 // legitimately be gone already). Gated by SkipAncestorCheckForDeletedWorkloads so affected
 // environments can restore the previous behavior of failing the admission request.
-func skipCheckForDeletedObject(obj client.Object) bool {
+func SkipCheckForDeletedObject(obj client.Object) bool {
 	return features.Enabled(features.SkipAncestorCheckForDeletedWorkloads) && obj.GetDeletionTimestamp() != nil
 }
