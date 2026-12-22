@@ -1128,6 +1128,14 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// owner: @kshalot
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
+	//
+	// Makes TAS add a required node affinity for the Node name when a Pod is
+	// assigned to a hostname which is also the Node name. It lets kube-scheduler
+	// look up the Node instead of filtering all Nodes.
+	TASNodeNameAffinity featuregate.Feature = "TASNodeNameAffinity"
 )
 
 func init() {
@@ -1178,6 +1186,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	AdmissionFairSharingAnchorAtQuotaReservation:        {AdmissionFairSharing},
 	KueueDRADeviceFeasibility:                           {KueueDRAIntegration, TopologyAwareScheduling, TASNodeFeasibilityForAllLevels},
 	KueueDRAIntegrationDeviceTaints:                     {KueueDRADeviceFeasibility},
+	TASNodeNameAffinity:                                 {TopologyAwareScheduling},
 	TASPartialSlices:                                    {TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesForProvisioningRequests: {ElasticJobsViaWorkloadSlices},
 	ElasticJobsViaWorkloadSlicesForSparkApplication:     {ElasticJobsViaWorkloadSlices, SparkApplicationIntegration},
@@ -1738,6 +1747,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	TASNodeNameAffinity: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }

@@ -68,6 +68,7 @@
   - [Cross-PodSet Topology Aware scheduling](#cross-podset-topology-aware-scheduling)
     - [Ensure leader and workers end up on the same flavor](#ensure-leader-and-workers-end-up-on-the-same-flavor)
   - [Enforcing the assignment](#enforcing-the-assignment)
+    - [Node name affinity](#node-name-affinity)
   - [Support for Elastic Workloads](#support-for-elastic-workloads)
   - [Balanced placement](#balanced-placement)
     - [Example](#example-3)
@@ -1938,6 +1939,55 @@ to ungate a Pod. The expectation is fulfilled if the Pod is observed as ungated
 or the ungating request fails. We hold ungating if there are pending ungatings
 within the PodSet.
 
+#### Node name affinity
+
+> [!NOTE]
+> Alpha since v0.22, behind the `TASNodeNameAffinity` feature gate, disabled by default.
+
+When the lowest topology level is `kubernetes.io/hostname`, the assignment already
+names the node, but kube-scheduler cannot benefit from it. It does not index node
+labels, so for every Pod it runs the Filter plugins on all nodes to find the one
+matching the `nodeSelector`.
+
+A required node affinity for the node name avoids this. When all required terms have
+it, the NodeAffinity plugin returns the node name from PreFilter, and kube-scheduler
+filters only that node. The `TopologyUngater` adds the affinity in the same request
+which removes the scheduling gate:
+
+```yaml
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: node-1
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchFields:
+          - key: metadata.name
+            operator: In
+            values: ["node-1"]
+```
+
+The `nodeSelector` stays, because usage accounting and node replacement read it.
+Setting `spec.nodeName` is not an alternative, as it bypasses kube-scheduler, including
+its handling of taints, volumes and DRA claims.
+
+The affinity is added only when exactly one node has the hostname, and the hostname is
+also the name of that node. Otherwise the Pod uses only the `nodeSelector`, as without
+the feature. We could look up the name of a node which differs from its hostname, but
+such a node can be replaced by one with the same hostname and another name. A Pod
+ungated before the replacement would then stay pending.
+
+If the Pod already has required node affinity, then the requirement is added to each of
+its terms, because the terms are ORed. An empty term is left as is, because it matches
+no nodes.
+
+In a microbenchmark of the scheduling algorithm of kube-scheduler 1.37.4, the median
+latency per Pod went from 1.29ms to 0.07ms for 1,000 nodes, and from 4.61ms to 0.07ms
+for 5,000 nodes. It used an in-memory snapshot of empty nodes and Pods requesting only
+CPU and memory. It does not include binding, API requests or queueing, so it does not
+indicate the gain in end-to-end throughput.
+
 ### Support for Elastic Workloads
 
 TAS supports integration with ElasticJobsViaWorkloadSlices when the
@@ -2219,6 +2269,9 @@ The new validations which are for MVP, but likely will be relaxed in the future:
   eviction-vs-incremental tradeoff is exposed as a per-ClusterQueue/per-Workload policy (see the
   open questions in [Node failures](#node-failures) and
   [#6514](https://github.com/kubernetes-sigs/kueue/issues/6514)).
+- re-evaluate the `TASNodeNameAffinity` sub-feature: confirm the gain in end-to-end scheduling
+  throughput on a large cluster, and decide whether to support nodes with a name different
+  from the hostname (see [Node name affinity](#node-name-affinity)).
 
 #### Stable
 

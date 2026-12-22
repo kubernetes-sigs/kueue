@@ -4811,6 +4811,64 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 
+				ginkgo.It("should require the Node name when ungating pods with TASNodeNameAffinity enabled", func() {
+					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASNodeNameAffinity, true)
+
+					var wl *kueue.Workload
+					ginkgo.By("creating and admitting a workload assigned to a single node", func() {
+						wl = utiltestingapi.MakeWorkload("wl-node-name", ns.Name).
+							PodSets(*utiltestingapi.MakePodSet("worker", 2).RequiredTopologyRequest(corev1.LabelHostname).Obj()).
+							Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "500m").Obj()
+						behavioral.MustCreate(ctx, k8sClient, wl)
+						behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+					})
+
+					inNodeGroup := []corev1.NodeSelectorRequirement{
+						{Key: "node-group", Operator: corev1.NodeSelectorOpIn, Values: []string{"tas"}},
+					}
+					notOtherNode := corev1.NodeSelectorRequirement{
+						Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"other-node"},
+					}
+					gatedPod := testingpod.MakePod("pod", ns.Name).
+						Annotation(kueue.WorkloadAnnotation, wl.Name).
+						Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+						Label(constants.PodSetLabel, "worker").
+						TopologySchedulingGate()
+					podWithAffinity := gatedPod.Clone().Name("pod-with-affinity").
+						RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{
+							{MatchExpressions: inNodeGroup, MatchFields: []corev1.NodeSelectorRequirement{notOtherNode}},
+						}).Obj()
+					pod := gatedPod.Clone().Obj()
+					ginkgo.By("creating gated pods, with and without node affinity", func() {
+						behavioral.MustCreate(ctx, k8sClient, pod)
+						behavioral.MustCreate(ctx, k8sClient, podWithAffinity)
+					})
+
+					ginkgo.By("verifying the ungated pods require the name of the assigned node", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(podWithAffinity), podWithAffinity)).To(gomega.Succeed())
+							g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+							g.Expect(podWithAffinity.Spec.SchedulingGates).To(gomega.BeEmpty())
+							g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKey(corev1.LabelHostname))
+							g.Expect(podWithAffinity.Spec.NodeSelector).To(gomega.Equal(pod.Spec.NodeSelector))
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+						byName := corev1.NodeSelectorRequirement{
+							Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn,
+							Values: []string{pod.Spec.NodeSelector[corev1.LabelHostname]},
+						}
+						gomega.Expect(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms).To(
+							gomega.BeComparableTo([]corev1.NodeSelectorTerm{
+								{MatchFields: []corev1.NodeSelectorRequirement{byName}},
+							}))
+						gomega.Expect(podWithAffinity.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms).To(
+							gomega.BeComparableTo([]corev1.NodeSelectorTerm{
+								{MatchExpressions: inNodeGroup, MatchFields: []corev1.NodeSelectorRequirement{notOtherNode, byName}},
+							}))
+					})
+				})
+
 				ginkgo.It("should ungate the pod at completion index 2 into the domain freed by the succeeded pod at index 0", func() {
 					// An Indexed Job with completions above parallelism creates the pod at
 					// completion index 2 once the pod at index 0 succeeds.

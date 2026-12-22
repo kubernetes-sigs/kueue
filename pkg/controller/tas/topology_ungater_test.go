@@ -34,6 +34,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
@@ -5535,6 +5536,132 @@ func TestPodHandler_ElasticJobs_Generic(t *testing.T) {
 			}
 			if diff := gocmp.Diff(tc.wantExpectedUIDs, h.expectationsStore.ExpectedUIDs(sliceKey)); diff != "" {
 				t.Errorf("Unexpected pending UIDs (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestUngatePodsNodeNameAffinity(t *testing.T) {
+	byRack := []corev1.NodeSelectorRequirement{{Key: tasRackLabel, Operator: corev1.NodeSelectorOpExists}}
+	byBlock := []corev1.NodeSelectorRequirement{{Key: tasBlockLabel, Operator: corev1.NodeSelectorOpExists}}
+	byName := corev1.NodeSelectorRequirement{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{"node-a"}}
+	byOtherName := corev1.NodeSelectorRequirement{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"node-b"}}
+	node := testingnode.MakeNode("node-a").Label(corev1.LabelHostname, "node-a")
+	basePod := testingpod.MakePod("pod", "ns")
+	assignedPod := basePod.Clone().NodeSelector(corev1.LabelHostname, "node-a")
+
+	testCases := map[string]struct {
+		disableFeature bool
+		nodes          []client.Object
+		listErr        error
+		pod            *testingpod.PodWrapper
+		nodeLabels     map[string]string
+		wantPod        *testingpod.PodWrapper
+	}{
+		"feature disabled": {
+			disableFeature: true,
+			nodes:          []client.Object{node.Obj()},
+			pod:            basePod.Clone(),
+			nodeLabels:     map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod:        assignedPod.Clone(),
+		},
+		"no affinity": {
+			nodes:      []client.Object{node.Obj()},
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod: assignedPod.Clone().RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{
+				{MatchFields: []corev1.NodeSelectorRequirement{byName}},
+			}),
+		},
+		"preferred affinity is kept": {
+			nodes:      []client.Object{node.Obj()},
+			pod:        basePod.Clone().PreferredNodeSelectorRequirement(1, tasRackLabel, corev1.NodeSelectorOpExists),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod: assignedPod.Clone().
+				PreferredNodeSelectorRequirement(1, tasRackLabel, corev1.NodeSelectorOpExists).
+				RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{
+					{MatchFields: []corev1.NodeSelectorRequirement{byName}},
+				}),
+		},
+		"every required term is extended, except for an empty one": {
+			nodes: []client.Object{node.Obj()},
+			pod: basePod.Clone().RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{
+				{MatchExpressions: byRack},
+				{MatchExpressions: byBlock, MatchFields: []corev1.NodeSelectorRequirement{byOtherName}},
+				{},
+			}),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod: assignedPod.Clone().RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{
+				{MatchExpressions: byRack, MatchFields: []corev1.NodeSelectorRequirement{byName}},
+				{MatchExpressions: byBlock, MatchFields: []corev1.NodeSelectorRequirement{byOtherName, byName}},
+				{},
+			}),
+		},
+		"assignment above the hostname level": {
+			nodes:      []client.Object{node.Obj()},
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{tasRackLabel: "rack-a"},
+			wantPod:    basePod.Clone().NodeSelector(tasRackLabel, "rack-a"),
+		},
+		"hostname differs from the Node name": {
+			nodes:      []client.Object{testingnode.MakeNode("other").Label(corev1.LabelHostname, "node-a").Obj()},
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod:    assignedPod.Clone(),
+		},
+		"hostname is shared by two Nodes": {
+			nodes: []client.Object{
+				node.Obj(),
+				testingnode.MakeNode("other").Label(corev1.LabelHostname, "node-a").Obj(),
+			},
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod:    assignedPod.Clone(),
+		},
+		"Node not found": {
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod:    assignedPod.Clone(),
+		},
+		"failed Node lookup does not block ungating": {
+			nodes:      []client.Object{node.Obj()},
+			listErr:    errors.New("test error"),
+			pod:        basePod.Clone(),
+			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
+			wantPod:    assignedPod.Clone(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASNodeNameAffinity, !tc.disableFeature)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			pod := tc.pod.TopologySchedulingGate().Obj()
+			clientBuilder := utiltesting.NewClientBuilder().
+				WithObjects(append(tc.nodes, pod)...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if tc.listErr != nil {
+							return tc.listErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			if err := indexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("Could not setup indexes: %v", err)
+			}
+			kClient := clientBuilder.Build()
+
+			err := newTopologyUngater(kClient, nil, nil).ungatePods(ctx, &kueue.Workload{}, client.ObjectKeyFromObject(pod),
+				[]podWithUngateInfo{{pod: pod, nodeLabels: tc.nodeLabels}})
+			if err != nil {
+				t.Fatalf("Could not ungate the Pod: %v", err)
+			}
+			var gotPod corev1.Pod
+			if err := kClient.Get(ctx, client.ObjectKeyFromObject(pod), &gotPod); err != nil {
+				t.Fatalf("Could not get the Pod: %v", err)
+			}
+			if diff := gocmp.Diff(*tc.wantPod.Obj(), gotPod, podCmpOpts...); diff != "" {
+				t.Errorf("Pod after ungating (-want,+got):\n%s", diff)
 			}
 		})
 	}

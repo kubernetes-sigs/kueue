@@ -799,6 +799,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: TASNodeNameAffinity
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions
   versionedSpecs:
   - default: true
