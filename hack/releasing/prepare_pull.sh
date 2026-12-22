@@ -302,29 +302,13 @@ function prepare_local_branch() {
 function find_open_pr() {
   local rel
   rel="$(basename "$1")"
-  local pr_json
-  pr_json=$(gh pr list \
+  gh pr list \
     --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
     --state open \
     --base "${rel}" \
     --head "$2" \
-    --json number,headRepositoryOwner,headRefName 2>/dev/null || true)
-  if [[ -z "${pr_json}" ]]; then
-    return 0
-  fi
-  printf '%s' "${pr_json}" | python3 -c '
-import json, sys
-owner, branch = sys.argv[1], sys.argv[2]
-try:
-    prs = json.load(sys.stdin)
-except json.JSONDecodeError:
-    sys.exit(0)
-for pr in prs:
-    pr_owner = (pr.get("headRepositoryOwner") or {}).get("login")
-    if isinstance(pr_owner, str) and pr_owner.lower() == owner.lower() and pr.get("headRefName") == branch:
-        print(pr["number"], end="")
-        break
-' "${GITHUB_USER}" "$2" || true
+    --json number,headRepositoryOwner \
+    --jq "map(select((.headRepositoryOwner.login // \"\" | ascii_downcase) == (\"${GITHUB_USER}\" | ascii_downcase))) | first | .number // empty" 2>/dev/null || true
 }
 
 # $1 - base branch
@@ -377,7 +361,9 @@ EOF
 # $2 - remote branch
 # $3 - local branch
 # $4 - pr name
+# Sets SUBMITTED_PR_NUMBER to the reused open PR number, or "" if a new PR was created.
 function push_and_create_pr() {
+  SUBMITTED_PR_NUMBER=""
   local rel
   rel="$(basename "$1")"
   local existing_pr
@@ -428,7 +414,7 @@ function push_and_create_pr() {
 }
 
 if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
-  PREPARE_RELEASE_BRANCH="prepare-${RELEASE_BRANCH}"
+  PREPARE_RELEASE_BRANCH="prepare-release-${RELEASE_VERSION}"
   declare -r PREPARE_RELEASE_BRANCH
   PREPARE_RELEASE_BRANCH_UNIQUE="${PREPARE_RELEASE_BRANCH}-$(date +%s)"
   declare -r PREPARE_RELEASE_BRANCH_UNIQUE
@@ -440,20 +426,13 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
 
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
-    SUBMITTED_PR_NUMBER=""
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
     PREPARE_RELEASE_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}")}"
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
       RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
       ORIG_BODY="${RELEASE_ISSUE_BODY}"
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
-      if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release && printf x); then
-        UPDATED_BODY="${UPDATED_BODY%x}"
-      else
-        echo "!!! Warning: failed to mark step prepare-pull-release done; continuing with PR link update." >&2
-        UPDATED_BODY="${RELEASE_ISSUE_BODY}"
-      fi
-      RELEASE_ISSUE_BODY="${UPDATED_BODY}"
+      RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release)
       if [[ "${RELEASE_ISSUE_BODY}" != "${ORIG_BODY}" ]]; then
         printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
           echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
@@ -480,20 +459,13 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
     exit 0
   fi
 
-  SUBMITTED_PR_NUMBER=""
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
   PREPARE_MAIN_PR_NUMBER="${SUBMITTED_PR_NUMBER:-$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}")}"
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
     RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
     ORIG_BODY="${RELEASE_ISSUE_BODY}"
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
-    if UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main && printf x); then
-      UPDATED_BODY="${UPDATED_BODY%x}"
-    else
-      echo "!!! Warning: failed to mark step prepare-pull-main done; continuing with PR link update." >&2
-      UPDATED_BODY="${RELEASE_ISSUE_BODY}"
-    fi
-    RELEASE_ISSUE_BODY="${UPDATED_BODY}"
+    RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main)
     if [[ "${RELEASE_ISSUE_BODY}" != "${ORIG_BODY}" ]]; then
       printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
         echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
