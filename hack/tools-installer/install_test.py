@@ -683,24 +683,29 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(binary.read_bytes(), content)
             self.assertEqual(marker.read_text(), "v1 linux/amd64\n")
 
-    def test_failure_after_replacing_binary_leaves_no_stale_marker(self):
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
+    def test_failed_install_keeps_binary_and_marker_consistent(self):
+        for failing, binary_after, marker_after in (
+            ("write_text", b"new", None),
+            ("write_bytes", b"old", "v1 linux/amd64\n"),
         ):
-            binary = Path(temp) / "kind"
-            binary.write_bytes(b"old")
-            binary.chmod(0o755)
-            marker = binary.with_name("kind.release-version")
-            marker.write_text("v1 linux/amd64\n")
             with (
-                patch.object(installer, "release_binary", return_value=b"new"),
-                patch.object(Path, "write_text", side_effect=OSError("disk full")),
+                self.subTest(failing=failing),
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"),
             ):
-                with self.assertRaisesRegex(OSError, "disk full"):
-                    installer.install("kind", "v2", binary)
-            self.assertEqual(binary.read_bytes(), b"new")
-            self.assertFalse(marker.exists())
+                binary = Path(temp) / "kind"
+                binary.write_bytes(b"old")
+                binary.chmod(0o755)
+                marker = binary.with_name("kind.release-version")
+                marker.write_text("v1 linux/amd64\n")
+                with (
+                    patch.object(installer, "release_binary", return_value=b"new"),
+                    patch.object(Path, failing, side_effect=OSError("disk full")),
+                ):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        installer.install("kind", "v2", binary)
+                self.assertEqual(binary.read_bytes(), binary_after)
+                self.assertEqual(marker.read_text() if marker.exists() else None, marker_after)
 
     def test_lychee_release_assets(self):
         triples = {
