@@ -2774,7 +2774,7 @@ func TestReconciler(t *testing.T) {
 					).
 					Obj(),
 			},
-			// Normal case: the webhook stamped the queue name on the pod template, so the
+			// The webhook stamped the queue name on the pod template, so the
 			// pod already carries it when the reconciler adopts it.
 			pods: []corev1.Pod{
 				*testingjobspod.MakePod("pod1", testNS).
