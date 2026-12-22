@@ -1391,6 +1391,9 @@ BuiltIn rules give a `PreemptionConfig` feature parity with `spec.preemption`: t
 1. **Candidate selectors narrow the candidates:** Only workloads that match a selector of a BuiltIn rule are candidates.
 2. **The algorithm decides the victims and their order:** The same algorithm as for `spec.preemption` then runs, with the same candidate order, Fair Sharing strategies and verification, and partial preemption.
 
+Only candidate properties updated within the built-in algorithm itself are recomputed after each candidate choice: DRS-related properties under Fair Sharing preemption, and borrowing state under classical preemption.
+Other selector conditions are not re-evaluated per candidate choice; in particular, when global Fair Sharing is enabled, borrowing-related candidate selectors (`quota`) are not updated after each candidate choice.
+
 The `spec.preemption` fields map to BuiltIn rules as follows:
 
 - **Own ClusterQueue:** Selectors with `scope: WithinLocalQueue` or `scope: WithinClusterQueue` select candidates as `withinClusterQueue` does.
@@ -1429,7 +1432,7 @@ It uses these terms:
 | `BorrowingFromSharedCohort` | Workloads using a needed resource that their ClusterQueue, and every Cohort between it and the LCA, is borrowing. | The candidates of `reclaimWithinCohort`. |
 | `BorrowingFromPreemptorSubtree` | `BorrowingFromSharedCohort` workloads, when the preemptor workload fits within the nominal quota of a preemptor subtree. | Hierarchical reclaim: the preemptor takes back quota that its subtree lent out. |
 
-- **`BorrowingFromSharedCohort` follows the simulation:** It is checked when a candidate is picked, so once evictions bring a ClusterQueue (or a Cohort between it and the LCA) back within its nominal quota, its remaining workloads are no longer candidates.
+- **`BorrowingFromSharedCohort` follows the simulation (except with `BuiltIn` under Fair Sharing):** Under `Configurable` rules and `BuiltIn` classical preemption, it is checked when each candidate is picked, so once evictions bring a ClusterQueue (or a Cohort between it and the LCA) back within its nominal quota, its remaining workloads are no longer candidates. With `BuiltIn` rules under global Fair Sharing, borrowing-related selectors are not re-evaluated after each candidate choice (see [Built-in Algorithm Rules](#built-in-algorithm-rules-algorithm-builtin-since-v022)).
 - **The preemptor part is decided once:** Whether the preemptor workload fits within the nominal quota of a preemptor subtree is decided at the start of each pass, before any simulated eviction, as classical preemption decides it at the start of its search today.
 - **The preemptor ClusterQueue may still borrow:** A `BorrowingFromPreemptorSubtree` candidate can be preempted in a pass with `preemptorBorrowing: Allowed`, because the workload fits within the nominal quota of a preemptor subtree.
 
