@@ -53,9 +53,10 @@ const (
 var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 	var (
 		// Values changed by tests (and reset after each):
-		podsReadyTimeout            = defaultPodsReadyTimeout
-		requeuingTimestamp          = defaultRequeuingTimestamp
-		requeueingBackoffLimitCount = defaultRequeuingBackoffLimitCount
+		podsReadyTimeout                             = defaultPodsReadyTimeout
+		requeuingTimestamp                           = defaultRequeuingTimestamp
+		requeueingBackoffLimitCount                  = defaultRequeuingBackoffLimitCount
+		maxTimeoutOnWorkload        *metav1.Duration = nil
 	)
 
 	var (
@@ -71,8 +72,9 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 	ginkgo.JustBeforeEach(func() {
 		configuration := &config.Configuration{
 			WaitForPodsReady: &config.WaitForPodsReady{
-				BlockAdmission: new(true),
-				Timeout:        metav1.Duration{Duration: podsReadyTimeout},
+				BlockAdmission:       new(true),
+				Timeout:              metav1.Duration{Duration: podsReadyTimeout},
+				MaxTimeoutOnWorkload: maxTimeoutOnWorkload,
 				RequeuingStrategy: &config.RequeuingStrategy{
 					Timestamp:          new(requeuingTimestamp),
 					BackoffLimitCount:  requeueingBackoffLimitCount,
@@ -177,6 +179,32 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 
 			ginkgo.By("verifying the pending workload gets admitted once the blocking one is evicted")
 			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, prodClusterQ.Name, pendingWl)
+		})
+	})
+
+	ginkgo.Context("Per-workload WaitForPodsReady timeout exceeding MaxTimeoutOnWorkload", ginkgo.Label("feature:workloadlevelwaitforpodsready"), func() {
+		ginkgo.BeforeEach(func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadLevelWaitForPodsReady, true)
+			// The cluster-level timeout is intentionally large so it can never fire within
+			// the test window;
+			podsReadyTimeout = behavioral.LongTimeout
+			maxTimeoutOnWorkload = &metav1.Duration{Duration: behavioral.TinyTimeout}
+			ginkgo.DeferCleanup(func() { maxTimeoutOnWorkload = nil })
+		})
+
+		ginkgo.It("Should evict the workload at MaxTimeoutOnWorkload when its per-workload timeout exceeds the cap", func() {
+			ginkgo.By("creating a workload that is admitted but never reaches PodsReady, with a per-workload timeout far above MaxTimeoutOnWorkload")
+			wl := utiltestingapi.MakeWorkload("capped-wl", ns.Name).
+				Queue(kueue.LocalQueueName(prodQueue.Name)).
+				Request(corev1.ResourceCPU, "2").
+				WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(3600))}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, prodClusterQ.Name, wl)
+
+			ginkgo.By("verifying it is evicted by the PodsReady timeout capped at MaxTimeoutOnWorkload, despite its much larger per-workload timeout")
+			behavioral.AwaitWorkloadEvictionByPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(wl), 0)
+			behavioral.ExpectEvictedWorkloadsOnceTotalMetric(prodClusterQ.Name, kueue.WorkloadEvictedByPodsReadyTimeout, kueue.WorkloadWaitForStart, "", 1)
 		})
 	})
 
