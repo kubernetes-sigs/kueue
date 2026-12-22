@@ -118,9 +118,7 @@ var _ = ginkgo.Describe("Kuberay", ginkgo.Label("area:singlecluster", "feature:k
 		clusterQueueName = "kuberay-cq-" + ns.Name
 		localQueueName = "kuberay-lq-" + ns.Name
 
-		rf = utiltestingapi.MakeResourceFlavor(resourceFlavorName).
-			NodeLabel("instance-type", "on-demand").
-			Obj()
+		rf = utiltestingapi.MakeResourceFlavor(resourceFlavorName).Obj()
 		gomega.Expect(k8sClient.Create(ctx, rf)).To(gomega.Succeed())
 
 		cq = utiltestingapi.MakeClusterQueue(clusterQueueName).
