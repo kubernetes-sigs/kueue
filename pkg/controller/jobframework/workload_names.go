@@ -82,15 +82,6 @@ func workloadNamePrefix(ownerName string, gvk schema.GroupVersionKind) string {
 	return strings.ToLower(gvk.Kind) + "-" + ownerName
 }
 
-// GenerateWorkloadNamePrefix returns a prefix shared by ordinary
-// Workloads and both workload slice naming formats.
-func GenerateWorkloadNamePrefix(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind) string {
-	return utilstrings.TruncateNamePrefix(
-		workloadNamePrefix(ownerName, ownerGVK),
-		maxPrefixLength(max(hashLength, extraHashLength)),
-	)
-}
-
 func GetWorkloadNameForOwnerWithGVKAndGeneration(ownerName string, ownerUID types.UID, ownerGVK schema.GroupVersionKind, generation int64) string {
 	extra := strconv.FormatInt(generation, 10)
 	return GenerateWorkloadNameWithExtra(ownerName, ownerUID, ownerGVK, extra)

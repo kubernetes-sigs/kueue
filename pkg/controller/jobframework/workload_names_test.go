@@ -152,6 +152,26 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 			extra:     "",
 			want:      "job-" + strings.Repeat("a", 52) + "-de201",
 		},
+		"long owner name truncated at a dot with extra (ShortWorkloadNames=false)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: false,
+			},
+			ownerName: strings.Repeat("a", 237) + ".b",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-" + strings.Repeat("a", 237) + "-9631997c5e",
+		},
+		"long owner name truncated at a dot with extra (ShortWorkloadNames=true)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ShortWorkloadNames: true,
+			},
+			ownerName: strings.Repeat("a", 47) + ".b",
+			ownerUID:  "uid",
+			ownerGVK:  gvk,
+			extra:     "1",
+			want:      "job-" + strings.Repeat("a", 47) + "-a73ff90caf",
+		},
 	}
 
 	for name, tc := range cases {
@@ -220,16 +240,9 @@ func TestGenerateWorkloadNameWithExtra(t *testing.T) {
 		})
 	}
 
-	t.Run("same prefix as GetWorkloadNameForOwnerWithGVK", func(t *testing.T) {
+	t.Run("differs from GetWorkloadNameForOwnerWithGVK", func(t *testing.T) {
 		elasticName := GenerateWorkloadNameWithExtra("my-job", "uid-123", gvk, "1")
 		staticName := GetWorkloadNameForOwnerWithGVK("my-job", "uid-123", gvk)
-		prefix := GenerateWorkloadNamePrefix("my-job", "uid-123", gvk)
-		if !strings.HasPrefix(elasticName, prefix) {
-			t.Errorf("elastic name %q does not have expected prefix %q", elasticName, prefix)
-		}
-		if !strings.HasPrefix(staticName, prefix) {
-			t.Errorf("static name %q does not have expected prefix %q", staticName, prefix)
-		}
 		// The hash suffix should differ since elastic uses extra.
 		if elasticName == staticName {
 			t.Errorf("elastic and static names should differ, both are %q", elasticName)
@@ -434,59 +447,6 @@ func TestGetWorkloadNameForVariant(t *testing.T) {
 			t.Errorf("total names should be different because hashes differ, got %q for both", name1)
 		}
 	})
-}
-
-func TestGenerateWorkloadNamePrefix(t *testing.T) {
-	gvk := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
-	longName := "marketing-campaign-autumn-2024-region-north-america-department-digital-strategy-sub-department-social-media-engagement-tracker-and-analytics-dashboard-v2-final-revision-by-engineering-team-lead-senior-architect-validation-checked-approved-by-legal-and-ops-dept"
-
-	cases := map[string]struct {
-		shortWorkloadNames bool
-		ownerName          string
-	}{
-		"short owner name (ShortWorkloadNames=false)": {
-			shortWorkloadNames: false,
-			ownerName:          "my-job",
-		},
-		"short owner name (ShortWorkloadNames=true)": {
-			shortWorkloadNames: true,
-			ownerName:          "my-job",
-		},
-		"long owner name (ShortWorkloadNames=false)": {
-			shortWorkloadNames: false,
-			ownerName:          longName,
-		},
-		"long owner name (ShortWorkloadNames=true)": {
-			shortWorkloadNames: true,
-			ownerName:          longName,
-		},
-		"long owner name with dot near boundary (ShortWorkloadNames=true)": {
-			shortWorkloadNames: true,
-			ownerName:          strings.Repeat("a", 47) + ".bcdefg",
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ShortWorkloadNames, tc.shortWorkloadNames)
-
-			uid := types.UID("uid-123")
-			prefix := GenerateWorkloadNamePrefix(tc.ownerName, uid, gvk)
-			ordinaryName := GetWorkloadNameForOwnerWithGVK(tc.ownerName, uid, gvk)
-			sliceName := GenerateWorkloadNameWithExtra(tc.ownerName, uid, gvk, "1")
-			legacySliceName := generateWorkloadNameWithHash(workloadNamePrefix(tc.ownerName, gvk), tc.ownerName, uid, gvk, "1", hashLength)
-
-			for kind, wlName := range map[string]string{
-				"ordinary":     ordinaryName,
-				"slice":        sliceName,
-				"legacy slice": legacySliceName,
-			} {
-				if !strings.HasPrefix(wlName, prefix) {
-					t.Errorf("%s workload name %q does not have common prefix %q", kind, wlName, prefix)
-				}
-			}
-		})
-	}
 }
 
 func TestMatchesWorkloadSliceName(t *testing.T) {
