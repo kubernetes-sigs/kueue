@@ -49,6 +49,23 @@ The release publication process is executed by the release team.
 The release publication process is tracked by opening an [issue](https://github.com/kubernetes-sigs/kueue/issues/new/choose)
 using the **New Release** template.
 
+### Release coordinator
+
+To streamline the release checklist while keeping a human in the loop, you can run the interactive
+release coordinator script ([`hack/releasing/coordinator/coordinator.py`](hack/releasing/coordinator/coordinator.py)):
+
+```bash
+./hack/releasing/coordinator/coordinator.py vX.Y.Z --user <your-github-user>
+```
+
+Prerequisites:
+- Python 3.10+.
+- Authenticated GitHub CLI (`gh auth login`) for `--user` or `GH_TOKEN` / `GITHUB_TOKEN` exported in your environment.
+- `--user <your-github-user>` (required): your GitHub username (must be listed in `OWNERS_ALIASES` under `release-team` or `kueue-approvers`; used for API authentication and local release scripts).
+- An open release tracking issue created from the current **New Release** template (`.github/ISSUE_TEMPLATE/NEW_RELEASE.md`) with pre-flight steps 1–4 completed (or pass `--skip-readiness-check`).
+
+Useful options include `--poll-interval <SECONDS>` (default `30`) and `--repo <OWNER/REPO>` (default `kubernetes-sigs/kueue`).
+
 ## Versioned docs
 
 The docs site at [kueue.sigs.k8s.io](https://kueue.sigs.k8s.io) publishes from the `website`
