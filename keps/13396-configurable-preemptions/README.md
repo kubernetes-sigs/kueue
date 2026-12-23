@@ -1710,17 +1710,15 @@ to implement this enhancement.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules, and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
-5. BuiltIn rules (`algorithm: BuiltIn`):
-   - The existing classical, hierarchical, and Fair Sharing preemption test tables also run with the equivalent `PreemptionConfig` from the [mapping file](SPEC_PREEMPTION_TRANSLATION.md) instead of `spec.preemption`.
-     A case affected by a listed difference states that difference next to its expectation, rather than being skipped.
-   - Selectors on BuiltIn rules remove candidates without changing the order or the reasons of the remaining ones, and time constraints set the retry time.
-   - In a pass, candidates are taken tier by tier, and a tier with BuiltIn rules can come before or after a tier with Configurable rules.
-   - A BuiltIn rule in a later tier runs only when its trigger holds, on top of the victims of earlier tiers, and in the order of the built-in algorithm.
-   - Victims of BuiltIn rules keep today's preemption reasons, and partial preemption still applies to them.
+5. `BuiltIn` rules (`algorithm: BuiltIn`):
+   - Existing classical, hierarchical, and Fair Sharing preemption test tables also run with the equivalent `PreemptionConfig` from [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) instead of `spec.preemption`. Cases affected by a [known difference](#known-differences-from-specpreemption) document that difference alongside their expected outcome rather than being skipped.
+   - Candidate selectors filter out non-matching workloads without changing the built-in ordering or preemption reasons of the remaining candidates, and `timeConstraints` still compute the requeue retry time.
+   - Within a pass, trigger tiers are evaluated in order and a `BuiltIn` tier can come either before or after a `Configurable` tier. A `BuiltIn` rule in a later tier runs only when its trigger holds, evaluating the remaining candidates in built-in order against the snapshot with earlier tiers' selected candidates removed.
+   - Victims of `BuiltIn` rules keep the existing `spec.preemption` reasons and messages, and continue to support partial preemption.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs and `quota` without a cross-ClusterQueue cohort scope.
    - Reject BuiltIn rules with `scope: AnyClusterQueue`, with a selector for other ClusterQueues without `quota`, or sharing a trigger tier with a Configurable rule in the same pass.
-   - Reject a ClusterQueue that references a standalone config together with a `spec.preemption` policy other than `Never`, and make a stored one inactive.
+   - Reject a ClusterQueue that references a `PreemptionConfig` using `BuiltIn` rules or `spec.passes` together with a `spec.preemption` policy other than `Never`, and mark an existing ClusterQueue inactive if its referenced config is later updated to add them.
    - Emit a non-blocking warning when global Fair Sharing is on, `spec.preemption` is `Never`, and the config has no BuiltIn rules.
 7. Isolated passes (`spec.passes`):
    - Passes run in order, and the first one after which the workload fits and the pass-level constraints are satisfied is used; a failed pass rolls back its simulated evictions before the next pass starts.
@@ -1739,7 +1737,8 @@ Small parts of the implementation like integration with the scheduler itself wil
 3. Mixed-cohort integration tests with standard `spec.preemption` ClusterQueues and `PreemptionConfig` ClusterQueues sharing a cohort (both flat and hierarchical).
 4. Admission webhook integration tests covering global Fair Sharing enabled vs. disabled.
 5. The existing preemption and Fair Sharing integration suites run with the equivalent `PreemptionConfig` instead of `spec.preemption`.
-6. Performance benchmark (`test/performance/scheduler/`): compare a `PreemptionConfig` made of BuiltIn rules against `spec.preemption` (classical and Fair Sharing) on large flat and hierarchical cohorts, to ensure no significant latency or throughput regression.
+6. Moving a ClusterQueue from `spec.preemption` to the equivalent `PreemptionConfig` (setting the annotation and `spec.preemption` policies to `Never` in one update) preserves its preemption behavior.
+7. Performance benchmark (`test/performance/scheduler/`): compare a `PreemptionConfig` made of BuiltIn rules against `spec.preemption` (classical and Fair Sharing) on large flat and hierarchical cohorts, to ensure no significant latency or throughput regression.
 
 #### e2e tests
 
@@ -1747,8 +1746,6 @@ Small parts of the implementation like integration with the scheduler itself wil
 2. Batch users cannot modify the preemption config, but their workloads follow rules defined in configs attached to the CQ.
 3. Different CQs can use different preemption configs.
 4. Preexisting classical/fair sharing preemptions can be mixed with new preemption configs.
-5. Fair Sharing preemption expressed via BuiltIn rules (with global Fair Sharing enabled).
-6. A ClusterQueue moved from `spec.preemption` to the equivalent `PreemptionConfig` preempts as before.
 
 ### Graduation Criteria
 
@@ -1760,8 +1757,12 @@ Small parts of the implementation like integration with the scheduler itself wil
 - Configurable preemption candidates (`PreemptionConfig`) are appended after the classical/fair sharing preemption candidates (`spec.preemption`), allowing users to use both or selectively stop candidates from either mechanism.
 - Workloads can be preempted according to rules defined in the preemption config.
 - Workloads that are preempted have the rule that triggered the preemption added in the eviction condition.
-- Lazy defragmentation use cases are covered by Configurable rules, and classical and Fair Sharing preemption by BuiltIn rules (`algorithm: BuiltIn`), with scheduler performance benchmarks.
-- Isolated passes (`spec.passes` with `preemptorBorrowing`), cohort borrowing selectors (`quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`), the queue-order time constraint (`timeConstraints.sinceQueueOrder`), and the priority upper bound (`priority.maxValue`) are implemented.
+- Lazy defragmentation use cases are covered by `Configurable` rules.
+- Classical and Fair Sharing preemption use cases are covered by `BuiltIn` rules (`algorithm: BuiltIn`).
+- Isolated preemption passes (`spec.passes` with `preemptorBorrowing`) are implemented.
+- Cohort borrowing selectors (`quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`) are implemented.
+- Queue-order time constraints (`timeConstraints.sinceQueueOrder`) and candidate priority upper bounds (`priority.maxValue`) are implemented.
+- Scheduler performance benchmarks compare `BuiltIn` rules against `spec.preemption`.
 
 #### Beta
 
@@ -1959,26 +1960,24 @@ Other ways to give a `PreemptionConfig` the behavior of `spec.preemption` were c
    - _Drawbacks_: `spec.preemption` could be set without being applied, and a warning cannot be turned into a rejection later without breaking such ClusterQueues.
    - _Advantages_: Moving a ClusterQueue takes one step, and it falls back to `spec.preemption` when the annotation is removed or the feature gate is turned off.
 6. **BuiltIn tiers always before Configurable tiers** (on top of one algorithm per tier):
-   - _Drawbacks_: Extra validation that only narrows the API; the tiers already give the order between BuiltIn and Configurable candidates.
-   - _Advantages_: A configurable candidate is never preferred over a built-in one, as when a config is appended to `spec.preemption`.
+   - _Drawbacks_: Prevents configurations that intentionally try `Configurable` candidates before falling back to `BuiltIn` rules, and adds extra validation that narrows the API even though trigger tiers already define the evaluation order.
+   - _Advantages_: Matches the evaluation order of appended mode (`spec.preemption` before `PreemptionConfig`), avoiding unexpected ordering changes when migrating from appended mode.
 
 ### Passes and Quota Conditions
 
 Other places for the borrowing and hierarchical reclaim conditions were considered:
 
 1. **Hierarchical reclaim as a value of the pass** (one pass-level enum: borrowing allowed, within nominal quota on every level, within nominal quota on at least one level):
-   - _Drawbacks_: A pass then holds either hierarchical reclaim candidates or `borrowWithinCohort` candidates, while classical preemption takes both in one attempt.
-     When a preemptor needs one victim of each kind, no pass succeeds and the workload stays pending.
+   - _Drawbacks_: Violates single responsibility by overloading a pass-level constraint field with candidate selection. As a result, a pass can hold either hierarchical reclaim candidates or `borrowWithinCohort` candidates, whereas classical preemption considers both in one attempt—so when a preemptor needs one victim of each kind, neither pass succeeds and the workload stays pending.
    - _Advantages_: One field instead of a selector and a pass field.
 2. **One rule for `quota: BorrowingFromSharedCohort` and `quota: BorrowingFromPreemptorSubtree`**:
-   - _Drawbacks_: The rule would have to select hierarchical reclaim candidates in the borrowing pass and every borrower in the non-borrowing pass, so one selector would mean two candidate sets.
+   - _Drawbacks_: Violates single responsibility of the `quota` selector: the same selector value would mean two different candidate sets depending on the pass (hierarchical reclaim candidates in the borrowing pass vs. every borrower in the non-borrowing pass).
    - _Advantages_: One rule fewer in every classical config.
 3. **`preemptorBorrowing` on the rule**:
-   - _Drawbacks_: It is a condition on the state after the preemptions, which depends on all victims of the attempt, not on the candidates of one rule.
-     The pass-level field is enough once hierarchical reclaim is a selector.
+   - _Drawbacks_: Violates single responsibility of rules by placing an attempt-wide post-preemption state constraint on a candidate-selection rule, even though whether the preemptor ClusterQueue borrows depends on all victims of the attempt rather than on one rule's candidates. The pass-level field is enough once hierarchical reclaim is a selector.
    - _Advantages_: The default classical config would need no passes.
 4. **Hierarchical reclaim inside the built-in algorithm** (no `BorrowingFromPreemptorSubtree` selector):
-   - _Drawbacks_: A `quota: BorrowingFromSharedCohort` rule would select different workloads depending on the pass, and hierarchical reclaim could not be narrowed on its own.
+   - _Drawbacks_: Blurs the separation between candidate selection and algorithm execution: `quota: BorrowingFromSharedCohort` would select different workloads depending on the pass, and hierarchical reclaim could not be narrowed on its own.
    - _Advantages_: One rule fewer, and a config cannot leave out hierarchical reclaim by mistake.
 5. **Conditional passes** (skip or reorder passes based on the state at the start of the search):
    - _Drawbacks_: More API for a difference that affects one state of the default `borrowWithinCohort` (see [Known Differences](#known-differences-from-specpreemption)).
