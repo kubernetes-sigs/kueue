@@ -3306,6 +3306,30 @@ func TestReconnectResync(t *testing.T) {
 			ClusterName("worker1").
 			Condition(finished(kueue.WorkloadSliceReplaced)).
 			Obj(),
+		// Quota reserved and pending on a check whose config lists worker1, but not nominated on it,
+		// for example because worker1 was disconnected when the workload was nominated.
+		*utiltestingapi.MakeWorkload("pending-not-nominated", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			NominatedClusterNames("worker2").
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
+		// Pending on a check whose config lists worker1, but without a quota reservation.
+		*utiltestingapi.MakeWorkload("pending-no-quota", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("ready-check", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStateReady}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-on-other-config", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "other-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-finished", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
+			Obj(),
 	}
 	kubeconfig := testKubeconfig("worker1")
 	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
@@ -3313,8 +3337,18 @@ func TestReconnectResync(t *testing.T) {
 		Generation(1).
 		Obj()
 	secret := makeTestSecret("worker1", kubeconfig)
+	config := utiltestingapi.MakeMultiKueueConfig("config").Clusters("worker1", "worker2").Obj()
+	check := utiltestingapi.MakeAdmissionCheck("mk-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config").
+		Obj()
+	otherConfig := utiltestingapi.MakeMultiKueueConfig("other-config").Clusters("worker2").Obj()
+	otherCheck := utiltestingapi.MakeAdmissionCheck("other-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "other-config").
+		Obj()
 	c := getClientBuilder(ctx).
-		WithObjects(cluster, &secret).
+		WithObjects(cluster, &secret, config, check, otherConfig, otherCheck).
 		WithLists(&kueue.WorkloadList{Items: workloads}).
 		WithStatusSubresource(&kueue.MultiKueueCluster{}).
 		Build()
@@ -3354,10 +3388,14 @@ func TestReconnectResync(t *testing.T) {
 		e := (<-reconciler.wlUpdateCh).Object
 		gotEnqueued = append(gotEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
 	}
-	// Finished workloads are skipped, and the others are requeued at low priority.
+	// Finished workloads are skipped, and the others are requeued at low priority. This includes
+	// the workloads with a quota reservation that are pending on a check using the worker, even
+	// when they are not nominated on it. Workloads pending on a check whose config does not list
+	// the worker, whose check is not pending, or without a quota reservation, are not requeued.
 	wantEnqueued := []enqueued{
 		{name: "finished-deleting", priority: handler.LowPriority},
 		{name: "nominated", priority: handler.LowPriority},
+		{name: "pending-not-nominated", priority: handler.LowPriority},
 		{name: "running", priority: handler.LowPriority},
 	}
 	if diff := cmp.Diff(wantEnqueued, gotEnqueued, cmp.AllowUnexported(enqueued{}),
@@ -3393,5 +3431,40 @@ func TestReconnectResync(t *testing.T) {
 	}
 	if diff := cmp.Diff(enqueued{name: "running", priority: 0}, nextEnqueued(), cmp.AllowUnexported(enqueued{})); diff != "" {
 		t.Errorf("unexpected event for a modified remote workload (-want/+got):\n%s", diff)
+	}
+
+	// Non-AllAtOnce dispatchers (e.g. Incremental) do not nominate reconnected workers on
+	// reconcile, so pending non-nominated workloads must not be requeued.
+	incReconciler := newClustersReconciler(c, TestNamespace,
+		withAdapters(adapters),
+		withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+		withClustersDispatcherName(configapi.MultiKueueDispatcherModeIncremental),
+	)
+	incReconciler.rootContext = ctx
+	incReconciler.builderOverride = fakeClientBuilder(ctx)
+	incRC := newRemoteClient(c, incReconciler.wlUpdateCh, incReconciler.watchEndedCh, incReconciler.cqUpdateCh, defaultOrigin, "worker1", adapters)
+	incRC.dispatcherName = incReconciler.dispatcherName
+	incRC.builderOverride = incReconciler.builderOverride
+	incRC.config = &clientConfig{Kubeconfig: []byte(kubeconfig)}
+	incRC.client = NewNeverCachingClient(getClientBuilder(ctx).Build())
+	incReconciler.remoteClients["worker1"] = incRC
+	t.Cleanup(incRC.StopWatchers)
+
+	if _, err := incReconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	var gotIncEnqueued []enqueued
+	for len(incReconciler.wlUpdateCh) > 0 {
+		e := (<-incReconciler.wlUpdateCh).Object
+		gotIncEnqueued = append(gotIncEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
+	}
+	wantIncEnqueued := []enqueued{
+		{name: "finished-deleting", priority: handler.LowPriority},
+		{name: "nominated", priority: handler.LowPriority},
+		{name: "running", priority: handler.LowPriority},
+	}
+	if diff := cmp.Diff(wantIncEnqueued, gotIncEnqueued, cmp.AllowUnexported(enqueued{}),
+		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
+		t.Errorf("unexpected enqueued workloads for Incremental dispatcher (-want/+got):\n%s", diff)
 	}
 }
