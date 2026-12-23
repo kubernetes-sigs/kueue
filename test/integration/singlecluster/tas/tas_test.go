@@ -41,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -12406,6 +12407,7 @@ var _ = ginkgo.Describe("Topology validations", func() {
 var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with UnhealthyNodes", func() {
 	var (
 		ns           *corev1.Namespace
+		mgrClient    client.Client
 		topology     *kueue.Topology
 		tasFlavor    *kueue.ResourceFlavor
 		clusterQueue *kueue.ClusterQueue
@@ -12414,16 +12416,19 @@ var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with Unh
 	)
 
 	ginkgo.BeforeEach(func() {
-		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfig(&config.Configuration{
-			WaitForPodsReady: &config.WaitForPodsReady{
-				Timeout:         metav1.Duration{Duration: 5 * time.Minute},
-				RecoveryTimeout: &metav1.Duration{Duration: 1 * time.Second},
-				RequeuingStrategy: &config.RequeuingStrategy{
-					BackoffLimitCount:  new(int32(100)),
-					BackoffBaseSeconds: new(int32(1)),
+		fwk.StartManagerForSpec(ctx, cfg, func(ctx context.Context, mgr manager.Manager) {
+			managerSetupWithConfig(&config.Configuration{
+				WaitForPodsReady: &config.WaitForPodsReady{
+					Timeout:         metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout: &metav1.Duration{Duration: 1 * time.Second},
+					RequeuingStrategy: &config.RequeuingStrategy{
+						BackoffLimitCount:  new(int32(100)),
+						BackoffBaseSeconds: new(int32(1)),
+					},
 				},
-			},
-		}))
+			})(ctx, mgr)
+			mgrClient = mgr.GetClient()
+		})
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-podsready-")
 
 		topology = utiltestingapi.MakeDefaultThreeLevelTopology("default")
@@ -12581,6 +12586,11 @@ var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with Unh
 					Obj()
 				behavioral.MustCreate(ctx, k8sClient, pod1)
 				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod1)
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cached corev1.Pod
+					g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(pod1), &cached)).To(gomega.Succeed())
+					g.Expect(cached.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				node := &corev1.Node{}
 				gomega.Eventually(func(g gomega.Gomega) {
