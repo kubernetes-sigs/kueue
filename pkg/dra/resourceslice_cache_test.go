@@ -210,8 +210,8 @@ func TestResourceSliceCache_ListByDriverThenListByDriverDifferent(t *testing.T) 
 }
 
 func TestResourceSliceCache_ListNodes(t *testing.T) {
-	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
-	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}
+	node1 := &corev1.Node{Name: "node-1"}
+	node2 := &corev1.Node{Name: "node-2"}
 
 	var listCalls int
 	cl := utiltesting.NewClientBuilder().

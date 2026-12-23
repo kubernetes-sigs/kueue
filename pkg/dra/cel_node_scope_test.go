@@ -25,7 +25,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,18 +35,15 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 )
 
 func makeTestNode(name string, labels map[string]string, taints ...corev1.Taint) *corev1.Node {
-	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   name,
-			Labels: labels,
-		},
-		Spec: corev1.NodeSpec{
-			Taints: taints,
-		},
+	node := testingnode.MakeNode(name).Taints(taints...)
+	for k, v := range labels {
+		node.Label(k, v)
 	}
+	return node.Obj()
 }
 
 func TestCELDeviceCheckNodeScope(t *testing.T) {
@@ -182,7 +178,7 @@ func TestCELDeviceCheckNodeScope(t *testing.T) {
 			}(),
 			want: wantSingleGPU,
 		},
-		"exactly: untolerated taint excludes node with CEL error": {
+		"exactly: untolerated taint does not exclude node, so its CEL error is preserved": {
 			objects: []runtime.Object{
 				exactlyTemplate(),
 				testingdra.MakeDeviceClass("cls").Obj(),
@@ -196,7 +192,9 @@ func TestCELDeviceCheckNodeScope(t *testing.T) {
 					ResourceClaimTemplate("gpu", "claim").
 					Obj()).
 				Obj(),
-			want: wantSingleGPU,
+			wantErr: field.ErrorList{
+				field.Invalid(exactlyErrPath, nil, ""),
+			},
 		},
 		"exactly: tolerated taint keeps node allowed and preserves CEL error": {
 			objects: []runtime.Object{
@@ -374,7 +372,7 @@ func TestCELDeviceCheckNodeScope(t *testing.T) {
 				Obj(),
 			want: wantSingleGPU,
 		},
-		"exactly: PerDeviceNodeSelection filters devices per node": {
+		"exactly: PerDeviceNodeSelection evaluates every device of a slice that reaches the node": {
 			objects: []runtime.Object{
 				exactlyTemplate(),
 				testingdra.MakeDeviceClass("cls").Obj(),
@@ -400,7 +398,9 @@ func TestCELDeviceCheckNodeScope(t *testing.T) {
 					ResourceClaimTemplate("gpu", "claim").
 					Obj()).
 				Obj(),
-			want: wantSingleGPU,
+			wantErr: field.ErrorList{
+				field.Invalid(exactlyErrPath, nil, ""),
+			},
 		},
 		"exactly: succeeds when one allowed node fits and another allowed node simply does not match": {
 			objects: []runtime.Object{
@@ -415,6 +415,52 @@ func TestCELDeviceCheckNodeScope(t *testing.T) {
 					Attribute("test-driver/tier", "fast").
 					Obj(),
 				sliceNodeA("z-slice-a"),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			want: wantSingleGPU,
+		},
+		"exactly: matching device only on a NoSchedule-tainted node is not a shortage": {
+			objects: []runtime.Object{
+				exactlyTemplate(),
+				testingdra.MakeDeviceClass("cls").Obj(),
+				makeTestNode("node-a", nil),
+				makeTestNode("node-b", nil, corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}),
+				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
+					Pool("node-a", 1, 1).
+					NodeName("node-a").
+					Device("dev-a").
+					Attribute("test-driver/tier", "fast").
+					Obj(),
+				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
+					Pool("node-b", 1, 1).
+					NodeName("node-b").
+					Device("dev-b").
+					Attribute("test-driver/tier", "slow").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			want: wantSingleGPU,
+		},
+		"firstAvailable: matching device only on a NoSchedule-tainted node is not a shortage": {
+			objects: []runtime.Object{
+				firstAvailableTemplate(),
+				testingdra.MakeDeviceClass("cls").Obj(),
+				makeTestNode("node-a", nil),
+				makeTestNode("node-b", nil, corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}),
+				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
+					Pool("node-b", 1, 1).
+					NodeName("node-b").
+					Device("dev-b").
+					Attribute("test-driver/tier", "slow").
+					Obj(),
 			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).

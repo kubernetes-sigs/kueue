@@ -38,6 +38,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 )
 
 func Test_GetResourceRequests(t *testing.T) {
@@ -2431,7 +2432,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				t.Fatalf("Failed to initialize DRA mapper: %v", err)
 			}
 
-			objs := []client.Object{tmpl, claim}
+			objs := []client.Object{tmpl, claim, testingnode.MakeNode("fake-node").Obj()}
 			if tc.extraObjects != nil {
 				for _, o := range tc.extraObjects {
 					objs = append(objs, o.(client.Object))
