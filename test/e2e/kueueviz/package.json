@@ -16,7 +16,7 @@
     "cypress": "^16.5.1",
     "depcheck": "^1.4.7",
     "eslint": "^10.17.0",
-    "eslint-plugin-cypress": "^7.2.1",
+    "eslint-plugin-cypress": "^7.3.0",
     "globals": "^17.15.0",
     "prettier": "3.10.3"
   }
