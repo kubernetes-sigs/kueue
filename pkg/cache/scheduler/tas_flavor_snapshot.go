@@ -1045,6 +1045,13 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	trs FlavorTASRequests,
 	laterGroups bool,
 ) string {
+	opts := state.opts
+	// Independent groups enforce their own member limit.
+	if slices.ContainsFunc(trs, func(tr TASPodSetRequests) bool {
+		return tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodSetGroupRequiredTopology != nil
+	}) {
+		return s.assignIndependentPodSetGroup(ctx, trs, state.assumedUsage, opts, state.result)
+	}
 	// The placement paths below can assign at most a leader and a worker PodSet.
 	if len(trs) > 2 {
 		reason := fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
@@ -1054,12 +1061,6 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 		return reason
 	}
 
-	opts := state.opts
-	if slices.ContainsFunc(trs, func(tr TASPodSetRequests) bool {
-		return tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodSetGroupRequiredTopology != nil
-	}) {
-		return s.assignIndependentPodSetGroup(ctx, trs, state.assumedUsage, opts, state.result)
-	}
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload
 	if opts.workload != nil {

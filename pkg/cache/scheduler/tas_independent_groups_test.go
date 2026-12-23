@@ -19,6 +19,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -138,7 +139,7 @@ func TestIndependentPodSetGroups(t *testing.T) {
 				"first": {"z1,r1": 16},
 			},
 		},
-		"three members backtrack through earlier placements": {
+		"selects the rack-constrained member before flexible members": {
 			nodes: []*corev1.Node{
 				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
@@ -308,7 +309,7 @@ func TestIndependentPodSetGroups(t *testing.T) {
 				"first": {",r1": 16}, "second": {",r2": 4},
 			},
 		},
-		"backtracks when the second member needs the first candidate rack": {
+		"selects the GPU-constrained member before the CPU-only member": {
 			nodes: []*corev1.Node{
 				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Label("example.org/accelerator", "special").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("30"),
@@ -487,6 +488,56 @@ func TestIndependentPodSetGroups(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestIndependentPodSetGroupNodeEstimateAboveRack(t *testing.T) {
+	const zone, rack = "example.org/zone", "example.org/rack"
+	features.SetFeatureGateDuringTest(t, features.TASIndependentPodSetGroups, true)
+	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
+	makeNode := func(name, rackName, cpu string) *corev1.Node {
+		return node.MakeNode(name).Label(zone, "z1").Label(rack, rackName).Label(corev1.LabelHostname, name).Ready().
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourcePods: resource.MustParse("30")}).Obj()
+	}
+	nodes := []*corev1.Node{makeNode("n1", "r1", "8"), makeNode("n2", "r1", "8"), makeNode("n3", "r1", "8"), makeNode("n4", "r2", "3")}
+	members := map[string]struct {
+		ps        *kueue.PodSet
+		level     int
+		wantNodes int
+	}{
+		"zone-level member counts nodes below its racks": {
+			ps:    utiltestingapi.MakePodSet("zone-member", 16).RequiredTopologyRequest(zone).Request(corev1.ResourceCPU, "1").Obj(),
+			level: 0, wantNodes: 2,
+		},
+		"rack-level member": {
+			ps:    utiltestingapi.MakePodSet("rack-member", 4).RequiredTopologyRequest(rack).Request(corev1.ResourceCPU, "1").Obj(),
+			level: 1, wantNodes: 1,
+		},
+	}
+	for name, tc := range members {
+		for _, virtual := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/virtual=%t", name, virtual), func(t *testing.T) {
+				ctx, log := utiltesting.ContextWithLog(t)
+				levels := []string{zone, rack, corev1.LabelHostname}
+				if virtual {
+					levels = levels[:2]
+				}
+				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree(levels, nodes, 0))
+				tr := TASPodSetRequests{PodSet: tc.ps, Count: tc.ps.Count, SinglePodRequests: resources.NewRequestsFromPodSpec(&tc.ps.Template.Spec)}
+				domains := slices.SortedFunc(maps.Values(snapshot.domainsPerLevel[tc.level]), snapshot.compareDomainLevelValues)
+				choices, nodeCount, reason := snapshot.independentGroupCandidates(ctx, tr, domains, "z1", 0, newAssumedUsage(nil),
+					&findTopologyAssignmentsOption{nodesEvaluator: newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))})
+				if reason != "" {
+					t.Fatalf("unexpected failure: %s", reason)
+				}
+				if len(choices) != 1 {
+					t.Fatalf("expected one fitting domain, got %d", len(choices))
+				}
+				if nodeCount != tc.wantNodes {
+					t.Errorf("estimated nodes = %d, want %d", nodeCount, tc.wantNodes)
+				}
+			})
 		}
 	}
 }
