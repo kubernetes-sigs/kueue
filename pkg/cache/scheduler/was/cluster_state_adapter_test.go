@@ -159,7 +159,7 @@ func TestClusterStateAdapter_SyncNodes(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx := newTestContext(t)
-			cs := newTestClusterStateAdapter(t, ctx, map[featuregate.Feature]bool{
+			cs := newTestClusterStateAdapter(ctx, t, map[featuregate.Feature]bool{
 				features.SchedulerLibraryDeepIntegration: true,
 			})
 
@@ -254,7 +254,7 @@ func TestClusterStateAdapter_DeleteNodes(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx := newTestContext(t)
-			cs := newTestClusterStateAdapter(t, ctx, map[featuregate.Feature]bool{
+			cs := newTestClusterStateAdapter(ctx, t, map[featuregate.Feature]bool{
 				features.SchedulerLibraryDeepIntegration: true,
 			})
 
@@ -620,7 +620,7 @@ func TestClusterStateAdapter_SyncPods(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := newTestContext(t)
 			wantDeep := tc.featureGates[features.SchedulerLibraryDeepIntegration]
-			cs := newTestClusterStateAdapter(t, ctx, tc.featureGates)
+			cs := newTestClusterStateAdapter(ctx, t, tc.featureGates)
 
 			if err := cs.SyncNodes(ctx, deepCopyNodes(nodes)...); err != nil {
 				t.Fatalf("SyncNodes() unexpected error: %v", err)
@@ -726,7 +726,7 @@ func TestClusterStateAdapter_SyncPods_FilteredLogs(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			initCtx := newTestContext(t)
-			cs := newTestClusterStateAdapter(t, initCtx, map[featuregate.Feature]bool{
+			cs := newTestClusterStateAdapter(initCtx, t, map[featuregate.Feature]bool{
 				features.SchedulerLibraryDeepIntegration: true,
 			})
 
@@ -880,7 +880,7 @@ func TestClusterStateAdapter_DeletePods(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx := newTestContext(t)
-			cs := newTestClusterStateAdapter(t, ctx, map[featuregate.Feature]bool{
+			cs := newTestClusterStateAdapter(ctx, t, map[featuregate.Feature]bool{
 				features.SchedulerLibraryDeepIntegration: true,
 			})
 
@@ -906,7 +906,7 @@ func TestClusterStateAdapter_DeletePods(t *testing.T) {
 
 func TestClusterStateAdapter_DeepIntegrationDisabled(t *testing.T) {
 	ctx := newTestContext(t)
-	cs := newTestClusterStateAdapter(t, ctx, nil)
+	cs := newTestClusterStateAdapter(ctx, t, nil)
 
 	if cs.deepState != nil {
 		t.Fatalf("deepState = %v, want nil when SchedulerLibraryDeepIntegration is disabled", cs.deepState)
@@ -957,7 +957,7 @@ func TestClusterStateAdapter_DeepIntegrationDisabled(t *testing.T) {
 
 func TestClusterStateAdapter_ConcurrentAccess(t *testing.T) {
 	ctx := newTestContext(t)
-	cs := newTestClusterStateAdapter(t, ctx, map[featuregate.Feature]bool{
+	cs := newTestClusterStateAdapter(ctx, t, map[featuregate.Feature]bool{
 		features.SchedulerLibraryDeepIntegration: true,
 	})
 
@@ -1015,7 +1015,7 @@ func newTestContext(t *testing.T) context.Context {
 	return klog.NewContext(t.Context(), logr.Discard())
 }
 
-func newTestClusterStateAdapter(t *testing.T, ctx context.Context, featureGates map[featuregate.Feature]bool) *clusterStateAdapter {
+func newTestClusterStateAdapter(ctx context.Context, t *testing.T, featureGates map[featuregate.Feature]bool) *clusterStateAdapter {
 	t.Helper()
 	if len(featureGates) > 0 {
 		features.SetFeatureGatesDuringTest(t, featureGates)
