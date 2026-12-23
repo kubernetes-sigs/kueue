@@ -1471,7 +1471,7 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	var newAssignment *utiltas.TopologyAssignment
 	if tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodIndexLabel != nil {
 		var err error
-		newAssignment, err = replaceDomainInOrder(&originalAssignment, replacementAssignment[tr.PodSet.Name], headNodeName)
+		newAssignment, err = replaceDomainInOrder(&originalAssignment, replacementAssignment[tr.PodSet.Name], headNodeName, tr.Count)
 		if err != nil {
 			return nil, nil, err.Error()
 		}
@@ -3703,13 +3703,7 @@ func (s *TASFlavorSnapshot) mergeTopologyAssignments(a, b *utiltas.TopologyAssig
 // replaceDomainInOrder fills the unhealthy node's runs without moving any other
 // rank. A replacement domain can span several runs separated by healthy nodes.
 // Only adjacent runs of the same domain are coalesced.
-func replaceDomainInOrder(original, replacement *utiltas.TopologyAssignment, unhealthyNode string) (*utiltas.TopologyAssignment, error) {
-	var countToReplace int32
-	for _, domain := range original.Domains {
-		if domain.Values[len(domain.Values)-1] == unhealthyNode {
-			countToReplace += domain.Count
-		}
-	}
+func replaceDomainInOrder(original, replacement *utiltas.TopologyAssignment, unhealthyNode string, countToReplace int32) (*utiltas.TopologyAssignment, error) {
 	var replacementCount int32
 	for _, domain := range replacement.Domains {
 		if domain.Count <= 0 {
@@ -3722,36 +3716,31 @@ func replaceDomainInOrder(original, replacement *utiltas.TopologyAssignment, unh
 	}
 
 	domains := make([]utiltas.TopologyDomainAssignment, 0, len(original.Domains)+len(replacement.Domains))
-	replacementIndex := 0
-	var replacementRemaining int32
+	appendRun := func(run utiltas.TopologyDomainAssignment) {
+		if canMergeDomains(domains, run) {
+			domains[len(domains)-1].Count += run.Count
+		} else {
+			domains = append(domains, run)
+		}
+	}
+	replacementIndex, used := 0, int32(0)
 	for _, domain := range original.Domains {
 		if domain.Values[len(domain.Values)-1] != unhealthyNode {
-			domains = append(domains, domain)
+			appendRun(domain)
 			continue
 		}
 		for remaining := domain.Count; remaining > 0; {
-			if replacementRemaining == 0 {
-				replacementRemaining = replacement.Domains[replacementIndex].Count
-			}
-			replacementDomain := replacement.Domains[replacementIndex]
-			replacementDomain.Count = min(remaining, replacementRemaining)
-			domains = append(domains, replacementDomain)
-			remaining -= replacementDomain.Count
-			replacementRemaining -= replacementDomain.Count
-			if replacementRemaining == 0 {
-				replacementIndex++
+			run := replacement.Domains[replacementIndex]
+			run.Count = min(remaining, run.Count-used)
+			appendRun(run)
+			remaining -= run.Count
+			used += run.Count
+			if used == replacement.Domains[replacementIndex].Count {
+				replacementIndex, used = replacementIndex+1, 0
 			}
 		}
 	}
-	mergedDomains := domains[:0]
-	for _, domain := range domains {
-		if canMergeDomains(mergedDomains, domain) {
-			mergedDomains[len(mergedDomains)-1].Count += domain.Count
-		} else {
-			mergedDomains = append(mergedDomains, domain)
-		}
-	}
-	return &utiltas.TopologyAssignment{Levels: original.Levels, Domains: mergedDomains}, nil
+	return &utiltas.TopologyAssignment{Levels: original.Levels, Domains: domains}, nil
 }
 
 func canMergeDomains(mergedDomains []utiltas.TopologyDomainAssignment, domain utiltas.TopologyDomainAssignment) bool {

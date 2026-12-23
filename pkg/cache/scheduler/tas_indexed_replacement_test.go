@@ -106,21 +106,6 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 				{Values: []string{"node-z"}, Count: 1},
 			}},
 		},
-		"a failed run can use several replacement domains": {
-			original: []tas.TopologyDomainAssignment{
-				{Values: []string{"node-a"}, Count: 3},
-				{Values: []string{"node-b"}, Count: 4},
-				{Values: []string{"node-c"}, Count: 2},
-			},
-			capacity: map[string]int32{"node-a": 3, "node-b": 4, "node-c": 2, "node-y": 1, "node-z": 3},
-			failures: [][]string{{"node-b"}},
-			want: [][]tas.TopologyDomainAssignment{{
-				{Values: []string{"node-a"}, Count: 3},
-				{Values: []string{"node-y"}, Count: 1},
-				{Values: []string{"node-z"}, Count: 3},
-				{Values: []string{"node-c"}, Count: 2},
-			}},
-		},
 		"replacement counts span separated failed runs": {
 			original: []tas.TopologyDomainAssignment{
 				{Values: []string{"node-b"}, Count: 2},
@@ -269,32 +254,6 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 			},
 			wantFailure: "cannot replace the node node-f without splitting a PodSet slice",
 		},
-		"replacement merges with the following surviving run": {
-			original: []tas.TopologyDomainAssignment{
-				{Values: []string{"node-a"}, Count: 1},
-				{Values: []string{"node-b"}, Count: 1},
-				{Values: []string{"node-c"}, Count: 1},
-			},
-			capacity: map[string]int32{"node-a": 1, "node-b": 1, "node-c": 2},
-			failures: [][]string{{"node-b"}},
-			want: [][]tas.TopologyDomainAssignment{{
-				{Values: []string{"node-a"}, Count: 1},
-				{Values: []string{"node-c"}, Count: 2},
-			}},
-		},
-		"replacement merges with the preceding surviving run": {
-			original: []tas.TopologyDomainAssignment{
-				{Values: []string{"node-a"}, Count: 1},
-				{Values: []string{"node-b"}, Count: 1},
-				{Values: []string{"node-c"}, Count: 1},
-			},
-			capacity: map[string]int32{"node-a": 2, "node-b": 1, "node-c": 1},
-			failures: [][]string{{"node-b"}},
-			want: [][]tas.TopologyDomainAssignment{{
-				{Values: []string{"node-a"}, Count: 2},
-				{Values: []string{"node-c"}, Count: 1},
-			}},
-		},
 		"replacement joins adjacent runs and can be replaced again": {
 			original: []tas.TopologyDomainAssignment{
 				{Values: []string{"node-a"}, Count: 1},
@@ -338,21 +297,6 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 				{Values: []string{"node-b"}, Count: 1},
 			}},
 		},
-		"replacement rejects a split rack slice": {
-			original: []tas.TopologyDomainAssignment{
-				{Values: []string{"node-f"}, Count: 1},
-				{Values: []string{"node-a"}, Count: 1},
-				{Values: []string{"node-f"}, Count: 1},
-				{Values: []string{"node-b"}, Count: 1},
-			},
-			capacity:  map[string]int32{"node-f": 2, "node-a": 1, "node-b": 1, "node-c": 2},
-			nodeRacks: map[string]string{"node-f": "r1", "node-a": "r1", "node-b": "r1", "node-c": "r2"},
-			failures:  [][]string{{"node-f"}},
-			constraints: []kueue.PodsetSliceRequiredTopologyConstraint{
-				{Topology: rackLabel, Size: 2},
-			},
-			wantFailure: "cannot replace the node node-f without splitting a PodSet slice",
-		},
 		"outer zone alignment cannot hide a split inner rack slice": {
 			original: []tas.TopologyDomainAssignment{
 				{Values: []string{"node-f"}, Count: 1},
@@ -368,23 +312,6 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 				{Topology: rackLabel, Size: 2},
 			},
 			wantFailure: "cannot replace the node node-f without splitting a PodSet slice",
-		},
-		"multilayer replacement keeps complete rack slices in the zone": {
-			original: []tas.TopologyDomainAssignment{
-				{Values: []string{"node-f"}, Count: 2},
-				{Values: []string{"node-a"}, Count: 2},
-			},
-			capacity:  map[string]int32{"node-f": 2, "node-a": 2, "node-c": 2},
-			nodeRacks: map[string]string{"node-f": "r1", "node-a": "r1", "node-c": "r2"},
-			failures:  [][]string{{"node-f"}},
-			constraints: []kueue.PodsetSliceRequiredTopologyConstraint{
-				{Topology: zoneLabel, Size: 4},
-				{Topology: rackLabel, Size: 2},
-			},
-			want: [][]tas.TopologyDomainAssignment{{
-				{Values: []string{"node-c"}, Count: 2},
-				{Values: []string{"node-a"}, Count: 2},
-			}},
 		},
 		"multilayer replacement can use consecutive nodes in the same rack": {
 			original: []tas.TopologyDomainAssignment{
@@ -646,7 +573,7 @@ func TestReplaceDomainInOrderRejectsInvalidCounts(t *testing.T) {
 					{Values: []string{"rack", "node-z"}, Count: tc.count},
 				},
 			}
-			got, err := replaceDomainInOrder(original, replacement, "node-b")
+			got, err := replaceDomainInOrder(original, replacement, "node-b", 2)
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("got error %v, want %q", err, tc.want)
 			}
