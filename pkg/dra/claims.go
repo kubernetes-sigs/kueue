@@ -616,7 +616,8 @@ func devicesForNode(
 // checkCELPerNode evaluates the claim's CEL requests on each allowed node.
 // A CEL runtime error on any allowed node is preserved because kube-scheduler
 // aborts scheduling when its DRA filter errors on a node it evaluates.
-// All nodes share one search budget of maxCELSearchSteps device visits.
+// All nodes share one search budget of maxCELSearchSteps device visits;
+// once exhausted, remaining nodes still run the first pass for CEL errors.
 func checkCELPerNode(
 	ctx context.Context,
 	cl client.Client,
@@ -650,10 +651,6 @@ func checkCELPerNode(
 			anyNodeFits = true
 		} else if firstShortage == nil {
 			firstShortage = shortage
-		}
-		if steps > maxCELSearchSteps {
-			// Like a single search that reaches the limit, let the claim through.
-			return nil
 		}
 	}
 	if anyNodeFits {

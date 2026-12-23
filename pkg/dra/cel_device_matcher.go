@@ -114,6 +114,11 @@ func (m *celDeviceMatcher) checkNode(ctx context.Context) (*field.Error, field.E
 	if errs != nil {
 		return shortage, errs
 	}
+	// If an earlier node already exhausted the shared search budget, skip
+	// backtracking here; takeFirstMatches above still checked CEL errors.
+	if m.outOfSteps() {
+		return nil, nil
+	}
 	clear(m.used)
 	found, errs := m.search(ctx, 0)
 	if found {
