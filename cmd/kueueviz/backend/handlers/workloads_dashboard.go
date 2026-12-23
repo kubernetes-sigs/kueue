@@ -282,13 +282,18 @@ func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middlewa
 	return index, podsOmitted, nil
 }
 
+func (h *Handlers) canListPods(ctx context.Context, identity middleware.Identity, namespace string) bool {
+	if h.authorizer == nil {
+		return true
+	}
+	allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", PodsGVR(), namespace, ""))
+	return err == nil && allowed
+}
+
 func fetchNamespacePods[T any](ctx context.Context, h *Handlers, identity middleware.Identity, namespace string, project func(*corev1.Pod) T) (namespacePods[T], bool, error) {
 	var pods namespacePods[T]
-	if h.authorizer != nil {
-		allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", PodsGVR(), namespace, ""))
-		if err != nil || !allowed {
-			return pods, true, nil
-		}
+	if !h.canListPods(ctx, identity, namespace) {
+		return pods, true, nil
 	}
 	pl := &corev1.PodList{}
 	if err := h.client.List(ctx, pl, ctrlclient.InNamespace(namespace)); err != nil {
