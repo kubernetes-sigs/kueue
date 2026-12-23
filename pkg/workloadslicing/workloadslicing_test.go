@@ -924,7 +924,6 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 }
 
 func TestEnsureWorkloadSlices(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
 	fiveMinutesAgo := now.Add(-5 * time.Minute)
@@ -942,6 +941,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		wantCompatible        bool
 		wantErr               error
 		wantFinishedWorkloads map[string]string
+		replaceAtAdmissionOff bool
 	}{
 		"FailedListWorkloads": {
 			clnt: func() client.Client {
@@ -1533,6 +1533,38 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
 				Obj(),
 		},
+		// The same holds with the gate disabled: only an admitted replacement takes over.
+		"EvictedOriginWithReservedReplacement_ReplacementNotAdmitted_GateDisabled": {
+			replaceAtAdmissionOff: true,
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(false, now).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(fiveMinutesAgo).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+				Obj(),
+		},
 		// Once the replacement is admitted, it takes over the origin's Pods, so the
 		// origin is finished with a "SliceReplaced" reason and the replacement is selected.
 		"EvictedOriginWithReservedReplacement_ReplacementAdmitted": {
@@ -1604,6 +1636,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, !tt.replaceAtAdmissionOff)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			manager := Manager{Client: tt.clnt, Clock: fakeClock}
 			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.jobPodSets, tt.jobObject, tt.jobObjectGVK)

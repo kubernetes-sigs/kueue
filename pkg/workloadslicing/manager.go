@@ -143,7 +143,7 @@ func evictedSliceOwningPods(workloads []kueue.Workload) *kueue.Workload {
 		if !workload.IsEvicted(wl) || !workload.HasQuotaReservation(wl) || chain.keptPredecessorOf(wl) != nil {
 			continue
 		}
-		if !chain.supersededIn(wl) {
+		if !chain.takenOverIn(wl) {
 			return wl
 		}
 	}

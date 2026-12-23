@@ -522,6 +522,16 @@ func (c sliceChain) supersededIn(wl *kueue.Workload) bool {
 	})
 }
 
+// takenOverIn reports whether an admitted, non-evicted descendant of wl has
+// taken over its Pods. It is stricter than supersededIn in both gate states: a
+// replacement that only holds quota may still wait for admission checks, and
+// the eviction of wl must reach the job reconciler until then.
+func (c sliceChain) takenOverIn(wl *kueue.Workload) bool {
+	return slices.ContainsFunc(workloadPtrs(c.workloads), func(desc *kueue.Workload) bool {
+		return desc != wl && workload.IsAdmitted(desc) && !workload.IsEvicted(desc) && c.descendsFrom(desc, wl)
+	})
+}
+
 // head returns the slice no other slice replaces. Several such slices is
 // invalid, since a job has one scale-up in flight at a time.
 func (c sliceChain) head() (*kueue.Workload, error) {
