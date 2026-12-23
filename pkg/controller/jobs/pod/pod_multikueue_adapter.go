@@ -124,6 +124,10 @@ func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient cl
 		}
 		var errs []error
 		for i := range localPodGroup.Items {
+			// Skip the key pod if it was recreated with a new UID between Get and List.
+			if expectedUID != "" && localPodGroup.Items[i].Name == key.Name && localPodGroup.Items[i].UID != expectedUID {
+				continue
+			}
 			if err := b.resetPodStatus(ctx, localClient, &localPodGroup.Items[i]); err != nil {
 				errs = append(errs, err)
 			}

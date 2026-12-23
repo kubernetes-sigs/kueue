@@ -586,6 +586,54 @@ func TestMultiKueueAdapter(t *testing.T) {
 					Obj(),
 			},
 		},
+		"reset skips recreated key pod in group when UID changes between Get and List": {
+			managersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.1").Obj()
+					p.UID = "uid-1"
+					return p
+				}(),
+				func() corev1.Pod {
+					p := *gatedPodGroup[1].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.2").Obj()
+					p.UID = "uid-member"
+					return p
+				}(),
+			},
+			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
+				wrapped := &listHookClient{
+					Client: managerClient,
+					beforeList: func(ctx context.Context) error {
+						var oldPod corev1.Pod
+						key := types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}
+						if err := managerClient.Get(ctx, key, &oldPod); err != nil {
+							return err
+						}
+						if err := managerClient.Delete(ctx, &oldPod); err != nil {
+							return err
+						}
+						replacement := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj()
+						replacement.UID = "uid-2"
+						return managerClient.Create(ctx, &replacement)
+					},
+				}
+				return adapter.ResetLocalStatus(ctx, wrapped, types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}, "uid-1")
+			},
+			wantManagersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj()
+					p.UID = "uid-2"
+					return p
+				}(),
+				func() corev1.Pod {
+					p := *gatedPodGroup[1].Clone().
+						StatusPhase(corev1.PodPending).
+						StatusConditions(schedulingGatedCondition).
+						Obj()
+					p.UID = "uid-member"
+					return p
+				}(),
+			},
+		},
 		"sync creates missing remote pod, WorkloadIdentifierAnnotations enabled": {
 			managersPods: []corev1.Pod{
 				*basePodBuilder.DeepCopy(),
@@ -684,4 +732,19 @@ func TestMultiKueueAdapter(t *testing.T) {
 			}
 		})
 	}
+}
+
+type listHookClient struct {
+	client.Client
+	beforeList func(ctx context.Context) error
+}
+
+func (c *listHookClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if c.beforeList != nil {
+		if err := c.beforeList(ctx); err != nil {
+			return err
+		}
+		c.beforeList = nil
+	}
+	return c.Client.List(ctx, list, opts...)
 }
