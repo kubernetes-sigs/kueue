@@ -1945,9 +1945,9 @@ within the PodSet.
 > Alpha since v0.22, behind the `TASNodeNameAffinity` feature gate, disabled by default.
 
 When the lowest topology level is `kubernetes.io/hostname`, the assignment already
-names the node, but kube-scheduler cannot benefit from it. It does not index node
-labels, so for every Pod it runs the Filter plugins on all nodes to find the one
-matching the `nodeSelector`.
+contains the hostname of the node, but kube-scheduler cannot benefit from it. It does
+not index node labels, so for every Pod it runs the Filter plugins on all nodes to find
+the one matching the `nodeSelector`.
 
 A required node affinity for the node name avoids this. When all required terms have
 it, the NodeAffinity plugin returns the node name from PreFilter, and kube-scheduler

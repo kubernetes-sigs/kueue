@@ -236,8 +236,8 @@ You can enable it by editing the `TASNodeNameAffinity` feature gate. Refer to th
 for instructions on configuring feature gates.
 {{% /alert %}}
 
-When the lowest level of Topology is set to node, Kueue assigns each Pod to a node using
-the `kubernetes.io/hostname` label in its `nodeSelector`. In large clusters this slows down
+When the lowest level of Topology is `kubernetes.io/hostname`, Kueue assigns each Pod to a
+hostname using that label in its `nodeSelector`. In large clusters this slows down
 scheduling, because kube-scheduler checks all nodes to find the one with the label.
 
 With `TASNodeNameAffinity` enabled, Kueue also adds a required node affinity for the node
