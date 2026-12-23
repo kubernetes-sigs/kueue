@@ -1978,15 +1978,22 @@ the feature. We could look up the name of a node which differs from its hostname
 such a node can be replaced by one with the same hostname and another name. A Pod
 ungated before the replacement would then stay pending.
 
+The feature does not apply to topologies which do not declare `kubernetes.io/hostname`,
+even with `TASNodeFeasibilityForAllLevels` enabled. Their assignments do not name nodes,
+and the usage of admitted TAS workloads is recorded per domain, not per node (see
+[Support for topologies without a hostname level](#support-for-topologies-without-a-hostname-level)).
+Kueue therefore cannot tell which node has room, and requiring a full one would leave the
+Pod pending even if the domain has room elsewhere.
+
 If the Pod already has required node affinity, then the requirement is added to each of
 its terms, because the terms are ORed. An empty term is left as is, because it matches
 no nodes.
 
-In a microbenchmark of the scheduling algorithm of kube-scheduler 1.37.4, the median
-latency per Pod went from 1.29ms to 0.07ms for 1,000 nodes, and from 4.61ms to 0.07ms
-for 5,000 nodes. It used an in-memory snapshot of empty nodes and Pods requesting only
-CPU and memory. It does not include binding, API requests or queueing, so it does not
-indicate the gain in end-to-end throughput.
+In a benchmark of kube-scheduler 1.37.4 with 3,000 Pods on simulated nodes, throughput
+went from 455 to 1,863 Pods/s for 1,000 nodes, and from 152 to 1,944 Pods/s for 5,000
+nodes. This does not include ungating. With Pods ungated during the test at 300 QPS, the
+default limit in the Kueue configuration, throughput for 5,000 nodes went from 201 to 360
+Pods/s, as the limit became the bottleneck.
 
 ### Support for Elastic Workloads
 
