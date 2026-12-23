@@ -537,6 +537,14 @@ func TestPartialPlan(t *testing.T) {
 			wantTargets: []planTarget{evict("v")},
 			wantYielded: 2,
 		},
+		"a victim whose AdmissionChecks are pending is evicted": {
+			partialPreemption: true,
+			quota:             "6",
+			candidates:        []*kueue.Workload{shrinkable("v", 5, 1).AdmittedAt(false, time.Now()).Obj()},
+			incomingCPU:       "4",
+			wantTargets:       []planTarget{evict("v")},
+			wantYielded:       2,
+		},
 		"a victim that MultiKueue sent to a worker is evicted": {
 			partialPreemption: true,
 			quota:             "6",
@@ -773,6 +781,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
@@ -801,6 +810,7 @@ func TestPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming: utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "7").Obj(),
@@ -822,6 +832,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "10").Obj(),
@@ -844,6 +855,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(4).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("v2", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -853,6 +865,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(4).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "2").Obj(),
@@ -875,6 +888,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("M1", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -884,6 +898,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("L1", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -893,6 +908,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(40).Request(corev1.ResourceCPU, "12").Obj(),
@@ -915,6 +931,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("victim-b", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -924,6 +941,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "8").Obj(),
@@ -946,6 +964,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					EvictedAt(now).
 					Obj(),
 			},
@@ -976,6 +995,7 @@ func TestPartialPreemption(t *testing.T) {
 							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).Obj()).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
@@ -1038,6 +1058,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
@@ -1062,6 +1083,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("standalone", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("fixed", "").
 					Priority(0).
@@ -1106,6 +1128,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("A", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("b1", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -1115,6 +1138,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(3).
 						Obj()).
 					SimpleReserveQuota("B", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(0).Request(corev1.ResourceCPU, "7").Obj(),
@@ -1147,6 +1171,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("A2", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "11").Obj(),
@@ -1177,6 +1202,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(5).
 						Obj()).
 					SimpleReserveQuota("A2", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "11").Obj(),
@@ -1214,6 +1240,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
@@ -1251,6 +1278,7 @@ func TestPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(3).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("fixed", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -1260,6 +1288,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(4).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
@@ -1298,6 +1327,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("q", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -1307,6 +1337,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(0).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming: utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "6").Obj(),
@@ -1347,6 +1378,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("q", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -1356,6 +1388,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "2").Obj(),
@@ -1403,6 +1436,7 @@ func TestPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(alreadyShrinking).
 					Obj(),
 				utiltestingapi.MakeWorkload("q", "").
@@ -1413,6 +1447,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "2").Obj(),
@@ -1453,6 +1488,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				utiltestingapi.MakeWorkload("elastic", "").
 					Annotation(constants.PartialPreemptionAnnotation, "true").
@@ -1462,6 +1498,7 @@ func TestPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
@@ -1535,7 +1572,8 @@ func partialPreemptionVictim(name string, count, floor int32, retained *int32) *
 				Assignment(corev1.ResourceCPU, "default", fmt.Sprintf("%d", count)).
 				Count(count).
 				Obj()).
-			Obj(), time.Now())
+			Obj(), time.Now()).
+		AdmittedAt(true, time.Now())
 	if retained != nil {
 		wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: retained}
 	}
