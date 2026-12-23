@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 
@@ -230,7 +231,7 @@ func (s *TASFlavorSnapshot) independentGroupCandidates(
 			continue
 		}
 		var leafCapacities []int32
-		for leaf := range s.leavesOf(d) {
+		for leaf := range s.descendantLeavesOf(d) {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, fmt.Sprintf("independent PodSet group search canceled: %v", err)
 			}
@@ -260,6 +261,31 @@ func (s *TASFlavorSnapshot) independentGroupCandidates(
 		return nil, 0, fmt.Sprintf("independent PodSet group search canceled: %v", err)
 	}
 	return choices, minimumNodes, ""
+}
+
+// descendantLeavesOf yields every physical leaf below dom. Unlike leavesOf, it
+// descends through intermediate levels, e.g. from a zone through its racks.
+func (s *TASFlavorSnapshot) descendantLeavesOf(dom *domain) iter.Seq[*leafDomain] {
+	return func(yield func(*leafDomain) bool) {
+		var walk func(*domain) bool
+		walk = func(d *domain) bool {
+			if len(d.children) == 0 || s.leaves[d.children[0].id] != nil {
+				for leaf := range s.leavesOf(d) {
+					if !yield(leaf) {
+						return false
+					}
+				}
+				return true
+			}
+			for _, child := range d.children {
+				if !walk(child) {
+					return false
+				}
+			}
+			return true
+		}
+		walk(dom)
+	}
 }
 
 func cloneGroupUsage(usage *assumedUsage) *assumedUsage {
