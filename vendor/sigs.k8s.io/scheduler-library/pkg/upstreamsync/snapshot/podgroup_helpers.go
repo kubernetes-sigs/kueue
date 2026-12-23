@@ -16,11 +16,10 @@ package snapshot
 
 import (
 	"fmt"
-	"maps"
+	"time"
 
 	"github.com/google/uuid"
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,15 +35,15 @@ import (
 func BuildGroupHierarchyForTest(
 	snapshot *cache.Snapshot,
 	pods []*v1.Pod,
-) (*framework.PodGroupInfo, error) {
+) (*framework.QueuedPodGroupInfo, error) {
 	return buildPodGroupHierarchy(snapshot, pods)
 }
 
-// buildPodGroupHierarchy validates pods and constructs the PodGroupInfo hierarchy tree.
+// buildPodGroupHierarchy validates pods and constructs the QueuedPodGroupInfo hierarchy tree.
 func buildPodGroupHierarchy(
 	snapshot *cache.Snapshot,
 	pods []*v1.Pod,
-) (*framework.PodGroupInfo, error) {
+) (*framework.QueuedPodGroupInfo, error) {
 	if len(pods) == 0 {
 		return nil, fmt.Errorf("pods list is empty")
 	}
@@ -54,12 +53,37 @@ func buildPodGroupHierarchy(
 		return nil, err
 	}
 
-	podsByPodGroup := groupPodsByPodGroups(pods)
-	podGroupInfosMap, err := buildPodGroupInfosMap(snapshot, namespace, podsByPodGroup)
+	podGroupNames := sets.New[string]()
+	for _, pod := range pods {
+		podGroupNames.Insert(*pod.Spec.SchedulingGroup.PodGroupName)
+	}
+	podGroupInfosMap, err := buildPodGroupInfosMap(snapshot, namespace, podGroupNames)
 	if err != nil {
 		return nil, err
 	}
-	return buildHierarchy(snapshot, namespace, podGroupInfosMap)
+	root, err := buildHierarchy(snapshot, namespace, podGroupInfosMap)
+	if err != nil {
+		return nil, err
+	}
+	queuedPGI := &framework.QueuedPodGroupInfo{
+		PodGroupInfo: root,
+	}
+	for i, pod := range pods {
+		podInfo, err := framework.NewPodInfo(pod)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create pod info for pod %q: %w", pod.Name, err)
+		}
+		queuedPGI.AddPod(&framework.QueuedPodInfo{
+			PodInfo: podInfo,
+			QueueingParams: framework.QueueingParams{
+				// Monotonically increasing timestamps preserve input order for equal-priority
+				// pods in QueuedPodGroupInfo.AddPod (via PodGroupMemberPodsOrderingFunc),
+				// instead of falling back to alphabetical pod-name ordering.
+				Timestamp: time.Unix(0, int64(i)),
+			},
+		})
+	}
+	return queuedPGI, nil
 }
 
 // validatePods checks whether each pod belongs to a pod group and all pods belong to the same namespace.
@@ -101,39 +125,23 @@ func isPodGroupMember(pod *v1.Pod) bool {
 		*pod.Spec.SchedulingGroup.PodGroupName != ""
 }
 
-// groupPodsByPodGroups groups pods by their pod group names.
-func groupPodsByPodGroups(pods []*v1.Pod) map[string][]*v1.Pod {
-	podsByPodGroup := make(map[string][]*v1.Pod)
-	for _, pod := range pods {
-		pgName := *pod.Spec.SchedulingGroup.PodGroupName
-		podsByPodGroup[pgName] = append(podsByPodGroup[pgName], pod)
-	}
-	return podsByPodGroup
-}
-
 // buildPodGroupInfosMap constructs a map of PodGroupInfo nodes keyed by their EntityKey.
 func buildPodGroupInfosMap(
 	snapshot *cache.Snapshot,
 	namespace string,
-	podsByPodGroup map[string][]*v1.Pod,
+	podGroupNames sets.Set[string],
 ) (map[fwk.EntityKey]*framework.PodGroupInfo, error) {
-	podGroupInfosMap := make(map[fwk.EntityKey]*framework.PodGroupInfo, len(podsByPodGroup))
+	podGroupInfosMap := make(map[fwk.EntityKey]*framework.PodGroupInfo, len(podGroupNames))
 
-	for pgName, pgPods := range podsByPodGroup {
+	for pgName := range podGroupNames {
 		pg, err := getPodGroup(snapshot, pgName, namespace)
 		if err != nil {
 			return nil, err
 		}
 		key := fwk.PodGroupKey(namespace, pgName)
 
-		podGroupInfosMap[key] = &framework.PodGroupInfo{
-			Namespace:       namespace,
-			Name:            pgName,
-			Type:            fwk.PodGroupKeyType,
-			PodGroup:        pg,
-			UnscheduledPods: pgPods,
-			Children:        make([]*framework.PodGroupInfo, 0),
-		}
+		pgi := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(pg))
+		podGroupInfosMap[key] = pgi
 	}
 	return podGroupInfosMap, nil
 }
@@ -156,7 +164,7 @@ func getPodGroup(snapshot *cache.Snapshot, name string, namespace string) (*sche
 
 // getCompositePodGroup retrieves the CompositePodGroup from the snapshot.
 // It returns an error if the CompositePodGroup is not found in the snapshot.
-func getCompositePodGroup(snapshot *cache.Snapshot, name string, namespace string) (*schedulingv1alpha3.CompositePodGroup, error) {
+func getCompositePodGroup(snapshot *cache.Snapshot, name string, namespace string) (*schedulingv1beta1.CompositePodGroup, error) {
 	if snapshot == nil {
 		return nil, fmt.Errorf("failed to get composite pod group %s/%s: snapshot is nil", namespace, name)
 	}
@@ -178,18 +186,17 @@ func buildHierarchy(
 	namespace string,
 	podGroupInfosMap map[fwk.EntityKey]*framework.PodGroupInfo,
 ) (*framework.PodGroupInfo, error) {
-	var root *framework.PodGroupInfo
+	var rootKey fwk.EntityKey
 
-	// Create a copy of podGroupInfosMap, to avoid concurrent modifications on podGroupInfosMap.
-	treeNodes := make(map[fwk.EntityKey]*framework.PodGroupInfo, len(podGroupInfosMap))
-	maps.Copy(treeNodes, podGroupInfosMap)
+	cpgByKey := make(map[fwk.EntityKey]*schedulingv1beta1.CompositePodGroup)
+	childrenByParent := make(map[fwk.EntityKey][]fwk.EntityKey)
 
-	for _, podGroupInfo := range podGroupInfosMap {
+	for key, podGroupInfo := range podGroupInfosMap {
 		parentCompositePodGroupName := podGroupInfo.PodGroup.Spec.ParentCompositePodGroupName
 		if parentCompositePodGroupName != nil && *parentCompositePodGroupName != "" && !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
-			return nil, fmt.Errorf("pod group %s/%s references parent composite pod group %q, but the %s feature gate is disabled", namespace, podGroupInfo.Name, *parentCompositePodGroupName, features.CompositePodGroup)
+			return nil, fmt.Errorf("pod group %s/%s references parent composite pod group %q, but the %s feature gate is disabled", namespace, podGroupInfo.GetName(), *parentCompositePodGroupName, features.CompositePodGroup)
 		}
-		child := podGroupInfo
+		childKey := key
 		visited := sets.New[string]()
 
 		for parentCompositePodGroupName != nil && *parentCompositePodGroupName != "" {
@@ -199,44 +206,50 @@ func buildHierarchy(
 			visited.Insert(*parentCompositePodGroupName)
 
 			parentCompositePodGroupKey := fwk.CompositePodGroupKey(namespace, *parentCompositePodGroupName)
-			parentCompositePodGroup, exists := treeNodes[parentCompositePodGroupKey]
+			cpg, exists := cpgByKey[parentCompositePodGroupKey]
 			if !exists {
-				cpg, err := getCompositePodGroup(snapshot, *parentCompositePodGroupName, namespace)
+				var err error
+				cpg, err = getCompositePodGroup(snapshot, *parentCompositePodGroupName, namespace)
 				if err != nil {
 					return nil, err
 				}
-				// Register parentCompositePodGroup.
-				parentCompositePodGroup = &framework.PodGroupInfo{
-					Namespace:         namespace,
-					Name:              *parentCompositePodGroupName,
-					Type:              fwk.CompositePodGroupKeyType,
-					CompositePodGroup: cpg,
-					Children:          make([]*framework.PodGroupInfo, 0),
-				}
-				treeNodes[parentCompositePodGroupKey] = parentCompositePodGroup
+				cpgByKey[parentCompositePodGroupKey] = cpg
 			}
 
 			// Link the child to the parentCompositePodGroup.
-			parentCompositePodGroup.Children = append(parentCompositePodGroup.Children, child)
+			childrenByParent[parentCompositePodGroupKey] = append(childrenByParent[parentCompositePodGroupKey], childKey)
 
 			// This path has been already explored, we can skip to the next pod group.
 			if exists {
 				break
 			}
 
-			child = parentCompositePodGroup
-			parentCompositePodGroupName = parentCompositePodGroup.CompositePodGroup.Spec.ParentCompositePodGroupName
+			childKey = parentCompositePodGroupKey
+			parentCompositePodGroupName = cpg.Spec.ParentCompositePodGroupName
 		}
 
 		// Ensure that all podgroups converge to the same root, otherwise return an error.
 		if parentCompositePodGroupName == nil || *parentCompositePodGroupName == "" {
-			if root == nil {
-				root = child
-			} else if root != child {
+			if rootKey == (fwk.EntityKey{}) {
+				rootKey = childKey
+			} else if rootKey != childKey {
 				return nil, fmt.Errorf("validation failed: pods belong to multiple disjoint hierarchies")
 			}
 		}
 	}
 
-	return root, nil
+	var buildNode func(key fwk.EntityKey) *framework.PodGroupInfo
+	buildNode = func(key fwk.EntityKey) *framework.PodGroupInfo {
+		if leaf, ok := podGroupInfosMap[key]; ok {
+			return leaf
+		}
+		childKeys := childrenByParent[key]
+		children := make([]*framework.PodGroupInfo, 0, len(childKeys))
+		for _, ck := range childKeys {
+			children = append(children, buildNode(ck))
+		}
+		return framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(cpgByKey[key]), children...)
+	}
+
+	return buildNode(rootKey), nil
 }

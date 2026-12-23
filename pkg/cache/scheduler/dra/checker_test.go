@@ -24,13 +24,11 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
-	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
@@ -94,11 +92,11 @@ func (p *passthroughChecker) RemovePodGroup(_ context.Context, _ *schedulingv1be
 	return nil
 }
 
-func (p *passthroughChecker) AddCompositePodGroup(_ context.Context, _ *schedulingv1alpha3.CompositePodGroup) error {
+func (p *passthroughChecker) AddCompositePodGroup(_ context.Context, _ *schedulingv1beta1.CompositePodGroup) error {
 	return nil
 }
 
-func (p *passthroughChecker) RemoveCompositePodGroup(_ context.Context, _ *schedulingv1alpha3.CompositePodGroup) error {
+func (p *passthroughChecker) RemoveCompositePodGroup(_ context.Context, _ *schedulingv1beta1.CompositePodGroup) error {
 	return nil
 }
 
@@ -648,7 +646,15 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		// exhausted by one holder.
 		"a shared device is not counted as a whole device": {
 			objects: []runtime.Object{
-				gpuSlice, gpuDeviceClass, gpuClaimTemplate,
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+					NodeName("gpu-node").
+					Pool("gpu-pool", 1, 1).
+					Device("gpu-0").
+					AllowMultipleAllocations(true).
+					Device("gpu-1").
+					AllowMultipleAllocations(true).
+					Obj(),
+				gpuDeviceClass, gpuClaimTemplate,
 				&resourceapi.ResourceClaim{
 					Name: "shared-claim", Namespace: "other",
 					Status: resourceapi.ResourceClaimStatus{
@@ -903,26 +909,6 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 			candidates:   []*testCandidate{{node: gpuNode, id: "gpu-node"}},
 			wantDRANoFit: 1,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationDeviceTaints: true},
-		},
-		"DeviceTaintRules do not apply when the Kubernetes gate is off": {
-			objects: []runtime.Object{gpuSlice, gpuDeviceClass, gpuClaimTemplate,
-				utiltesting.MakeDeviceTaintRule("maintenance", "example.com/maintenance").
-					Driver("gpu.example.com").Obj()},
-			podTemplate: &corev1.PodTemplateSpec{
-				Namespace: "default",
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "c", Image: "busybox"}},
-					ResourceClaims: []corev1.PodResourceClaim{
-						{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")},
-					},
-				},
-			},
-			candidates:   []*testCandidate{{node: gpuNode, id: "gpu-node"}},
-			wantFeasible: []string{"gpu-node"},
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationDeviceTaints: true,
-				kubefeatures.DRADeviceTaintRules:         false,
-			},
 		},
 		"DeviceTaintRules do not apply when KueueDRAIntegrationDeviceTaints is off": {
 			objects: []runtime.Object{gpuSlice, gpuDeviceClass, gpuClaimTemplate,

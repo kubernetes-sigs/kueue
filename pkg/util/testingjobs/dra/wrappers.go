@@ -266,7 +266,7 @@ func (w *ResourceSliceWrapper) CounterConsumption(counterSet, counterName, value
 		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
 		last.ConsumesCounters = append(last.ConsumesCounters, resourcev1.DeviceCounterConsumption{
 			CounterSet: counterSet,
-			Counters:   map[string]resourcev1.Counter{counterName: {Value: resource.MustParse(value)}},
+			Counters:   map[string]resourcev1.CounterRequirement{counterName: {Value: new(resource.MustParse(value))}},
 		})
 	}
 	return w

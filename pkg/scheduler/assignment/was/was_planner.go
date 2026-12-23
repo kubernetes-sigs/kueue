@@ -22,7 +22,6 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -277,7 +276,7 @@ func (p *wasPlanner) calculateTopologyAssignment(
 
 func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirtualPodGroups) (func() error, error) {
 	var addedPGs []*schedulingv1beta1.PodGroup
-	var addedCPGs []*schedulingv1alpha3.CompositePodGroup
+	var addedCPGs []*schedulingv1beta1.CompositePodGroup
 	revert := func() error {
 		var errs []error
 		for _, pg := range addedPGs {

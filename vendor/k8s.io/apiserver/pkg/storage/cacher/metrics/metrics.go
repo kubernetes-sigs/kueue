@@ -33,35 +33,57 @@ const (
 	subsystem = "watch_cache"
 )
 
-// DispatchStage identifies a single stage of an event's lifecycle as it moves
-// through the watch cache dispatch pipeline. It is used as the "stage" label
-// value on the dispatchStageDuration metric.
-//
-// StageTotal is the end-to-end latency of a successfully delivered event.
-// The remaining stages measure individual segments of that path.
-type DispatchStage int
+// DispatchPoint identifies a point in a watch event's dispatch lifecycle. The
+// duration between two points forms a labeled "stage" of the dispatch_duration
+// metric.
+type DispatchPoint int
 
 const (
-	// StageTotal: end-to-end, etcd decode -> written to the result channel.
-	StageTotal DispatchStage = iota
+	// PointStorageDecoded: the event was decoded from the storage backend (etcd).
+	PointStorageDecoded DispatchPoint = iota
+	// PointCacheReceived: the event was first processed by the cacher's reflector loop.
+	PointCacheReceived
+	// PointDispatchStarted: the event was dequeued from cacher.incoming and dispatching began.
+	PointDispatchStarted
+	// PointWatcherEnqueued: the event was enqueued to the watcher's input channel.
+	PointWatcherEnqueued
+	// PointWatcherDequeued: the event was dequeued from the watcher's input channel.
+	PointWatcherDequeued
+	// PointEventBuilt: the outgoing watch.Event was built (filter + convert).
+	PointEventBuilt
+	// PointSentToClient: the watch.Event was written to the watcher's result channel.
+	PointSentToClient
 
-	// StageStorageToCache: event decoded from etcd -> event received by cacher.
-	// Captures the delay between when an event is decoded from the storage backend
-	// and when it is first processed by the cacher's reflector loop.
-	StageStorageToCache
-
-	// StageCacheToWatcher: watch.Event built -> written to watcher's result channel.
-	// Captures time spent blocked handing the event off to the client,
-	// i.e. downstream (result channel) backpressure.
-	StageCacheToWatcher
-
-	numDispatchStages
+	numDispatchPoints
 )
 
-var dispatchStageName = [numDispatchStages]string{
-	StageTotal:          "total",
-	StageStorageToCache: "storage_to_cache",
-	StageCacheToWatcher: "cache_to_watcher",
+// DispatchTimeline records the timestamp at which each DispatchPoint was reached
+// for a single event delivery. Points that occur before fan-out are shared and
+// carried on the event; per-watcher points are filled in on delivery.
+//
+// Because DispatchTimeline is an array value, callers sharing a timeline across
+// goroutines (such as during watch event fan-out) should copy it by value
+// (e.g. tl := event.timeline) before calling MarkAt to avoid data races on
+// shared event state.
+type DispatchTimeline [numDispatchPoints]time.Time
+
+// MarkAt records a (previously captured) timestamp for the given point. Callers
+// pass their own time source so that the injectable clock and cross-goroutine
+// timestamps are respected.
+func (tl *DispatchTimeline) MarkAt(p DispatchPoint, t time.Time) { tl[p] = t }
+
+// dispatchStages declares the labeled intervals emitted from a DispatchTimeline.
+// Adding a stage is a single entry here; "total" spans the whole delivery. The
+// additive stages need not partition "total" (only a subset of points may be set).
+var dispatchStages = []struct {
+	label    string
+	from, to DispatchPoint
+}{
+	{"storage_to_cache", PointStorageDecoded, PointCacheReceived},
+	{"cacher_queue_latency", PointCacheReceived, PointDispatchStarted},
+	{"watcher_queue_latency", PointWatcherEnqueued, PointWatcherDequeued},
+	{"watcher_to_client_handler", PointEventBuilt, PointSentToClient},
+	{"total", PointStorageDecoded, PointSentToClient},
 }
 
 /*
@@ -276,6 +298,39 @@ var (
 			StabilityLevel: compbasemetrics.ALPHA,
 			Buckets:        []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 		}, []string{"group", "resource", "stage"})
+
+	StalledWatchers = compbasemetrics.NewGaugeVec(
+		&compbasemetrics.GaugeOpts{
+			Namespace:      namespace,
+			Subsystem:      subsystem,
+			Name:           "stalled_watchers",
+			Help:           "Number of watchers that fell behind and are served from the watch cache history until they catch up, broken by resource type.",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"group", "resource"},
+	)
+
+	WatcherStalls = compbasemetrics.NewCounterVec(
+		&compbasemetrics.CounterOpts{
+			Namespace:      namespace,
+			Subsystem:      subsystem,
+			Name:           "watcher_stalls_total",
+			Help:           "Counter of watchers that fell behind because their buffer was full, broken by resource type.",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"group", "resource"},
+	)
+
+	WatcherSkippedEvents = compbasemetrics.NewCounterVec(
+		&compbasemetrics.CounterOpts{
+			Namespace:      namespace,
+			Subsystem:      subsystem,
+			Name:           "watcher_skipped_events_total",
+			Help:           "Counter of events not dispatched to a watcher because their resourceVersion is not newer than the last one dispatched to it, broken by resource type.",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"group", "resource"},
+	)
 )
 
 var registerMetrics sync.Once
@@ -306,6 +361,11 @@ func Register() {
 			legacyregistry.MustRegister(WatchFilteredEventsTotal)
 		}
 		legacyregistry.MustRegister(DispatchStageDuration)
+		if utilfeature.DefaultFeatureGate.Enabled(features.WatchCacheStallResume) {
+			legacyregistry.MustRegister(StalledWatchers)
+			legacyregistry.MustRegister(WatcherStalls)
+			legacyregistry.MustRegister(WatcherSkippedEvents)
+		}
 	})
 }
 
@@ -349,27 +409,51 @@ func RecordsWatchCacheCapacityChange(groupResource schema.GroupResource, old, ne
 	watchCacheCapacityDecreaseTotal.WithLabelValues(groupResource.Group, groupResource.Resource).Inc()
 }
 
+// ResyncMetrics holds the resync metrics resolved for one resource.
+type ResyncMetrics struct {
+	// StalledWatchers is shared by every Cacher of the resource, so it must only
+	// be moved with Inc and Dec.
+	StalledWatchers compbasemetrics.GaugeMetric
+	Stalls          compbasemetrics.CounterMetric
+	SkippedEvents   compbasemetrics.CounterMetric
+}
+
+// NewResyncMetrics resolves the resync metrics for a resource.
+func NewResyncMetrics(groupResource schema.GroupResource) ResyncMetrics {
+	group, resource := groupResource.Group, groupResource.Resource
+	return ResyncMetrics{
+		StalledWatchers: StalledWatchers.WithLabelValues(group, resource),
+		Stalls:          WatcherStalls.WithLabelValues(group, resource),
+		SkippedEvents:   WatcherSkippedEvents.WithLabelValues(group, resource),
+	}
+}
+
 // WatcherMetricsObservers holds pre-resolved (group, resource) observers for
 // every dispatch stage, so the hot path never touches the label map.
 type WatcherMetricsObservers struct {
-	stageDurations [numDispatchStages]compbasemetrics.ObserverMetric
+	// stageDurations is indexed by position in dispatchStages.
+	stageDurations []compbasemetrics.ObserverMetric
 }
 
 // NewWatcherMetricsObservers creates a pre-resolved metrics observer for watch connections.
 func NewWatcherMetricsObservers(groupResource schema.GroupResource) *WatcherMetricsObservers {
-	o := &WatcherMetricsObservers{}
-	for s := range numDispatchStages {
-		o.stageDurations[s] = DispatchStageDuration.WithLabelValues(groupResource.Group, groupResource.Resource, dispatchStageName[s])
+	o := &WatcherMetricsObservers{stageDurations: make([]compbasemetrics.ObserverMetric, len(dispatchStages))}
+	for i, s := range dispatchStages {
+		o.stageDurations[i] = DispatchStageDuration.WithLabelValues(groupResource.Group, groupResource.Resource, s.label)
 	}
 	return o
 }
 
-// ObserveStage records the duration spent in the given dispatch stage.
-func (d *WatcherMetricsObservers) ObserveStage(stage DispatchStage, duration time.Duration) {
-	if stage < 0 || stage >= numDispatchStages {
-		return
+// ObserveTimeline emits the duration of every dispatch stage whose two endpoints
+// are both set on the timeline; stages with a missing endpoint are skipped.
+func (d *WatcherMetricsObservers) ObserveTimeline(tl *DispatchTimeline) {
+	for i, stage := range dispatchStages {
+		from, to := tl[stage.from], tl[stage.to]
+		if from.IsZero() || to.IsZero() {
+			continue
+		}
+		observe(d.stageDurations[i], to.Sub(from))
 	}
-	observe(d.stageDurations[stage], duration)
 }
 
 func observe(m compbasemetrics.ObserverMetric, duration time.Duration) {
@@ -387,9 +471,9 @@ var noopObs noopObserver
 
 // NewNoopWatcherMetricsObservers returns a metrics observers struct that does nothing.
 func NewNoopWatcherMetricsObservers() *WatcherMetricsObservers {
-	o := &WatcherMetricsObservers{}
-	for s := range o.stageDurations {
-		o.stageDurations[s] = noopObs
+	o := &WatcherMetricsObservers{stageDurations: make([]compbasemetrics.ObserverMetric, len(dispatchStages))}
+	for i := range o.stageDurations {
+		o.stageDurations[i] = noopObs
 	}
 	return o
 }

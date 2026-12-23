@@ -144,7 +144,7 @@ func TestSetupControllers(t *testing.T) {
 				NewClient: func(*rest.Config, client.Options) (client.Client, error) {
 					return k8sClient, nil
 				},
-				MapperProvider: func(*rest.Config, *http.Client) (apimeta.RESTMapper, error) {
+				MapperProvider: func(*rest.Config, *http.Client) (apimeta.RESTMapperWithContext, error) {
 					gvs := slices.Map(tc.mapperGVKs, func(gvk *schema.GroupVersionKind) schema.GroupVersion {
 						return gvk.GroupVersion()
 					})

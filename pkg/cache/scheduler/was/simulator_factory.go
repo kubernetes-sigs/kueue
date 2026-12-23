@@ -22,7 +22,6 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -175,7 +174,7 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
-		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
+		compositePodGroups: make(map[client.ObjectKey]*schedulingv1beta1.CompositePodGroup),
 	}
 	snapshot.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
 		return s.newSnapshot(ctx, podsNotManagedByKueue(allPods), nodes, nil)

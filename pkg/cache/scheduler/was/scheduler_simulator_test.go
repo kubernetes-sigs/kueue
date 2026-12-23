@@ -35,7 +35,6 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1207,7 +1206,7 @@ func newTestSimulatorWithPodGroups(
 		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
-		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
+		compositePodGroups: make(map[client.ObjectKey]*schedulingv1beta1.CompositePodGroup),
 	}
 	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
 		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
@@ -1379,7 +1378,7 @@ func TestScheduleWorkload(t *testing.T) {
 				portPod.Clone().Name("p2").UID("p2-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"}},
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (2) cannot be satisfied: 1 scheduled, 1 unschedulable, 0 not-evaluated"}},
 				key("p2"): &simulator.PodPlacement{
 					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
 				},
@@ -1399,10 +1398,10 @@ func TestScheduleWorkload(t *testing.T) {
 				portPod.Clone().Name("skipped2").UID("skipped2-uid").SchedulingGroup("pg").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("fits"):     &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
+				key("fits"):     &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (4) cannot be satisfied: 1 scheduled, 1 unschedulable, 2 not-evaluated"}},
 				key("rejected"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."}},
-				key("skipped1"): &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
-				key("skipped2"): &simulator.PodPlacement{Reasons: []string{"minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"}},
+				key("skipped1"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (4) cannot be satisfied: 1 scheduled, 1 unschedulable, 2 not-evaluated"}},
+				key("skipped2"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (4) cannot be satisfied: 1 scheduled, 1 unschedulable, 2 not-evaluated"}},
 			},
 		},
 		// A plugin error fails the whole call rather than a single Pod.
@@ -1440,7 +1439,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"}},
+				key("p1"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (2) cannot be satisfied: 1 scheduled, 1 unschedulable, 0 not-evaluated"}},
 				key("p2"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 2 Insufficient cpu."}},
 			},
 		},
@@ -1663,7 +1662,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector."}},
-				key("p2"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+				key("p2"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (2) cannot be satisfied: 0 scheduled, 1 unschedulable, 1 not-evaluated"}},
 			},
 		},
 		"preemption: pod fits on node after preempting candidate workload": {
@@ -1797,7 +1796,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): &simulator.PodPlacement{Reasons: []string{"0/1 nodes are available: 1 Insufficient cpu."}},
-				key("p2"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+				key("p2"): &simulator.PodPlacement{Reasons: []string{"scheduling policy's minimum threshold (2) cannot be satisfied: 0 scheduled, 1 unschedulable, 1 not-evaluated"}},
 			},
 		},
 		"preemption with filter: pod fits on free node, filter selects minimal initial segment of victims and reprieves unneeded ones": {
@@ -2110,7 +2109,7 @@ func TestRemovePodGroup(t *testing.T) {
 	}
 
 	err = sim.RemovePodGroup(ctx, pg)
-	wantErr = errors.New("pod group podgroup/default/pg not found in snapshot")
+	wantErr = errors.New("pod group state not found for pod group podgroup/default/pg")
 	if diff := cmp.Diff(&wantErr, &err, cmpErrorMessage); diff != "" {
 		t.Errorf("second RemovePodGroup() unexpected error (-want,+got):\n%s", diff)
 	}
@@ -2233,7 +2232,7 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	}
 
 	err = sim.RemoveCompositePodGroup(ctx, cpg)
-	wantErr = errors.New("composite pod group compositepodgroup/default/cpg not found in snapshot")
+	wantErr = errors.New(`composite pod group object not found for pod group "compositepodgroup/default/cpg"`)
 	if diff := cmp.Diff(&wantErr, &err, cmpErrorMessage); diff != "" {
 		t.Errorf("second RemoveCompositePodGroup() unexpected error (-want,+got):\n%s", diff)
 	}
@@ -2252,7 +2251,7 @@ func TestScheduleWorkload_GangScheduling(t *testing.T) {
 				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				{Namespace: "default", Name: "p1"}: {Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+				{Namespace: "default", Name: "p1"}: {Reasons: []string{"scheduling policy's minimum threshold (2) cannot be satisfied: 0 scheduled, 0 unschedulable, 1 not-evaluated"}},
 			},
 		},
 		"pods satisfy minCount": {

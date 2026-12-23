@@ -94,7 +94,7 @@ func TestCheckResourceSliceAPIAvailable(t *testing.T) {
 				NewClient: func(*rest.Config, client.Options) (client.Client, error) {
 					return k8sClient, nil
 				},
-				MapperProvider: func(*rest.Config, *http.Client) (apimeta.RESTMapper, error) {
+				MapperProvider: func(*rest.Config, *http.Client) (apimeta.RESTMapperWithContext, error) {
 					mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{resourceSliceGVK.GroupVersion()})
 					if tc.ResourceSliceAvailable {
 						mapper.Add(resourceSliceGVK, apimeta.RESTScopeRoot)

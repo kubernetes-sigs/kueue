@@ -24,9 +24,9 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// ClusterQueues returns a ClusterQueueInformer.
+	// ClusterQueues returns a TypedClusterQueueInformer.
 	ClusterQueues() TypedClusterQueueInformer
-	// LocalQueues returns a LocalQueueInformer.
+	// LocalQueues returns a TypedLocalQueueInformer.
 	LocalQueues() TypedLocalQueueInformer
 }
 

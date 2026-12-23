@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -508,20 +509,37 @@ func evaluateSelectorsOnDevice(ctx context.Context, selectors []dracel.Compilati
 
 // buildDeviceListFromSlices extracts, in listing order, the devices from the
 // pools that the DRA allocator can allocate from.
-func buildDeviceListFromSlices(ctx context.Context, slices []resourcev1.ResourceSlice) []dracel.Device {
+func buildDeviceListFromSlices(ctx context.Context, slices []resourcev1.ResourceSlice) ([]dracel.Device, error) {
 	var devices []dracel.Device
 	for _, slice := range eligibleSlices(ctx, slices) {
-		for j := range slice.Spec.Devices {
-			dev := &slice.Spec.Devices[j]
-			devices = append(devices, dracel.Device{
-				Driver:                   slice.Spec.Driver,
-				AllowMultipleAllocations: dev.AllowMultipleAllocations,
-				Attributes:               dev.Attributes,
-				Capacity:                 dev.Capacity,
-			})
+		sliceDevices, err := celDevices(slice)
+		if err != nil {
+			return nil, err
+		}
+		devices = append(devices, sliceDevices...)
+	}
+	return devices, nil
+}
+
+// celDevices returns the devices of slice, in the order of slice.Spec.Devices,
+// as the CEL selectors of the DRA allocator see them.
+func celDevices(slice *resourcev1.ResourceSlice) ([]dracel.Device, error) {
+	var converted draapi.ResourceSlice
+	if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(slice, &converted, nil); err != nil {
+		return nil, fmt.Errorf("converting ResourceSlice %s: %w", slice.Name, err)
+	}
+	devices := make([]dracel.Device, len(converted.Spec.Devices))
+	for i := range converted.Spec.Devices {
+		dev := &converted.Spec.Devices[i]
+		devices[i] = dracel.Device{
+			Driver:                   slice.Spec.Driver,
+			AllowMultipleAllocations: dev.AllowMultipleAllocations,
+			LookupUniqueString:       converted.LookupUniqueString,
+			Attributes:               dev.Attributes,
+			Capacity:                 dev.Capacity,
 		}
 	}
-	return devices
+	return devices, nil
 }
 
 // resolveAndCompileDeviceClass fetches and compiles selectors for a DeviceClass, using cache.
@@ -633,7 +651,11 @@ func validateCELSelectorsAgainstDevices(
 		}
 	}
 
-	return newCELDeviceMatcher(cl, buildDeviceListFromSlices(ctx, collectedSlices), celReqs, basePath).check(ctx)
+	devices, err := buildDeviceListFromSlices(ctx, collectedSlices)
+	if err != nil {
+		return field.ErrorList{field.InternalError(basePath, err)}
+	}
+	return newCELDeviceMatcher(cl, devices, celReqs, basePath).check(ctx)
 }
 
 // MergeDRAResources merges src into dst, summing resource quantities for

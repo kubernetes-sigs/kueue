@@ -44,8 +44,8 @@ func makeDevice(name string, profile string, memoryValue string) resourcev1.Devi
 		dev.ConsumesCounters = []resourcev1.DeviceCounterConsumption{
 			{
 				CounterSet: "gpu-counter-set",
-				Counters: map[string]resourcev1.Counter{
-					"memory": {Value: resource.MustParse(memoryValue)},
+				Counters: map[string]resourcev1.CounterRequirement{
+					"memory": {Value: new(resource.MustParse(memoryValue))},
 				},
 			},
 		}
@@ -55,7 +55,7 @@ func makeDevice(name string, profile string, memoryValue string) resourcev1.Devi
 
 func makeDeviceWithMultipleCounters(name string, profile string, memory string, multiprocessors string) resourcev1.Device {
 	dev := makeDevice(name, profile, memory)
-	dev.ConsumesCounters[0].Counters["multiprocessors"] = resourcev1.Counter{Value: resource.MustParse(multiprocessors)}
+	dev.ConsumesCounters[0].Counters["multiprocessors"] = resourcev1.CounterRequirement{Value: new(resource.MustParse(multiprocessors))}
 	return dev
 }
 
@@ -139,14 +139,14 @@ func TestComputeCounterCharges(t *testing.T) {
 					ConsumesCounters: []resourcev1.DeviceCounterConsumption{
 						{
 							CounterSet: "set-a",
-							Counters: map[string]resourcev1.Counter{
-								"memory": {Value: resource.MustParse("10Gi")},
+							Counters: map[string]resourcev1.CounterRequirement{
+								"memory": {Value: new(resource.MustParse("10Gi"))},
 							},
 						},
 						{
 							CounterSet: "set-b",
-							Counters: map[string]resourcev1.Counter{
-								"memory": {Value: resource.MustParse("30Gi")},
+							Counters: map[string]resourcev1.CounterRequirement{
+								"memory": {Value: new(resource.MustParse("30Gi"))},
 							},
 						},
 					},
@@ -315,6 +315,11 @@ func TestSelectorErrorPaths(t *testing.T) {
 	if validSelector.Error != nil {
 		t.Fatalf("CEL compilation failed: %v", validSelector.Error)
 	}
+	// The device has no such attribute, so the evaluation fails.
+	failingSelector := cache.GetOrCompile("device.attributes['gpu.example.com'].missing == 'x'")
+	if failingSelector.Error != nil {
+		t.Fatalf("CEL compilation failed: %v", failingSelector.Error)
+	}
 
 	slices := []*resourcev1.ResourceSlice{
 		testingdra.MakeResourceSlice("slice-1", "gpu.example.com").
@@ -322,8 +327,6 @@ func TestSelectorErrorPaths(t *testing.T) {
 			Device("gpu-0").
 			Obj(),
 	}
-	// An attribute without a value makes the CEL evaluation fail.
-	slices[0].Spec.Devices[0].Attributes["gpu.example.com/type"] = resourcev1.DeviceAttribute{}
 
 	tests := map[string]struct {
 		run        func() field.ErrorList
@@ -354,11 +357,11 @@ func TestSelectorErrorPaths(t *testing.T) {
 		},
 		"request selector evaluation error": {
 			run: func() field.ErrorList {
-				_, errs := matchDevicesWithSelectors(ctx, slices, []dracel.CompilationResult{validSelector}, nil, nil, reqPath)
+				_, errs := matchDevicesWithSelectors(ctx, slices, []dracel.CompilationResult{failingSelector}, nil, nil, reqPath)
 				return errs
 			},
 			wantField:  reqPath.String(),
-			wantDetail: "unsupported attribute value",
+			wantDetail: "no such key",
 		},
 	}
 

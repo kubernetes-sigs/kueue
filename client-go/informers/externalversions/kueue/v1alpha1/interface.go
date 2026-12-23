@@ -24,17 +24,17 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// CapacityBufferConfigs returns a CapacityBufferConfigInformer.
+	// CapacityBufferConfigs returns a TypedCapacityBufferConfigInformer.
 	CapacityBufferConfigs() TypedCapacityBufferConfigInformer
-	// CapacityProviders returns a CapacityProviderInformer.
+	// CapacityProviders returns a TypedCapacityProviderInformer.
 	CapacityProviders() TypedCapacityProviderInformer
-	// DynamicQuotaOrchestrators returns a DynamicQuotaOrchestratorInformer.
+	// DynamicQuotaOrchestrators returns a TypedDynamicQuotaOrchestratorInformer.
 	DynamicQuotaOrchestrators() TypedDynamicQuotaOrchestratorInformer
-	// MultiKueueCapacityProviderConfigs returns a MultiKueueCapacityProviderConfigInformer.
+	// MultiKueueCapacityProviderConfigs returns a TypedMultiKueueCapacityProviderConfigInformer.
 	MultiKueueCapacityProviderConfigs() TypedMultiKueueCapacityProviderConfigInformer
-	// PreemptionConfigs returns a PreemptionConfigInformer.
+	// PreemptionConfigs returns a TypedPreemptionConfigInformer.
 	PreemptionConfigs() TypedPreemptionConfigInformer
-	// PreemptionLimits returns a PreemptionLimitInformer.
+	// PreemptionLimits returns a TypedPreemptionLimitInformer.
 	PreemptionLimits() TypedPreemptionLimitInformer
 }
 

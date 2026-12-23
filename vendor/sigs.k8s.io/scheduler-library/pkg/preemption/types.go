@@ -35,6 +35,11 @@ type PreemptionVictim interface {
 
 // PreemptionFilter provides a fast pre-check to skip expensive scheduling evaluations
 // when the current set of preempted victims is known to be insufficient.
+//
+// Every victim passed to [PreemptionFilter.PreemptVictim] and [PreemptionFilter.UnpreemptVictim]
+// is the exact instance supplied by the caller via [WorkloadPreemptionOptions.PotentialVictims] or
+// [WorkloadPreemptionOptions.CommittedVictims] (never an internal adapter or copy).
+// Implementations may therefore rely on concrete type assertions and instance identity.
 type PreemptionFilter interface {
 	// UnpreemptVictim is called whenever a victim has been removed from the current victim set.
 	UnpreemptVictim(PreemptionVictim)
@@ -64,14 +69,16 @@ type PreemptionFilter interface {
 //
 // When a workload cannot be scheduled directly, preemption runs in two stages:
 //  1. Prefix search: victims from [WorkloadPreemptionOptions.PotentialVictims] are preempted
-//     in order (least to most valuable) until the workload fits.
-//  2. Reprieval: victims in that prefix are tested in reverse order (most to least valuable)
-//     and restored to the cluster if the workload still fits without preempting them.
+//     in preemption preference order (most preferred for preemption first) until the workload fits.
+//  2. Reprieval: victims in that prefix are tested in reverse preemption preference order
+//     (least preferred for preemption first) and restored to the cluster if the workload still
+//     fits without preempting them.
 type WorkloadPreemptionOptions struct {
 	// PotentialVictims yields candidate victims that may be preempted to make room for the
-	// workload, ordered from least to most valuable.
+	// workload, in preemption preference order (most preferred for preemption first).
 	// It is consumed during stage 1 to find the smallest prefix of victims needed for the
-	// workload to fit, after which stage 2 attempts to reprieve victims from that prefix.
+	// workload to fit, after which stage 2 attempts to reprieve victims from that prefix
+	// in reverse preemption preference order (least preferred for preemption first).
 	// Each victim must be non-nil, and any pods it contains must be non-nil and present in
 	// the snapshot with Spec.NodeName set. Victims with 0 pods do not free node capacity and
 	// only affect scheduling through [WorkloadPreemptionOptions.PreemptionFilter] (when

@@ -48,7 +48,7 @@ GINKGO_ARGS="" \
 Note: only `singlecluster/wasapi` (Job integration) exists today. The former `was/extended`
 (JobSet) suite asserted against the upstream `scheduling.k8s.io/v1alpha3` Go types
 directly, which Kueue did not vendor at the time, so it was removed. Kueue now depends
-on `k8s.io/api` v0.37, which ships the `scheduling.k8s.io` Go types, so JobSet coverage
+on `k8s.io/api` v0.38, which ships the `scheduling.k8s.io` Go types, so JobSet coverage
 can be re-added.
 
 The `singlecluster/wasapi` package lives under `test/e2e/singlecluster/` (rather than a

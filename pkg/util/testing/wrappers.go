@@ -24,7 +24,6 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -92,12 +91,12 @@ func (p *PodGroupWrapper) Obj() *schedulingv1beta1.PodGroup {
 
 // CompositePodGroupWrapper wraps a CompositePodGroup.
 type CompositePodGroupWrapper struct {
-	schedulingv1alpha3.CompositePodGroup
+	schedulingv1beta1.CompositePodGroup
 }
 
 // MakeCompositePodGroup creates a wrapper for a CompositePodGroup.
 func MakeCompositePodGroup(name, namespace string) *CompositePodGroupWrapper {
-	return &CompositePodGroupWrapper{schedulingv1alpha3.CompositePodGroup{
+	return &CompositePodGroupWrapper{schedulingv1beta1.CompositePodGroup{
 		Name:      name,
 		Namespace: namespace,
 	}}
@@ -105,12 +104,12 @@ func MakeCompositePodGroup(name, namespace string) *CompositePodGroupWrapper {
 
 // GangMinGroupCount sets a gang scheduling policy with the given minimum child-group count.
 func (c *CompositePodGroupWrapper) GangMinGroupCount(count int32) *CompositePodGroupWrapper {
-	c.Spec.SchedulingPolicy.Gang = &schedulingv1alpha3.CompositeGangSchedulingPolicy{MinGroupCount: count}
+	c.Spec.SchedulingPolicy.Gang = &schedulingv1beta1.CompositeGangSchedulingPolicy{MinGroupCount: count}
 	return c
 }
 
 // Obj returns the inner CompositePodGroup.
-func (c *CompositePodGroupWrapper) Obj() *schedulingv1alpha3.CompositePodGroup {
+func (c *CompositePodGroupWrapper) Obj() *schedulingv1beta1.CompositePodGroup {
 	return &c.CompositePodGroup
 }
 

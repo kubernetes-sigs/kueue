@@ -25,7 +25,6 @@ import (
 	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -34,7 +33,6 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
-	schedFwk "k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 )
 
@@ -47,26 +45,35 @@ type Simulator interface {
 	MakePlacement(candidateNodeNames []string) (*fwk.Placement, error)
 
 	// CanSchedulePod reports which of the nodes in the placement fit a single pod, leaving the
-	// snapshot untouched. The returned *schedFwk.Diagnosis explains why the remaining nodes were
-	// rejected.
-	CanSchedulePod(ctx context.Context, pod *v1.Pod, placement *fwk.Placement) ([]string, *schedFwk.Diagnosis, error)
+	// snapshot untouched. The returned snapshot.FeasibilityResult carries those node names, the
+	// cycle state of the pod after the filtering phase, and the diagnosis explaining why the
+	// remaining nodes were rejected.
+	CanSchedulePod(ctx context.Context, pod *v1.Pod, placement *fwk.Placement) (snapshot.FeasibilityResult, error)
 
 	// SchedulePods schedules the given pods one by one onto the placement and, unless opts.DryRun is
 	// set, keeps the result in the snapshot. The pods passed in are left untouched; the returned
 	// slice holds one result per attempted pod, each carrying a copy of the pod the attempt was made
 	// for, with the selected node set when it was scheduled. On a pod that was not scheduled
 	// Spec.NodeName is left as it came in, so it is empty unless the caller already set one.
+	// It reuses one SchedulingAlgorithm across the batch, so each pod starts scanning from where the
+	// previous pod left off and takes the first feasible node found. Score plugins are not used, and
+	// PercentageOfNodesToScore only matters when filter extenders are configured.
 	SchedulePods(ctx context.Context, pods []*v1.Pod, placement *fwk.Placement, opts snapshot.SchedulePodsOptions) ([]snapshot.SchedulingResult, error)
 
 	// SchedulePodsByTemplate schedules as many pods created from the template as fit, up to maxPods.
 	// It stops at the first pod that does not fit, as the next identical one would not fit either;
 	// each SchedulingResult carries the generated pod, which is the only way to learn what was
-	// scheduled.
+	// scheduled. Like SchedulePods, it reuses one SchedulingAlgorithm across the batch, rotating
+	// the starting node so each pod takes the first feasible node found from where the previous pod left off.
 	SchedulePodsByTemplate(ctx context.Context, template *v1.PodTemplateSpec, placement *fwk.Placement, maxPods int, opts snapshot.SchedulePodsByTemplateOptions) ([]snapshot.SchedulingResult, error)
 
 	// ScheduleWorkload schedules the given pods belonging to the same hierarchy using the workload-aware scheduling algorithm.
 	// If the pods do not belong to the same hierarchy, it returns an error status.
 	// The order of WorkloadSchedulingResult.PodResults is not guaranteed to match the order of input pods.
+	//
+	// Unlike SchedulePods, it scores nodes like kube-scheduler: each pod's search stops once enough
+	// feasible nodes are found for the profile's PercentageOfNodesToScore (or else the global one),
+	// and the pod goes to the best-scoring of them.
 	//
 	// See [snapshot.ClusterSnapshot.ScheduleWorkload] for more details.
 	ScheduleWorkload(ctx context.Context, pods []*v1.Pod, opts snapshot.ScheduleWorkloadOptions) snapshot.WorkloadSchedulingResult
@@ -94,10 +101,10 @@ type Simulator interface {
 	RemovePodGroup(ctx context.Context, pg *schedulingv1beta1.PodGroup) error
 
 	// AddCompositePodGroup adds a composite pod group to the snapshot.
-	AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error
+	AddCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error
 
 	// RemoveCompositePodGroup removes a composite pod group from the snapshot.
-	RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error
+	RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error
 }
 
 type simulatorOptions struct {
@@ -121,8 +128,9 @@ func WithOutOfTreeRegistry(registry frameworkruntime.Registry) SimulatorOption {
 // Note that initializing states and snapshots (NewClusterState and NewClusterSnapshot) is not
 // safe for concurrent use on the same SchedulingSimulator instance.
 type SchedulingSimulator struct {
-	comps           *upstreamsync.FrameworkComponents
-	informerFactory informers.SharedInformerFactory
+	comps                    *upstreamsync.FrameworkComponents
+	informerFactory          informers.SharedInformerFactory
+	percentageOfNodesToScore int32
 
 	// informerCtx is what the informers run under. The factory is shared by every state and
 	// snapshot the simulator creates, so their lifetime is the simulator's, not any one call's.
@@ -162,6 +170,12 @@ func NewSchedulingSimulator(
 		opt(&simOpts)
 	}
 
+	if cfg != nil {
+		if err := ValidateKubeSchedulerConfiguration(cfg); err != nil {
+			return nil, fmt.Errorf("schedlib: %w", err)
+		}
+	}
+
 	cfg, err := framework.UpdateSimulatorConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("schedlib: updating simulator config: %w", err)
@@ -171,6 +185,10 @@ func NewSchedulingSimulator(
 	frameworkOpts = append(frameworkOpts, upstreamsync.WithProfiles(cfg.Profiles...))
 	if cfg.Parallelism > 0 {
 		frameworkOpts = append(frameworkOpts, upstreamsync.WithParallelism(cfg.Parallelism))
+	}
+	percentageOfNodesToScore := int32(0)
+	if cfg.PercentageOfNodesToScore != nil {
+		percentageOfNodesToScore = *cfg.PercentageOfNodesToScore
 	}
 
 	r, err := framework.SimulatorRegistry()
@@ -202,9 +220,10 @@ func NewSchedulingSimulator(
 	}
 
 	return &SchedulingSimulator{
-		comps:           comps,
-		informerFactory: informerFactory,
-		informerCtx:     ctx,
+		comps:                    comps,
+		informerFactory:          informerFactory,
+		percentageOfNodesToScore: percentageOfNodesToScore,
+		informerCtx:              ctx,
 	}, nil
 }
 
@@ -218,6 +237,7 @@ func WithSharedDRAManager(m fwk.SharedDRAManager) Option {
 }
 
 // NewClusterState initializes a new runtime cluster state.
+// Objects of the ClusterSnapshot associated with a ClusterState will be in insertion order.
 // The opts are applied when its scheduling profiles are built; see WithSharedDRAManager.
 // It is not safe to call concurrently with other NewClusterState or NewClusterSnapshot calls.
 func (s *SchedulingSimulator) NewClusterState(ctx context.Context, opts ...Option) (*state.ClusterState, error) {
@@ -228,14 +248,11 @@ func (s *SchedulingSimulator) NewClusterState(ctx context.Context, opts ...Optio
 		return nil, err
 	}
 
-	return state.New(internalCache, profiles, snap), nil
+	return state.New(internalCache, profiles, snap, s.percentageOfNodesToScore), nil
 }
 
 // NewClusterSnapshot initializes a new snapshot with the provided pods, nodes, pod groups, and composite pod groups.
-// The snapshot does not list the nodes in a deterministic order: two calls with the same
-// arguments can list them differently, which can impact scheduling simulation results.
-// For deterministic order, use NewClusterState instead.
-// Objects of the ClusterSnapshot associated with a ClusterState will be in insertion order.
+// Nodes are initially listed in the order of the nodes slice.
 // The opts are applied when its scheduling profiles are built; see WithSharedDRAManager.
 // It is not safe to call concurrently with other NewClusterState or NewClusterSnapshot calls.
 func (s *SchedulingSimulator) NewClusterSnapshot(
@@ -243,16 +260,38 @@ func (s *SchedulingSimulator) NewClusterSnapshot(
 	pods []*v1.Pod,
 	nodes []*v1.Node,
 	podGroups []*schedulingv1beta1.PodGroup,
-	compositePodGroups []*schedulingv1alpha3.CompositePodGroup,
+	compositePodGroups []*schedulingv1beta1.CompositePodGroup,
 	opts ...Option,
 ) (Simulator, error) {
-	snap := cache.NewTestSnapshotWithCompositePodGroups(pods, nodes, podGroups, compositePodGroups)
+	if len(podGroups) > 0 && !utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
+		return nil, fmt.Errorf("schedlib: generic workload feature gate is disabled")
+	}
+	if len(compositePodGroups) > 0 && !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		return nil, fmt.Errorf("schedlib: composite pod group feature gate is disabled")
+	}
+	snap := cache.NewSnapshot(pods, nodes)
+	for _, cpg := range compositePodGroups {
+		if cpg == nil {
+			return nil, fmt.Errorf("schedlib: composite pod group is nil")
+		}
+		if err := snap.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(cpg)); err != nil {
+			return nil, fmt.Errorf("schedlib: adding composite pod group: %w", err)
+		}
+	}
+	for _, pg := range podGroups {
+		if pg == nil {
+			return nil, fmt.Errorf("schedlib: pod group is nil")
+		}
+		if err := snap.AddGenericPodGroup(fwk.NewGenericPodGroup(pg)); err != nil {
+			return nil, fmt.Errorf("schedlib: adding pod group: %w", err)
+		}
+	}
 	profiles, err := s.buildProfileMap(ctx, snap, opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	return snapshot.New(snap, profiles), nil
+	return snapshot.New(snap, profiles, s.percentageOfNodesToScore), nil
 }
 
 func (s *SchedulingSimulator) buildProfileMap(ctx context.Context, snap *cache.Snapshot, opts ...Option) (*upstreamsync.ProfileMap, error) {

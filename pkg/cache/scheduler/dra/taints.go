@@ -21,8 +21,6 @@ import (
 	"fmt"
 
 	resourceapi "k8s.io/api/resource/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/kueue/pkg/features"
@@ -32,7 +30,7 @@ import (
 // what resourceslice/tracker gives kube-scheduler. The tracker takes client-go typed
 // informers, so reusing it would mean a second cache of every ResourceSlice.
 func applyDeviceTaintRules(ctx context.Context, cl client.Client, served bool, deviceSlices []*resourceapi.ResourceSlice) ([]*resourceapi.ResourceSlice, error) {
-	if !served || !features.Enabled(features.KueueDRAIntegrationDeviceTaints) || !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRADeviceTaintRules) {
+	if !served || !features.Enabled(features.KueueDRAIntegrationDeviceTaints) {
 		return deviceSlices, nil
 	}
 	rules, err := deviceTaintRules(ctx, cl)

@@ -24,27 +24,27 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// AdmissionChecks returns a AdmissionCheckInformer.
+	// AdmissionChecks returns a TypedAdmissionCheckInformer.
 	AdmissionChecks() TypedAdmissionCheckInformer
-	// ClusterQueues returns a ClusterQueueInformer.
+	// ClusterQueues returns a TypedClusterQueueInformer.
 	ClusterQueues() TypedClusterQueueInformer
-	// Cohorts returns a CohortInformer.
+	// Cohorts returns a TypedCohortInformer.
 	Cohorts() TypedCohortInformer
-	// LocalQueues returns a LocalQueueInformer.
+	// LocalQueues returns a TypedLocalQueueInformer.
 	LocalQueues() TypedLocalQueueInformer
-	// MultiKueueClusters returns a MultiKueueClusterInformer.
+	// MultiKueueClusters returns a TypedMultiKueueClusterInformer.
 	MultiKueueClusters() TypedMultiKueueClusterInformer
-	// MultiKueueConfigs returns a MultiKueueConfigInformer.
+	// MultiKueueConfigs returns a TypedMultiKueueConfigInformer.
 	MultiKueueConfigs() TypedMultiKueueConfigInformer
-	// ProvisioningRequestConfigs returns a ProvisioningRequestConfigInformer.
+	// ProvisioningRequestConfigs returns a TypedProvisioningRequestConfigInformer.
 	ProvisioningRequestConfigs() TypedProvisioningRequestConfigInformer
-	// ResourceFlavors returns a ResourceFlavorInformer.
+	// ResourceFlavors returns a TypedResourceFlavorInformer.
 	ResourceFlavors() TypedResourceFlavorInformer
-	// Topologies returns a TopologyInformer.
+	// Topologies returns a TypedTopologyInformer.
 	Topologies() TypedTopologyInformer
-	// Workloads returns a WorkloadInformer.
+	// Workloads returns a TypedWorkloadInformer.
 	Workloads() TypedWorkloadInformer
-	// WorkloadPriorityClasses returns a WorkloadPriorityClassInformer.
+	// WorkloadPriorityClasses returns a TypedWorkloadPriorityClassInformer.
 	WorkloadPriorityClasses() TypedWorkloadPriorityClassInformer
 }
 

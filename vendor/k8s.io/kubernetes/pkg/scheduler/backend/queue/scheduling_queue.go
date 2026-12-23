@@ -34,8 +34,8 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/informers"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/component-helpers/resource"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
@@ -83,9 +84,9 @@ const (
 )
 
 // PreEnqueueCheck is a function type. It's used to build functions that
-// run against a Pod and the caller can choose to enqueue or skip the Pod
+// run against an entity and the caller can choose to enqueue or skip the entity
 // by the checking result.
-type PreEnqueueCheck func(pod *v1.Pod) bool
+type PreEnqueueCheck func(entity framework.QueuedEntityInfo) bool
 
 // PodSigner creates a scheduling signature for a pod that represents its scheduling requirements.
 // The signature is used by the opportunistic batching feature (KEP-5598) to reuse scheduling decisions.
@@ -97,6 +98,7 @@ type PodSigner func(ctx context.Context, pod *v1.Pod) fwk.PodSignature
 // makes it easy to use those data structures as a SchedulingQueue.
 type SchedulingQueue interface {
 	fwk.PodNominator
+	framework.NominatedNodeNameGetter
 	Add(ctx context.Context, pod *v1.Pod)
 	// Activate moves the given pods to activeQ.
 	// If a pod isn't found in unschedulableEntities or backoffQ and it's in-flight,
@@ -107,7 +109,7 @@ type SchedulingQueue interface {
 	// AddUnschedulablePodIfNotPresent adds an unschedulable pod back to scheduling queue.
 	// The podSchedulingCycle represents the current scheduling cycle number which can be
 	// returned by calling SchedulingCycle().
-	AddUnschedulablePodIfNotPresent(logger klog.Logger, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error
+	AddUnschedulablePodIfNotPresent(ctx context.Context, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error
 	// AddAttemptedPodGroupIfNeeded adds an attempted pod group back to scheduling queue.
 	// If there are no pending pods, it will not add the pod group back to the queue.
 	// Should be called synchronously to the pod group scheduling cycle.
@@ -129,17 +131,19 @@ type SchedulingQueue interface {
 	Done(types.UID)
 	Update(ctx context.Context, oldPod, newPod *v1.Pod)
 	Delete(logger klog.Logger, pod *v1.Pod)
+	// ClearNominationForAssumedPod removes the nomination of an assumed pod after
+	// Reserve and Permit succeeded.
+	ClearNominationForAssumedPod(logger klog.Logger, assumedPod *v1.Pod)
 	// Important Note: preCheck shouldn't include anything that depends on the in-tree plugins' logic.
 	// (e.g., filter Pods based on added/updated Node's capacity, etc.)
 	MoveAllToActiveOrBackoffQueue(logger klog.Logger, event fwk.ClusterEvent, oldObj, newObj interface{}, preCheck PreEnqueueCheck)
-	// AddPodGroup adds a new PodGroup object to the queue,
-	// requeuing all pods associated with the pod group.
-	AddPodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup)
-	// UpdatePodGroup updates an existing PodGroup object in the queue.
-	UpdatePodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup)
-	// DeletePodGroup removes a PodGroup object from the queue,
-	// moving all pods associated with the pod group to the incompletePodGroupPods.
-	DeletePodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup)
+	// AddGenericPodGroup adds a PodGroup or CompositePodGroup object to the queue,
+	// requeuing all pods associated with the group.
+	AddGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup)
+	// UpdateGenericPodGroup updates an existing PodGroup or CompositePodGroup object in the queue.
+	UpdateGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup)
+	// DeleteGenericPodGroup removes a PodGroup or CompositePodGroup object from the queue.
+	DeleteGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup)
 
 	// Close closes the SchedulingQueue so that the goroutine which is
 	// waiting to pop items can exit gracefully.
@@ -152,8 +156,8 @@ type SchedulingQueue interface {
 	PatchPodStatus(pod *v1.Pod, conditions []*v1.PodCondition, nominatingInfo *fwk.NominatingInfo) (<-chan error, error)
 
 	// The following functions are supposed to be used only for testing or debugging.
-	GetPodGroup(name, namespace string, entityKeyType fwk.EntityKeyType) (*framework.QueuedPodGroupInfo, bool)
-	GetPod(name, namespace string, schedulingGroup *v1.PodSchedulingGroup) (*framework.QueuedPodInfo, bool)
+	GetPodGroup(name, namespace string) (*framework.QueuedPodGroupInfo, bool)
+	GetPod(ctx context.Context, name, namespace string, schedulingGroup *v1.PodSchedulingGroup) (*framework.QueuedPodInfo, bool)
 	PendingPods() ([]*v1.Pod, string)
 	InFlightPods() []*v1.Pod
 	PodsInActiveQ() []*v1.Pod
@@ -166,13 +170,6 @@ type SchedulingQueue interface {
 	// IncompletePodGroupPodsPods returns all the pods belonging to pod groups
 	// waiting for their API objects (PodGroups) to be observed.
 	IncompletePodGroupPodsPods() []*v1.Pod
-
-	// AddCompositePodGroup adds a composite pod group to the queue.
-	AddCompositePodGroup(logger klog.Logger, cpg *schedulingv1alpha3.CompositePodGroup)
-	// UpdateCompositePodGroup updates a composite pod group in the queue.
-	UpdateCompositePodGroup(logger klog.Logger, newCPG *schedulingv1alpha3.CompositePodGroup)
-	// DeleteCompositePodGroup removes a composite pod group from the queue.
-	DeleteCompositePodGroup(logger klog.Logger, cpg *schedulingv1alpha3.CompositePodGroup)
 }
 
 // NewSchedulingQueue initializes a priority queue as a new scheduling queue.
@@ -194,9 +191,9 @@ func NewSchedulingQueue(
 //     are currently determined to be unschedulable.
 //
 // For handling PodGroups, the PriorityQueue is extended with following structures:
-//   - incompletePodGroupPods: stores pod infos that wait for their corresponding PodGroup object to be observed.
+//   - incompletePodGroupPods: stores pod infos that wait for their corresponding PodGroup or the parent CompositePodGroup object to be observed.
 //   - pendingPodGroupPods: stores all pending pods that wait for their corresponding in-flight pod group to be requeued.
-//   - workloadForest: workloadForest maintains a consistent view of observed PodGroup objects.
+//   - workloadForest: workloadForest maintains a consistent view of observed GenericPodGroup objects (either PodGroup or CompositePodGroup).
 //
 // These additional structures ensure the following lifecycle invariants for a Pod and its corresponding PodGroup are met:
 //  1. Incomplete: A Pod is placed in `incompletePodGroupPods` iff its root PodGroup is NOT present in the `workloadForest`.
@@ -206,6 +203,8 @@ func NewSchedulingQueue(
 //     newly arriving Pods are placed in `pendingPodGroupPods` to wait for the PodGroup to be requeued.
 type PriorityQueue struct {
 	*nominator
+	// nominationChangeHandler is called by processNominationChangesUnlocked.
+	nominationChangeHandler NominationChangeHandler
 
 	stop  chan struct{}
 	clock clock.WithTicker
@@ -225,11 +224,11 @@ type PriorityQueue struct {
 	// pendingPodGroupPods stores all pending pods that wait for their corresponding pod group to be requeued.
 	// It should be only used when GenericWorkload feature is enabled.
 	pendingPodGroupPods *podGroupMemberPods
-	// incompletePodGroupPods stores pod infos that wait for their corresponding PodGroup object to be observed.
+	// incompletePodGroupPods stores pod infos that wait for their corresponding PodGroup or the parent CompositePodGroup object to be observed.
 	// It should be only used when GenericWorkload feature is enabled.
 	incompletePodGroupPods *podGroupMemberPods
 
-	// workloadForest maintains a consistent view of observed PodGroup objects.
+	// workloadForest maintains a consistent view of observed GenericPodGroup objects (either PodGroup or CompositePodGroup).
 	// It ensures that scheduling queue invariants are preserved, independent of
 	// asynchronous updates happening in the scheduler cache.
 	// Outside of the scheduling queue, cache should be used as the source of truth.
@@ -238,6 +237,8 @@ type PriorityQueue struct {
 
 	// preEnqueuePluginMap is keyed with profile and plugin name, valued with registered preEnqueue plugins.
 	preEnqueuePluginMap map[string]map[string]fwk.PreEnqueuePlugin
+	// resizePreEnqueuePluginMap is the subset of preEnqueuePluginMap relevant to deferred pod resizes.
+	resizePreEnqueuePluginMap map[string]map[string]fwk.PreEnqueuePlugin
 	// queueingHintMap is keyed with profile name, valued with registered queueing hint functions.
 	queueingHintMap QueueingHintMapPerProfile
 	// pluginToEventsMap shows which plugin is interested in which events.
@@ -262,8 +263,6 @@ type PriorityQueue struct {
 	isGenericWorkloadEnabled bool
 	// isOpportunisticBatchingEnabled indicates whether the OpportunisticBatching feature gate is enabled.
 	isOpportunisticBatchingEnabled bool
-	// isCompositePodGroupEnabled indicates whether the feature gate for CompositePodGroup is enabled.
-	isCompositePodGroupEnabled bool
 	// isInPlacePodVerticalScalingSchedulerPreemptionEnabled indicates whether the feature gate InPlacePodVerticalScalingSchedulerPreemption is enabled.
 	isInPlacePodVerticalScalingSchedulerPreemptionEnabled bool
 	// isPreQueueingHintsEnabled indicates whether the SchedulerPreQueueingHints feature gate is enabled.
@@ -295,13 +294,30 @@ type priorityQueueOptions struct {
 	metricsRecorder                   *metrics.MetricAsyncRecorder
 	pluginMetricsSamplePercent        int
 	preEnqueuePluginMap               map[string]map[string]fwk.PreEnqueuePlugin
+	resizePreEnqueuePluginMap         map[string]map[string]fwk.PreEnqueuePlugin
 	queueingHintMap                   QueueingHintMapPerProfile
 	apiDispatcher                     fwk.APIDispatcher
 	podSigners                        map[string]PodSigner
+	nominationChangeHandler           NominationChangeHandler
 }
+
+// NominationChangeHandler gets called for every change of the node that a
+// pod is nominated to in memory, while the queue is locked. It returns
+// events for resources which became available because of the change. It
+// doesn't get called for pods of pod groups, whose nominations the queue
+// doesn't track in memory.
+type NominationChangeHandler func(logger klog.Logger, pod *v1.Pod, oldNodeName, newNodeName string) []framework.NominationEvent
 
 // Option configures a PriorityQueue
 type Option func(*priorityQueueOptions)
+
+// WithNominationChangeHandler sets the function which gets called for every
+// change of the node that a pod is nominated to in memory.
+func WithNominationChangeHandler(handler NominationChangeHandler) Option {
+	return func(o *priorityQueueOptions) {
+		o.nominationChangeHandler = handler
+	}
+}
 
 // WithClock sets clock for PriorityQueue, the default clock is clock.RealClock.
 func WithClock(clock clock.WithTicker) Option {
@@ -358,6 +374,13 @@ func WithPreEnqueuePluginMap(m map[string]map[string]fwk.PreEnqueuePlugin) Optio
 	}
 }
 
+// WithResizePreEnqueuePluginMap sets resizePreEnqueuePluginMap for PriorityQueue.
+func WithResizePreEnqueuePluginMap(m map[string]map[string]fwk.PreEnqueuePlugin) Option {
+	return func(o *priorityQueueOptions) {
+		o.resizePreEnqueuePluginMap = m
+	}
+}
+
 // WithMetricsRecorder sets metrics recorder.
 func WithMetricsRecorder(recorder *metrics.MetricAsyncRecorder) Option {
 	return func(o *priorityQueueOptions) {
@@ -398,6 +421,7 @@ var defaultPriorityQueueOptions = priorityQueueOptions{
 
 // Making sure that PriorityQueue implements SchedulingQueue.
 var _ SchedulingQueue = &PriorityQueue{}
+var _ framework.NominatedNodeNameGetter = &PriorityQueue{}
 
 // newQueuedPodInfoForLookup builds a QueuedPodInfo object for a lookup in the queue.
 func newQueuedPodInfoForLookup(pod *v1.Pod, plugins ...string) *framework.QueuedPodInfo {
@@ -414,15 +438,22 @@ func newQueuedPodInfoForLookup(pod *v1.Pod, plugins ...string) *framework.Queued
 // newQueuedPodGroupInfoFromRootLookup builds a QueuedPodGroupInfo object for lookup.
 // It assumes that the given rootLookup actually refers to a root in the workload forest
 // and therefore never returns nil.
-func (p *PriorityQueue) newQueuedPodGroupInfoFromRootLookup(logger klog.Logger, pInfo *framework.QueuedPodInfo, rootLookup *framework.QueuedPodGroupInfo) *framework.QueuedPodGroupInfo {
+func (p *PriorityQueue) newQueuedPodGroupInfoFromRootLookup(logger klog.Logger, pInfos []*framework.QueuedPodInfo, rootLookup *framework.QueuedPodGroupInfo) *framework.QueuedPodGroupInfo {
 	rootInfo := p.workloadForest.buildQueuedPodGroupInfo(logger, rootLookup)
 	if rootInfo == nil {
 		// This should never happen as rootLookup is guaranteed to be a root in the workload forest.
 		return nil
 	}
-	rootInfo.AddPod(pInfo)
-	rootInfo.QueueingParams.Timestamp = pInfo.GetTimestamp()
-	rootInfo.QueueingParams.InitialAttemptTimestamp = pInfo.GetInitialAttemptTimestamp()
+	// pInfos come in no particular order, so the root takes the earliest timestamps among them.
+	for i, pInfo := range pInfos {
+		rootInfo.AddPod(pInfo)
+		if ts := pInfo.GetTimestamp(); i == 0 || ts.Before(rootInfo.GetTimestamp()) {
+			rootInfo.QueueingParams.Timestamp = ts
+		}
+		if ts := pInfo.GetInitialAttemptTimestamp(); ts != nil && (rootInfo.GetInitialAttemptTimestamp() == nil || ts.Before(*rootInfo.GetInitialAttemptTimestamp())) {
+			rootInfo.QueueingParams.InitialAttemptTimestamp = ts
+		}
+	}
 	return rootInfo
 }
 
@@ -459,6 +490,7 @@ func NewPriorityQueue(
 		incompletePodGroupPods:            newPodGroupMemberPods(metrics.IncompletePodGroupPods()),
 		workloadForest:                    newWorkloadForest(isCompositePodGroupEnabled),
 		preEnqueuePluginMap:               options.preEnqueuePluginMap,
+		resizePreEnqueuePluginMap:         options.resizePreEnqueuePluginMap,
 		queueingHintMap:                   options.queueingHintMap,
 		pluginToEventsMap:                 buildEventMap(options.queueingHintMap),
 		metricsRecorder:                   options.metricsRecorder,
@@ -468,7 +500,6 @@ func NewPriorityQueue(
 		isPopFromBackoffQEnabled:          isPopFromBackoffQEnabled,
 		isGenericWorkloadEnabled:          isGenericWorkloadEnabled,
 		isOpportunisticBatchingEnabled:    isOpportunisticBatchingEnabled,
-		isCompositePodGroupEnabled:        isCompositePodGroupEnabled,
 		isInPlacePodVerticalScalingSchedulerPreemptionEnabled: isInPlacePodVerticalScalingSchedulerPreemptionEnabled,
 		isPreQueueingHintsEnabled:                             isPreQueueingHintsEnabled,
 	}
@@ -478,7 +509,8 @@ func NewPriorityQueue(
 	}
 	pq.activeQ = newActiveQueue(heap.NewWithRecorder(queuedEntityKeyFunc, heap.LessFunc[framework.QueuedEntityInfo](lessConverted), metrics.NewActiveEntitiesRecorder()), options.metricsRecorder, backoffQPopper)
 	pq.nsLister = informerFactory.Core().V1().Namespaces().Lister()
-	pq.nominator = newPodNominator(options.podLister)
+	pq.nominator = newPodNominator(options.podLister, utilfeature.DefaultFeatureGate.Enabled(features.DRAPreemption), isGenericWorkloadEnabled)
+	pq.nominationChangeHandler = options.nominationChangeHandler
 
 	return pq
 }
@@ -548,16 +580,17 @@ func (p *PriorityQueue) isEventOfInterest(logger klog.Logger, event fwk.ClusterE
 }
 
 // isPodGroupMember returns true if the pod is a member of a pod group.
+// Callers must pass a Pod with populated Status.Conditions (not a partial lookup skeleton) so deferred resize pods are detected.
 func (p *PriorityQueue) isPodGroupMember(pod *v1.Pod) bool {
-	if p.isInPlacePodVerticalScalingSchedulerPreemptionEnabled {
+	if !p.isGenericWorkloadEnabled || pod.Spec.SchedulingGroup == nil {
+		return false
+	}
+	if p.isInPlacePodVerticalScalingSchedulerPreemptionEnabled && len(pod.Spec.NodeName) > 0 && resource.IsPodResizeDeferred(pod) {
 		// Deferred resize pods must be queued and evaluated individually rather than as a pod group because they are
 		// already running on assigned nodes and undergo atomic individual resource adjustments rather than group gang-scheduling.
-		// TODO: This implementation will be reevaluated in beta.
-		if resource.IsPodResizeDeferred(pod) {
-			return false
-		}
+		return false
 	}
-	return p.isGenericWorkloadEnabled && pod.Spec.SchedulingGroup != nil
+	return true
 }
 
 // isEntityWorthRequeuing calls isPodWorthRequeuing for all pods belonging to the entity and returns the highest queueing strategy.
@@ -565,16 +598,39 @@ func (p *PriorityQueue) isEntityWorthRequeuing(logger klog.Logger, entity framew
 	// For pod groups, if any pod is worth requeuing, the whole group is worth it.
 	// But we should prioritize higher strategies.
 	bestStrategy := queueSkip
-	entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+	hasPending := entity.HasPodsWithPendingPlugins()
+	// For a gated entity, PreEnqueue stops at the first gated pod and subsequent members
+	// added to the group are not evaluated by PreEnqueue, leaving them without rejector plugins.
+	// Skip such pods so they don't trigger a requeue via the "no failed plugins" fallback,
+	// unless no pod in the group is gated (e.g. the gated pod was deleted).
+	var sawGatedPod, sawPodWithoutRejectors bool
+	for pInfo := range entity.ForEachPodInfo() {
+		if pInfo.Gated() {
+			sawGatedPod = true
+		}
+		if len(pInfo.UnschedulablePlugins) == 0 && len(pInfo.PendingPlugins) == 0 {
+			sawPodWithoutRejectors = true
+			if entity.Gated() {
+				continue
+			}
+		}
 		strategy := p.isPodWorthRequeuing(logger, pInfo, event, oldObj, newObj, hintKeys)
 		if strategy > bestStrategy {
 			bestStrategy = strategy
 		}
 		if bestStrategy == queueImmediately {
-			return false
+			return bestStrategy
 		}
-		return true
-	})
+		// If no pods have pending plugins, the best strategy is queueAfterBackoff.
+		if !hasPending && bestStrategy == queueAfterBackoff {
+			return bestStrategy
+		}
+	}
+	// If the gated pod was deleted from the group, no pod is actually gating the entity anymore,
+	// so any skipped pod without rejector plugins should still trigger a requeue.
+	if entity.Gated() && !sawGatedPod && sawPodWithoutRejectors {
+		return queueAfterBackoff
+	}
 	return bestStrategy
 }
 
@@ -705,27 +761,33 @@ func queueingHintToLabel(hint fwk.QueueingHint, err error) string {
 // Note: we need to associate the failed plugin to `entity`, so that the entity can be moved back
 // to activeQ by related cluster event.
 func (p *PriorityQueue) runPreEnqueuePlugins(ctx context.Context, entity framework.QueuedEntityInfo) {
-	var anyGatedPodInfo *framework.QueuedPodInfo
-	// Run PreEnqueue plugins for each pod, even if it could stop after the first being gated,
-	// as we need to populate any per-pod metrics.
-	entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+	// Run PreEnqueue plugins for each pod until the first gets gated.
+	// Breaking after the first gated pod is sufficient,
+	// because in case of pod groups, this specific pod has to be ungated before ungating the group.
+	// Gating conditions for other pods, even if caused by different plugins,
+	// will be handled in later runs.
+	//
+	// Note: As a consequence, the `unschedulable_pods` metric will only reflect the gating
+	// reason of the first gated pod in the group rather than all gated members simultaneously.
+	// However, the group is still accurately tracked in `pending_pods{queue="gated"}` /
+	// `pending_entities`, and gating reasons for subsequent pods will be recorded in later
+	// passes once preceding pods are ungated.
+	for pInfo := range entity.ForEachPodInfo() {
 		p.runPreEnqueuePluginsForPod(ctx, pInfo)
 		if pInfo.Gated() {
 			// If any pod is gated, the whole entity is gated.
 			// Otherwise, such gated pod would have to be put in a separate entity object
 			// and tracked individually, complicating the flow.
-			anyGatedPodInfo = pInfo
+			//
+			// Copying the gating plugin info only from a single pod is sufficient,
+			// because if the entity is a pod group, all pods should be ungated before the entire pod group can be ungated,
+			// including this pod.
+			entity.SetGatingPlugin(pInfo.QueueingParams.GatingPlugin, pInfo.QueueingParams.GatingPluginEvents)
+			return
 		}
-		return true
-	})
-	if anyGatedPodInfo != nil {
-		// Copying the gating plugin info only from a single pod is sufficient,
-		// because if the entity is a pod group, all pods should be ungated before the entire pod group can be ungated,
-		// including this pod.
-		entity.SetGatingPlugin(anyGatedPodInfo.QueueingParams.GatingPlugin, anyGatedPodInfo.QueueingParams.GatingPluginEvents)
-	} else {
-		entity.SetGatingPlugin("", nil)
 	}
+	// If no pod is gated, clear the gating plugin info from the entity.
+	entity.SetGatingPlugin("", nil)
 }
 
 func (p *PriorityQueue) runPreEnqueuePluginsForPod(ctx context.Context, pInfo *framework.QueuedPodInfo) {
@@ -736,23 +798,31 @@ func (p *PriorityQueue) runPreEnqueuePluginsForPod(ctx context.Context, pInfo *f
 		metrics.FrameworkExtensionPointDuration.WithLabelValues(preEnqueue, s.Code().String(), pod.Spec.SchedulerName).Observe(metrics.SinceInSeconds(startTime))
 	}()
 
+	plugins := p.preEnqueuePluginMap[pod.Spec.SchedulerName]
+	if p.isInPlacePodVerticalScalingSchedulerPreemptionEnabled && len(pod.Spec.NodeName) > 0 && resource.IsPodResizeDeferred(pod) {
+		// As in the scheduling cycle, irrelevant plugins sit out a resize.
+		plugins = p.resizePreEnqueuePluginMap[pod.Spec.SchedulerName]
+	}
+
 	shouldRecordMetric := rand.Intn(100) < p.pluginMetricsSamplePercent
 	gatingPlugin := pInfo.GatingPlugin
 	if gatingPlugin != "" {
-		// Run the gating plugin first
-		s := p.runPreEnqueuePlugin(ctx, p.preEnqueuePluginMap[pod.Spec.SchedulerName][gatingPlugin], pInfo, shouldRecordMetric)
-		if !s.IsSuccess() {
-			// No need to iterate other plugins
-			return
+		if pl, ok := plugins[gatingPlugin]; ok {
+			// Run the gating plugin first
+			s = p.runPreEnqueuePlugin(ctx, pl, pInfo, shouldRecordMetric)
+			if !s.IsSuccess() {
+				// No need to iterate other plugins
+				return
+			}
 		}
 	}
 
-	for _, pl := range p.preEnqueuePluginMap[pod.Spec.SchedulerName] {
+	for _, pl := range plugins {
 		if gatingPlugin != "" && pl.Name() == gatingPlugin {
 			// should be run already above.
 			continue
 		}
-		s := p.runPreEnqueuePlugin(ctx, pl, pInfo, shouldRecordMetric)
+		s = p.runPreEnqueuePlugin(ctx, pl, pInfo, shouldRecordMetric)
 		if !s.IsSuccess() {
 			// No need to iterate other plugins
 			return
@@ -775,8 +845,11 @@ func (p *PriorityQueue) runPreEnqueuePlugin(ctx context.Context, pl fwk.PreEnque
 		return s
 	}
 	// Only increment metric and insert if not already incremented for this plugin
-	if !pInfo.UnschedulablePlugins.Has(pl.Name()) && !pInfo.PendingPlugins.Has(pl.Name()) {
+	if !pInfo.IsResize() && !pInfo.UnschedulablePlugins.Has(pl.Name()) && !pInfo.PendingPlugins.Has(pl.Name()) {
 		metrics.UnschedulableReason(pl.Name(), pod.Spec.SchedulerName).Inc()
+	}
+	if pInfo.UnschedulablePlugins == nil {
+		pInfo.UnschedulablePlugins = sets.New[string]()
 	}
 	pInfo.UnschedulablePlugins.Insert(pl.Name())
 	pInfo.GatingPlugin = pl.Name()
@@ -794,8 +867,56 @@ func (p *PriorityQueue) runPreEnqueuePlugin(ctx context.Context, pl fwk.PreEnque
 // It locks the PriorityQueue to make sure it won't race with any other method.
 func (p *PriorityQueue) AddNominatedPod(logger klog.Logger, pi fwk.PodInfo, nominatingInfo *fwk.NominatingInfo) {
 	p.lock.Lock()
+	defer p.lock.Unlock()
 	p.nominator.addNominatedPod(logger, pi, nominatingInfo)
-	p.lock.Unlock()
+	p.processNominationChangesUnlocked(logger)
+}
+
+// processNominationChangesUnlocked drains pending nomination changes from
+// p.nominator (recorded only for pods tracked in memory) and requeues
+// unschedulable pods with priority <= priority(pod):
+//  1. It calls p.nominationChangeHandler so plugins update held resources, and
+//     dispatches the returned events to the queue.
+//  2. When a previous nomination ends or moves to another node, it emits
+//     EventAssignedPodDelete. If the scheduler assumed the pod on oldNodeName,
+//     it skips EventAssignedPodDelete because the scheduler cache now accounts
+//     for those node resources.
+//
+// The pod whose nomination changed is requeued as well, like when the event
+// handlers emit EventAssignedPodDelete for a changed nominated node name.
+//
+// NOTE: The caller must hold p.lock, and must not hold the activeQ, backoffQ,
+// or nominator locks.
+func (p *PriorityQueue) processNominationChangesUnlocked(logger klog.Logger) {
+	for _, change := range p.nominator.popAllChanges() {
+		priority := corev1helpers.PodPriority(change.pod)
+		preCheck := func(entity framework.QueuedEntityInfo) bool {
+			return entity.GetPriority() <= priority
+		}
+		if p.nominationChangeHandler != nil {
+			for _, event := range p.nominationChangeHandler(logger, change.pod, change.oldNodeName, change.newNodeName) {
+				p.moveAllToActiveOrBackoffQueue(logger, event.Event, event.OldObj, event.NewObj, preCheck)
+			}
+		}
+		// A pod that was assumed on its nominated node, or nominated to the
+		// same node again, keeps the node resources that it occupied there.
+		if change.oldNodeName == "" || change.oldNodeName == change.newNodeName ||
+			(change.newNodeName == "" && change.pod.Spec.NodeName == change.oldNodeName) {
+			continue
+		}
+		// Queueing hints for AssignedPod/Delete must see an unassigned pod
+		// with the nomination that ended, like for a deleted nominated pod.
+		// A pod assumed on another node has that node in Spec.NodeName, and
+		// hints would take it for a pod deleted from that node.
+		oldPod := change.pod
+		if oldPod.Spec.NodeName != "" || oldPod.Status.NominatedNodeName != change.oldNodeName {
+			podCopy := *change.pod
+			podCopy.Spec.NodeName = ""
+			podCopy.Status.NominatedNodeName = change.oldNodeName
+			oldPod = &podCopy
+		}
+		p.moveAllToActiveOrBackoffQueue(logger, framework.EventAssignedPodDelete, oldPod, nil, preCheck)
+	}
 }
 
 // moveToActiveQ tries to add the entity to the active queue.
@@ -868,6 +989,51 @@ func (p *PriorityQueue) moveToBackoffQ(logger klog.Logger, entity framework.Queu
 	return true
 }
 
+// DeleteNominatedPodIfExists deletes <pod> from nominatedPods.
+func (p *PriorityQueue) DeleteNominatedPodIfExists(pod *v1.Pod) {
+	// fwk.PodNominator does not pass a logger.
+	p.deleteNominatedPodIfExists(klog.TODO(), pod, false /* assumed */)
+}
+
+// ClearNominationForAssumedPod removes the nomination of an assumed pod after
+// Reserve and Permit succeeded.
+func (p *PriorityQueue) ClearNominationForAssumedPod(logger klog.Logger, assumedPod *v1.Pod) {
+	p.deleteNominatedPodIfExists(logger, assumedPod, true /* assumed */)
+}
+
+func (p *PriorityQueue) deleteNominatedPodIfExists(logger klog.Logger, pod *v1.Pod, assumed bool) {
+	if !p.nominator.TracksNominationInMemory(pod) {
+		// No nomination change is recorded, so p.lock is not needed.
+		p.nominator.deleteNominatedPodIfExists(pod, false /* assumed */)
+		return
+	}
+	if !p.nominator.isNominated(pod.UID) {
+		// Most assumed pods were never nominated. Return before acquiring
+		// p.lock, which event handlers hold while they iterate over the
+		// unschedulable pods, to avoid blocking the scheduling goroutine.
+		return
+	}
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.nominator.deleteNominatedPodIfExists(pod, assumed)
+	p.processNominationChangesUnlocked(logger)
+}
+
+// UpdateNominatedPod replaces the pod object of a nomination. The nomination
+// changes if the nominated node name of the pod changed. Methods that already
+// hold p.lock must call p.nominator.UpdateNominatedPod instead.
+func (p *PriorityQueue) UpdateNominatedPod(logger klog.Logger, oldPod *v1.Pod, newPodInfo fwk.PodInfo) {
+	if !p.nominator.TracksNominationInMemory(oldPod) {
+		// No nomination change is recorded, so p.lock is not needed.
+		p.nominator.UpdateNominatedPod(logger, oldPod, newPodInfo)
+		return
+	}
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.nominator.UpdateNominatedPod(logger, oldPod, newPodInfo)
+	p.processNominationChangesUnlocked(logger)
+}
+
 // Add adds a pod to the active queue. It should be called only when a new pod
 // is added so there is no chance the pod is already in active/unschedulable/backoff queues
 func (p *PriorityQueue) Add(ctx context.Context, pod *v1.Pod) {
@@ -875,6 +1041,7 @@ func (p *PriorityQueue) Add(ctx context.Context, pod *v1.Pod) {
 	defer p.lock.Unlock()
 
 	p.addPod(ctx, pod)
+	p.processNominationChangesUnlocked(klog.FromContext(ctx))
 }
 
 // addPod adds a pod to the active queue, unless it's a pod group member,
@@ -891,14 +1058,18 @@ func (p *PriorityQueue) addPod(ctx context.Context, pod *v1.Pod) {
 		p.addPodGroupMember(logger, pInfo)
 		return
 	}
-	if added := p.moveToActiveQ(logger, pInfo, framework.EventUnscheduledPodAdd.Label(), false, nil); added {
+	event := framework.EventUnscheduledPodAdd.Label()
+	if pInfo.IsResize() {
+		event = framework.AssignedPodResize
+	}
+	if added := p.moveToActiveQ(logger, pInfo, event, false, nil); added {
 		p.activeQ.broadcast()
 	}
 }
 
 // addPodGroupMember adds pInfo as a member of its pod group into the scheduling queue.
 func (p *PriorityQueue) addPodGroupMember(logger klog.Logger, pInfo *framework.QueuedPodInfo) {
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPod(pInfo.Pod)
+	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPod(logger, pInfo.Pod)
 	if !hasRoot {
 		// If the PodGroup object cannot be fetched, the pod cannot be scheduled.
 		// It should be put into incompletePodGroupPods waiting for the pod group to be observed.
@@ -906,25 +1077,55 @@ func (p *PriorityQueue) addPodGroupMember(logger klog.Logger, pInfo *framework.Q
 		logger.V(5).Info("Pod with pod group added to incompletePodGroupPods, waiting for one or more parent pod group objects to be observed", "podGroup", pInfo.Pod.Spec.SchedulingGroup.PodGroupName, "pod", klog.KObj(pInfo))
 		return
 	}
+	p.addPodGroupMembers(logger, rootInfoLookup, []*framework.QueuedPodInfo{pInfo})
+}
 
-	if added := p.addToPodGroupIfExists(logger, pInfo, rootInfoLookup); added {
+// addPodGroupMembers adds pInfos into the scheduling queue as members of the root group
+// identified by rootInfoLookup. All pInfos have to belong to that root.
+// The root is put into the queue only after all pInfos were added to it,
+// so Pop never returns the root with only a part of pInfos.
+// If the root is in flight (it's the last popped entity), pInfos are put into pendingPodGroupPods instead
+// and join the root when it's requeued.
+func (p *PriorityQueue) addPodGroupMembers(logger klog.Logger, rootInfoLookup *framework.QueuedPodGroupInfo, pInfos []*framework.QueuedPodInfo) {
+	if len(pInfos) == 0 {
+		return
+	}
+	// Get the pod references for the logs before the root is put into the queue. Once it's there,
+	// it can be popped and its pods can be modified by the scheduling cycle while this goroutine logs them.
+	podRefs := make([]klog.ObjectRef, 0, len(pInfos))
+	for _, pInfo := range pInfos {
+		podRefs = append(podRefs, klog.KObj(pInfo))
+	}
+
+	// If the root podgroup is in a queue, add all member pods to rootInfo before it gets popped.
+	if entity, strategy := p.deleteFromAnyQueue(rootInfoLookup); entity != nil {
+		// The root is out of the queues until it's requeued below, so the pods are added to it atomically.
+		rootInfo := entity.(*framework.QueuedPodGroupInfo)
+		for _, pInfo := range pInfos {
+			rootInfo.AddPod(pInfo)
+		}
+		queue := p.requeueEntityWithQueueingStrategy(logger, rootInfo, strategy, framework.EventUnscheduledPodAdd.Label())
+		if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
+			p.activeQ.broadcast()
+		}
+		logger.V(5).Info("Pods added to existing root group info", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "pods", podRefs, "queue", queue)
 		return
 	}
 
 	if p.activeQ.isLastPoppedEntity(rootInfoLookup) {
-		// If the last popped entity is the matching pod group, add the pod to the pending pod group pods,
-		// so it will be added to the pod group when it's requeued.
-		p.pendingPodGroupPods.add(pInfo)
-		logger.V(5).Info("Pod added to pending pod group pods, waiting for its root group to be requeued", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "pod", klog.KObj(pInfo))
+		for _, pInfo := range pInfos {
+			p.pendingPodGroupPods.add(pInfo)
+		}
+		logger.V(5).Info("Pods added to pending pod group pods, waiting for their root group to be requeued", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "pods", podRefs)
 		return
 	}
 
-	// Create a new group as it's the first member pod in the queue.
-	rootInfo := p.newQueuedPodGroupInfoFromRootLookup(logger, pInfo, rootInfoLookup)
+	// Create a new group as these are the first member pods in the queue.
+	rootInfo := p.newQueuedPodGroupInfoFromRootLookup(logger, pInfos, rootInfoLookup)
 	if added := p.moveToActiveQ(logger, rootInfo, framework.EventUnscheduledPodAdd.Label(), false, nil); added {
 		p.activeQ.broadcast()
 	}
-	logger.V(5).Info("Pod was added to root group as the first member pod", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "pod", klog.KObj(pInfo))
+	logger.V(5).Info("Pods were added to root group as the first member pods", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "pods", podRefs)
 }
 
 // deleteFromAnyQueue deletes an entity from any queue it may be in and returns
@@ -944,23 +1145,6 @@ func (p *PriorityQueue) deleteFromAnyQueue(entityLookup framework.QueuedEntityIn
 	return nil, queueSkip
 }
 
-// addToPodGroupIfExists tries to add pInfo as a member of its pod group into the scheduling queue.
-// It returns true if pInfo was added to an existing pod group.
-func (p *PriorityQueue) addToPodGroupIfExists(logger klog.Logger, pInfo *framework.QueuedPodInfo, rootInfoLookup framework.QueuedEntityInfo) bool {
-	entity, strategy := p.deleteFromAnyQueue(rootInfoLookup)
-	if entity == nil {
-		return false
-	}
-	rootInfo := entity.(*framework.QueuedPodGroupInfo)
-	rootInfo.AddPod(pInfo)
-	queue := p.requeueEntityWithQueueingStrategy(logger, rootInfo, strategy, framework.EventUnscheduledPodAdd.Label())
-	if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
-		p.activeQ.broadcast()
-	}
-	logger.V(5).Info("Pod added to existing root group info", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "pod", klog.KObj(pInfo), "queue", queue)
-	return true
-}
-
 // Activate moves the given pods to activeQ.
 // If a pod isn't found in unschedulableEntities or backoffQ and it's in-flight,
 // the wildcard event is registered so that the pod will be requeued when it comes back.
@@ -976,7 +1160,7 @@ func (p *PriorityQueue) Activate(logger klog.Logger, pods map[string]*v1.Pod) {
 		var entityLookup framework.QueuedEntityInfo
 		if p.isPodGroupMember(pod) {
 			var hasRoot bool
-			entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(pod)
+			entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(logger, pod)
 			if !hasRoot {
 				continue
 			}
@@ -1070,10 +1254,10 @@ func (p *PriorityQueue) determineSchedulingHintForInFlightPod(logger klog.Logger
 
 // AddUnschedulablePodIfNotPresent inserts a pod that cannot be scheduled into
 // the queue, unless it is already in the queue.
-func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(logger klog.Logger, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error {
+func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-
+	logger := klog.FromContext(ctx)
 	// In any case, this Pod will be moved back to the queue and we should call Done.
 	calledDone := false
 	defer func() {
@@ -1111,6 +1295,7 @@ func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(logger klog.Logger, pInf
 	// Clear the flush flag since the pod is returning to the queue after a scheduling attempt.
 	pInfo.WasFlushedFromUnschedulable = false
 	pInfo.FlushTimestamp = time.Time{}
+	pInfo.PodSignature = p.signPod(ctx, pod)
 
 	if p.isPodGroupMember(pod) {
 		// Done has to be called before adding the unschedulable pod group member.
@@ -1125,12 +1310,22 @@ func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(logger klog.Logger, pInf
 
 	p.activeQ.clearPoppedEntity()
 	rejectorPlugins := pInfo.UnschedulablePlugins.Union(pInfo.PendingPlugins)
-	for plugin := range rejectorPlugins {
-		metrics.UnschedulableReason(plugin, pInfo.Pod.Spec.SchedulerName).Inc()
+	if !pInfo.IsResize() {
+		for plugin := range rejectorPlugins {
+			metrics.UnschedulableReason(plugin, pInfo.Pod.Spec.SchedulerName).Inc()
+		}
 	}
 
 	// We check whether this Pod may change its scheduling result by any of events that happened during scheduling.
 	schedulingHint := p.determineSchedulingHintForInFlightPod(logger, pInfo)
+
+	// Done has to be called before requeueing the pod. Otherwise, a race can happen
+	// when the pod is re-added to activeQ/backoffQ and a concurrent Pop picks it up
+	// before Done is called: Pop finds the UID still in inFlightPods and silently
+	// discards the pod, causing it to be permanently lost from the queue.
+	// The same reasoning applies to pod group members above.
+	p.Done(pInfo.Pod.UID)
+	calledDone = true
 
 	// In this case, we try to requeue this Pod to activeQ/backoffQ.
 	queue := p.requeueEntityWithQueueingStrategy(logger, pInfo, schedulingHint, framework.ScheduleAttemptFailure)
@@ -1190,7 +1385,7 @@ func (p *PriorityQueue) AddAttemptedPodGroupIfNeeded(logger klog.Logger, pgInfo 
 		return nil
 	}
 	// hadUnschedulableOrErrorPods is true if at least one pod of the pod group in this scheduling cycle was unschedulable or had an error.
-	hadUnschedulableOrErrorPods := hasIntersection(pgInfo.QueuedPodInfos, pendingPods)
+	hadUnschedulableOrErrorPods := hasIntersection(pgInfo, pendingPods)
 
 	rootInfo := p.workloadForest.buildQueuedPodGroupInfo(logger, pgInfo)
 	if rootInfo == nil {
@@ -1249,6 +1444,8 @@ func (p *PriorityQueue) AddAttemptedPodGroupIfNeeded(logger klog.Logger, pgInfo 
 
 	// Try to requeue this pod group to activeQ or backoffQ.
 	// If the PreEnqueue fails for this pod group, it will be moved to the unschedulableEntities.
+	// Get the log values before moving to activeQ, because accessing these values later can race with scheduling cycle.
+	rootType, rootRef := rootInfo.Type(), klog.KObj(rootInfo)
 	queue := unschedulableQ
 	if !requeueWithoutBackoff && p.backoffQ.isEntityBackingoff(pgInfo) {
 		if added := p.moveToBackoffQ(logger, pgInfo, framework.ScheduleAttemptFailure, nil); added {
@@ -1259,7 +1456,7 @@ func (p *PriorityQueue) AddAttemptedPodGroupIfNeeded(logger klog.Logger, pgInfo 
 			queue = activeQ
 		}
 	}
-	logger.V(3).Info("Pod group moved to an internal scheduling queue", "podGroup", klog.KObj(pgInfo), "event", framework.ScheduleAttemptFailure, "queue", queue, "schedulingCycle", schedulingCycle, "unschedulable plugins", rejectorPlugins)
+	logger.V(3).Info("Pod group moved to an internal scheduling queue", "rootType", rootType, "root", rootRef, "event", framework.ScheduleAttemptFailure, "queue", queue, "schedulingCycle", schedulingCycle, "unschedulable plugins", rejectorPlugins)
 	if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
 		// When the Pod group is moved to activeQ, need to let p.cond know so that the Pod will be pop()ed out.
 		p.activeQ.broadcast()
@@ -1268,13 +1465,11 @@ func (p *PriorityQueue) AddAttemptedPodGroupIfNeeded(logger klog.Logger, pgInfo 
 	return nil
 }
 
-// hasIntersection returns true if any pod in slice is present in the map.
-func hasIntersection(m map[fwk.EntityKey][]*framework.QueuedPodInfo, slice []*framework.QueuedPodInfo) bool {
+// hasIntersection returns true if any pod in slice is queued in pgInfo.
+func hasIntersection(pgInfo *framework.QueuedPodGroupInfo, slice []*framework.QueuedPodInfo) bool {
 	uids := sets.New[types.UID]()
-	for _, pInfos := range m {
-		for _, pInfo := range pInfos {
-			uids.Insert(pInfo.Pod.UID)
-		}
+	for pInfo := range pgInfo.ForEachPodInfo() {
+		uids.Insert(pInfo.Pod.UID)
 	}
 
 	for _, pInfo := range slice {
@@ -1353,6 +1548,12 @@ func (p *PriorityQueue) InFlightPods() []*v1.Pod {
 func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+
+	p.updatePod(ctx, oldPod, newPod)
+	p.processNominationChangesUnlocked(klog.FromContext(ctx))
+}
+
+func (p *PriorityQueue) updatePod(ctx context.Context, oldPod, newPod *v1.Pod) {
 	logger := klog.FromContext(ctx)
 
 	// Because the pod itself is being updated here, events are associated with the resource TargetPod.
@@ -1361,10 +1562,10 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 	var entityLookup framework.QueuedEntityInfo
 	if p.isPodGroupMember(oldPod) {
 		var hasRoot bool
-		entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(oldPod)
+		entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(logger, oldPod)
 		if !hasRoot {
 			if pInfo := p.incompletePodGroupPods.update(newPod); pInfo != nil {
-				p.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
+				p.nominator.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
 				pInfo.PodSignature = p.signPod(ctx, newPod)
 			}
 			return
@@ -1374,6 +1575,7 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 	}
 
 	updated := false
+	inFlight := false
 	// Run the following code under the activeQ lock to make sure that in the meantime entity is not popped from either activeQ or backoffQ.
 	// This way, the event will be registered or the entity will be updated consistently.
 	// Locking only the part of Update method is sufficient, because in the other part the entity is in the unschedulableEntities,
@@ -1387,11 +1589,12 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 		if exists := unlockedActiveQ.addEventsIfPodInFlight(oldPod, newPod, events); exists {
 			logger.V(6).Info("The pod doesn't need to be queued for now because it's being scheduled and will be queued back if necessary", "pod", klog.KObj(newPod))
 			updated = true
+			inFlight = true
 			return
 		}
 		// If the entity is already in the active queue, just update the pod there.
 		if pInfo := unlockedActiveQ.update(newPod, entityLookup); pInfo != nil {
-			p.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
+			p.nominator.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
 			pInfo.PodSignature = p.signPod(ctx, newPod)
 			updated = true
 			return
@@ -1399,12 +1602,21 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 
 		// If the entity is in the backoff queue, update the pod there.
 		if pInfo := p.backoffQ.update(newPod, entityLookup); pInfo != nil {
-			p.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
+			p.nominator.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
 			pInfo.PodSignature = p.signPod(ctx, newPod)
 			updated = true
 			return
 		}
 	})
+
+	if inFlight && p.nominator.TracksNominationInMemory(newPod) && nominatedNodeName(oldPod) != nominatedNodeName(newPod) {
+		// The pod object of an in-flight pod is not kept in any queue, but a
+		// changed nominated node name must still reach the nominator. Otherwise
+		// a nomination that was cleared or moved through the API, for example
+		// by preemption for another pod, would stay in memory if the scheduling
+		// cycle of the pod fails without a new nomination.
+		p.nominator.UpdateNominatedPod(logger, oldPod, &framework.PodInfo{Pod: newPod})
+	}
 
 	if updated {
 		return
@@ -1419,34 +1631,43 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 			p.addPod(ctx, newPod)
 			return
 		}
-		p.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
+		p.nominator.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
 		pInfo.PodSignature = p.signPod(ctx, newPod)
 
 		// When unscheduled Pods are updated, we check with QueueingHint
 		// whether the update may make the entities schedulable.
 		// Plugins have to implement a QueueingHint for Pod/Update event
 		// if the rejection from them could be resolved by updating unscheduled Pods itself.
+		// One update can produce several events. Take the strongest hint across all of them and requeue once:
+		// requeueing per event would re-evaluate an entity that has already left unschedulableEntities.
+		strategy, event := queueSkip, ""
 		for _, evt := range events {
-			// Here, the entityRef is captured for logging, to prevent a data race that can occur in the logger below,
-			// where a pod re-queued to activeQ in requeueEntityWithQueueingStrategy is popped and processed quickly enough,
-			// so the write in its failure handler overwrites the pod object in PodInfo, which is accessed for logging.
-			entityRef := klog.KObj(entity)
-			hint := p.isEntityWorthRequeuing(logger, entity, evt, oldPod, newPod, nil)
-			queue := p.requeueEntityWithQueueingStrategy(logger, entity, hint, evt.Label())
-			if queue != unschedulableQ {
-				logger.V(5).Info("Entity moved to an internal scheduling queue because the Pod is updated", "type", entity.Type(), "entity", entityRef, "pod", klog.KObj(newPod), "event", evt.Label(), "queue", queue)
+			if hint := p.isEntityWorthRequeuing(logger, entity, evt, oldPod, newPod, nil); hint > strategy {
+				strategy, event = hint, evt.Label()
 			}
-			if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
-				p.activeQ.broadcast()
+			if strategy == queueImmediately {
 				break
 			}
+		}
+
+		// Capture the entity type and reference before requeueing. Once the entity is added to activeQ,
+		// it can be popped and processed before this goroutine logs the update. The scheduling cycle can
+		// then mutate fields accessed by Type and KObj.
+		entityType, entityRef := entity.Type(), klog.KObj(entity)
+		queue := p.requeueEntityWithQueueingStrategy(logger, entity, strategy, event)
+
+		if queue != unschedulableQ {
+			logger.V(5).Info("Entity moved to an internal scheduling queue because the Pod is updated", "type", entityType, "entity", entityRef, "pod", klog.KObj(newPod), "event", event, "queue", queue)
+		}
+		if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
+			p.activeQ.broadcast()
 		}
 		return
 	}
 
 	if p.isPodGroupMember(newPod) {
 		if pInfo := p.pendingPodGroupPods.update(newPod); pInfo != nil {
-			p.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
+			p.nominator.UpdateNominatedPod(logger, oldPod, pInfo.PodInfo)
 			pInfo.PodSignature = p.signPod(ctx, newPod)
 			return
 		}
@@ -1458,12 +1679,14 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 // decreaseUnschedulableReasonMetric decreases the metrics for the rejector plugins
 // which are both UnschedulablePlugins and PendingPlugins.
 func decreaseUnschedulableReasonMetric(entity framework.QueuedEntityInfo) {
-	entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+	for pInfo := range entity.ForEachPodInfo() {
+		if pInfo.IsResize() {
+			continue
+		}
 		for plugin := range pInfo.UnschedulablePlugins.Union(pInfo.PendingPlugins) {
 			metrics.UnschedulableReason(plugin, pInfo.Pod.Spec.SchedulerName).Dec()
 		}
-		return true
-	})
+	}
 }
 
 // Delete deletes the entity from activeQ, backoffQ or unschedulableEntities.
@@ -1472,18 +1695,19 @@ func (p *PriorityQueue) Delete(logger klog.Logger, pod *v1.Pod) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.DeleteNominatedPodIfExists(pod)
+	p.nominator.deleteNominatedPodIfExists(pod, false /* assumed */)
 	if p.isPodGroupMember(pod) {
 		p.deletePodGroupMember(logger, pod)
 	} else {
 		p.deletePod(pod)
 	}
+	p.processNominationChangesUnlocked(logger)
 }
 
 // deletePodGroupMember removes a pod from its pod group in the queue.
 // If the pod group is empty after removal, the pod group is removed from the queue.
 func (p *PriorityQueue) deletePodGroupMember(logger klog.Logger, pod *v1.Pod) {
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPod(pod)
+	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPod(logger, pod)
 	if !hasRoot {
 		pInfo := p.incompletePodGroupPods.delete(pod)
 		if pInfo == nil {
@@ -1552,21 +1776,21 @@ func (p *PriorityQueue) deletePod(pod *v1.Pod) {
 
 	// Check unschedulableEntities
 	if entity := p.unschedulableEntities.get(pInfoLookup); entity != nil {
-		p.unschedulableEntities.delete(pInfoLookup, entity.Gated())
+		p.unschedulableEntities.delete(entity, entity.Gated())
 		// Drop metric for deleted pod.
 		decreaseUnschedulableReasonMetric(entity)
 	}
 }
 
-// AddPodGroup adds a new PodGroup object to the queue,
-// requeuing all pods associated with the pod group.
-func (p *PriorityQueue) AddPodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup) {
+// AddGenericPodGroup adds a PodGroup or CompositePodGroup object to the queue,
+// requeuing all pods associated with the group.
+func (p *PriorityQueue) AddGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.workloadForest.addPodGroup(podGroup)
+	p.workloadForest.addGenericPodGroup(gpg)
 
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPodGroup(podGroup)
+	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfo(logger, gpg.GetKey())
 	if !hasRoot {
 		// If the root does not exist, then pods should stay in the incompletePodGroupPods.
 		return
@@ -1577,10 +1801,12 @@ func (p *PriorityQueue) AddPodGroup(logger klog.Logger, podGroup *schedulingv1be
 		if entity == nil {
 			return
 		}
-
+		// This can only happen when the root is a CompositePodGroup.
+		// It's not possible for regular PodGroup to be present in the queue as a root, when the Add event comes.
 		rootInfo := entity.(*framework.QueuedPodGroupInfo)
-		rootInfo.AddPodGroup(podGroup)
-		logger.V(5).Info("Pod Group added to the existing root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "podGroup", klog.KObj(podGroup))
+		subtree := p.workloadForest.buildPodGroupInfo(logger, gpg, sets.New[fwk.EntityKey]())
+		rootInfo.AddSubtree(subtree)
+		logger.V(5).Info("New group added to the existing root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "groupType", gpg.GetType(), "group", klog.KObj(gpg))
 	})
 
 	pgs := p.workloadForest.getLeafPodGroups(logger, rootInfoLookup)
@@ -1589,21 +1815,19 @@ func (p *PriorityQueue) AddPodGroup(logger klog.Logger, podGroup *schedulingv1be
 		pInfos = append(pInfos, p.incompletePodGroupPods.clear(pg.Namespace, pg.Name)...)
 	}
 
-	for _, pInfo := range pInfos {
-		// To handle all cases reliably, pods removed from incompletePodGroupPods are added to the queue
-		// through the addPodGroupMember method.
-		p.addPodGroupMember(logger, pInfo)
-	}
-	logger.V(5).Info("Pod Group was added to the root group and its pods were attempted to be moved from incompletePodGroupPods to the queue", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "podGroup", klog.KObj(podGroup), "podsLen", len(pInfos))
+	// Pods removed from incompletePodGroupPods have to be added to the root in a single step.
+	// Adding them one by one would let Pop take the root before the remaining pods join it.
+	p.addPodGroupMembers(logger, rootInfoLookup, pInfos)
+	logger.V(5).Info("New group was added to the root group and its pods were attempted to be moved from incompletePodGroupPods to the queue", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "groupType", gpg.GetType(), "group", klog.KObj(gpg), "podsLen", len(pInfos))
 }
 
-// UpdatePodGroup updates an existing PodGroup object in the queue.
-func (p *PriorityQueue) UpdatePodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup) {
+// UpdateGenericPodGroup updates an existing PodGroup or CompositePodGroup object in the queue.
+func (p *PriorityQueue) UpdateGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	p.workloadForest.updatePodGroup(podGroup)
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForPodGroup(podGroup)
+	p.workloadForest.updateGenericPodGroup(gpg)
+	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfo(logger, gpg.GetKey())
 	if !hasRoot {
 		return
 	}
@@ -1614,145 +1838,23 @@ func (p *PriorityQueue) UpdatePodGroup(logger klog.Logger, podGroup *schedulingv
 			return
 		}
 		rootInfo := entity.(*framework.QueuedPodGroupInfo)
-		rootInfo.UpdatePodGroup(podGroup)
-		logger.V(5).Info("Pod Group in the scheduling queue was updated for the root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "podGroup", klog.KObj(podGroup))
+		rootInfo.UpdateGenericPodGroup(gpg)
+		logger.V(5).Info("Group in the scheduling queue was updated for the root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "groupType", gpg.GetType(), "group", klog.KObj(gpg))
 	})
 }
 
-// DeletePodGroup removes a PodGroup object from the queue,
-// moving all pods associated with the pod group to the incompletePodGroupPods.
-func (p *PriorityQueue) DeletePodGroup(logger klog.Logger, podGroup *schedulingv1beta1.PodGroup) {
+// DeleteGenericPodGroup removes a PodGroup or CompositePodGroup object from the queue.
+func (p *PriorityQueue) DeleteGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	rootInfoLookup, hadRoot := p.workloadForest.getRootLookupInfoForPodGroup(podGroup)
-	p.workloadForest.deletePodGroup(podGroup)
+	rootInfoLookup, hadRoot := p.workloadForest.getRootLookupInfo(logger, gpg.GetKey())
 	if !hadRoot {
-		return
-	}
-
-	entity, strategy := p.deleteFromAnyQueue(rootInfoLookup)
-	if entity == nil {
-		if !p.activeQ.isLastPoppedEntity(rootInfoLookup) {
-			// Root PodGroup/CompositePodGroup isn't pending or enqueued.
-			// No pods are tracked for that group in the queue,
-			// because in such case they are either scheduled or the group has no pods left.
-			return
-		}
-		// Get the pending pods and move them to incompletePodGroupPods.
-		pendingPods := p.pendingPodGroupPods.clear(podGroup.Namespace, podGroup.Name)
-		if len(pendingPods) == 0 {
-			// No pending pods, nothing to move.
-			return
-		}
-		for _, pInfo := range pendingPods {
-			p.incompletePodGroupPods.add(pInfo)
-		}
-		logger.V(5).Info("Pod group deleted, decomposed and enqueued pending pods for the pod group to incompletePodGroupPods", "podGroup", klog.KObj(podGroup), "pods", len(pendingPods))
-		return
-	}
-
-	rootInfo := entity.(*framework.QueuedPodGroupInfo)
-	removedPods := rootInfo.RemovePodGroup(podGroup)
-	for _, pInfo := range removedPods {
-		p.incompletePodGroupPods.add(pInfo)
-	}
-
-	if !rootInfo.HasQueuedPodInfos() {
-		logger.V(5).Info("Pod group deleted from root group, decomposed and enqueued pods to incompletePodGroupPods", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "podGroup", klog.KObj(podGroup), "pods", len(removedPods))
-		return
-	}
-
-	queue := p.requeueEntityWithQueueingStrategy(logger, rootInfo, strategy, framework.EventUnscheduledPodUpdate.Label())
-	if queue == activeQ || (p.isPopFromBackoffQEnabled && queue == backoffQ) {
-		p.activeQ.broadcast()
-	}
-	logger.V(5).Info("Pod group deleted from root group, decomposed and enqueued pods to incompletePodGroupPods", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "podGroup", klog.KObj(podGroup), "pods", len(removedPods))
-}
-
-// AddCompositePodGroup adds a new CompositePodGroup object to the queue.
-// It requeues all pods associated with the composite pod group.
-func (p *PriorityQueue) AddCompositePodGroup(logger klog.Logger, cpg *schedulingv1alpha3.CompositePodGroup) {
-	if !p.isCompositePodGroupEnabled {
-		return
-	}
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	p.workloadForest.addCompositePodGroup(cpg)
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForCPG(cpg)
-	if !hasRoot {
-		// If the root does not exist, then pods should stay in the incompletePodGroupPods.
-		return
-	}
-
-	p.activeQ.underLock(func(unlockedActiveQ unlockedActiveQueuer) {
-		entity := p.getEntityFromAnyQueue(unlockedActiveQ, rootInfoLookup)
-		if entity == nil {
-			return
-		}
-
-		rootInfo := entity.(*framework.QueuedPodGroupInfo)
-		subtree := p.workloadForest.buildPodGroupInfoForCPG(logger, cpg, sets.New[fwk.EntityKey]())
-		rootInfo.AddCompositePodGroup(cpg, subtree)
-		logger.V(5).Info("Composite Pod Group added to the existing root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "podGroup", klog.KObj(cpg))
-	})
-
-	pgs := p.workloadForest.getLeafPodGroups(logger, rootInfoLookup)
-	var pInfos []*framework.QueuedPodInfo
-	for _, pg := range pgs {
-		pInfos = append(pInfos, p.incompletePodGroupPods.clear(pg.Namespace, pg.Name)...)
-	}
-
-	for _, pInfo := range pInfos {
-		// To handle all cases reliably, pods removed from incompletePodGroupPods are added to the queue
-		// through the addPodGroupMember method.
-		p.addPodGroupMember(logger, pInfo)
-	}
-	logger.V(5).Info("Composite Pod Group was added to the root group and its pods were attempted to be moved from incompletePodGroupPods to the queue", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "compositePodGroup", klog.KObj(cpg), "podsLen", len(pInfos))
-}
-
-// UpdateCompositePodGroup updates an existing CompositePodGroup object in the queue.
-func (p *PriorityQueue) UpdateCompositePodGroup(logger klog.Logger, newCPG *schedulingv1alpha3.CompositePodGroup) {
-	if !p.isCompositePodGroupEnabled {
-		return
-	}
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	p.workloadForest.updateCompositePodGroup(newCPG)
-	rootInfoLookup, hasRoot := p.workloadForest.getRootLookupInfoForCPG(newCPG)
-	if !hasRoot {
-		return
-	}
-
-	p.activeQ.underLock(func(unlockedActiveQ unlockedActiveQueuer) {
-		entity := p.getEntityFromAnyQueue(unlockedActiveQ, rootInfoLookup)
-		if entity == nil {
-			return
-		}
-		rootInfo := entity.(*framework.QueuedPodGroupInfo)
-		rootInfo.UpdateCompositePodGroup(newCPG)
-		logger.V(5).Info("Composite Pod Group in the scheduling queue was updated for the root group", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "compositePodGroup", klog.KObj(newCPG))
-	})
-}
-
-// DeleteCompositePodGroup removes a CompositePodGroup object from the queue.
-// It moves all pods in the hierarchy of the composite pod group to the incompletePodGroupPods.
-func (p *PriorityQueue) DeleteCompositePodGroup(logger klog.Logger, cpg *schedulingv1alpha3.CompositePodGroup) {
-	if !p.isCompositePodGroupEnabled {
-		return
-	}
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	rootInfoLookup, hadRoot := p.workloadForest.getRootLookupInfoForCPG(cpg)
-	if !hadRoot {
-		p.workloadForest.deleteCompositePodGroup(cpg)
+		p.workloadForest.deleteGenericPodGroup(gpg)
 		return
 	}
 	leafPGs := p.workloadForest.getLeafPodGroups(logger, rootInfoLookup)
-	p.workloadForest.deleteCompositePodGroup(cpg)
+	p.workloadForest.deleteGenericPodGroup(gpg)
 
 	entity, strategy := p.deleteFromAnyQueue(rootInfoLookup)
 	if entity == nil {
@@ -1762,7 +1864,7 @@ func (p *PriorityQueue) DeleteCompositePodGroup(logger klog.Logger, cpg *schedul
 			// because in such case they are either scheduled or the group has no pods left.
 			return
 		}
-		// Get the pending pods and move them to incompletePodGroupPods.
+		// Get the pending pods and move them to incompletePodGroupPods, if no root exists.
 		var pendingPods []*framework.QueuedPodInfo
 		for _, pg := range leafPGs {
 			pendingPods = append(pendingPods, p.pendingPodGroupPods.clear(pg.Namespace, pg.Name)...)
@@ -1772,24 +1874,24 @@ func (p *PriorityQueue) DeleteCompositePodGroup(logger klog.Logger, cpg *schedul
 			return
 		}
 		for _, pInfo := range pendingPods {
-			_, staysPending := p.workloadForest.getRootLookupInfoForPod(pInfo.Pod)
+			_, staysPending := p.workloadForest.getRootLookupInfoForPod(logger, pInfo.Pod)
 			if staysPending {
 				p.pendingPodGroupPods.add(pInfo)
 			} else {
 				p.incompletePodGroupPods.add(pInfo)
 			}
 		}
-		logger.V(5).Info("Composite pod group deleted from the root group, enqueued pending pods in the composite pod group subtree to incompletePodGroupPods", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "compositePodGroup", klog.KObj(cpg), "pods", len(pendingPods))
+		logger.V(5).Info("Group deleted from the root group, enqueued pending pods to incompletePodGroupPods", "rootType", rootInfoLookup.Type(), "root", klog.KObj(rootInfoLookup), "groupType", gpg.GetType(), "group", klog.KObj(gpg), "pods", len(pendingPods))
 		return
 	}
 
 	rootInfo := entity.(*framework.QueuedPodGroupInfo)
-	removedPods := rootInfo.RemoveCompositePodGroup(cpg)
+	removedPods := rootInfo.RemoveGenericPodGroup(gpg)
 	for _, pInfo := range removedPods {
 		p.incompletePodGroupPods.add(pInfo)
 	}
 
-	logger.V(5).Info("Composite pod group deleted from the root group, decomposed and enqueued pods in the composite pod group subtree to incompletePodGroupPods", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "compositePodGroup", klog.KObj(cpg), "pods", len(removedPods))
+	logger.V(5).Info("Group deleted from root group, decomposed and enqueued pods to incompletePodGroupPods", "rootType", rootInfo.Type(), "root", klog.KObj(rootInfo), "groupType", gpg.GetType(), "group", klog.KObj(gpg), "pods", len(removedPods))
 	if !rootInfo.HasQueuedPodInfos() {
 		return
 	}
@@ -1822,12 +1924,9 @@ func (p *PriorityQueue) moveAllToActiveOrBackoffQueue(logger klog.Logger, event 
 //
 // NOTE: this function assumes lock has been acquired in caller
 func (p *PriorityQueue) collectEntitiesToEvaluate(logger klog.Logger, event fwk.ClusterEvent, oldObj, newObj interface{}, preCheck PreEnqueueCheck) ([]framework.QueuedEntityInfo, *preQueueingHintPodKeys) {
-	// Run PreQueueingHintFns to narrow the pod set.
 	hintKeys := p.runPreQueueingHintPlugins(logger, event, oldObj, newObj)
 
-	// TODO: Add PreQueueingHint support for CompositePodGroup entities.
-	// Until then, skip narrowing when CPG is enabled to avoid missing CPG entities.
-	if !p.isCompositePodGroupEnabled && hintKeys != nil {
+	if hintKeys != nil && !hintKeys.evaluateAllPods {
 		logger.V(5).Info("PreQueueingHint narrowed pod set", "candidates", hintKeys.candidatePods.Len(), "total", len(p.unschedulableEntities.entityInfoMap))
 		// Directly look up entities for pods identified by PreQueueingHint.
 		entities := make([]framework.QueuedEntityInfo, 0, hintKeys.candidatePods.Len())
@@ -1835,29 +1934,43 @@ func (p *PriorityQueue) collectEntitiesToEvaluate(logger klog.Logger, event fwk.
 		for nn := range hintKeys.candidatePods {
 			entityKey := fwk.PodKey(nn.Namespace, nn.Name).String()
 			if entity, exists := p.unschedulableEntities.entityInfoMap[entityKey]; exists {
-				if preCheck == nil || preCheck(entity.(*framework.QueuedPodInfo).Pod) {
+				if preCheck == nil || preCheck(entity) {
 					entities = append(entities, entity)
 				}
 				continue
 			}
-			// If not found as standalone pod, check if it belongs to a pod group
-			// via the pod's schedulingGroup field.
-			// TODO: Add support for CompositePodGroup (CPG) lookup.
-			if p.isGenericWorkloadEnabled {
-				pod, err := p.podLister.Pods(nn.Namespace).Get(nn.Name)
-				if err != nil {
-					logger.V(5).Info("Failed to get pod for PodGroup lookup", "pod", nn, "err", err)
-				} else if pod.Spec.SchedulingGroup != nil && pod.Spec.SchedulingGroup.PodGroupName != nil {
-					entityKey = fwk.PodGroupKey(nn.Namespace, *pod.Spec.SchedulingGroup.PodGroupName).String()
-					if entity, exists := p.unschedulableEntities.entityInfoMap[entityKey]; exists && !seen[entityKey] {
-						seen[entityKey] = true
-						// Only preCheck the specific pod identified by PreQueueingHint,
-						// not all members of the PodGroup.
-						if preCheck == nil || preCheck(pod) {
-							entities = append(entities, entity)
-						}
-					}
+			// If not found as standalone pod, check if it belongs to a group hierarchy.
+			if !p.isGenericWorkloadEnabled {
+				continue
+			}
+			pod, err := p.podLister.Pods(nn.Namespace).Get(nn.Name)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					logger.V(5).Info("Pod from PreQueueingHint not found in podLister during group lookup", "pod", nn)
+				} else {
+					utilruntime.HandleErrorWithLogger(logger, err, "Failed to get pod for group lookup", "pod", nn)
 				}
+				continue
+			}
+			if !p.isPodGroupMember(pod) {
+				continue
+			}
+			rootLookup, hasRoot := p.workloadForest.getRootLookupInfoForPod(logger, pod)
+			if !hasRoot {
+				continue
+			}
+			// rootLookup has the same key as the stored entity, so dedup before the lookup.
+			rootKey := queuedEntityKeyFunc(rootLookup)
+			if seen[rootKey] {
+				continue
+			}
+			seen[rootKey] = true
+			entity := p.unschedulableEntities.get(rootLookup)
+			if entity == nil {
+				continue
+			}
+			if preCheck == nil || preCheck(entity) {
+				entities = append(entities, entity)
 			}
 		}
 		return entities, hintKeys
@@ -1866,15 +1979,11 @@ func (p *PriorityQueue) collectEntitiesToEvaluate(logger klog.Logger, event fwk.
 	// No narrowing — evaluate all unschedulable entities.
 	entities := make([]framework.QueuedEntityInfo, 0, len(p.unschedulableEntities.entityInfoMap))
 	for _, entity := range p.unschedulableEntities.entityInfoMap {
-		entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
-			if preCheck == nil || preCheck(pInfo.Pod) {
-				entities = append(entities, entity)
-				return false
-			}
-			return true
-		})
+		if preCheck == nil || preCheck(entity) {
+			entities = append(entities, entity)
+		}
 	}
-	return entities, nil
+	return entities, hintKeys
 }
 
 // MoveAllToActiveOrBackoffQueue moves all pods from unschedulableEntities to activeQ or backoffQ.
@@ -1975,10 +2084,9 @@ func (p *PriorityQueue) UnschedulablePods() []*v1.Pod {
 	defer p.lock.RUnlock()
 	var result []*v1.Pod
 	for _, entity := range p.unschedulableEntities.entityInfoMap {
-		entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+		for pInfo := range entity.ForEachPodInfo() {
 			result = append(result, pInfo.Pod)
-			return true
-		})
+		}
 	}
 	return result
 }
@@ -1999,7 +2107,7 @@ func (p *PriorityQueue) IncompletePodGroupPodsPods() []*v1.Pod {
 }
 
 // GetPod searches for a pod in the activeQ, backoffQ, and unschedulableEntities.
-func (p *PriorityQueue) GetPod(name, namespace string, schedulingGroup *v1.PodSchedulingGroup) (*framework.QueuedPodInfo, bool) {
+func (p *PriorityQueue) GetPod(ctx context.Context, name, namespace string, schedulingGroup *v1.PodSchedulingGroup) (*framework.QueuedPodInfo, bool) {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
 
@@ -2014,22 +2122,25 @@ func (p *PriorityQueue) GetPod(name, namespace string, schedulingGroup *v1.PodSc
 	}
 	var pInfo *framework.QueuedPodInfo
 	p.activeQ.underRLock(func(unlockedActiveQ unlockedActiveQueueReader) {
-		pInfo = p.getPod(pod, unlockedActiveQ)
+		pInfo = p.getPod(klog.FromContext(ctx), pod, unlockedActiveQ)
 	})
 	return pInfo, pInfo != nil
 }
 
 // GetPodGroup searches for a pod group in the activeQ, backoffQ, and unschedulableEntities.
 // This function is only used for testing.
-func (p *PriorityQueue) GetPodGroup(name, namespace string, entityKeyType fwk.EntityKeyType) (*framework.QueuedPodGroupInfo, bool) {
+func (p *PriorityQueue) GetPodGroup(name, namespace string) (*framework.QueuedPodGroupInfo, bool) {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
 
 	pgInfo := &framework.QueuedPodGroupInfo{
 		PodGroupInfo: &framework.PodGroupInfo{
-			Name:      name,
-			Namespace: namespace,
-			Type:      entityKeyType,
+			GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: namespace,
+					Name:      name,
+				},
+			}),
 		},
 	}
 	var foundPGInfo *framework.QueuedPodGroupInfo
@@ -2044,11 +2155,11 @@ func (p *PriorityQueue) GetPodGroup(name, namespace string, entityKeyType fwk.En
 	return foundPGInfo, foundPGInfo != nil
 }
 
-func (p *PriorityQueue) getPod(podLookup *v1.Pod, unlockedActiveQ unlockedActiveQueueReader) *framework.QueuedPodInfo {
+func (p *PriorityQueue) getPod(logger klog.Logger, podLookup *v1.Pod, unlockedActiveQ unlockedActiveQueueReader) *framework.QueuedPodInfo {
 	var entityLookup framework.QueuedEntityInfo
 	if p.isPodGroupMember(podLookup) {
 		var hasRoot bool
-		entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(podLookup)
+		entityLookup, hasRoot = p.workloadForest.getRootLookupInfoForPod(logger, podLookup)
 		if !hasRoot {
 			return p.incompletePodGroupPods.get(podLookup)
 		}
@@ -2063,15 +2174,12 @@ func (p *PriorityQueue) getPod(podLookup *v1.Pod, unlockedActiveQ unlockedActive
 		}
 		return p.pendingPodGroupPods.get(podLookup)
 	}
-	var foundPodInfo *framework.QueuedPodInfo
-	entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+	for pInfo := range entity.ForEachPodInfo() {
 		if pInfo.Pod.Name == podLookup.Name && pInfo.Pod.Namespace == podLookup.Namespace {
-			foundPodInfo = pInfo
-			return false
+			return pInfo
 		}
-		return true
-	})
-	return foundPodInfo
+	}
+	return nil
 }
 
 var pendingPodsSummary = "activeQ:%v; backoffQ:%v; unschedulableEntities:%v"
@@ -2090,11 +2198,10 @@ func (p *PriorityQueue) PendingPods() ([]*v1.Pod, string) {
 	result = append(result, backoffQPods...)
 	unschedulablePodsLen := 0
 	for _, entity := range p.unschedulableEntities.entityInfoMap {
-		entity.ForEachPodInfo(func(pInfo *framework.QueuedPodInfo) bool {
+		for pInfo := range entity.ForEachPodInfo() {
 			result = append(result, pInfo.Pod)
 			unschedulablePodsLen++
-			return true
-		})
+		}
 	}
 	if !p.isGenericWorkloadEnabled {
 		return result, fmt.Sprintf(pendingPodsSummary, activeQLen, backoffQLen, unschedulablePodsLen)
@@ -2121,11 +2228,21 @@ func (p *PriorityQueue) PatchPodStatus(pod *v1.Pod, conditions []*v1.PodConditio
 }
 
 // Note: this function assumes the caller locks both p.lock.RLock and p.activeQ.getLock().RLock.
-func (p *PriorityQueue) nominatedPodToInfo(np podRef, unlockedActiveQ unlockedActiveQueueReader) *framework.PodInfo {
+func (p *PriorityQueue) nominatedPodToInfo(logger klog.Logger, np podRef, unlockedActiveQ unlockedActiveQueueReader) *framework.PodInfo {
 	pod := np.toPod()
-	pInfo := p.getPod(pod, unlockedActiveQ)
+	pInfo := p.getPod(logger, pod, unlockedActiveQ)
 	if pInfo != nil {
 		return pInfo.PodInfo
+	}
+	if p.nominator.TracksNominationInMemory(pod) {
+		// An in-flight pod is not in any queue. Without the pod object that
+		// it was popped with, callers would see a pod with priority 0.
+		if inFlightPod := unlockedActiveQ.getInFlightPod(np.uid); inFlightPod != nil {
+			// The error is ignored for the same reason as in
+			// handleSchedulingFailure: affinity terms may be invalid.
+			podInfo, _ := framework.NewPodInfo(inFlightPod)
+			return podInfo
+		}
 	}
 	return &framework.PodInfo{Pod: pod}
 }
@@ -2164,7 +2281,7 @@ func (p *PriorityQueue) Close() {
 // NominatedPodsForNode returns a copy of pods that are nominated to run on the given node,
 // but they are waiting for other pods to be removed from the node.
 // CAUTION: Make sure you don't call this function while taking any queue's lock in any scenario.
-func (p *PriorityQueue) NominatedPodsForNode(nodeName string) []fwk.PodInfo {
+func (p *PriorityQueue) NominatedPodsForNode(logger klog.Logger, nodeName string) []fwk.PodInfo {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
 	nominatedPods := p.nominator.nominatedPodsForNode(nodeName)
@@ -2174,7 +2291,7 @@ func (p *PriorityQueue) NominatedPodsForNode(nodeName string) []fwk.PodInfo {
 	pods := make([]fwk.PodInfo, len(nominatedPods))
 	p.activeQ.underRLock(func(unlockedActiveQ unlockedActiveQueueReader) {
 		for i, np := range nominatedPods {
-			pods[i] = p.nominatedPodToInfo(np, unlockedActiveQ).DeepCopy()
+			pods[i] = p.nominatedPodToInfo(logger, np, unlockedActiveQ).DeepCopy()
 		}
 	})
 	return pods
@@ -2227,9 +2344,7 @@ func recordIncomingEntitiesMetrics(targetQueueLabel string, entity framework.Que
 	metrics.SchedulerQueueIncomingPods.WithLabelValues(targetQueueLabel, event).Add(float64(entity.Size()))
 
 	if strategy == nil || targetQueueLabel != strategyToQueueLabel(*strategy) {
-		if entityLabel, ok := metrics.EntityToLabel(entity); ok {
-			metrics.SchedulerQueueIncomingEntities.WithLabelValues(targetQueueLabel, event, entityLabel).Inc()
-		}
+		metrics.SchedulerQueueIncomingEntities.WithLabelValues(targetQueueLabel, event, metrics.EntityTypeToLabel(entity.Type())).Inc()
 	}
 }
 
@@ -2258,23 +2373,17 @@ func podGroupKeyForPod(pod *v1.Pod) fwk.EntityKey {
 	return fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
 }
 
-func podGroupKey(podGroup *schedulingv1beta1.PodGroup) fwk.EntityKey {
-	return fwk.PodGroupKey(podGroup.Namespace, podGroup.Name)
-}
-
-func compositePodGroupKey(cpg *schedulingv1alpha3.CompositePodGroup) fwk.EntityKey {
-	return fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
-}
-
 // preQueueingHintPodKeys holds the result of running PreQueueingHintFns for an event.
 // candidatePods is the union of all pods that any plugin wants to re-evaluate.
 type preQueueingHintPodKeys struct {
 	candidatePods sets.Set[types.NamespacedName]
 	perPlugin     map[string]sets.Set[types.NamespacedName]
+	// evaluateAllPods indicates at least one plugin wants to evaluate all pods
+	evaluateAllPods bool
 }
 
 // runPreQueueingHintPlugins runs all registered PreQueueingHintFns for the given event
-// and returns a narrowed set of pod keys to evaluate, or nil if all pods should be evaluated.
+// and returns a narrowed set of pod keys to evaluate.
 //
 // NOTE: this function assumes lock has been acquired in caller
 func (p *PriorityQueue) runPreQueueingHintPlugins(logger klog.Logger, event fwk.ClusterEvent, oldObj, newObj interface{}) *preQueueingHintPodKeys {
@@ -2290,6 +2399,9 @@ func (p *PriorityQueue) runPreQueueingHintPlugins(logger klog.Logger, event fwk.
 	result := &preQueueingHintPodKeys{
 		perPlugin: make(map[string]sets.Set[types.NamespacedName]),
 	}
+	// A plugin can have several registrations matching this event, in one or more
+	// profiles. If any of them needs all pods, none of its hints may be narrowed.
+	allPodsPlugins := sets.New[string]()
 	for _, hintMap := range p.queueingHintMap {
 		for eventToMatch, hintfns := range hintMap {
 			if !framework.MatchClusterEvents(eventToMatch, event) {
@@ -2297,19 +2409,30 @@ func (p *PriorityQueue) runPreQueueingHintPlugins(logger klog.Logger, event fwk.
 			}
 			for _, hintfn := range hintfns {
 				if hintfn.PreQueueingHintFn == nil {
+					// If current plugin doesn't register PreQueueingHints, we will treat it as AllPods
+					result.evaluateAllPods = true
+					allPodsPlugins.Insert(hintfn.PluginName)
 					continue
 				}
 				hintResult, err := hintfn.PreQueueingHintFn(logger, oldObj, newObj)
 				if err != nil {
-					logger.Error(err, "PreQueueingHintFn failed, falling back to evaluate all pods", "plugin", hintfn.PluginName)
-					return nil
+					// We will set evaluateAllPods to true but still continue to evaluate other fns
+					// because we can still skip pods for other plugins
+					utilruntime.HandleErrorWithLogger(logger, err, "PreQueueingHintFn failed, falling back to evaluate all pods", "plugin", hintfn.PluginName)
+					p.metricsRecorder.ObserveCounterAsync(metrics.PreQueueingHintEvaluations, 1, hintfn.PluginName, metrics.PreQueueingHintResultPreQFnError)
+					result.evaluateAllPods = true
+					allPodsPlugins.Insert(hintfn.PluginName)
+					continue
 				}
 				if hintResult.AllPods {
 					// This plugin wants all pods evaluated; we cannot narrow.
-					p.metricsRecorder.ObserveCounterAsync(metrics.PreQueueingHintEvaluations, 1, hintfn.PluginName, "all_pods")
-					return nil
+					// Same here, we still continue to evaluate other plugins' PreQHints.
+					p.metricsRecorder.ObserveCounterAsync(metrics.PreQueueingHintEvaluations, 1, hintfn.PluginName, metrics.PreQueueingHintResultAllPods)
+					result.evaluateAllPods = true
+					allPodsPlugins.Insert(hintfn.PluginName)
+					continue
 				}
-				p.metricsRecorder.ObserveCounterAsync(metrics.PreQueueingHintEvaluations, 1, hintfn.PluginName, "narrowed")
+				p.metricsRecorder.ObserveCounterAsync(metrics.PreQueueingHintEvaluations, 1, hintfn.PluginName, metrics.PreQueueingHintResultNarrowed)
 				keys := sets.New(hintResult.Pods...)
 				if existing, ok := result.perPlugin[hintfn.PluginName]; ok {
 					result.perPlugin[hintfn.PluginName] = existing.Union(keys)
@@ -2324,7 +2447,10 @@ func (p *PriorityQueue) runPreQueueingHintPlugins(logger klog.Logger, event fwk.
 			}
 		}
 	}
-	if result.candidatePods == nil {
+	for name := range allPodsPlugins {
+		delete(result.perPlugin, name)
+	}
+	if result.candidatePods == nil && !result.evaluateAllPods {
 		return nil
 	}
 	return result

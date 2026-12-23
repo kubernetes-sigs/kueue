@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -29,7 +30,9 @@ import (
 	coreinformers "k8s.io/client-go/informers/core"
 	corev1informers "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
@@ -45,16 +48,15 @@ import (
 	apicalls "k8s.io/kubernetes/pkg/scheduler/framework/api_calls"
 	"k8s.io/kubernetes/pkg/scheduler/framework/parallelize"
 	frameworkplugins "k8s.io/kubernetes/pkg/scheduler/framework/plugins"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultpreemption"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
+	plfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
+	"k8s.io/kubernetes/pkg/scheduler/framework/preemption"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	"k8s.io/kubernetes/pkg/scheduler/profile"
 	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 )
 
 /*
@@ -72,6 +74,99 @@ see pkg/upstreamsync/doc.go.
 // until metrics.InitMetrics is called, which causes panics when frameworks record metrics.
 var InitMetricsOnce = sync.OnceFunc(metrics.InitMetrics)
 
+type schedulerOptions struct {
+	profiles                   []schedulerapi.KubeSchedulerProfile
+	extenders                  []schedulerapi.Extender
+	frameworkOutOfTreeRegistry frameworkruntime.Registry
+	kubeConfig                 *restclient.Config
+	parallelism                int32
+	applyDefaultProfile        bool
+}
+
+// Option configures scheduler framework components and profiles.
+type Option func(*schedulerOptions)
+
+// WithProfiles sets profiles for the scheduler framework.
+func WithProfiles(p ...schedulerapi.KubeSchedulerProfile) Option {
+	return func(o *schedulerOptions) {
+		o.profiles = p
+		o.applyDefaultProfile = false
+	}
+}
+
+// WithExtenders sets extenders for the scheduler.
+func WithExtenders(e ...schedulerapi.Extender) Option {
+	return func(o *schedulerOptions) {
+		o.extenders = e
+	}
+}
+
+// WithParallelism sets the parallelism for scheduler plugins.
+func WithParallelism(threads int32) Option {
+	return func(o *schedulerOptions) {
+		o.parallelism = threads
+	}
+}
+
+// WithFrameworkOutOfTreeRegistry sets the registry for out-of-tree plugins. Those plugins
+// will be appended to the default registry. It clones the map so that later caller mutations
+// do not affect subsequent NewFrameworkMap calls.
+//
+// UPSTREAM-DIFF: none, copied verbatim from pkg/scheduler/scheduler.go.
+func WithFrameworkOutOfTreeRegistry(registry frameworkruntime.Registry) Option {
+	cloned := maps.Clone(registry)
+	return func(o *schedulerOptions) {
+		o.frameworkOutOfTreeRegistry = cloned
+	}
+}
+
+// WithKubeConfig sets the client config exposed to plugins via fwk.Handle.KubeConfig().
+func WithKubeConfig(cfg *restclient.Config) Option {
+	return func(o *schedulerOptions) {
+		o.kubeConfig = cfg
+	}
+}
+
+type frameworkMapOptions struct {
+	sharedDRAManager         fwk.SharedDRAManager
+	preemptionManagerFactory frameworkruntime.PreemptionManagerFactory
+}
+
+// FrameworkMapOption configures a single ProfileMap built by NewFrameworkMap. Unlike Option,
+// which configures the FrameworkComponents shared by every map, it applies to that map only.
+//
+// UPSTREAM-DIFF: library-only. Upstream builds a single profile map per scheduler, so its options
+// all live on scheduler.New. The library builds one ProfileMap per snapshot from shared
+// FrameworkComponents, and the DRA manager is per ProfileMap, so it is configured here.
+type FrameworkMapOption func(*frameworkMapOptions)
+
+// WithSharedDRAManager makes the plugins of the map read DRA objects through the given manager
+// rather than through the one built from FrameworkComponents. A nil manager keeps the default.
+//
+// UPSTREAM-DIFF: library-only. Upstream has one cluster to schedule against and builds the
+// manager from its own informers. The interface is documented as the place to plug a simulated
+// state in, so a caller holding claims the cluster has never seen can have them judged by the
+// same plugin kube-scheduler runs.
+func WithSharedDRAManager(m fwk.SharedDRAManager) FrameworkMapOption {
+	return func(o *frameworkMapOptions) {
+		o.sharedDRAManager = m
+	}
+}
+
+// WithPreemptionManager sets the factory that creates the PreemptionManager of each profile in the
+// map. A nil factory keeps the default, which wraps upstream's PreemptionManager so that actuation
+// methods never mutate the API server.
+//
+// UPSTREAM-DIFF: library-only. Upstream passes frameworkruntime.WithPreemptionManager directly to
+// NewFrameworkMap; the library exposes a FrameworkMapOption so callers can inject a simulation
+// PreemptionManager (such as preemption.NewPrefixPreemptionManager) while defaulting safely to a
+// no-op actuation wrapper.
+func WithPreemptionManager(f frameworkruntime.PreemptionManagerFactory) FrameworkMapOption {
+	return func(o *frameworkMapOptions) {
+		o.preemptionManagerFactory = f
+	}
+}
+
 // FrameworkComponents holds the shared scheduler dependencies that span across
 // all framework profiles, the scheduling queue, and event handlers.
 //
@@ -85,8 +180,7 @@ type FrameworkComponents struct {
 	apiDispatcher   *apidispatcher.APIDispatcher
 	metricsRecorder *metrics.MetricAsyncRecorder
 
-	// DRA components required for registering event handlers. Nil unless
-	// DynamicResourceAllocation feature gate is enabled.
+	// DRA components required for registering event handlers.
 	// UPSTREAM-DIFF: resourceClaimCache, resourceSliceTracker, and extendedResourceCache are never
 	// mutated by the scheduler outside of PreBind, so they are created and registered on informers
 	// once in FrameworkComponents. Each ProfileMap gets its own draManager (claimTracker) to isolate
@@ -173,38 +267,35 @@ func newFrameworkComponents(ctx context.Context,
 
 	metricsRecorder := metrics.NewMetricsAsyncRecorder(1000, time.Second, stopEverything)
 
-	var resourceClaimCache *assumecache.AssumeCache
-	var resourceSliceTracker *resourceslicetracker.Tracker
 	var extendedResourceCache *extendedresourcecache.ExtendedResourceCache
 	var registeredHandlers []cache.ResourceEventHandlerRegistration
-	if feature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
-		resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
-		resourceClaimCache = assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
-		resourceSliceTrackerOpts := resourceslicetracker.Options{
-			EnableDeviceTaintRules:   feature.DefaultFeatureGate.Enabled(features.DRADeviceTaintRules),
-			EnableConsumableCapacity: feature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity),
-			SliceInformer:            informerFactory.Resource().V1().ResourceSlices(),
-			KubeClient:               client,
-		}
-		// If device taint rules are disabled, the additional informers are not needed and
-		// the tracker turns into a simple wrapper around the slice informer.
-		if resourceSliceTrackerOpts.EnableDeviceTaintRules {
-			resourceSliceTrackerOpts.TaintInformer = informerFactory.Resource().V1().DeviceTaintRules()
-		}
-		var err error
-		resourceSliceTracker, err = resourceslicetracker.StartTracker(ctx, resourceSliceTrackerOpts)
+	resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
+	resourceClaimCache := assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
+	sliceInformer := draapi.NewInformerForResourceSlice(informerFactory)
+	resourceSliceTrackerOpts := resourceslicetracker.Options{
+		EnableDeviceTaintRules:   feature.DefaultFeatureGate.Enabled(features.DRADeviceTaintRules),
+		EnableConsumableCapacity: feature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity),
+		SliceLister:              draapi.NewResourceSliceLister(sliceInformer.GetIndexer()),
+		SliceInformer:            sliceInformer,
+		KubeClient:               client,
+	}
+	// If device taint rules are disabled, the additional informers are not needed and
+	// the tracker turns into a simple wrapper around the slice informer.
+	if resourceSliceTrackerOpts.EnableDeviceTaintRules {
+		resourceSliceTrackerOpts.TaintInformer = informerFactory.Resource().V1().DeviceTaintRules()
+	}
+	resourceSliceTracker, err := resourceslicetracker.StartTracker(ctx, resourceSliceTrackerOpts)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't start resource slice tracker: %w", err)
+	}
+	registeredHandlers = append(registeredHandlers, resourceSliceTracker, resourceClaimCache.AddEventHandler(cache.ResourceEventHandlerFuncs{}))
+	if feature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
+		extendedResourceCache = extendedresourcecache.NewExtendedResourceCache(logger)
+		reg, err := informerFactory.Resource().V1().DeviceClasses().Informer().AddEventHandler(extendedResourceCache)
 		if err != nil {
-			return nil, fmt.Errorf("couldn't start resource slice tracker: %w", err)
+			return nil, fmt.Errorf("couldn't add event handler for DeviceClass extendedResourceCache: %w", err)
 		}
-		registeredHandlers = append(registeredHandlers, resourceSliceTracker, resourceClaimCache.AddEventHandler(cache.ResourceEventHandlerFuncs{}))
-		if feature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
-			extendedResourceCache = extendedresourcecache.NewExtendedResourceCache(logger)
-			reg, err := informerFactory.Resource().V1().DeviceClasses().Informer().AddEventHandler(extendedResourceCache)
-			if err != nil {
-				return nil, fmt.Errorf("couldn't add event handler for DeviceClass extendedResourceCache: %w", err)
-			}
-			registeredHandlers = append(registeredHandlers, reg)
-		}
+		registeredHandlers = append(registeredHandlers, reg)
 	}
 
 	var apiDispatcher *apidispatcher.APIDispatcher
@@ -288,95 +379,21 @@ func buildExtenders(logger klog.Logger, extenders []schedulerapi.Extender, profi
 
 // ProfileMap holds one framework.Framework per scheduler name.
 //
-// UPSTREAM-DIFF: in upstream PR #140908, FrameworkForPod is a method on profile.Map
-// (func (m Map) FrameworkForPod(pod *v1.Pod) (framework.Framework, error)).
-// Because k8s.io/kubernetes v1.37.0 does not yet include that method on profile.Map,
-// ProfileMap embeds profile.Map to attach FrameworkForPod and FrameworkForPodGroup.
+// UPSTREAM-DIFF: embeds profile.Map to attach FrameworkForPodGroup.
 type ProfileMap struct {
 	profile.Map
-	// preemptionFrameworks stores one PreemptionFramework wrapper per profile so that
-	// FrameworkForPodGroup and plugin handles share the same PreemptionFramework instance.
-	//
-	// UPSTREAM-DIFF: Temporary 1.37 wrapper map.
-	// Migration Plan (1.38): Remove preemptionFrameworks once framework.Framework in 1.38
-	// implements PreemptionManager() directly.
-	preemptionFrameworks map[string]*preemption.PreemptionFramework
-}
-
-func getProfileName(pod *v1.Pod) string {
-	name := pod.Spec.SchedulerName
-	if name == "" {
-		name = v1.DefaultSchedulerName
-	}
-	return name
-}
-
-// FrameworkForPod returns the framework registered for the pod's scheduler
-// name. An empty scheduler name falls back to the default scheduler — this
-// cannot happen for pods observed via the API (the field is defaulted there),
-// but can for synthetic pods used in scheduling simulations.
-func (p *ProfileMap) FrameworkForPod(pod *v1.Pod) (framework.Framework, error) {
-	name := getProfileName(pod)
-	f, ok := p.Map[name]
-	if !ok {
-		return nil, fmt.Errorf("profile not found for scheduler name %q", name)
-	}
-	return f, nil
 }
 
 // FrameworkForPodGroup returns the framework of the profile requested by the pod group,
 // defaulting to the default scheduler name when its member pods do not name one.
 //
-// UPSTREAM-DIFF: adapted from Scheduler.frameworkForPodGroup in schedule_one_podgroup.go,
-// returning *preemption.PreemptionFramework instead of framework.Framework.
-// Migration Plan (1.38): Change return type to (framework.Framework, error) and delegate
-// directly to p.FrameworkForPod(pods[0]).
-func (p *ProfileMap) FrameworkForPodGroup(podGroupInfo *framework.PodGroupInfo) (*preemption.PreemptionFramework, error) {
-	pods := podGroupInfo.GetUnscheduledPods()
+// UPSTREAM-DIFF: adapted from Scheduler.frameworkForPodGroup in schedule_one_podgroup.go.
+func (p *ProfileMap) FrameworkForPodGroup(podGroupInfo *framework.PodGroupInfo) (framework.Framework, error) {
+	pods := podGroupInfo.GetAllUnscheduledPods()
 	if len(pods) == 0 {
 		return nil, fmt.Errorf("no pods in pod group")
 	}
-	name := getProfileName(pods[0])
-	f, ok := p.preemptionFrameworks[name]
-	if !ok {
-		return nil, fmt.Errorf("profile not found for scheduler name %q", name)
-	}
-	return f, nil
-}
-
-// wrapRegistryForPreemption wraps plugin factories in registry so that during profile.NewMap:
-//  1. Every plugin receives the profile's *preemption.PreemptionFramework as its fwk.Handle
-//     (allowing plugins to call fh.(preemption.Handle).PreemptionManager() during PodGroupPostFilter).
-//  2. The in-tree DefaultPreemption plugin is wrapped with preemption.NewDefaultPreemption so
-//     PodGroupPostFilter uses the 1.38 PodGroupEvaluator.
-//
-// Each profile's PreemptionFramework gets its own PreemptionManager from pmFactory, if it is not nil.
-//
-// UPSTREAM-DIFF: Temporary 1.37 bridge for PodGroup preemption and out-of-tree PodGroupPostFilter plugins.
-// Migration Plan (1.38): Delete wrapRegistryForPreemption completely once k8s.io/kubernetes 1.38
-// provides PreemptionManager() on framework.Framework.
-func wrapRegistryForPreemption(registry frameworkruntime.Registry, numProfiles int, pmFactory preemption.PreemptionManagerFactory) map[string]*preemption.PreemptionFramework {
-	preemptionFrameworks := make(map[string]*preemption.PreemptionFramework, numProfiles)
-	for name, factory := range registry {
-		origFactory := factory
-		pluginName := name
-		registry[name] = func(ctx context.Context, args runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
-			pf, ok := preemptionFrameworks[fh.ProfileName()]
-			if !ok {
-				pf = preemption.NewPreemptionFramework(fh.(framework.Framework), pmFactory)
-				preemptionFrameworks[fh.ProfileName()] = pf
-			}
-			pl, err := origFactory(ctx, args, pf)
-			if err != nil {
-				return nil, err
-			}
-			if pluginName == names.DefaultPreemption {
-				return preemption.NewDefaultPreemption(pl.(*defaultpreemption.DefaultPreemption), pf), nil
-			}
-			return pl, nil
-		}
-	}
-	return preemptionFrameworks
+	return p.FrameworkForPod(pods[0])
 }
 
 // NewFrameworkMap builds the map of scheduling framework profiles from the
@@ -386,8 +403,12 @@ func wrapRegistryForPreemption(registry frameworkruntime.Registry, numProfiles i
 // snapshot is injected into every framework profile as its SharedLister and PodGroupManager.
 //
 // UPSTREAM-DIFF: returns *ProfileMap embedding profile.Map and omits unused upstream options
-// (componentConfigVersion, captureProfile, maxBatchAge). mapOpts configure this map
-// only, see FrameworkMapOption.
+// (componentConfigVersion, captureProfile, maxBatchAge, sharedPodGroupHierarchyTracker).
+// mapOpts configure this map only, see FrameworkMapOption.
+//
+// TODO(https://github.com/kubernetes-sigs/scheduler-library/issues/91): repeated calls to
+// NewFrameworkMap on the same FrameworkComponents leak DRA AssumeCache event handlers and
+// VolumeBinding PV/PVC informer event handlers and goroutines.
 func NewFrameworkMap(
 	ctx context.Context,
 	c *FrameworkComponents,
@@ -414,12 +435,23 @@ func NewFrameworkMap(
 	// resourceSliceTracker, and extendedResourceCache initialized in FrameworkComponents, unless
 	// the caller supplied one with WithSharedDRAManager.
 	draManager := mapOptions.sharedDRAManager
-	if draManager == nil && feature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
+	if draManager == nil {
 		baseDRAManager := dynamicresources.NewDRAManager(ctx, c.resourceClaimCache, c.resourceSliceTracker, c.informerFactory)
 		draManager = &sharedResolverDRAManager{
 			DefaultDRAManager: baseDRAManager,
 			resolver:          c.extendedResourceCache,
 		}
+	}
+
+	// UPSTREAM-DIFF: wrap the default PreemptionManager with noopActuationPreemptionManager so that
+	// simulations never actuate pod or pod group preemption against the API server.
+	preemptionManagerFactory := func(fh fwk.Handle) fwk.PreemptionManager {
+		return &noopActuationPreemptionManager{
+			PreemptionManager: preemption.NewPreemptionManager(fh, plfeature.NewSchedulerFeaturesFromGates(feature.DefaultFeatureGate)),
+		}
+	}
+	if mapOptions.preemptionManagerFactory != nil {
+		preemptionManagerFactory = mapOptions.preemptionManagerFactory
 	}
 
 	opts := []frameworkruntime.Option{
@@ -438,16 +470,31 @@ func NewFrameworkMap(
 		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 		frameworkruntime.WithAPIDispatcher(c.apiDispatcher),
 		frameworkruntime.WithSharedCSIManager(csiManager),
-		// UPSTREAM-DIFF: on the library side, PodGroupManager is constructed from snapshot
-		// because at the moment of creating ProfileMap the snapshot is already created. On the
-		// scheduler side, this should be configurable because the scheduler does not have a
-		// snapshot created yet when building the profile map.
-		frameworkruntime.WithPodGroupManager(snapshot),
+		// UPSTREAM-DIFF: upstream passes c.cache as PodGroupManager (overridable via opts).
+		// FrameworkComponents holds no shared cache.Cache, and NewFrameworkMap injects the
+		// per-map snapshot so plugins observe simulated state, wrapped in snapshotPodGroupManager
+		// because *internalcache.Snapshot does not implement FindRootGroup.
+		frameworkruntime.WithPodGroupManager(&snapshotPodGroupManager{Snapshot: snapshot}),
+		frameworkruntime.WithPreemptionManager(preemptionManagerFactory),
 	}
 
-	preemptionFrameworks := wrapRegistryForPreemption(registry, len(c.options.profiles), mapOptions.preemptionManagerFactory)
+	// UPSTREAM-DIFF: scheduler-library-only workaround to stop the unused MetricAsyncRecorder
+	// goroutine started by defaultFrameworkOptions(ctx.Done()) inside frameworkruntime.NewFramework
+	// before WithMetricsRecorder overrides it. Plugin factories are wrapped so they still receive
+	// the outer ctx instead of the cancelled profileCtx. We cannot upstream this context cancellation
+	// to k/k because NewFramework passes ctx directly to plugin factories there; instead, k/k fixes
+	// this by only creating the default MetricAsyncRecorder in NewFramework when WithMetricsRecorder
+	// is not provided (https://github.com/kubernetes/kubernetes/pull/144291).
+	for name, factory := range registry {
+		origFactory := factory
+		registry[name] = func(_ context.Context, args runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
+			return origFactory(ctx, args, fh)
+		}
+	}
+	profileCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	profiles, err := profile.NewMap(ctx, c.options.profiles, registry, recorderFactory, opts...)
+	profiles, err := profile.NewMap(profileCtx, c.options.profiles, registry, recorderFactory, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("initializing profiles: %w", err)
 	}
@@ -456,14 +503,17 @@ func NewFrameworkMap(
 	}
 
 	return &ProfileMap{
-		Map:                  profiles,
-		preemptionFrameworks: preemptionFrameworks,
+		Map: profiles,
 	}, nil
 }
 
 // UPSTREAM-DIFF: sharedResolverDRAManager wraps DefaultDRAManager so that DeviceClassResolver
 // returns the shared ExtendedResourceCache registered once in FrameworkComponents, while keeping
 // the per-ProfileMap DefaultDRAManager (and its inFlightAllocations) isolated.
+//
+// TODO(https://github.com/kubernetes-sigs/scheduler-library/issues/92): dynamicresources.New
+// type-asserts pl.draManager.(*DefaultDRAManager) when the DRAPreemption feature gate is enabled,
+// which fails on *sharedResolverDRAManager.
 type sharedResolverDRAManager struct {
 	*dynamicresources.DefaultDRAManager
 	resolver *extendedresourcecache.ExtendedResourceCache
@@ -471,6 +521,43 @@ type sharedResolverDRAManager struct {
 
 func (m *sharedResolverDRAManager) DeviceClassResolver() fwk.DeviceClassResolver {
 	return m.resolver
+}
+
+// UPSTREAM-DIFF: noopActuationPreemptionManager wraps the upstream PreemptionManager so that
+// Executor() never actuates pod or pod group preemption against the API server.
+type noopActuationPreemptionManager struct {
+	fwk.PreemptionManager
+}
+
+func (m *noopActuationPreemptionManager) Executor() fwk.PreemptionExecutor {
+	return &noopActuationExecutor{PreemptionExecutor: m.PreemptionManager.Executor()}
+}
+
+type noopActuationExecutor struct {
+	fwk.PreemptionExecutor
+}
+
+func (*noopActuationExecutor) ActuatePodPreemption(context.Context, fwk.PreemptionCandidate, *v1.Pod, string) *fwk.Status {
+	return nil
+}
+
+func (*noopActuationExecutor) ActuatePodGroupPreemption(context.Context, fwk.PreemptionCandidate, fwk.PodGroupInfo, string) *fwk.Status {
+	return nil
+}
+
+// UPSTREAM-DIFF: snapshotPodGroupManager wraps *internalcache.Snapshot to satisfy
+// fwk.PodGroupManager. Embedding *internalcache.Snapshot provides PodGroups(),
+// PodGroupStates(), CompositePodGroups(), and CompositePodGroupStates(); FindRootGroup
+// is only called by DefaultPreemption.PreEnqueue in upstream and is never called in
+// scheduler-library because the library has no scheduling queue and never runs PreEnqueue.
+type snapshotPodGroupManager struct {
+	*internalcache.Snapshot
+}
+
+var _ fwk.PodGroupManager = &snapshotPodGroupManager{}
+
+func (m *snapshotPodGroupManager) FindRootGroup(fwk.EntityKey) (*fwk.GenericPodGroup, error) {
+	return nil, errors.New("snapshotPodGroupManager.FindRootGroup is not implemented")
 }
 
 // UPSTREAM-DIFF: dedupPodIndexerInformerFactory wraps SharedInformerFactory so that calling

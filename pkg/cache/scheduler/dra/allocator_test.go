@@ -107,8 +107,8 @@ func TestCheckerListsClusterStateOncePerSnapshot(t *testing.T) {
 	}
 
 	// ResourceSlices, DeviceTaintRules, ResourceClaims and DeviceClasses, once for
-	// the snapshot. The DeviceTaintRule list is skipped when KueueDRAIntegrationDeviceTaints or its
-	// Kubernetes gate is off.
+	// the snapshot. The DeviceTaintRule list is skipped when KueueDRAIntegrationDeviceTaints
+	// is off.
 	const wantListCalls = 4
 	if listCalls != wantListCalls {
 		t.Errorf("cluster-wide List calls over %d assignment attempts = %d, want %d", calls, listCalls, wantListCalls)

@@ -235,14 +235,13 @@ func matchDevicesWithSelectors(
 ) ([]resourcev1.Device, field.ErrorList) {
 	var allMatched []resourcev1.Device
 	for _, slice := range slices {
+		celDevs, err := celDevices(slice)
+		if err != nil {
+			return nil, field.ErrorList{field.InternalError(reqPath, err)}
+		}
 		for i := range slice.Spec.Devices {
 			dev := &slice.Spec.Devices[i]
-			celDev := dracel.Device{
-				Driver:                   slice.Spec.Driver,
-				AllowMultipleAllocations: dev.AllowMultipleAllocations,
-				Attributes:               dev.Attributes,
-				Capacity:                 dev.Capacity,
-			}
+			celDev := celDevs[i]
 			if selectorMatch, err := evaluateSelectorsOnDevice(ctx, selectorSelectors, celDev); !selectorMatch {
 				if err != nil {
 					return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in deviceSelector for device %s: %w", dev.Name, err))}
@@ -279,7 +278,9 @@ func computeCounterCharges(
 	for i := range matched {
 		dev := &matched[i]
 		for _, consumption := range dev.ConsumesCounters {
-			if v, ok := consumption.Counters[counterConfig.counterName]; ok {
+			// A consumption with valueFrom depends on the capacity requested by the
+			// claim, so only static values are charged.
+			if v, ok := consumption.Counters[counterConfig.counterName]; ok && v.Value != nil {
 				if !found || v.Value.Cmp(maxValue) > 0 {
 					maxValue = v.Value.DeepCopy()
 					found = true

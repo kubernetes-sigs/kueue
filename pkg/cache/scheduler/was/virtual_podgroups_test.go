@@ -26,7 +26,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -202,7 +201,7 @@ func testPG(wlName, groupID, topology string, count int32, parentGroupID string)
 	return pg
 }
 
-func testCPG(wlName, groupID, topology string, groupCount int32, parentGroupID string) *schedulingv1alpha3.CompositePodGroup {
+func testCPG(wlName, groupID, topology string, groupCount int32, parentGroupID string) *schedulingv1beta1.CompositePodGroup {
 	cpg := newVCPG(virtualGroupName("cpg", wlName, groupID), "default", topology, groupCount)
 	if parentGroupID != "" {
 		cpg.Spec.ParentCompositePodGroupName = new(string(virtualGroupName("cpg", wlName, parentGroupID)))
@@ -234,7 +233,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 	cases := map[string]struct {
 		workload               *kueue.Workload
 		wantPodGroups          []*schedulingv1beta1.PodGroup
-		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
+		wantCompositePodGroups []*schedulingv1beta1.CompositePodGroup
 		wantUnsupportable      *UnsupportableReason
 		wantErr                error
 		checkFn                func(t *testing.T, res *WorkloadVirtualPodGroups)
@@ -301,7 +300,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-multi", "s.psworkers-l2-s2", "kubernetes.io/hostname", 2, "s.psworkers-l1-s1"),
 				testPG("wl-multi", "s.psworkers-l2-s3", "kubernetes.io/hostname", 2, "s.psworkers-l1-s1"),
 			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-multi", "s.psworkers-l0-s0", "cloud.com/block", 2, ""),
 				testCPG("wl-multi", "s.psworkers-l1-s0", "cloud.com/rack", 2, "s.psworkers-l0-s0"),
 				testCPG("wl-multi", "s.psworkers-l1-s1", "cloud.com/rack", 2, "s.psworkers-l0-s0"),
@@ -373,7 +372,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-diff-topo", "p.launcher", "cloud.com/block", 1, "g.podsetgroup.group-a"),
 				testPG("wl-diff-topo", "p.worker", "kubernetes.io/hostname", 2, "g.podsetgroup.group-a"),
 			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-diff-topo", "g.podsetgroup.group-a", "cloud.com/block", 2, ""),
 			},
 		},
@@ -394,7 +393,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-combined", "s.psworkers-l1-s2", "kubernetes.io/hostname", 2, "s.psworkers-l0-s1"),
 				testPG("wl-combined", "s.psworkers-l1-s3", "kubernetes.io/hostname", 2, "s.psworkers-l0-s1"),
 			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-combined", "g.podset.workers", "cloud.com/block", 2, ""),
 				testCPG("wl-combined", "s.psworkers-l0-s0", "cloud.com/rack", 2, "g.podset.workers"),
 				testCPG("wl-combined", "s.psworkers-l0-s1", "cloud.com/rack", 2, "g.podset.workers"),
@@ -434,7 +433,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 				return pgs
 			}(),
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-limit", "s.pslarge-l0-s0", "cloud.com/block", 9, ""),
 			},
 			checkFn: func(t *testing.T, res *WorkloadVirtualPodGroups) {
@@ -483,8 +482,8 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 				return pgs
 			}(),
-			wantCompositePodGroups: func() []*schedulingv1alpha3.CompositePodGroup {
-				cpgs := []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: func() []*schedulingv1beta1.CompositePodGroup {
+				cpgs := []*schedulingv1beta1.CompositePodGroup{
 					testCPG("wl-jobset-sliced", "r.root", "", 3, ""),
 					testCPG("wl-jobset-sliced", "s.psworkers-l0-s0", "cloud.com/block", 2, "r.root"),
 					testCPG("wl-jobset-sliced", "s.psworkers-l0-s1", "cloud.com/block", 2, "r.root"),
@@ -572,7 +571,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-root-name", "s.psroot-l1-s1", "cloud.com/rack", 2, "s.psroot-l0-s0"),
 				testPG("wl-root-name", "p.other", "", 1, "r.root"),
 			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-root-name", "r.root", "", 2, ""),
 				testCPG("wl-root-name", "s.psroot-l0-s0", "cloud.com/block", 2, "r.root"),
 			},
@@ -642,7 +641,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-long-group-cpg", "s.psworkers-l0-s0", "cloud.com/rack", 2, longGroupID),
 				testPG("wl-long-group-cpg", "s.psworkers-l0-s1", "cloud.com/rack", 2, longGroupID),
 			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+			wantCompositePodGroups: []*schedulingv1beta1.CompositePodGroup{
 				testCPG("wl-long-group-cpg", longGroupID, "cloud.com/block", 3, ""),
 			},
 			checkFn: checkGroupNameLengths,
@@ -654,11 +653,11 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 		cmpopts.SortSlices(func(a, b *schedulingv1beta1.PodGroup) bool {
 			return a.Name < b.Name
 		}),
-		cmpopts.SortSlices(func(a, b *schedulingv1alpha3.CompositePodGroup) bool {
+		cmpopts.SortSlices(func(a, b *schedulingv1beta1.CompositePodGroup) bool {
 			return a.Name < b.Name
 		}),
 		cmpopts.IgnoreFields(schedulingv1beta1.PodGroup{}, "TypeMeta", "Status"),
-		cmpopts.IgnoreFields(schedulingv1alpha3.CompositePodGroup{}, "TypeMeta", "Status"),
+		cmpopts.IgnoreFields(schedulingv1beta1.CompositePodGroup{}, "TypeMeta", "Status"),
 		cmpopts.IgnoreFields(metav1.ObjectMeta{}, "CreationTimestamp"),
 	}
 

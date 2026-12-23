@@ -20,7 +20,7 @@ GO_TEST_FLAGS ?= -race
 UNIT_TEST_TIMEOUT ?= 11m
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION ?= 1.37
+ENVTEST_K8S_VERSION ?= 1.38
 
 ENVTEST_RETRY_ATTEMPTS ?= 7
 ENVTEST_RETRY_DELAY ?= 2
@@ -58,8 +58,8 @@ INTEGRATION_API_LOG_LEVEL ?= 0
 
 # Folder where the e2e tests are located.
 E2E_TARGET ?= ./test/e2e/...
-E2E_K8S_VERSIONS ?= 1.35.8 1.36.4 1.37.0
-E2E_K8S_VERSION ?= 1.36
+E2E_K8S_VERSIONS ?= 1.35.12 1.36.8 1.37.4 1.38.0
+E2E_K8S_VERSION ?= 1.38
 E2E_K8S_FULL_VERSION ?= $(filter $(E2E_K8S_VERSION).%,$(E2E_K8S_VERSIONS))
 # Default to E2E_K8S_VERSION.0 if no match is found
 E2E_K8S_FULL_VERSION := $(or $(E2E_K8S_FULL_VERSION),$(E2E_K8S_VERSION).0)
@@ -824,17 +824,17 @@ run-test-e2e-k8s-main-was:
 # Complements test-e2e-k8s-main-was: that lane tracks k/k main for early warning,
 # this one pins a release to develop WAS features against a stable target.
 # The suite needs an API server that serves scheduling.k8s.io/v1beta1, so the lane
-# defaults to 1.37 instead of the repo-wide default, while still following
+# defaults to 1.38 instead of the repo-wide default, while still following
 # E2E_K8S_VERSION when a caller picks a version.
 ifeq ($(origin E2E_K8S_VERSION),file)
-E2E_WAS_K8S_VERSION := 1.37
+E2E_WAS_K8S_VERSION := 1.38
 else
 E2E_WAS_K8S_VERSION := $(E2E_K8S_VERSION)
 endif
 E2E_WAS_K8S_FULL_VERSION := $(or $(filter $(E2E_WAS_K8S_VERSION).%,$(E2E_K8S_VERSIONS)),$(E2E_WAS_K8S_VERSION).0)
 
 .PHONY: test-e2e-was-api
-test-e2e-was-api: setup-e2e-env run-test-e2e-was-api-$(E2E_WAS_K8S_FULL_VERSION) ## Run the WAS API e2e test suite on a kind cluster of a released Kubernetes version (follows E2E_K8S_VERSION, defaults to 1.37).
+test-e2e-was-api: setup-e2e-env run-test-e2e-was-api-$(E2E_WAS_K8S_FULL_VERSION) ## Run the WAS API e2e test suite on a kind cluster of a released Kubernetes version (follows E2E_K8S_VERSION, defaults to 1.38).
 
 # Backwards compatibility alias for CI/Prow
 .PHONY: test-e2e-was

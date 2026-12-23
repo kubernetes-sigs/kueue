@@ -32,11 +32,11 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -126,8 +126,8 @@ type testSimulator struct {
 	scheduledPods             []*corev1.Pod
 	addedPGs                  []*schedulingv1beta1.PodGroup
 	removedPGs                []*schedulingv1beta1.PodGroup
-	addedCPGs                 []*schedulingv1alpha3.CompositePodGroup
-	removedCPGs               []*schedulingv1alpha3.CompositePodGroup
+	addedCPGs                 []*schedulingv1beta1.CompositePodGroup
+	removedCPGs               []*schedulingv1beta1.CompositePodGroup
 	failAddPGAt, failAddCPGAt int
 	addPGCalls, addCPGCalls   int
 	removeErr                 error
@@ -255,7 +255,7 @@ func (s *testSimulator) RemovePodGroup(ctx context.Context, pg *schedulingv1beta
 	return nil
 }
 
-func (s *testSimulator) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (s *testSimulator) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	s.addCPGCalls++
 	if s.addCPGCalls == s.failAddCPGAt {
 		return errSimulator
@@ -269,7 +269,7 @@ func (s *testSimulator) AddCompositePodGroup(ctx context.Context, cpg *schedulin
 	return nil
 }
 
-func (s *testSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+func (s *testSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1beta1.CompositePodGroup) error {
 	s.removedCPGs = append(s.removedCPGs, cpg)
 	if s.removeErr != nil {
 		return s.removeErr
@@ -1042,6 +1042,8 @@ func TestPlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// Given
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				kubefeatures.GenericWorkload:              true,
+				kubefeatures.CompositePodGroup:            true,
 				features.SchedulerLibraryDeepIntegration:  true,
 				features.UnadmittedWorkloadsObservability: observability,
 			})
@@ -1194,6 +1196,8 @@ func TestPlan(t *testing.T) {
 
 func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		kubefeatures.GenericWorkload:             true,
+		kubefeatures.CompositePodGroup:           true,
 		features.SchedulerLibraryDeepIntegration: true,
 	})
 
@@ -1538,6 +1542,8 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			setFeatureGates := map[featuregate.Feature]bool{
+				kubefeatures.GenericWorkload:             true,
+				kubefeatures.CompositePodGroup:           true,
 				features.SchedulerLibraryDeepIntegration: true,
 			}
 			maps.Copy(setFeatureGates, tc.featureGates)

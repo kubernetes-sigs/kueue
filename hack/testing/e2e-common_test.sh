@@ -36,7 +36,7 @@ export ROOT_DIR
 real_yq="${YQ:-${ROOT_DIR}/bin/yq}"
 export SOURCE_DIR="${ROOT_DIR}/hack/testing"
 export GINKGO_ARGS="--label-filter=feature:trainjob"
-export E2E_KIND_VERSION="kindest/node:v1.36.1"
+export E2E_KIND_VERSION="kindest/node:v1.38.0"
 export E2E_BIN_DIR="${test_dir}"
 export PATH="${test_dir}:$PATH"
 

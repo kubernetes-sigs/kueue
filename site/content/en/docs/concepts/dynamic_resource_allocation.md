@@ -329,8 +329,8 @@ does for node taints. To requeue such workloads, enable
   For example, a child Job or a RayCluster owns the Pods of a JobSet, a TrainJob or a
   RayJob. So a preemptor that needs their devices stays pending.
 - **Kubernetes DRA feature gates are read from the Kueue process**: the check follows
-  the gates of the Kubernetes version Kueue is built with, Kubernetes 1.37 since Kueue
-  v0.20, not the cluster's. This matters only when objects carry the fields of a DRA
+  the gates of the Kubernetes version Kueue is built with, Kubernetes 1.38 since Kueue
+  v0.22, not the cluster's. This matters only when objects carry the fields of a DRA
   feature that the kube-scheduler has disabled, for example when the feature is
   disabled on the kube-scheduler but not on the kube-apiserver, or disabled after
   objects already used it. Otherwise the kube-apiserver drops the fields of a disabled

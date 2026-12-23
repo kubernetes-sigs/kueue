@@ -17,12 +17,14 @@ limitations under the License.
 package dra
 
 import (
+	"cmp"
 	"hash/maphash"
 	"maps"
 	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/utils/ptr"
 )
@@ -33,6 +35,10 @@ import (
 // of a node whose pools use shared counters again when its devices change.
 type deviceState struct {
 	allocated structured.AllocatedState
+	// sharesByDevice counts the shares taken of each shared device. The allocator sees
+	// only the devices, so a device stays in allocated.AllocatedSharedDeviceIDs while
+	// it has a share.
+	sharesByDevice map[structured.DeviceID]int
 	// consumableCapacity is the allocator's own setting, so the state and the
 	// allocator agree on whether a shared device is partly or wholly consumed.
 	consumableCapacity bool
@@ -63,9 +69,10 @@ func newDeviceState(consumableCapacity bool) *deviceState {
 	return &deviceState{
 		allocated: structured.AllocatedState{
 			AllocatedDevices:         sets.New[structured.DeviceID](),
-			AllocatedSharedDeviceIDs: sets.New[structured.SharedDeviceID](),
+			AllocatedSharedDeviceIDs: sets.New[structured.DeviceID](),
 			AggregatedCapacity:       structured.NewConsumedCapacityCollection(),
 		},
+		sharesByDevice:     make(map[structured.DeviceID]int),
 		consumableCapacity: consumableCapacity,
 		poolGenerations:    make(map[poolKey]uint64),
 		takenFingerprints:  make(map[poolKey]uint64),
@@ -107,7 +114,11 @@ func (s *deviceState) holdOfAllocations(allocations []resourceapi.AllocationResu
 func (s *deviceState) take(hold deviceHold) {
 	s.touch(hold, 1)
 	s.allocated.AllocatedDevices.Insert(hold.devices...)
-	s.allocated.AllocatedSharedDeviceIDs.Insert(hold.shared...)
+	for _, id := range hold.shared {
+		deviceID := id.GetDeviceID()
+		s.sharesByDevice[deviceID]++
+		s.allocated.AllocatedSharedDeviceIDs.Insert(deviceID)
+	}
 	for _, c := range hold.capacity {
 		s.allocated.AggregatedCapacity.Insert(c)
 	}
@@ -117,7 +128,13 @@ func (s *deviceState) release(hold deviceHold) {
 	// The sums wrap around, so adding the negation takes the hold out of them.
 	s.touch(hold, ^uint64(0))
 	s.allocated.AllocatedDevices.Delete(hold.devices...)
-	s.allocated.AllocatedSharedDeviceIDs.Delete(hold.shared...)
+	for _, id := range hold.shared {
+		deviceID := id.GetDeviceID()
+		if s.sharesByDevice[deviceID]--; s.sharesByDevice[deviceID] <= 0 {
+			delete(s.sharesByDevice, deviceID)
+			s.allocated.AllocatedSharedDeviceIDs.Delete(deviceID)
+		}
+	}
 	for _, c := range hold.capacity {
 		s.allocated.AggregatedCapacity.Remove(c)
 	}
@@ -151,8 +168,11 @@ func (s *deviceState) touch(hold deviceHold, sign uint64) {
 		pool := poolKey{driver: c.Driver.String(), pool: c.Pool.String()}
 		s.renewPool(pool)
 		parts := []string{"capacity", c.DeviceID.String()}
-		for _, name := range slices.Sorted(maps.Keys(c.ConsumedCapacity)) {
-			parts = append(parts, string(name), c.ConsumedCapacity[name].String())
+		names := slices.SortedFunc(maps.Keys(c.ConsumedCapacity), func(a, b draapi.FullyQualifiedName) int {
+			return cmp.Compare(a.String(), b.String())
+		})
+		for _, name := range names {
+			parts = append(parts, name.String(), c.ConsumedCapacity[name].String())
 		}
 		s.takenFingerprints[pool] += sign * fingerprint(parts...)
 	}

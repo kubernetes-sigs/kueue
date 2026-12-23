@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/informers"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/component-base/featuregate"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -121,7 +122,7 @@ func TestDeviceTaintsMatchUpstreamTracker(t *testing.T) {
 			ruleFactory := informers.NewSharedInformerFactory(clientset, 0)
 			tracker, err := resourceslicetracker.StartTracker(ctx, resourceslicetracker.Options{
 				EnableDeviceTaintRules: true,
-				SliceInformer:          sliceFactory.Resource().V1().ResourceSlices(),
+				SliceInformer:          draapi.NewInformerForResourceSlice(sliceFactory),
 				TaintInformer:          ruleFactory.Resource().V1().DeviceTaintRules(),
 			})
 			if err != nil {
@@ -145,14 +146,30 @@ func TestDeviceTaintsMatchUpstreamTracker(t *testing.T) {
 				func(context.Context) (bool, error) { return tracker.HasSynced(), nil }); err != nil {
 				t.Fatalf("waiting for the upstream tracker to sync: %v", err)
 			}
-			want, err := tracker.ListPatchedResourceSlices()
+			patched, err := tracker.ListPatchedResourceSlices()
 			if err != nil {
 				t.Fatalf("listing patched ResourceSlices: %v", err)
 			}
+			want := make([]*resourceapi.ResourceSlice, len(patched))
+			for i, slice := range patched {
+				want[i] = &resourceapi.ResourceSlice{}
+				if err := draapi.Convert_api_ResourceSlice_To_v1_ResourceSlice(slice, want[i], nil); err != nil {
+					t.Fatalf("converting patched ResourceSlice %q: %v", slice.Name, err)
+				}
+			}
 
+			// The tracker keeps slices in the form of the DRA library, which sets unset
+			// booleans to false on the way back, so Kueue's slices take the same way.
 			got := make([]*resourceapi.ResourceSlice, len(deviceSlices))
 			for i, slice := range deviceSlices {
-				got[i] = applyRulesToSlice(slice, rules)
+				var converted draapi.ResourceSlice
+				if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(applyRulesToSlice(slice, rules), &converted, nil); err != nil {
+					t.Fatalf("converting ResourceSlice %q: %v", slice.Name, err)
+				}
+				got[i] = &resourceapi.ResourceSlice{}
+				if err := draapi.Convert_api_ResourceSlice_To_v1_ResourceSlice(&converted, got[i], nil); err != nil {
+					t.Fatalf("converting ResourceSlice %q back: %v", slice.Name, err)
+				}
 			}
 
 			if diff := cmp.Diff(want, got,

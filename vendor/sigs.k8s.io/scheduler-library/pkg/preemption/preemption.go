@@ -18,18 +18,21 @@
 package preemption
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	upstreampreemption "sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 )
 
 // EvaluateWorkloadPreemption finds the minimal prefix of victims from opts.PotentialVictims
-// that allows the workload to fit and then reprieves unneeded victims in reverse order.
+// (yielded in preemption preference order, most preferred for preemption first) that allows
+// the workload to fit, and then reprieves unneeded victims in reverse preemption preference
+// order (least preferred for preemption first).
 // It uses exponential and binary search (with reprieval disabled) to locate the minimal
 // fitting prefix, followed by a final reprieval pass on the minimal winning prefix.
 // Because exponential search doubles the prefix size at each step, it may pull more
@@ -38,15 +41,16 @@ import (
 // If opts.PreemptionFilter is set, it tracks active victims in the prefix and uses MayFit
 // as a fast pre-check to skip probing prefixes or attempting victim reprievals that cannot
 // satisfy external constraints. When opts.PreemptionFilter is nil, this pre-check is skipped.
-// It returns the last successful PodGroupAssignments along with the victims that were not reprieved.
+// It returns the PodGroupPostFilterResult from the final pass along with the exact caller-provided
+// victims from opts.PotentialVictims that were not reprieved.
 func EvaluateWorkloadPreemption(
 	ctx context.Context,
-	schedFramework *upstreampreemption.PreemptionFramework,
+	schedFramework framework.Framework,
 	podGroupCycleState *framework.CycleState,
 	podGroupInfo fwk.PodGroupInfo,
-	baseSchedulingFunc fwk.PodGroupSchedulingFunc,
+	pgSchedulingFunc fwk.PodGroupSchedulingFunc,
 	opts WorkloadPreemptionOptions,
-) (*fwk.PodGroupAssignments, []PreemptionVictim, *fwk.Status) {
+) (*fwk.PodGroupPostFilterResult, []PreemptionVictim, *fwk.Status) {
 	pm, ok := schedFramework.PreemptionManager().(*prefixPreemptionManager)
 	if !ok {
 		return nil, nil, fwk.AsStatus(fmt.Errorf(
@@ -59,21 +63,11 @@ func EvaluateWorkloadPreemption(
 	pm.preemptionFilter = opts.PreemptionFilter
 	defer pm.reset()
 
-	var lastAssignments *fwk.PodGroupAssignments
-	pgSchedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
-		assignments, status := baseSchedulingFunc(ctx)
-		if status.IsSuccess() {
-			lastAssignments = assignments
-		}
-		return assignments, status
-	}
-
-	probe := func() *fwk.Status {
+	probe := func() (*fwk.PodGroupPostFilterResult, *fwk.Status) {
 		if opts.PreemptionFilter != nil && !opts.PreemptionFilter.MayFit() {
-			return fwk.NewStatus(fwk.Unschedulable)
+			return nil, fwk.NewStatus(fwk.Unschedulable)
 		}
-		_, status := schedFramework.RunPodGroupPostFilterPlugins(ctx, podGroupCycleState, podGroupInfo, pgSchedulingFunc)
-		return status
+		return schedFramework.RunPodGroupPostFilterPlugins(ctx, podGroupCycleState, podGroupInfo, pgSchedulingFunc)
 	}
 
 	// Step 1: Exponential search over opts.PotentialVictims (with allowReprieve = false)
@@ -83,7 +77,7 @@ func EvaluateWorkloadPreemption(
 	found := false
 
 	for v := range opts.PotentialVictims {
-		sv, err := newSimPreemptionVictim(v)
+		sv, err := newSimPreemptionVictim(v, len(pm.victims))
 		if err != nil {
 			return nil, nil, fwk.AsStatus(err)
 		}
@@ -94,7 +88,7 @@ func EvaluateWorkloadPreemption(
 		}
 
 		pm.moveCursor(len(pm.victims))
-		status := probe()
+		_, status := probe()
 		if status.IsError() {
 			return nil, nil, status
 		}
@@ -112,7 +106,7 @@ func EvaluateWorkloadPreemption(
 			return nil, nil, fwk.NewStatus(fwk.Unschedulable)
 		}
 		pm.moveCursor(len(pm.victims))
-		status := probe()
+		_, status := probe()
 		if status.IsError() {
 			return nil, nil, status
 		}
@@ -126,7 +120,7 @@ func EvaluateWorkloadPreemption(
 	for lo+1 < hi {
 		mid := lo + (hi-lo)/2
 		pm.moveCursor(mid)
-		status := probe()
+		_, status := probe()
 		if status.IsError() {
 			return nil, nil, status
 		}
@@ -144,24 +138,25 @@ func EvaluateWorkloadPreemption(
 	// is a potential future optimization if profiling ever indicates a bottleneck.
 	pm.moveCursor(hi)
 	pm.allowReprieve = true
-	status := probe()
+	postFilterResult, status := probe()
 	if status.IsError() {
 		return nil, nil, status
 	}
 	if !status.IsSuccess() {
 		return nil, nil, fwk.NewStatus(fwk.Unschedulable)
 	}
-	return lastAssignments, pm.preemptedVictims(), nil
+	return postFilterResult, pm.preemptedVictims(), nil
 }
 
 // simPreemptionVictim adapts a PreemptionVictim to the framework's PreemptionVictim interface.
 type simPreemptionVictim struct {
 	victim    PreemptionVictim
 	pods      []fwk.PodInfo
+	index     int
 	reprieved bool
 }
 
-var _ upstreampreemption.PreemptionVictim = (*simPreemptionVictim)(nil)
+var _ fwk.PreemptionVictim = (*simPreemptionVictim)(nil)
 
 func validateVictim(v PreemptionVictim) error {
 	if v == nil {
@@ -178,7 +173,7 @@ func validateVictim(v PreemptionVictim) error {
 	return nil
 }
 
-func newSimPreemptionVictim(v PreemptionVictim) (*simPreemptionVictim, error) {
+func newSimPreemptionVictim(v PreemptionVictim, index int) (*simPreemptionVictim, error) {
 	if err := validateVictim(v); err != nil {
 		return nil, err
 	}
@@ -194,6 +189,7 @@ func newSimPreemptionVictim(v PreemptionVictim) (*simPreemptionVictim, error) {
 	return &simPreemptionVictim{
 		victim: v,
 		pods:   podInfos,
+		index:  index,
 	}, nil
 }
 
@@ -207,6 +203,12 @@ func (v *simPreemptionVictim) NumPDBViolations() int {
 	return 0
 }
 
+// Type returns a value which is only used for metrics by the upstream.
+// Since metrics are not registered in scheduler-library, the returned value is not relevant.
+func (v *simPreemptionVictim) Type() fwk.EntityKeyType {
+	return fwk.PodGroupKeyType
+}
+
 // prefixPreemptionManager provides candidate victims and creates a ReprieveFilter
 // for prefix-search and reprieval preemption simulations.
 type prefixPreemptionManager struct {
@@ -216,12 +218,12 @@ type prefixPreemptionManager struct {
 	allowReprieve    bool
 }
 
-var _ upstreampreemption.PreemptionManager = (*prefixPreemptionManager)(nil)
+var _ fwk.PreemptionManager = (*prefixPreemptionManager)(nil)
 
 // NewPrefixPreemptionManager is the PreemptionManagerFactory that EvaluateWorkloadPreemption requires
-// the PreemptionFramework to be built with. Between EvaluateWorkloadPreemption calls the
+// the Framework to be built with. Between EvaluateWorkloadPreemption calls the
 // PreemptionManager it creates holds no victims and allows no reprieval.
-func NewPrefixPreemptionManager(_ upstreampreemption.Handle) upstreampreemption.PreemptionManager {
+func NewPrefixPreemptionManager(_ fwk.Handle) fwk.PreemptionManager {
 	return &prefixPreemptionManager{}
 }
 
@@ -254,18 +256,31 @@ func (pm *prefixPreemptionManager) moveCursor(target int) {
 func (pm *prefixPreemptionManager) GenerateVictims(
 	_ context.Context,
 	_ fwk.PodGroupInfo,
-) ([]upstreampreemption.PreemptionVictim, *fwk.Status) {
-	res := make([]upstreampreemption.PreemptionVictim, pm.cursor)
+) ([]fwk.PreemptionVictim, *fwk.Status) {
+	res := make([]fwk.PreemptionVictim, pm.cursor)
 	for i := range pm.cursor {
 		res[i] = pm.victims[i]
 	}
 	return res, nil
 }
 
+// CompareVictimSets compares set1 and set2 lexicographically by victim index, where a smaller
+// index in pm.victims is more preferred to preempt.
+func (pm *prefixPreemptionManager) CompareVictimSets(
+	_ context.Context,
+	set1, set2 []fwk.PreemptionVictim,
+) int {
+	// Callers pass both sets in reverse GenerateVictims order (descending by index),
+	// so comparing from the start avoids preempting higher-index victims first.
+	return slices.CompareFunc(set1, set2, func(a, b fwk.PreemptionVictim) int {
+		return cmp.Compare(a.(*simPreemptionVictim).index, b.(*simPreemptionVictim).index)
+	})
+}
+
 func (pm *prefixPreemptionManager) NewReprieveFilter(
 	_ context.Context,
-	_ []upstreampreemption.PreemptionVictim,
-) upstreampreemption.ReprieveFilter {
+	_ []fwk.PreemptionVictim,
+) fwk.ReprieveFilter {
 	return &workloadReprieveFilter{
 		allowReprieve: pm.allowReprieve,
 		filter:        pm.preemptionFilter,
@@ -274,7 +289,7 @@ func (pm *prefixPreemptionManager) NewReprieveFilter(
 
 // Executor returns a PreemptionExecutor that actuates nothing, because simulations only report
 // the victims to the caller.
-func (pm *prefixPreemptionManager) Executor() upstreampreemption.PreemptionExecutor {
+func (pm *prefixPreemptionManager) Executor() fwk.PreemptionExecutor {
 	return &noopExecutor{}
 }
 
@@ -295,11 +310,11 @@ type workloadReprieveFilter struct {
 	filter        PreemptionFilter
 }
 
-var _ upstreampreemption.ReprieveFilter = (*workloadReprieveFilter)(nil)
+var _ fwk.ReprieveFilter = (*workloadReprieveFilter)(nil)
 
 func (rf *workloadReprieveFilter) ShouldAttemptReprieval(
 	_ context.Context,
-	victim upstreampreemption.PreemptionVictim,
+	victim fwk.PreemptionVictim,
 ) (bool, error) {
 	if !rf.allowReprieve {
 		return false, nil
@@ -319,7 +334,7 @@ func (rf *workloadReprieveFilter) ShouldAttemptReprieval(
 
 func (rf *workloadReprieveFilter) OnVictimReprieved(
 	_ context.Context,
-	victim upstreampreemption.PreemptionVictim,
+	victim fwk.PreemptionVictim,
 ) error {
 	sv, ok := victim.(*simPreemptionVictim)
 	if !ok {
@@ -336,7 +351,7 @@ func (rf *workloadReprieveFilter) OnVictimReprieved(
 // prefixPreemptionManager.Executor.
 type noopExecutor struct{}
 
-var _ upstreampreemption.PreemptionExecutor = &noopExecutor{}
+var _ fwk.PreemptionExecutor = &noopExecutor{}
 
 // IsPodRunningPreemption is a no-op implementation of IsPodRunningPreemption from PreemptionExecutor interface.
 func (s *noopExecutor) IsPodRunningPreemption(_ types.UID) bool {
@@ -354,11 +369,11 @@ func (s *noopExecutor) IsPodGroupWaitingForVictims(_ fwk.PodGroupInfo) bool {
 }
 
 // ActuatePodPreemption is a no-op implementation of ActuatePodPreemption from PreemptionExecutor interface.
-func (s *noopExecutor) ActuatePodPreemption(_ context.Context, _ upstreampreemption.PreemptionCandidate, _ *v1.Pod, _ string) *fwk.Status {
+func (s *noopExecutor) ActuatePodPreemption(_ context.Context, _ fwk.PreemptionCandidate, _ *v1.Pod, _ string) *fwk.Status {
 	return nil
 }
 
 // ActuatePodGroupPreemption is a no-op implementation of ActuatePodGroupPreemption from PreemptionExecutor interface.
-func (s *noopExecutor) ActuatePodGroupPreemption(_ context.Context, _ upstreampreemption.PreemptionCandidate, _ fwk.PodGroupInfo, _ string) *fwk.Status {
+func (s *noopExecutor) ActuatePodGroupPreemption(_ context.Context, _ fwk.PreemptionCandidate, _ fwk.PodGroupInfo, _ string) *fwk.Status {
 	return nil
 }

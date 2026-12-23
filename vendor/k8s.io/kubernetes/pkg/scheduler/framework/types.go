@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -27,8 +28,6 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
-	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -45,11 +44,14 @@ import (
 
 var generation int64
 
+// ErrStalePodGeneration indicates that a pod's spec generation changed between scheduling and binding.
+var ErrStalePodGeneration = errors.New("pod spec changed during scheduling")
+
 var (
 	// basicActionTypes is a list of basic ActionTypes.
 	basicActionTypes = []fwk.ActionType{fwk.Add, fwk.Delete, fwk.Update}
 	// podActionTypes is a list of ActionTypes that are only applicable for Pod events.
-	podActionTypes = []fwk.ActionType{fwk.UpdatePodLabel, fwk.UpdatePodScaleDown, fwk.UpdatePodScaleUp, fwk.UpdatePodToleration, fwk.UpdatePodSchedulingGatesEliminated, fwk.UpdatePodGeneratedResourceClaim}
+	podActionTypes = []fwk.ActionType{fwk.UpdatePodLabel, fwk.UpdatePodScaleDown, fwk.UpdatePodToleration, fwk.UpdatePodSchedulingGatesEliminated, fwk.UpdatePodGeneratedResourceClaim}
 	// nodeActionTypes is a list of ActionTypes that are only applicable for Node events.
 	nodeActionTypes = []fwk.ActionType{fwk.UpdateNodeAllocatable, fwk.UpdateNodeLabel, fwk.UpdateNodeTaint, fwk.UpdateNodeCondition, fwk.UpdateNodeAnnotation, fwk.UpdateNodeDeclaredFeature, fwk.UpdateNodePreemptionPolicy}
 )
@@ -78,7 +80,7 @@ var (
 
 // AllClusterEventLabels returns all possible cluster event labels given to the metrics.
 func AllClusterEventLabels() []string {
-	labels := []string{UnschedulableTimeout, ForceActivate}
+	labels := []string{UnschedulableTimeout, ForceActivate, AssignedPodResize}
 	for _, r := range allResources {
 		for _, a := range basicActionTypes {
 			labels = append(labels, fwk.ClusterEvent{Resource: r, ActionType: a}.Label())
@@ -375,7 +377,7 @@ func (n *NodeInfo) AddPodInfo(podInfo fwk.PodInfo) {
 	if utilfeature.DefaultFeatureGate.Enabled(features.InterPodAffinityHostnameFastPath) && podWithRequiredNonHostScopedAntiAffinity(podInfo.GetPod()) {
 		n.PodsWithRequiredNonHostScopedAntiAffinity = append(n.PodsWithRequiredNonHostScopedAntiAffinity, podInfo)
 	}
-	n.update(podInfo, 1)
+	n.update(podInfo, true /* add */)
 }
 
 // AddPod is a wrapper around AddPodInfo.
@@ -452,33 +454,71 @@ func (n *NodeInfo) RemovePod(logger klog.Logger, pod *v1.Pod) error {
 
 	var removedPod fwk.PodInfo
 	if n.Pods, removedPod = removeFromSlice(logger, n.Pods, k); removedPod != nil {
-		n.update(removedPod, -1)
+		n.update(removedPod, false /* add */)
 		return nil
 	}
 	return fmt.Errorf("no corresponding pod %s in pods of node %s", pod.Name, n.node.Name)
 }
 
-// update node info based on the pod, and sign.
-// The sign will be set to `+1` when AddPod and to `-1` when RemovePod.
-func (n *NodeInfo) update(podInfo fwk.PodInfo, sign int64) {
+// update updates NodeInfo when AddPodInfo adds a pod or RemovePod removes a pod.
+func (n *NodeInfo) update(podInfo fwk.PodInfo, add bool) {
+	n.updateRequested(podInfo, add)
+	n.updateUsedPorts(podInfo.GetPod(), add)
+	n.updatePVCRefCounts(podInfo.GetPod(), add)
+	n.Generation = nextGeneration()
+}
+
+// updateRequested updates Requested and NonZeroRequested for a pod addition or removal.
+func (n *NodeInfo) updateRequested(podInfo fwk.PodInfo, add bool) {
+	if !add && n.requestedSaturated() {
+		// Saturation loses the exact sum, so rebuild from the remaining pods in n.Pods.
+		n.recomputeRequested()
+		return
+	}
+
 	podResource := podInfo.CalculateResource()
-	n.Requested.MilliCPU += sign * podResource.Resource.GetMilliCPU()
-	n.Requested.Memory += sign * podResource.Resource.GetMemory()
-	n.Requested.EphemeralStorage += sign * podResource.Resource.GetEphemeralStorage()
-	if n.Requested.ScalarResources == nil && len(podResource.Resource.GetScalarResources()) > 0 {
+	n.Requested.MilliCPU = addOrSub(n.Requested.MilliCPU, podResource.Resource.GetMilliCPU(), add)
+	n.Requested.Memory = addOrSub(n.Requested.Memory, podResource.Resource.GetMemory(), add)
+	n.Requested.EphemeralStorage = addOrSub(n.Requested.EphemeralStorage, podResource.Resource.GetEphemeralStorage(), add)
+	scalars := podResource.Resource.GetScalarResources()
+	if n.Requested.ScalarResources == nil && len(scalars) > 0 {
 		n.Requested.ScalarResources = map[v1.ResourceName]int64{}
 	}
-	for rName, rQuant := range podResource.Resource.GetScalarResources() {
-		n.Requested.ScalarResources[rName] += sign * rQuant
+	for rName, rQuant := range scalars {
+		n.Requested.ScalarResources[rName] = addOrSub(n.Requested.ScalarResources[rName], rQuant, add)
 	}
-	n.NonZeroRequested.MilliCPU += sign * podResource.Non0CPU
-	n.NonZeroRequested.Memory += sign * podResource.Non0Mem
+	n.NonZeroRequested.MilliCPU = addOrSub(n.NonZeroRequested.MilliCPU, podResource.Non0CPU, add)
+	n.NonZeroRequested.Memory = addOrSub(n.NonZeroRequested.Memory, podResource.Non0Mem, add)
+}
 
-	// Consume ports when pod added or release ports when pod removed.
-	n.updateUsedPorts(podInfo.GetPod(), sign > 0)
-	n.updatePVCRefCounts(podInfo.GetPod(), sign > 0)
+// requestedSaturated reports whether any total kept by updateRequested is at math.MaxInt64.
+func (n *NodeInfo) requestedSaturated() bool {
+	if n.Requested.MilliCPU == math.MaxInt64 ||
+		n.Requested.Memory == math.MaxInt64 ||
+		n.Requested.EphemeralStorage == math.MaxInt64 ||
+		n.NonZeroRequested.MilliCPU == math.MaxInt64 ||
+		n.NonZeroRequested.Memory == math.MaxInt64 {
+		return true
+	}
+	for _, v := range n.Requested.ScalarResources {
+		if v == math.MaxInt64 {
+			return true
+		}
+	}
+	return false
+}
 
-	n.Generation = nextGeneration()
+// recomputeRequested rebuilds Requested and NonZeroRequested from the pods in n.Pods.
+func (n *NodeInfo) recomputeRequested() {
+	n.Requested.MilliCPU = 0
+	n.Requested.Memory = 0
+	n.Requested.EphemeralStorage = 0
+	clear(n.Requested.ScalarResources)
+	n.NonZeroRequested.MilliCPU = 0
+	n.NonZeroRequested.Memory = 0
+	for _, p := range n.Pods {
+		n.updateRequested(p, true /* add */)
+	}
 }
 
 // updateUsedPorts updates the UsedPorts of NodeInfo.
@@ -543,13 +583,15 @@ type QueuedEntityInfo interface {
 	GetNamespace() string
 	// ForEachPodInfo iterates over all QueuedPodInfos in the entity and applies the function fn.
 	// If fn returns false, the iteration stops.
-	ForEachPodInfo(fn func(pInfo *QueuedPodInfo) bool)
+	ForEachPodInfo() iter.Seq[*QueuedPodInfo]
 	// Update updates the specified pod in the entity and returns the updated QueuedPodInfo.
 	Update(pod *v1.Pod) (*QueuedPodInfo, error)
 	// Gated returns true if the entity is gated by any plugin at PreEnqueue.
 	Gated() bool
 	// Size returns the number of pods in the entity.
 	Size() int
+	// IsResize returns true if the entity represents a deferred in-place pod resize.
+	IsResize() bool
 	// IncAttempts increments the number of schedule attempts in QueueingParams.
 	IncAttempts()
 	// SetInitialAttemptTimestamp sets the initial attempt timestamp in QueueingParams.
@@ -564,6 +606,8 @@ type QueuedEntityInfo interface {
 	GetFlushTimestamp() time.Time
 	// SetFlushTimestamp sets the FlushTimestamp in QueueingParams.
 	SetFlushTimestamp(t time.Time)
+	// HasPodsWithPendingPlugins returns true if any pod in the entity has pending plugins.
+	HasPodsWithPendingPlugins() bool
 }
 
 // QueueingParams holds parameters related to the queueing status and history of an entity
@@ -612,8 +656,8 @@ type QueueingParams struct {
 	// It shouldn't be updated once initialized. It's used to record the e2e scheduling
 	// latency for an entity.
 	InitialAttemptTimestamp *time.Time
-	// UnschedulablePlugins records the plugin names that the entity failed with Unschedulable or UnschedulableAndUnresolvable status
-	// at specific extension points: PreFilter, Filter, Reserve, or Permit (WaitOnPermit).
+	// UnschedulablePlugins records the plugin names that the entity failed with Wait, Unschedulable or UnschedulableAndUnresolvable status
+	// at specific extension points: PreFilter, Filter, Reserve, Permit (WaitOnPermit) or PlacementFeasible.
 	// If entities are rejected at other extension points,
 	// they're assumed to be unexpected errors (e.g., temporal network issue, plugin implementation issue, etc)
 	// and retried soon after a backoff period.
@@ -704,8 +748,15 @@ func (pqi *QueuedPodInfo) Type() fwk.EntityKeyType {
 	return fwk.PodKeyType
 }
 
-func (pqi *QueuedPodInfo) ForEachPodInfo(fn func(pInfo *QueuedPodInfo) bool) {
-	_ = fn(pqi)
+func (pqi *QueuedPodInfo) IsResize() bool {
+	return utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) &&
+		resourcehelper.IsPodResizeDeferred(pqi.Pod)
+}
+
+func (pqi *QueuedPodInfo) ForEachPodInfo() iter.Seq[*QueuedPodInfo] {
+	return func(yield func(*QueuedPodInfo) bool) {
+		_ = yield(pqi)
+	}
 }
 
 // Update updates the pod in QueuedPodInfo and clears the cached PodSignature,
@@ -778,70 +829,68 @@ func (pqi *QueuedPodInfo) SetFlushTimestamp(t time.Time) {
 	pqi.FlushTimestamp = t
 }
 
+func (pqi *QueuedPodInfo) HasPodsWithPendingPlugins() bool {
+	return pqi.PendingPlugins.Len() > 0
+}
+
 // QueuedPodGroupInfo is a PodGroupInfo wrapper with additional information related to
 // the pod group's status in the scheduling queue and stores all queued pods from that pod group.
 type QueuedPodGroupInfo struct {
 	*PodGroupInfo
 	QueueingParams
-	// QueuedPodInfos are the pod group pods that are currently queued.
+	// queuedPodInfos are the pod group pods that are currently queued.
 	// This map is keyed by pod group keys in the same format as framework.PodGroupKey function.
 	// Its values are slices of corresponding leaf pod group's queued pods.
 	// The order of the pods in the slice is deterministic and based on the priority and timestamp.
-	QueuedPodInfos map[fwk.EntityKey][]*QueuedPodInfo
+	//
+	// QueuedPodGroupInfo has to keep it in sync with the pods' metadata
+	// in podsWithPendingPlugins and with the leaf pod groups' UnscheduledPods.
+	// Use AddPod, Update and RemovePod to mutate it, and PodInfosForGroup, ForEachPodInfo
+	// or ForEachGroupAndPodInfos to read it.
+	queuedPodInfos map[fwk.EntityKey][]*QueuedPodInfo
+	// podsWithPendingPlugins stores pod names for pods in this pod group that have pending plugins.
+	podsWithPendingPlugins sets.Set[string]
 }
 
 func (pgqi *QueuedPodGroupInfo) Type() fwk.EntityKeyType {
-	return fwk.PodGroupKeyType
+	return pgqi.PodGroupInfo.GetType()
+}
+
+func (pgqi *QueuedPodGroupInfo) IsResize() bool {
+	return false
 }
 
 // AddPod adds a pod to the queued pod group info, if the pod belongs to the pod group.
 // In case of hierarchy, we need to go to all leaf PodGroups.
 func (pgqi *QueuedPodGroupInfo) AddPod(pInfo *QueuedPodInfo) {
-	if pInfo.Pod.Namespace != pgqi.GetNamespace() {
-		return
-	}
-
-	if pgqi.GetPodGroup() == nil && pgqi.GetCompositePodGroup() == nil {
-		return
-	}
-
-	if pInfo.Pod.Spec.SchedulingGroup == nil || pInfo.Pod.Spec.SchedulingGroup.PodGroupName == nil {
-		return
-	}
-
-	leafPG, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, *pInfo.Pod.Spec.SchedulingGroup.PodGroupName)
+	key := fwk.PodGroupKey(pInfo.Pod.Namespace, *pInfo.Pod.Spec.SchedulingGroup.PodGroupName)
+	leafPG, _ := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, key)
 	if leafPG == nil {
 		return
 	}
 
-	if pgqi.QueuedPodInfos == nil {
-		pgqi.QueuedPodInfos = make(map[fwk.EntityKey][]*QueuedPodInfo)
+	if pgqi.queuedPodInfos == nil {
+		pgqi.queuedPodInfos = make(map[fwk.EntityKey][]*QueuedPodInfo)
 	}
 
-	key := fwk.PodGroupKey(leafPG.Namespace, leafPG.Name)
-	index, _ := slices.BinarySearchFunc(pgqi.QueuedPodInfos[key], pInfo, PodGroupMemberPodsOrderingFunc)
+	index, _ := slices.BinarySearchFunc(pgqi.queuedPodInfos[key], pInfo, PodGroupMemberPodsOrderingFunc)
 
-	pgqi.QueuedPodInfos[key] = slices.Insert(pgqi.QueuedPodInfos[key], index, pInfo)
+	pgqi.queuedPodInfos[key] = slices.Insert(pgqi.queuedPodInfos[key], index, pInfo)
 	leafPG.UnscheduledPods = slices.Insert(leafPG.UnscheduledPods, index, pInfo.Pod)
+
+	if pInfo.PendingPlugins.Len() > 0 {
+		if pgqi.podsWithPendingPlugins == nil {
+			pgqi.podsWithPendingPlugins = sets.New[string]()
+		}
+		pgqi.podsWithPendingPlugins.Insert(pInfo.Pod.Name)
+	}
 }
 
 // RemovePod removes a pod from the queued pod group info, if the pod belongs to the pod group.
 // In case of hierarchy, we need to go to all leaf PodGroups.
 func (pgqi *QueuedPodGroupInfo) RemovePod(pod *v1.Pod) *QueuedPodInfo {
-	if pod.Namespace != pgqi.GetNamespace() {
-		return nil
-	}
-
-	if pgqi.QueuedPodInfos == nil {
-		return nil
-	}
-
-	if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
-		return nil
-	}
-
 	key := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
-	list, exists := pgqi.QueuedPodInfos[key]
+	list, exists := pgqi.queuedPodInfos[key]
 	if !exists {
 		return nil
 	}
@@ -850,16 +899,23 @@ func (pgqi *QueuedPodGroupInfo) RemovePod(pod *v1.Pod) *QueuedPodInfo {
 	for i, p := range list {
 		if p.Pod.Name == pod.Name && p.Pod.Namespace == pod.Namespace {
 			removed = p
-			pgqi.QueuedPodInfos[key] = slices.Delete(list, i, i+1)
-			if len(pgqi.QueuedPodInfos[key]) == 0 {
-				delete(pgqi.QueuedPodInfos, key)
+			pgqi.queuedPodInfos[key] = slices.Delete(list, i, i+1)
+			if len(pgqi.queuedPodInfos[key]) == 0 {
+				delete(pgqi.queuedPodInfos, key)
+				if len(pgqi.queuedPodInfos) == 0 {
+					pgqi.queuedPodInfos = nil
+				}
 			}
 			break
 		}
 	}
 
+	if removed != nil {
+		pgqi.removePodPendingPlugins(removed)
+	}
+
 	// Remove from leaf UnscheduledPods
-	leafPG, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, *pod.Spec.SchedulingGroup.PodGroupName)
+	leafPG, _ := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, key)
 	if leafPG == nil {
 		return removed
 	}
@@ -867,6 +923,9 @@ func (pgqi *QueuedPodGroupInfo) RemovePod(pod *v1.Pod) *QueuedPodInfo {
 	for i, p := range leafPG.UnscheduledPods {
 		if p.Name == pod.Name && p.Namespace == pod.Namespace {
 			leafPG.UnscheduledPods = slices.Delete(leafPG.UnscheduledPods, i, i+1)
+			if len(leafPG.UnscheduledPods) == 0 {
+				leafPG.UnscheduledPods = nil
+			}
 			break
 		}
 	}
@@ -874,16 +933,21 @@ func (pgqi *QueuedPodGroupInfo) RemovePod(pod *v1.Pod) *QueuedPodInfo {
 	return removed
 }
 
-func (pgqi *QueuedPodGroupInfo) HasQueuedPodInfos() bool {
-	if len(pgqi.QueuedPodInfos) == 0 {
-		return false
-	}
-	for _, list := range pgqi.QueuedPodInfos {
-		if len(list) > 0 {
-			return true
+func (pgqi *QueuedPodGroupInfo) removePodPendingPlugins(pInfo *QueuedPodInfo) {
+	if pInfo.PendingPlugins.Len() > 0 {
+		pgqi.podsWithPendingPlugins.Delete(pInfo.Pod.Name)
+		if len(pgqi.podsWithPendingPlugins) == 0 {
+			pgqi.podsWithPendingPlugins = nil
 		}
 	}
-	return false
+}
+
+func (pgqi *QueuedPodGroupInfo) HasPodsWithPendingPlugins() bool {
+	return pgqi.podsWithPendingPlugins.Len() > 0
+}
+
+func (pgqi *QueuedPodGroupInfo) HasQueuedPodInfos() bool {
+	return len(pgqi.queuedPodInfos) > 0
 }
 
 // PodGroupMemberPodsOrderingFunc orders pod group member pods by priority (descending),
@@ -920,11 +984,36 @@ func PodGroupMemberPodsOrderingFunc(a, b *QueuedPodInfo) int {
 	return 0
 }
 
-func (pgqi *QueuedPodGroupInfo) ForEachPodInfo(fn func(pInfo *QueuedPodInfo) bool) {
-	for _, list := range pgqi.QueuedPodInfos {
-		for _, pInfo := range list {
-			ok := fn(pInfo)
-			if !ok {
+func (pgqi *QueuedPodGroupInfo) ForEachPodInfo() iter.Seq[*QueuedPodInfo] {
+	return func(yield func(*QueuedPodInfo) bool) {
+		for _, list := range pgqi.queuedPodInfos {
+			for _, pInfo := range list {
+				if !yield(pInfo) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// PodInfosForGroup returns the queued pods of the leaf pod group identified by key,
+// ordered by PodGroupMemberPodsOrderingFunc. It returns nil if the pod group has no queued pods.
+//
+// The returned slice aliases the internal storage and must be treated as read-only:
+// use AddPod, RemovePod or Update to mutate the pod group.
+func (pgqi *QueuedPodGroupInfo) PodInfosForGroup(key fwk.EntityKey) []*QueuedPodInfo {
+	return pgqi.queuedPodInfos[key]
+}
+
+// ForEachGroupAndPodInfos iterates over the leaf pod groups that have queued pods,
+// yielding the pod group key and its queued pods.
+//
+// The yielded slices alias the internal storage and must be treated as read-only:
+// use AddPod, RemovePod or Update to mutate the pod group.
+func (pgqi *QueuedPodGroupInfo) ForEachGroupAndPodInfos() iter.Seq2[fwk.EntityKey, []*QueuedPodInfo] {
+	return func(yield func(fwk.EntityKey, []*QueuedPodInfo) bool) {
+		for key, list := range pgqi.queuedPodInfos {
+			if !yield(key, list) {
 				return
 			}
 		}
@@ -932,16 +1021,8 @@ func (pgqi *QueuedPodGroupInfo) ForEachPodInfo(fn func(pInfo *QueuedPodInfo) boo
 }
 
 func (pgqi *QueuedPodGroupInfo) Update(pod *v1.Pod) (*QueuedPodInfo, error) {
-	if pgqi.QueuedPodInfos == nil {
-		return nil, fmt.Errorf("pod %s/%s to update not found in the queued group info", pod.Namespace, pod.Name)
-	}
-
-	if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
-		return nil, fmt.Errorf("pod %s/%s to update not found in the queued group info", pod.Namespace, pod.Name)
-	}
-
 	key := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
-	list, exists := pgqi.QueuedPodInfos[key]
+	list, exists := pgqi.queuedPodInfos[key]
 	if !exists {
 		return nil, fmt.Errorf("pod %s/%s to update not found in the queued group info", pod.Namespace, pod.Name)
 	}
@@ -952,7 +1033,7 @@ func (pgqi *QueuedPodGroupInfo) Update(pod *v1.Pod) (*QueuedPodInfo, error) {
 		}
 		err := pInfo.PodInfo.Update(pod)
 
-		leafPG, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, *pod.Spec.SchedulingGroup.PodGroupName)
+		leafPG, _ := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, key)
 		if leafPG != nil {
 			for i, p := range leafPG.UnscheduledPods {
 				if p.Name == pod.Name && p.Namespace == pod.Namespace {
@@ -972,20 +1053,9 @@ func (pgqi *QueuedPodGroupInfo) Gated() bool {
 	return pgqi.QueueingParams.GatingPlugin != ""
 }
 
-// GetPriority returns the pod group's priority.
-func (pgqi *QueuedPodGroupInfo) GetPriority() int32 {
-	if pgqi.PodGroup != nil {
-		return schedutil.PodGroupPriority(pgqi.PodGroup)
-	}
-	if pgqi.CompositePodGroup != nil {
-		return schedutil.CompositePodGroupPriority(pgqi.CompositePodGroup)
-	}
-	return 0
-}
-
 func (pgqi *QueuedPodGroupInfo) Size() int {
 	size := 0
-	for _, pInfos := range pgqi.QueuedPodInfos {
+	for _, pInfos := range pgqi.queuedPodInfos {
 		size += len(pInfos)
 	}
 	return size
@@ -993,10 +1063,8 @@ func (pgqi *QueuedPodGroupInfo) Size() int {
 
 func (pgqi *QueuedPodGroupInfo) IncAttempts() {
 	pgqi.Attempts++
-	for _, pInfos := range pgqi.QueuedPodInfos {
-		for _, pInfo := range pInfos {
-			pInfo.IncAttempts()
-		}
+	for pInfo := range pgqi.ForEachPodInfo() {
+		pInfo.IncAttempts()
 	}
 }
 
@@ -1007,19 +1075,15 @@ func (pgqi *QueuedPodGroupInfo) SetInitialAttemptTimestamp(t time.Time) {
 	// A new pod might get added to the pod group, even after the initial
 	// attempt timestamp has been set. We need to always try to set the initial
 	// attempt timestamp for all member pods.
-	for _, pInfos := range pgqi.QueuedPodInfos {
-		for _, pInfo := range pInfos {
-			pInfo.SetInitialAttemptTimestamp(t)
-		}
+	for pInfo := range pgqi.ForEachPodInfo() {
+		pInfo.SetInitialAttemptTimestamp(t)
 	}
 }
 
 func (pgqi *QueuedPodGroupInfo) SetWasFlushedFromUnschedulable(flushed bool) {
 	pgqi.WasFlushedFromUnschedulable = flushed
-	for _, pInfos := range pgqi.QueuedPodInfos {
-		for _, pInfo := range pInfos {
-			pInfo.SetWasFlushedFromUnschedulable(flushed)
-		}
+	for pInfo := range pgqi.ForEachPodInfo() {
+		pInfo.SetWasFlushedFromUnschedulable(flushed)
 	}
 }
 
@@ -1041,52 +1105,49 @@ func (pgqi *QueuedPodGroupInfo) SetFlushTimestamp(t time.Time) {
 	pgqi.FlushTimestamp = t
 }
 
-// AddPodGroup adds a pod group to the queued pod group info hierarchy.
-func (pgqi *QueuedPodGroupInfo) AddPodGroup(pg *schedulingv1beta1.PodGroup) {
-	// We only add non-root pod groups to the hierarchy, because the root
-	// pod group is already present in the hierarchy.
-	if !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) || pg.Spec.ParentCompositePodGroupName == nil {
+// AddSubtree adds a subtree to the queued pod group info hierarchy and maintains its order.
+// It shouldn't be called when the QueuedPodGroupInfo's root is a PodGroup (not CompositePodGroup).
+func (pgqi *QueuedPodGroupInfo) AddSubtree(subtree *PodGroupInfo) {
+	parentKey, ok := subtree.GetParentKey()
+	if !ok {
 		return
 	}
 
-	parent, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, *pg.Spec.ParentCompositePodGroupName)
-	if parent != nil && parent.GetCompositePodGroup() != nil {
-		for _, child := range parent.Children {
-			if child.GetName() == pg.Name {
+	parent, _ := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, parentKey)
+	if parent != nil {
+		for _, child := range parent.children {
+			if child.GetKey() == subtree.GetKey() {
 				return
 			}
 		}
-		pgInfo := &PodGroupInfo{
-			Namespace: pg.Namespace,
-			Name:      pg.Name,
-			Type:      fwk.PodGroupKeyType,
-			PodGroup:  pg,
-			Children:  make([]*PodGroupInfo, 0),
-		}
-		parent.Children = append(parent.Children, pgInfo)
+		parent.children = append(parent.children, subtree)
+		parent.sortChildren()
 	}
 }
 
-// UpdatePodGroup updates a pod group in the queued pod group info hierarchy.
-func (pgqi *QueuedPodGroupInfo) UpdatePodGroup(pg *schedulingv1beta1.PodGroup) {
-	node, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, pg.Name)
-	if node != nil && node.GetPodGroup() != nil {
-		node.PodGroup = pg
+// UpdateGenericPodGroup updates a generic pod group in the queued pod group info hierarchy.
+func (pgqi *QueuedPodGroupInfo) UpdateGenericPodGroup(gpg *fwk.GenericPodGroup) {
+	node, _ := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, gpg.GetKey())
+	if node != nil {
+		node.GenericPodGroup = gpg
 	}
 }
 
-// RemovePodGroup removes a pod group from the queued pod group info hierarchy.
-// It returns a slice of all pods within the hierarchy of the removed pod group.
-func (pgqi *QueuedPodGroupInfo) RemovePodGroup(pg *schedulingv1beta1.PodGroup) []*QueuedPodInfo {
-	node, parent := findNodeAndParent(pgqi.PodGroupInfo, nil, pg.Name)
+// RemoveGenericPodGroup removes a generic pod group from the queued pod group info hierarchy.
+// It returns a slice of all pods within the hierarchy of the removed pod group / composite pod group.
+func (pgqi *QueuedPodGroupInfo) RemoveGenericPodGroup(gpg *fwk.GenericPodGroup) []*QueuedPodInfo {
+	node, parent := findTreeNodeAndParent(pgqi.PodGroupInfo, nil, gpg.GetKey())
 	if node == nil {
 		return nil
 	}
 
 	if parent != nil {
-		for i, child := range parent.Children {
-			if child.GetName() == pg.Name {
-				parent.Children = append(parent.Children[:i], parent.Children[i+1:]...)
+		for i, child := range parent.children {
+			if child.GetKey() == gpg.GetKey() {
+				parent.children = slices.Delete(parent.children, i, i+1)
+				if len(parent.children) == 0 {
+					parent.children = nil
+				}
 				break
 			}
 		}
@@ -1095,188 +1156,115 @@ func (pgqi *QueuedPodGroupInfo) RemovePodGroup(pg *schedulingv1beta1.PodGroup) [
 	return pgqi.deleteSubtreePods(node)
 }
 
-// AddCompositePodGroup adds a composite pod group to the queued pod group info hierarchy.
-func (pgqi *QueuedPodGroupInfo) AddCompositePodGroup(cpg *schedulingv1alpha3.CompositePodGroup, subtree *PodGroupInfo) {
-	if cpg.Spec.ParentCompositePodGroupName == nil {
-		return
-	}
-
-	parent, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, *cpg.Spec.ParentCompositePodGroupName)
-	if parent != nil && parent.GetCompositePodGroup() != nil {
-		for _, child := range parent.Children {
-			if child.GetName() == cpg.Name {
-				return
-			}
-		}
-		parent.Children = append(parent.Children, subtree)
-	}
-}
-
-// UpdateCompositePodGroup updates a composite pod group in the queued pod group info hierarchy.
-func (pgqi *QueuedPodGroupInfo) UpdateCompositePodGroup(cpg *schedulingv1alpha3.CompositePodGroup) {
-	node, _ := findNodeAndParent(pgqi.PodGroupInfo, nil, cpg.Name)
-	if node != nil && node.GetCompositePodGroup() != nil {
-		node.CompositePodGroup = cpg
-	}
-}
-
-// RemoveCompositePodGroup removes a composite pod group from the queued pod group info hierarchy.
-// It returns a slice of all pods within the hierarchy of the removed composite pod group.
-func (pgqi *QueuedPodGroupInfo) RemoveCompositePodGroup(cpg *schedulingv1alpha3.CompositePodGroup) []*QueuedPodInfo {
-	node, parent := findNodeAndParent(pgqi.PodGroupInfo, nil, cpg.Name)
-	if node == nil {
-		return nil
-	}
-
-	if parent != nil {
-		for i, child := range parent.Children {
-			if child.GetName() == cpg.Name {
-				parent.Children = append(parent.Children[:i], parent.Children[i+1:]...)
-				break
-			}
-		}
-	}
-
-	return pgqi.deleteSubtreePods(node)
-}
-
-// findNodeAndParent uses DFS to find a node by name in the hierarchy.
+// findTreeNodeAndParent uses DFS to find a tree node by EntityKey in the hierarchy.
 // It returns the target node and its parent. If the target is the root, parent is nil.
-func findNodeAndParent(curr, parent *PodGroupInfo, name string) (*PodGroupInfo, *PodGroupInfo) {
-	if curr.GetName() == name {
+// The target may be a leaf podgroup or a composite podgroup.
+func findTreeNodeAndParent(curr, parent *PodGroupInfo, key fwk.EntityKey) (*PodGroupInfo, *PodGroupInfo) {
+	if curr.GetKey() == key {
 		return curr, parent
 	}
-	if curr.GetCompositePodGroup() != nil {
-		for _, child := range curr.Children {
-			if n, p := findNodeAndParent(child, curr, name); n != nil {
-				return n, p
-			}
+	for _, child := range curr.children {
+		if n, p := findTreeNodeAndParent(child, curr, key); n != nil {
+			return n, p
 		}
 	}
 	return nil, nil
 }
 
 // deleteSubtreePods recursively traverses the subtree starting at the given node and removes
-// all encountered PodGroups from the pgqi.QueuedPodInfos map.
+// all encountered PodGroups from the pgqi.queuedPodInfos map.
 // It returns a flat slice of all QueuedPodInfo elements that were successfully removed.
 func (pgqi *QueuedPodGroupInfo) deleteSubtreePods(curr *PodGroupInfo) []*QueuedPodInfo {
-	removedPods := make([]*QueuedPodInfo, 0)
-	if curr.GetPodGroup() != nil {
-		key := fwk.PodGroupKey(curr.Namespace, curr.Name)
-		if pods, ok := pgqi.QueuedPodInfos[key]; ok {
+	var removedPods []*QueuedPodInfo
+	if curr.GetType() == fwk.PodGroupKeyType {
+		curr.UnscheduledPods = nil
+		key := fwk.PodGroupKey(curr.GetNamespace(), curr.GetName())
+		if pods, ok := pgqi.queuedPodInfos[key]; ok {
 			removedPods = append(removedPods, pods...)
-			delete(pgqi.QueuedPodInfos, key)
+			for _, pInfo := range pods {
+				pgqi.removePodPendingPlugins(pInfo)
+			}
+			delete(pgqi.queuedPodInfos, key)
+			if len(pgqi.queuedPodInfos) == 0 {
+				pgqi.queuedPodInfos = nil
+			}
 		}
+		return removedPods
 	}
-	for _, child := range curr.Children {
+	for _, child := range curr.children {
 		removedPods = append(removedPods, pgqi.deleteSubtreePods(child)...)
 	}
 	return removedPods
 }
 
-func newQueuedPodGroupInfo(pg *schedulingv1beta1.PodGroup) *QueuedPodGroupInfo {
-	return &QueuedPodGroupInfo{
-		PodGroupInfo: &PodGroupInfo{
-			Namespace: pg.Namespace,
-			Name:      pg.Name,
-			Type:      fwk.PodGroupKeyType,
-			PodGroup:  pg,
-			Children:  make([]*PodGroupInfo, 0),
-		},
-		QueuedPodInfos: make(map[fwk.EntityKey][]*QueuedPodInfo),
-	}
-}
-
-// PodGroupInfo is a wrapper around the PodGroup API object together with a list of pods that belong to the pod group.
-// Typically used as an input to pod group scheduling cycle plugins.
+// PodGroupInfo enriches GenericPodGroup with information about pod group hierarchy.
+// For PodGroups, it contains a list of unscheduled pods.
+// For CompositePodGroups, it contains a list of children.
+// This type is typically used as an input to pod group scheduling cycle plugins.
 type PodGroupInfo struct {
-	// Namespace is a namespace of this pod group.
-	Namespace string
-	// Name is a name of this pod group.
-	Name string
-	// Type is a type of the pod group: either composite pod group or pod group.
-	Type fwk.EntityKeyType
+	*fwk.GenericPodGroup
 	// UnscheduledPods are pods that are currently being considered for scheduling.
 	// It can be useful to also retrieve the scheduled (assumed or assigned) pods.
 	// PodGroupManager.PodGroupState can be used for that.
 	// The order of the pods is deterministic and based on signature, priority and timestamp.
 	// Only leaf pod groups have unscheduled pods.
 	UnscheduledPods []*v1.Pod
-	// PodGroup is a PodGroup API object.
-	PodGroup *schedulingv1beta1.PodGroup
-	// CompositePodGroup is a CompositePodGroup API object.
-	// It should be set only when CompositePodGroup feature is enabled.
-	CompositePodGroup *schedulingv1alpha3.CompositePodGroup
-	// Children are the child pod groups of this pod group. Only composite pod groups have children.
-	Children []*PodGroupInfo
+	// children are the child pod groups of this pod group. Only composite pod groups have children.
+	// children must be initialized or mutated via dedicated methods (e.g. NewPodGroupInfo).
+	// To read children, use Children() or GetChildren().
+	children []*PodGroupInfo
 }
 
-func (pgi *PodGroupInfo) GetName() string {
-	return pgi.Name
+// NewPodGroupInfo returns a PodGroupInfo for GenericPodGroup and given children, ordered by creation timestamp, name, and entity type.
+// Callers must not retain or mutate the children slice, since NewPodGroupInfo doesn't create a copy but takes ownership of it.
+func NewPodGroupInfo(gpg *fwk.GenericPodGroup, children ...*PodGroupInfo) *PodGroupInfo {
+	pgi := &PodGroupInfo{GenericPodGroup: gpg, children: children}
+	pgi.sortChildren()
+	return pgi
 }
 
-func (pgi *PodGroupInfo) GetNamespace() string {
-	return pgi.Namespace
-}
-
-func (pgi *PodGroupInfo) GetType() fwk.EntityKeyType {
-	return pgi.Type
-}
-
-func (pgi *PodGroupInfo) GetKey() string {
-	return fmt.Sprintf("%s/%s/%s", pgi.Type, pgi.Namespace, pgi.Name)
-}
-
-// GetUnscheduledPods returns the unscheduled pods for this pod group.
+// GetAllUnscheduledPods returns the unscheduled pods for this pod group.
 // For composite pod groups, this method recursively aggregates the unscheduled pods
 // from all leaf pod groups in the hierarchy.
-func (pgi *PodGroupInfo) GetUnscheduledPods() []*v1.Pod {
+func (pgi *PodGroupInfo) GetAllUnscheduledPods() []*v1.Pod {
 	if pgi.PodGroup != nil {
 		return pgi.UnscheduledPods
 	}
 	var pods []*v1.Pod
-	for _, child := range pgi.Children {
-		pods = append(pods, child.GetUnscheduledPods()...)
+	for _, child := range pgi.children {
+		pods = append(pods, child.GetAllUnscheduledPods()...)
 	}
 	return pods
 }
 
-func (pgi *PodGroupInfo) GetPodGroup() *schedulingv1beta1.PodGroup {
-	return pgi.PodGroup
+// Children returns the child pod groups of this pod group, ordered by creation timestamp, name, and entity type.
+//
+// The returned slice aliases the internal storage and must be treated as read-only.
+// children must be initialized or mutated via dedicated methods (e.g. NewPodGroupInfo).
+func (pgi *PodGroupInfo) Children() []*PodGroupInfo {
+	return pgi.children
 }
 
-func (pgi *PodGroupInfo) GetCompositePodGroup() *schedulingv1alpha3.CompositePodGroup {
-	return pgi.CompositePodGroup
-}
-
+// GetChildren returns the child pod groups of this pod group, ordered by creation timestamp, name, and entity type.
+//
+// The returned slice is a copy of the children, typed as fwk.PodGroupInfo and must be treated as read-only.
+// children must be initialized or mutated via dedicated methods (e.g. NewPodGroupInfo).
 func (pgi *PodGroupInfo) GetChildren() []fwk.PodGroupInfo {
-	if len(pgi.Children) == 0 {
+	if len(pgi.children) == 0 {
 		return nil
 	}
-	children := make([]fwk.PodGroupInfo, len(pgi.Children))
-	for i, child := range pgi.GetChildGroups() {
+	children := make([]fwk.PodGroupInfo, len(pgi.children))
+	for i, child := range pgi.children {
 		children[i] = child
 	}
 	return children
 }
 
-func (pgi *PodGroupInfo) GetCreationTimestamp() time.Time {
-	if pgi.PodGroup != nil {
-		return pgi.PodGroup.CreationTimestamp.Time
-	}
-	return pgi.CompositePodGroup.CreationTimestamp.Time
-}
-
-func (pgi *PodGroupInfo) GetChildGroups() []*PodGroupInfo {
-	if pgi.CompositePodGroup == nil {
-		// Only CompositePodGroups have children groups.
-		return nil
-	}
-	result := make([]*PodGroupInfo, len(pgi.Children))
-	copy(result, pgi.Children)
-	// Sort the children by creation timestamp. If timestamps are equal, compare the child groups
-	// by their names to have a tie-breaker that enforces deterministic order.
-	slices.SortFunc(result, func(a, b *PodGroupInfo) int {
+// sortChildren sorts the children of this composite pod group in-place by creation
+// timestamp, then name, then entity type to have a tie-breaker that enforces deterministic order.
+// Leaf pod groups have no children, so this is a no-op for them.
+func (pgi *PodGroupInfo) sortChildren() {
+	slices.SortFunc(pgi.children, func(a, b *PodGroupInfo) int {
 		aTime := a.GetCreationTimestamp()
 		bTime := b.GetCreationTimestamp()
 		if aTime.Before(bTime) {
@@ -1285,14 +1273,18 @@ func (pgi *PodGroupInfo) GetChildGroups() []*PodGroupInfo {
 		if aTime.After(bTime) {
 			return 1
 		}
-		if a.Name < b.Name {
+		if a.GetName() < b.GetName() {
 			return -1
-		} else if a.Name > b.Name {
+		} else if a.GetName() > b.GetName() {
+			return 1
+		}
+		if a.GetType() < b.GetType() {
+			return -1
+		} else if a.GetType() > b.GetType() {
 			return 1
 		}
 		return 0
 	})
-	return result
 }
 
 // PodInfo is a wrapper to a Pod with additional pre-computed information to
@@ -1305,8 +1297,7 @@ type PodInfo struct {
 	PreferredAffinityTerms     []fwk.WeightedAffinityTerm
 	PreferredAntiAffinityTerms []fwk.WeightedAffinityTerm
 	// cachedResource contains precomputed resources for Pod (podResource).
-	// The value can change only if InPlacePodVerticalScaling is enabled.
-	// In that case, the whole PodInfo object is recreated (for assigned pods in cache).
+	// When a pod is resized in-place, the whole PodInfo object is recreated (for assigned pods in cache).
 	// cachedResource contains a podResource, computed when adding a scheduled pod to NodeInfo.
 	// When removing a pod from a NodeInfo, i.e. finding victims for preemption or removing a pod from a cluster,
 	// cachedResource is used instead, what provides a noticeable performance boost.
@@ -1377,31 +1368,29 @@ func (pi *PodInfo) CalculateResource() fwk.PodResource {
 	if pi.cachedResource != nil {
 		return *pi.cachedResource
 	}
-	inPlacePodVerticalScalingEnabled := utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling)
 	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)
 	inPlacePodLevelResourcesVerticalScalingEnabled := utilfeature.DefaultMutableFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling)
-	nodeAllocatableResourcesDRAEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources)
+	// An unbound pod's status entries are stale, so only bound and assumed pods count them.
+	// TODO(pravk03): Count the extra node allocatable resources of nominated pods too. A nominated pod
+	// is unbound, and its entries for the nominated node are only in the cycle state of the preemption
+	// attempt, so the node does not hold them for it.
+	nodeAllocatableResourcesDRAEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) && pi.Pod.Spec.NodeName != ""
 
 	requests := resourcehelper.PodRequests(pi.Pod, resourcehelper.PodResourcesOptions{
-		UseStatusResources: inPlacePodVerticalScalingEnabled,
+		UseStatusResources: true,
 		InPlacePodLevelResourcesVerticalScalingEnabled: inPlacePodLevelResourcesVerticalScalingEnabled,
 		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-		SkipPodLevelResources:                    !podLevelResourcesEnabled,
-		UseDRANodeAllocatableResourceClaimStatus: nodeAllocatableResourcesDRAEnabled,
+		SkipPodLevelResources:            !podLevelResourcesEnabled,
+		UseExtraNodeAllocatableResources: nodeAllocatableResourcesDRAEnabled,
 	})
-	isPodLevelResourcesSet := podLevelResourcesEnabled && resourcehelper.IsPodLevelRequestsSet(pi.Pod)
-	nonMissingContainerRequests := getNonMissingContainerRequests(requests, isPodLevelResourcesSet)
-	non0Requests := requests
-	if len(nonMissingContainerRequests) > 0 {
-		non0Requests = resourcehelper.PodRequests(pi.Pod, resourcehelper.PodResourcesOptions{
-			UseStatusResources: inPlacePodVerticalScalingEnabled,
-			InPlacePodLevelResourcesVerticalScalingEnabled: inPlacePodLevelResourcesVerticalScalingEnabled,
-			// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-			SkipPodLevelResources:                    !podLevelResourcesEnabled,
-			NonMissingContainerRequests:              nonMissingContainerRequests,
-			UseDRANodeAllocatableResourceClaimStatus: nodeAllocatableResourcesDRAEnabled,
-		})
-	}
+	non0Requests := resourcehelper.PodRequests(pi.Pod, resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+		InPlacePodLevelResourcesVerticalScalingEnabled: inPlacePodLevelResourcesVerticalScalingEnabled,
+		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
+		SkipPodLevelResources:            !podLevelResourcesEnabled,
+		NonMissingContainerRequests:      getNonMissingContainerRequests(),
+		UseExtraNodeAllocatableResources: nodeAllocatableResourcesDRAEnabled,
+	})
 	non0CPU := non0Requests[v1.ResourceCPU]
 	non0Mem := non0Requests[v1.ResourceMemory]
 
@@ -1607,6 +1596,25 @@ func NewResource(rl v1.ResourceList) *Resource {
 	return r
 }
 
+// SaturatingAdd returns a + b for non-negative totals, capping at math.MaxInt64
+// instead of wrapping; a wrapped total would misreport the node as having spare capacity.
+func SaturatingAdd(a, b int64) int64 {
+	sum := a + b
+	if a > 0 && b > 0 && sum < 0 {
+		return math.MaxInt64
+	}
+	return sum
+}
+
+// addOrSub adds b to a with SaturatingAdd, or subtracts it when add is false.
+// The subtract stays exact because updateRequested rebuilds a saturated total instead.
+func addOrSub(a, b int64, add bool) int64 {
+	if add {
+		return SaturatingAdd(a, b)
+	}
+	return a - b
+}
+
 // Add adds ResourceList into Resource.
 func (r *Resource) Add(rl v1.ResourceList) {
 	if r == nil {
@@ -1704,54 +1712,16 @@ func NewNodeInfo(pods ...*v1.Pod) *NodeInfo {
 }
 
 // getNonMissingContainerRequests returns the default non-zero CPU and memory
-// requests for a container that the scheduler uses when container-level and
-// pod-level requests are not set for a resource. It returns a ResourceList that
-// includes these default non-zero requests, which are essential for the
-// scheduler to function correctly.
-// The method's behavior depends on whether pod-level resources are set or not:
-// 1. When the pod level resources are not set, the method returns a ResourceList
-// with the following defaults:
-//   - CPU: schedutil.DefaultMilliCPURequest
-//   - Memory: schedutil.DefaultMemoryRequest
-//
-// These defaults ensure that each container has a minimum resource request,
-// allowing the scheduler to aggregate these requests and find a suitable node
-// for the pod.
-//
-// 2. When the pod level resources are set, if a CPU or memory request is
-// missing at the container-level *and* at the pod-level, the corresponding
-// default value (schedutil.DefaultMilliCPURequest or schedutil.DefaultMemoryRequest)
-// is included in the returned ResourceList.
-// Note that these default values are not set in the Pod object itself, they are only used
-// by the scheduler during node selection.
-func getNonMissingContainerRequests(requests v1.ResourceList, podLevelResourcesSet bool) v1.ResourceList {
-	if !podLevelResourcesSet {
-		return v1.ResourceList{
-			v1.ResourceCPU:    *resource.NewMilliQuantity(schedutil.DefaultMilliCPURequest, resource.DecimalSI),
-			v1.ResourceMemory: *resource.NewQuantity(schedutil.DefaultMemoryRequest, resource.DecimalSI),
-		}
+// requests that the scheduler substitutes for missing container-level requests
+// when computing Non0CPU and Non0Mem. Pod-level requests, where set, take
+// precedence over the container aggregate, so these defaults only matter for
+// resources without a pod-level request.
+// The defaults are not set on the Pod object; they are used only for scoring.
+func getNonMissingContainerRequests() v1.ResourceList {
+	return v1.ResourceList{
+		v1.ResourceCPU:    *resource.NewMilliQuantity(schedutil.DefaultMilliCPURequest, resource.DecimalSI),
+		v1.ResourceMemory: *resource.NewQuantity(schedutil.DefaultMemoryRequest, resource.DecimalSI),
 	}
-
-	nonMissingContainerRequests := make(v1.ResourceList, 2)
-	// DefaultMilliCPURequest serves as the fallback value when both
-	// pod-level and container-level CPU requests are not set.
-	// Note that the apiserver defaulting logic will propagate a non-zero
-	// container-level CPU request to the pod level if a pod-level request
-	// is not explicitly set.
-	if _, exists := requests[v1.ResourceCPU]; !exists {
-		nonMissingContainerRequests[v1.ResourceCPU] = *resource.NewMilliQuantity(schedutil.DefaultMilliCPURequest, resource.DecimalSI)
-	}
-
-	// DefaultMemoryRequest serves as the fallback value when both
-	// pod-level and container-level CPU requests are unspecified.
-	// Note that the apiserver defaulting logic will propagate a non-zero
-	// container-level memory request to the pod level if a pod-level request
-	// is not explicitly set.
-	if _, exists := requests[v1.ResourceMemory]; !exists {
-		nonMissingContainerRequests[v1.ResourceMemory] = *resource.NewQuantity(schedutil.DefaultMemoryRequest, resource.DecimalSI)
-	}
-	return nonMissingContainerRequests
-
 }
 
 // GetPodKey returns the string key of a pod.
