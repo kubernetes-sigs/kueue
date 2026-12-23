@@ -1418,9 +1418,9 @@ See [Expressing `spec.preemption` in a `PreemptionConfig`](#expressing-specpreem
 
 - **Preemption reason:** Victims of `Configurable` rules get `ConfigurablePreemption` (with the config name in `Evicted.underlyingCause`), whereas victims of `BuiltIn` rules keep the reasons of `spec.preemption`.
 - **Partial preemption:** Victims of `Configurable` rules are always evicted whole; `PartialPreemption` does not shrink them (see [KEP-975](../975-partial-preemption/README.md)).
-- **Per-resource borrowing:** For `Configurable` rules, `quota: BorrowingFromSharedCohort` checks that the workload uses a resource its ClusterQueue is actually borrowing.
-  A `BuiltIn` rule under classical preemption only checks that the workload uses a needed resource and that its ClusterQueue borrows a needed resource.
-- **Queue-order timestamp:** With `PrioritySortingWithinCohort` off, `BuiltIn` (and `spec.preemption`) victims with the `InCohortReclaimWhileBorrowing` reason get a later queue-order timestamp, which `sinceQueueOrder` reads; victims of `Configurable` rules do not.
+- **Per-resource borrowing (classical `BuiltIn` only):** For `Configurable` rules (and `BuiltIn` rules under global Fair Sharing), `quota: BorrowingFromSharedCohort` requires a single needed resource that is simultaneously used by the candidate workload and borrowed by its ClusterQueue and every intermediate Cohort below the shared ancestor Cohort.
+  A `BuiltIn` rule under classical preemption preserves classical preemption's looser check: it only verifies that the candidate uses *some* needed resource and that its ClusterQueue and each intermediate Cohort below the shared ancestor Cohort borrow *some* needed resource (not necessarily the same one).
+- **Queue-order timestamp:** With `PrioritySortingWithinCohort` disabled, Kueue bumps the queue-order timestamp of `InCohortReclaimWhileBorrowing` victims to keep them behind the preemptor (also affecting `sinceQueueOrder`); `Configurable` victims use reason `ConfigurablePreemption`, so they do not get this bump.
 
 #### Quota Selectors (`quota`) (since v0.22)
 
@@ -1444,7 +1444,7 @@ The `quota` selector filters preemption candidates in other ClusterQueues based 
 **Evaluation details:**
 
 - **Candidate borrowing follows the simulation:** `BorrowingFromSharedCohort` is re-checked as each candidate is picked for both `Configurable` and `BuiltIn` rules (classical and Fair Sharing)—once simulated evictions bring a ClusterQueue (or any Cohort between it and the LCA) back within its nominal quota, its remaining workloads stop matching.
-  Under `BuiltIn` Fair Sharing (as with `Configurable` rules), this re-evaluation checks per-resource borrowing from a shared ancestor Cohort; under `BuiltIn` classical preemption, it checks that the workload uses a needed resource and that its ClusterQueue (and Cohorts below the LCA) borrows a needed resource.
+  Under `BuiltIn` Fair Sharing (as with `Configurable` rules), this check requires the same needed resource to be used by the workload and borrowed from a shared ancestor Cohort (by its ClusterQueue and every intermediate Cohort below it); under `BuiltIn` classical preemption, the workload only needs to use *some* needed resource and each node on that path only needs to borrow *some* needed resource (not necessarily the same one).
 - **Preemptor subtree fit evaluation:** For `BuiltIn` rules (both classical and Fair Sharing), whether the preemptor workload fits within the nominal quota of a preemptor subtree (`BorrowingFromPreemptorSubtree`) is decided once at the start of each pass before any simulated eviction.
   For `Configurable` rules, it is re-checked after each picked candidate against the updated simulated state.
 - **Preemptor ClusterQueue borrowing:** Matching `BorrowingFromPreemptorSubtree` does not require the preemptor's own ClusterQueue to stay within its nominal quota when an ancestor Cohort below the LCA covers the workload; whether preemption is allowed when the preemptor ClusterQueue borrows depends on the pass's `preemptorBorrowing` policy (for example, `preemptorBorrowing: Allowed`).
@@ -1550,10 +1550,15 @@ Passes always run in the listed order (see [Known Differences](#known-difference
 
 #### Known Differences from `spec.preemption`
 
-A `PreemptionConfig` built from the BuiltIn rules and passes in [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) runs the same algorithm as `spec.preemption`, with one difference:
+A `PreemptionConfig` built from the `BuiltIn` rules and passes in [SPEC_PREEMPTION_TRANSLATION.md](SPEC_PREEMPTION_TRANSLATION.md) runs the same algorithm as `spec.preemption`, with one difference:
 
-- **Order of the classical attempts:** Classical preemption decides at the start of the search which attempts run, and in which order based on the preemptor ClusterQueue state, whereas passes run in the order the PreemptionConfig lists them, whatever that state is.
-Especially for `borrowWithinCohort: Never` if preemptor ClusterQueue is below nominal quota in every needed resource, and other ClusterQueues have candidates, none of them through hierarchical reclaim classical preemption first tires non-borrowing attempt and borrowing one. In other circumstances, for example available candidates through hierarchical reclaim - the borrowing attempt is prefered first.
+- **Fixed order of classical passes:** Classical preemption chooses dynamically at the start of each search which attempts to run and in what order based on the preemptor ClusterQueue's state and available candidates, whereas `PreemptionConfig` always evaluates `spec.passes` in their listed order.
+  In particular, with `borrowWithinCohort.policy: Never` (the default):
+  - When the preemptor ClusterQueue is below nominal quota in every needed resource and other ClusterQueues have candidates—none of them eligible through hierarchical reclaim—classical preemption tries the **non-borrowing** attempt first and the **borrowing** attempt second.
+  - Otherwise (for example, when hierarchical reclaim candidates are available, or when the preemptor ClusterQueue is already at or above nominal quota), classical preemption prefers the **borrowing** attempt first (or runs it exclusively).
+
+  Because a `PreemptionConfig` uses a fixed pass order (such as `borrowing` then `non-borrowing`), victim selection can differ in the first case, and the `non-borrowing` pass may still run as a fallback after `borrowing` fails.
+  Closing this gap with conditional passes is left for Beta evaluation (see [Passes and Quota Conditions](#passes-and-quota-conditions)).
 
 #### Workload Requeuing When No Candidates Are Available
 If a workload cannot be admitted due to current preemption config (for example `timeConstraints.execution.minSeconds`), the candidate-finder computes a retry time indicating when candidate searching can be retried. When this timestamp elapses, Kueue moves the workload from the inadmissible queue back to the active queue, so scheduling can proceed.
@@ -1701,7 +1706,7 @@ to implement this enhancement.
 1. Preemption Evaluator:
    - Uses only rules that are applicable according to the trigger.
    - Collects candidates from multiple rules and deduplicates.
-   - Tests each candidate selector.
+   - Tests for each candidate selector.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules, and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
