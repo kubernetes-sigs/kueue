@@ -96,8 +96,6 @@ spec:
         - mountPath: /tmp/k8s-webhook-server/serving-certs
           name: cert
           readOnly: true
-        - mountPath: /visibility
-          name: visibility
         - mountPath: /visibility-certs
           name: visibility-certs
           readOnly: true
@@ -108,6 +106,8 @@ spec:
         - mountPath: /etc/kueue/metrics/certs
           name: metrics-certs
           readOnly: true
+        - mountPath: /visibility
+          name: visibility
         {{- end }}
       securityContext:
         {{- toYaml .Values.controllerManager.manager.podSecurityContext | nindent 8 }}
@@ -164,10 +164,6 @@ spec:
             path: tls.crt
           - key: tls.key
             path: tls.key
-      {{- else }}
-      {{- /* Deprecated: unused, kept so a downgraded Kueue can write its self-signed certificate here. Remove in 0.22. */}}
-      - name: visibility
-        emptyDir: {}
       {{- end }}
       - name: visibility-certs
         secret:
