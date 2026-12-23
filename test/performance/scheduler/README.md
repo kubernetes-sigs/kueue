@@ -254,7 +254,7 @@ SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 SCALA
 
 ### TAS scenarios for refill
 
-Two TAS configs exercise refill where topology placement decides admission. They have no `rangespec.yaml`
+Two TAS configs exercise refill with and without topology contention. They have no `rangespec.yaml`
 and no make target of their own; run them through `SCALABILITY_TAS_GENERATOR_CONFIG`:
 
 - `configs/tas-contended/generator.yaml`: 16 ClusterQueues whose nominal quota adds up to twice the topology's
