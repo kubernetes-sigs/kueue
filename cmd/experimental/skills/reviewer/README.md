@@ -33,6 +33,22 @@ Run the selected skills in parallel, one agent per domain or standalone skill.
 Domain skills and `code-eval` read their own rule files, so do not read those rules
 in advance.
 
+## Attributing skills
+
+So that a maintainer can tell which skill to revisit when a review looks wrong,
+every review names the skills it used:
+
+1. Prefix each finding with the skill that produced it, for example
+   `[buggy-behavior] ...`.
+2. End the review with one line: `Skills used: <skill>, <skill>`. Use the skill
+   directory names from the table below. Add the sub-rule in parentheses when a
+   finding came from one, for example `code-style (imprecise-names)`.
+3. When the menu skipped options, add a line `Skipped: <skill>, <skill>`.
+4. When no skill was used, write `Skills used: none`.
+
+[code-eval](code-eval/SKILL.md) keeps its fixed report format. Its
+`### Skill:` headings are the attribution, so add no tag or line to that report.
+
 ## Skills
 
 | Skill | Triggers on |
