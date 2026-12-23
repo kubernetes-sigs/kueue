@@ -54,7 +54,7 @@ CLUSTERPROFILE_VERSION = $(call module_version,$(PROJECT_DIR),sigs.k8s.io/cluste
 # go.mod may pin spark-operator to a commit on its main branch, which has no Helm chart or
 # controller image. Dropping the pre-release suffix gives the release that e2e installs.
 SPARKOPERATOR_VERSION = $(firstword $(subst -, ,$(call module_version,$(PROJECT_DIR),github.com/kubeflow/spark-operator/v2)))
-CERTMANAGER_VERSION = $(call module_version,$(PROJECT_DIR),github.com/cert-manager/cert-manager)
+CERTMANAGER_VERSION = $(call module_version,$(TOOLS_DIR),github.com/cert-manager/cert-manager)
 DRA_EXAMPLE_DRIVER_VERSION = $(call module_version,$(TOOLS_DIR),sigs.k8s.io/dra-example-driver)
 
 GOLANGCI_LINT = $(BIN_DIR)/golangci-lint

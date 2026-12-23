@@ -26,14 +26,6 @@ github.com/blang/semver/v4
 # github.com/cenkalti/backoff/v5 v5.0.3
 ## explicit; go 1.23
 github.com/cenkalti/backoff/v5
-# github.com/cert-manager/cert-manager v1.21.3
-## explicit; go 1.26.0
-github.com/cert-manager/cert-manager/pkg/apis/acme
-github.com/cert-manager/cert-manager/pkg/apis/acme/v1
-github.com/cert-manager/cert-manager/pkg/apis/certmanager
-github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1
-github.com/cert-manager/cert-manager/pkg/apis/meta
-github.com/cert-manager/cert-manager/pkg/apis/meta/v1
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
