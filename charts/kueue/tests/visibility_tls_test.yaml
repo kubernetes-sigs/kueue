@@ -59,15 +59,15 @@ tests:
             name: visibility-certs
             readOnly: true
 
-  - it: should keep the deprecated visibility emptyDir for downgrades
+  - it: should not mount the deprecated visibility emptyDir when cert-manager is disabled
     template: manager/manager.yaml
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: visibility
             emptyDir: {}
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             mountPath: /visibility
@@ -85,3 +85,8 @@ tests:
             secret:
               defaultMode: 420
               secretName: RELEASE-NAME-kueue-visibility-server-cert
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /visibility
+            name: visibility

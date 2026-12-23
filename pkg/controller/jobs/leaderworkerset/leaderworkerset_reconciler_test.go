@@ -2217,7 +2217,7 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
-		"should backfill queue-name on an already adopted pod": {
+		"should not modify already adopted pod": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -2227,8 +2227,6 @@ func TestReconciler(t *testing.T) {
 					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
 					Obj(),
 			},
-			// Migration case: the pod was already adopted but carries a stale queue name,
-			// because it came from a template the webhook never stamped.
 			pods: []corev1.Pod{
 				*testingjobspod.MakePod("pod1", testNS).
 					OwnerReference(testSTS, stsGVK).
@@ -2257,7 +2255,7 @@ func TestReconciler(t *testing.T) {
 					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
 					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
 					ManagedByKueueLabel().
-					Queue("queue").
+					Queue("old-queue").
 					GroupNameLabel(GetWorkloadName(testLWS, testLWS, "0")).
 					GroupTotalCount("1").
 					PrebuiltWorkloadLabel(GetWorkloadName(testLWS, testLWS, "0")).
@@ -2299,7 +2297,7 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
-		"should not backfill queue-name on an ungated pod": {
+		"should adopt pod without setting queue-name": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -2309,87 +2307,6 @@ func TestReconciler(t *testing.T) {
 					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
 					Obj(),
 			},
-			// The pod is already ungated, so the pod webhook rejects a queue-name
-			// change as immutable. Leave it alone: it is running and does not need it.
-			pods: []corev1.Pod{
-				*testingjobspod.MakePod("pod1", testNS).
-					OwnerReference(testSTS, stsGVK).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
-					ManagedByKueueLabel().
-					GroupNameLabel(GetWorkloadName(testLWS, testLWS, "0")).
-					GroupTotalCount("1").
-					PrebuiltWorkloadLabel(GetWorkloadName(testLWS, testLWS, "0")).
-					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
-					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
-					KueueFinalizer().
-					Obj(),
-			},
-			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
-				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
-					UID(testLWS).
-					Queue("queue").
-					Obj(),
-			},
-			wantPods: []corev1.Pod{
-				*testingjobspod.MakePod("pod1", testNS).
-					OwnerReference(testSTS, stsGVK).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
-					ManagedByKueueLabel().
-					GroupNameLabel(GetWorkloadName(testLWS, testLWS, "0")).
-					GroupTotalCount("1").
-					PrebuiltWorkloadLabel(GetWorkloadName(testLWS, testLWS, "0")).
-					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
-					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
-					KueueFinalizer().
-					Obj(),
-			},
-			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
-					JobUID(testLWS).
-					OwnerReference(gvk, testLWS, testLWS).
-					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
-					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
-					Annotation(constants.JobOwnerNameAnnotation, testLWS).
-					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
-					Queue("queue").
-					Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-							RestartPolicy("").
-							Image(utiltestingjobs.TestDefaultContainerImage).
-							PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
-							Obj()).
-					Priority(0).
-					Obj(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
-					EventType: corev1.EventTypeNormal,
-					Reason:    jobframework.ReasonCreatedWorkload,
-					Message: fmt.Sprintf(
-						"Created Workload: %s/%s",
-						testNS,
-						GetWorkloadName(testLWS, testLWS, "0"),
-					),
-				},
-			},
-		},
-		"should set queue-name when adopting a pod without it": {
-			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
-				UID(testLWS).
-				Queue("queue").
-				Obj(),
-			statefulSets: []appsv1.StatefulSet{
-				*statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-			},
-			// Migration case: unlike the test above, this pod comes from a template the
-			// webhook never stamped, so the reconciler sets the queue name while adopting
-			// it instead of leaving the pod unlabelled for a later reconcile to backfill.
 			pods: []corev1.Pod{
 				*testingjobspod.MakePod("pod1", testNS).
 					OwnerReference(testSTS, stsGVK).
@@ -2410,7 +2327,6 @@ func TestReconciler(t *testing.T) {
 					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
 					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
 					ManagedByKueueLabel().
-					Queue("queue").
 					GroupNameAnnotation(GetWorkloadName(testLWS, testLWS, "0")).
 					GroupTotalCount("1").
 					PrebuiltWorkloadAnnotation(GetWorkloadName(testLWS, testLWS, "0")).
