@@ -427,6 +427,12 @@ if args[:2] == ["pr", "list"]:
                         self.assertIn(snippet, result.stdout)
                     for snippet in case.want_stderr:
                         self.assertIn(snippet, result.stderr)
+                    if script_name == "prepare_pull.sh" and test_env["NO_PR"]:
+                        for step in target_cfg.want_steps:
+                            self.assertIn(
+                                f'!!! Could not find open PR for {step}; please link the PR in release issue "Release v0.20.0" (#1) manually.',
+                                result.stdout,
+                            )
                     if (
                         script_name == "prepare_pull.sh"
                         and not test_env["DRY_RUN"]

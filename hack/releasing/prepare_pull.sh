@@ -404,6 +404,7 @@ function update_release_issue() {
   local pr_number="$2"
   local step="$3"
   if [[ -z "${pr_number}" ]]; then
+    echo "!!! Could not find open PR for ${step}; please link the PR in release issue \"${RELEASE_ISSUE_NAME}\" (#${RELEASE_ISSUE_NUMBER}) manually."
     return 0
   fi
   local orig_body body
