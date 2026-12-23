@@ -453,7 +453,8 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 						levels = []string{zoneLabel, rackLabel, corev1.LabelHostname}
 					}
 					fc := cache.NewTASFlavorCache(topologyInformation{Levels: levels}, flavorInformation{TopologyName: "default"})
-					snapshot, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+					nodesSnapshot := cache.nodesCache.snapshot()
+					snapshot, err := fc.snapshot(ctx, log, nodesSnapshot, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -488,7 +489,7 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 					original := wl.Obj().DeepCopy()
 					got := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests,
 						WithWorkloadInfo(workload.NewInfo(log, wl.Obj())),
-						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
+						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodesSnapshot)))
 					if tc.wantFailure != "" {
 						if got["workers"].FailureReason != tc.wantFailure {
 							t.Fatalf("step %d: got failure %q, want %q", step, got["workers"].FailureReason, tc.wantFailure)
