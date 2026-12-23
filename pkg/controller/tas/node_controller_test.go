@@ -315,6 +315,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		wantEvictedLQLabels []string
 		wantEventReason     string
 		wantPatchedPods     []string
+		wantPendingPods     []string
 		// wantTASNodeReplacements is a map of (cluster_queue, result) -> expected
 		// counter value for the tas_node_replacements_total metric.
 		wantTASNodeReplacements map[string]map[string]int
@@ -1026,6 +1027,18 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
+		"Node NotReady, running pod and pending pod pinned by nodeSelector -> Healthy, pending pod not failed": {
+			initObjs: []client.Object{
+				baseNode.Clone().NotReady().
+					Label(corev1.LabelHostname, nodeName).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				basePod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantPendingPods:    []string{pendingPodWithSelector.Name},
+		},
 		"Node NotReady, pod pending (gated by TopologySchedulingGate) -> Unhealthy (immediate)": {
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
@@ -1112,6 +1125,34 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 			wantPatchedPods:    []string{"pending-pod"},
+		},
+		"Node has NoSchedule taint, running pod and pending pod pinned by nodeSelector -> Healthy, pending pod not failed": {
+			initObjs: []client.Object{
+				baseNode.Clone().Ready().
+					Label(corev1.LabelHostname, nodeName).
+					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				basePod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantPendingPods:    []string{pendingPodWithSelector.Name},
+		},
+		"Node has NoSchedule taint, running pod and pending pod pinned by nodeSelector, another Node NotReady -> only the NotReady Node is unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().Ready().
+					Label(corev1.LabelHostname, nodeName).
+					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
+				baseNode.Clone().Name(nodeName2).NotReady().
+					Label(corev1.LabelHostname, nodeName2).Obj(),
+				workloadWithTwoNodes.DeepCopy(),
+				basePod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName2}, {Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName2}},
+			wantPendingPods:    []string{pendingPodWithSelector.Name},
 		},
 		"Node has NoSchedule taint, multiple pending pods, only matching one patched": {
 			initObjs: []client.Object{
@@ -2012,6 +2053,17 @@ func TestNodeFailureReconciler(t *testing.T) {
 				}
 				if targetCond == nil || targetCond.Status != corev1.ConditionTrue || targetCond.Reason != podTerminatedByKueueConditionReason {
 					t.Errorf("Expected %s condition to be True with Reason %s, got %v", podTerminatedByKueueConditionType, podTerminatedByKueueConditionReason, targetCond)
+				}
+			}
+
+			for _, podName := range tc.wantPendingPods {
+				pod := &corev1.Pod{}
+				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
+					t.Errorf("Failed to get pod %s: %v", podName, err)
+					continue
+				}
+				if diff := cmp.Diff(corev1.PodStatus{Phase: corev1.PodPending}, pod.Status); diff != "" {
+					t.Errorf("Unexpected status of pod %s (-want,+got):\n%s", podName, diff)
 				}
 			}
 		})

@@ -366,7 +366,9 @@ taint effects differ in how the Pods stop running:
 - **`NoSchedule`**: A `NoSchedule` taint does not evict already-running Pods, so under the default
   `TASReplaceNodeOnPodTermination` behavior a workload whose Pods keep running on the tainted node
   is left undisturbed, and Kueue triggers recovery only after those Pods stop running there, for
-  example after they are drained manually.
+  example after they are drained manually. Until then, a replacement Pod pinned to the tainted node
+  stays `Pending`, unless the taint is removed or the
+  [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/) `recoveryTimeout` evicts the workload.
 
 In all cases, Kueue replaces the failed node when `TASFailedNodeReplacement` is enabled, or
 evicts the workload if no replacement is possible.
