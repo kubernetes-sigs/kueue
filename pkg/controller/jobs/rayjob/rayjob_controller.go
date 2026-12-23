@@ -281,13 +281,14 @@ func (j *RayJob) PodsReady(ctx context.Context, c client.Client, options ...jobf
 	}
 	// A RayJob cannot make progress without its workers, so the head being
 	// ready is not enough.
+	//
+	// An elastic RayJob must have the workers that the latest admitted Workload
+	// slice granted, so a worker lost after a scale-up is noticed, and workers
+	// removed by partial preemption are not waited for.
+	if target, ok := j.grantedWorkerTarget(ctx, c, jobframework.PodsReadyWorkload(options...)); ok {
+		return status.ReadyWorkerReplicas >= target
+	}
 	if rayutils.IsAutoscalingEnabled(j.Spec.RayClusterSpec) {
-		// A Kueue-managed RayJob can autoscale only as an elastic job. Its
-		// workers must match what the latest admitted Workload slice granted,
-		// so a worker lost after a scale-up is noticed.
-		if target, ok := j.grantedWorkerTarget(ctx, c, jobframework.PodsReadyWorkload(options...)); ok {
-			return status.ReadyWorkerReplicas >= target
-		}
 		// Without an admitted Workload, compare against the floor the cluster
 		// must keep: while scaling up, the autoscaler raises
 		// DesiredWorkerReplicas above the count that is already running.
@@ -302,20 +303,21 @@ func (j *RayJob) PodsReady(ctx context.Context, c client.Client, options ...jobf
 // scale-up slice does not raise the granted count, so a healthy scale-up is not
 // treated as a lost worker; the cap does the same for a scale-down that the
 // Workload does not reflect yet. The cap is per group because the Workload keeps
-// its old counts while one group scales down and another waits to scale up. All
-// counts are in pods (replicas times numOfHosts). It reports false when the
-// Workload is missing, not admitted, or does not cover every worker group, or
-// when the current counts cannot be read.
+// its old counts while one group scales down and another waits to scale up. If
+// the current counts cannot be read, only the total is capped, at
+// DesiredWorkerReplicas. All counts are in pods (replicas times numOfHosts). It
+// reports false when the Workload is missing, not admitted, or does not cover
+// every worker group.
 func (j *RayJob) grantedWorkerTarget(ctx context.Context, c client.Client, wl *kueue.Workload) (int32, bool) {
 	if wl == nil || !jobframework.WorkloadSliceEnabled(j) || !workload.IsAdmitted(wl) || j.Spec.RayClusterSpec == nil {
 		return 0, false
 	}
-	podSets, err := j.PodSets(ctx, c)
-	if err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Reading the current worker counts for PodsReady")
-		return 0, false
+	var wanted workload.PodSetsCounts
+	if podSets, err := j.PodSets(ctx, c); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to read the current worker counts for PodsReady")
+	} else {
+		wanted = workload.ExtractPodSetCounts(podSets)
 	}
-	wanted := workload.ExtractPodSetCounts(podSets)
 	granted := workload.ExtractGrantedPodSetCounts(wl)
 	var target int32
 	for i := range j.Spec.RayClusterSpec.WorkerGroupSpecs {
@@ -329,7 +331,10 @@ func (j *RayJob) grantedWorkerTarget(ctx context.Context, c client.Client, wl *k
 				count = min(count, retained)
 			}
 		}
-		target += min(count, wanted[name])
+		if current, ok := wanted[name]; ok {
+			count = min(count, current)
+		}
+		target += count
 	}
 	return min(target, j.Status.RayClusterStatus.DesiredWorkerReplicas), true
 }

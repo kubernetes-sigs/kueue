@@ -17,6 +17,8 @@ limitations under the License.
 package rayjob
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -28,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -1407,6 +1411,7 @@ func TestPodsReady(t *testing.T) {
 			gateEnabled: false,
 			status: rayv1.RayClusterStatus{
 				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headReady},
 				ReadyWorkerReplicas:   0,
 				DesiredWorkerReplicas: 1,
 			},
@@ -1574,7 +1579,9 @@ func TestPodsReadyElastic(t *testing.T) {
 
 	testCases := map[string]struct {
 		annotations       map[string]string
+		noAutoscaling     bool
 		rayCluster        *rayv1.RayCluster
+		rayClusterErr     error
 		partialPreemption bool
 		workload          *kueue.Workload
 		ready, desired    int32
@@ -1631,6 +1638,44 @@ func TestPodsReadyElastic(t *testing.T) {
 			ready:       5, desired: 7,
 			want: false,
 		},
+		"partial preemption lowers the target without autoscaling": {
+			annotations:       elastic,
+			noAutoscaling:     true,
+			partialPreemption: true,
+			workload:          makeWorkload(granted{small: 3, multi: 4, smallRetain: new(int32(1)), admitted: true}),
+			ready:             5, desired: 7,
+			want: true,
+		},
+		"a retained worker lost without autoscaling": {
+			annotations:       elastic,
+			noAutoscaling:     true,
+			partialPreemption: true,
+			workload:          makeWorkload(granted{small: 3, multi: 4, smallRetain: new(int32(1)), admitted: true}),
+			ready:             4, desired: 7,
+			want: false,
+		},
+		"without autoscaling and without a workload all desired workers are needed": {
+			annotations:   elastic,
+			noAutoscaling: true,
+			ready:         6, desired: 7,
+			want: false,
+		},
+		"a lost worker is noticed when the RayCluster cannot be read": {
+			annotations:   elastic,
+			workload:      makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			rayCluster:    makeRayCluster(3, 2),
+			rayClusterErr: errors.New("read failed"),
+			ready:         6, desired: 7,
+			want: false,
+		},
+		"all granted workers ready when the RayCluster cannot be read": {
+			annotations:   elastic,
+			workload:      makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			rayCluster:    makeRayCluster(3, 2),
+			rayClusterErr: errors.New("read failed"),
+			ready:         7, desired: 7,
+			want: true,
+		},
 		"no workload: the floor is used": {
 			annotations: elastic,
 			ready:       2, desired: 7,
@@ -1661,9 +1706,18 @@ func TestPodsReadyElastic(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
 			clientBuilder := utiltesting.NewClientBuilder(rayv1.AddToScheme)
+			if tc.rayClusterErr != nil {
+				clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return tc.rayClusterErr
+					},
+				})
+			}
+			spec := rayClusterSpec.DeepCopy()
+			spec.EnableInTreeAutoscaling = new(!tc.noAutoscaling)
 			job := &RayJob{
 				Name: "job", Namespace: "ns",
-				Spec: rayv1.RayJobSpec{RayClusterSpec: rayClusterSpec},
+				Spec: rayv1.RayJobSpec{RayClusterSpec: spec},
 				Status: rayv1.RayJobStatus{RayClusterStatus: rayv1.RayClusterStatus{
 					State:                 rayv1.Ready,
 					Conditions:            []metav1.Condition{headReady},
