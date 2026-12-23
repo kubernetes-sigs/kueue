@@ -597,7 +597,7 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 // decides on the same snapshot it recorded, rather than listing them again.
 func (j *SparkApplication) numExecutorsFrom(da sparkv1beta2.DynamicAllocation, pods executorPods) int32 {
 	initialTarget := j.initialExecutorTarget(da)
-	count, ready, maxID, failedIDs := pods.active, pods.ready, pods.maxID, pods.failedIDs
+	count := pods.active
 	// The driver creates its initial executors in batches, so fewer executors before
 	// it has created them all are not a scale-down. Spark numbers the executors of a
 	// submission from 1 and never reuses an ID, so the highest executor ID is the
@@ -609,11 +609,11 @@ func (j *SparkApplication) numExecutorsFrom(da sparkv1beta2.DynamicAllocation, p
 	// executor with a new, higher ID, so failed executors do not count as created.
 	// Once the starting executors have started, the ramp-up is over and failures
 	// no longer matter here.
-	created := max(j.recordedMaxExecutorID(), maxID)
+	created := max(j.recordedMaxExecutorID(), pods.maxID)
 	// A driver that is stopping or has stopped creates no replacements, so the
 	// failed executors are not subtracted and the count follows the active pods.
 	if !j.executorsStarted() && !j.driverStopped() {
-		created = max(0, created-len(failedIDs))
+		created = max(0, created-len(pods.failedIDs))
 	}
 	createdAll := created >= int(j.startingExecutors(da))
 	if !createdAll && created <= int(count) {
@@ -621,7 +621,7 @@ func (j *SparkApplication) numExecutorsFrom(da sparkv1beta2.DynamicAllocation, p
 		// quota for good: the driver can lower its target after the failure, and
 		// then creates no replacement. Once every remaining executor is ready and
 		// none is pending, nothing is starting, so the count follows the executors.
-		if !j.unreplacedFailure(da, count, ready, failedIDs) {
+		if !j.unreplacedFailure(da, count, pods.ready, pods.failedIDs) {
 			return initialTarget
 		}
 	}

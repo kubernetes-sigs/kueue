@@ -3186,12 +3186,12 @@ func TestExecutorCountReadsPodsOnce(t *testing.T) {
 		Label(sparkcommon.LabelSparkRole, sparkcommon.SparkRoleExecutor).
 		Label(sparkcommon.LabelSubmissionID, "sub-1")
 	mk := func(id int, phase corev1.PodPhase, ready bool) corev1.Pod {
-		p := *base.Clone().Name(fmt.Sprintf("exec-%d", id)).
-			Label(sparkcommon.LabelSparkExecutorID, strconv.Itoa(id)).StatusPhase(phase).Obj()
+		pw := base.Clone().Name(fmt.Sprintf("exec-%d", id)).
+			Label(sparkcommon.LabelSparkExecutorID, strconv.Itoa(id)).StatusPhase(phase)
 		if ready {
-			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			pw.StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
 		}
-		return p
+		return *pw.Obj()
 	}
 	pods := []corev1.Pod{mk(1, corev1.PodRunning, true), mk(2, corev1.PodRunning, true), mk(3, corev1.PodRunning, true), mk(4, corev1.PodFailed, false)}
 	lists := 0
