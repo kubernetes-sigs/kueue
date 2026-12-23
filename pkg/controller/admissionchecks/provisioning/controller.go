@@ -595,8 +595,15 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 		return nil, err
 	}
 
-	// copy limits to requests if needed
-	workload.UseLimitsAsMissingRequestsInPod(&newPt.Template.Spec)
+	// Set the resources the admitted Pods get and Kueue reserves quota for:
+	// limits copied to missing requests, then the namespace LimitRange defaults.
+	// The LimitRanger admission plugin sets these defaults on Pods, not on
+	// PodTemplates.
+	limitRangeSummary, err := workload.ResolveLimitRangeSummary(ctx, c.client, wl.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	newPt.Template.Spec = workload.EffectivePodSpec(&newPt.Template.Spec, workload.AdjustmentInputs{LimitRangeSummary: limitRangeSummary})
 
 	return newPt, nil
 }
