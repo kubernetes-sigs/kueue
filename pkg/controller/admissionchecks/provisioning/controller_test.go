@@ -4610,8 +4610,8 @@ func TestUpdateCheckMessage(t *testing.T) {
 func TestBuildPodTemplateRuntimeClassOverhead(t *testing.T) {
 	rcName := "runc-large"
 	rc := &nodev1.RuntimeClass{
-		ObjectMeta: metav1.ObjectMeta{Name: rcName},
-		Handler:    "runc",
+		Name:    rcName,
+		Handler: "runc",
 		Overhead: &nodev1.Overhead{
 			PodFixed: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("500m"),
