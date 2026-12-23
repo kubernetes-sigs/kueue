@@ -20,6 +20,7 @@ limitations under the License.
 package tools
 
 import (
+	_ "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	_ "github.com/gohugoio/hugo/common"
 	_ "github.com/golangci/golangci-lint/v2/cmd/golangci-lint"
 	_ "github.com/helm-unittest/helm-unittest/pkg/unittest"
