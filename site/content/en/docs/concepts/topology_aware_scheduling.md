@@ -678,7 +678,7 @@ allocatable. See
 for the prerequisites and limitations.
 
 ### Strict prebuilt Workload equivalence
-{{< feature-state state="beta" for_version="v0.21" >}}
+{{< feature-state state="beta" for_version="v0.22" >}}
 {{% alert title="Note" color="primary" %}}
 `TASWithStrictPrebuiltWorkloadEquivalence` is currently a beta feature and is enabled by default.
 
