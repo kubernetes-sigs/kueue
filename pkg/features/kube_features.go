@@ -1130,7 +1130,7 @@ const (
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
 
 	// owner: @kshalot
-	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling#node-name-affinity
 	//
 	// Makes TAS add a required node affinity for the Node name when a Pod is
 	// assigned to a hostname which is also the Node name. It lets kube-scheduler
