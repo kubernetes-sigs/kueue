@@ -11652,6 +11652,41 @@ func TestFindTopologyAssignments(t *testing.T) {
 				},
 			}},
 		},
+		"indexed slice replacement: required topology cannot split a trailing partial slice": {
+			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
+			nodes: append(slices.Clone(indexedSliceNodes[1:]),
+				*testingnode.MakeNode("full-slice").
+					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "full-slice").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3"), corev1.ResourcePods: resource.MustParse("10")}).
+					Ready().Obj(),
+			),
+			levels: defaultThreeLevels,
+			workload: utiltestingapi.MakeWorkload("test-wl", "test-ns").
+				Admission(utiltestingapi.MakeAdmission("test-cq", "main").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").Count(5).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultOneLevel).
+							Domain(tas.TopologyDomainAssignment{Count: 3, Values: []string{"full-slice"}}).
+							Domain(tas.TopologyDomainAssignment{Count: 2, Values: []string{"missing-tail"}}).Obj()).
+						Obj()).Obj()).
+				UnhealthyNodes("missing-tail").Obj(),
+			pods: []corev1.Pod{
+				*testingpod.MakePod("survivors", "test-ns").NodeName("full-slice").Request(corev1.ResourceCPU, "3").Obj(),
+			},
+			podSets: []PodSetTestCase{{
+				podSetName: "main",
+				topologyRequest: &kueue.PodSetTopologyRequest{
+					Required:                    new(tasBlockLabel),
+					PodIndexLabel:               new("batch.kubernetes.io/job-completion-index"),
+					PodSetSliceRequiredTopology: new(corev1.LabelHostname),
+					PodSetSliceSize:             new(int32(3)),
+				},
+				requests: map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+				count:    5,
+				wantReason: `topology "default" doesn't allow to fit any of 1 slice(s)` +
+					`; all pods must fit in a single "cloud.com/topology-block" topology domain` +
+					`. Total nodes: 3; excluded: resource "cpu": 1`,
+			}},
+		},
 		"indexed slice replacement: preferred topology can relocate an entire trailing partial slice": {
 			nodes:  indexedSliceNodes[:2],
 			levels: defaultThreeLevels,

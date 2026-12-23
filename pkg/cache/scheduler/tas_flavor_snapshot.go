@@ -1347,21 +1347,25 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	if err != nil {
 		return nil, nil, err.Error()
 	}
-	if isRequired(tr.PodSet.TopologyRequest) && (len(existingAssignment.Domains) > 0 || len(groupAnchor) > 0) && requiredReplacementDomain == "" {
+	topologyRequest := tr.PodSet.TopologyRequest
+	if isRequired(topologyRequest) && (len(existingAssignment.Domains) > 0 || len(groupAnchor) > 0) && requiredReplacementDomain == "" {
 		return nil, nil, "cannot replace the node: required topology domain of the remaining assignment cannot be determined"
 	}
 	trCopy := *tr
-	sliceSize, reason := getSliceSizeWithSinglePodAsDefault(tr.PodSet.TopologyRequest)
+	sliceSize, reason := getSliceSizeWithSinglePodAsDefault(topologyRequest)
 	if reason != "" {
 		return nil, nil, reason
 	}
-	if len(existingAssignment.Domains) > 0 && slicesRequested(tr.PodSet.TopologyRequest) && requiredReplacementDomain != "" && (tr.Count%sliceSize != 0) {
+	// A pin at the overall required level does not keep a relocated tail in one slice domain.
+	keepPartialSlice := topologyRequest != nil && topologyRequest.PodIndexLabel != nil &&
+		newSliceShape(topologyRequest, tr.Count, sliceSize).hasTail()
+	if !keepPartialSlice && len(existingAssignment.Domains) > 0 && requiredReplacementDomain != "" && tr.Count%sliceSize != 0 {
 		trCopy.PodSet = tr.PodSet.DeepCopy()
 		// Find the innermost constraint whose size divides the number of replacement
 		// pods to preserve leaf-level grouping
 		effectiveSliceSize := int32(1)
 		var effectiveSliceTopology *string
-		constraints := utiltas.PodSetSliceRequiredTopologyConstraints(tr.PodSet.TopologyRequest)
+		constraints := utiltas.PodSetSliceRequiredTopologyConstraints(topologyRequest)
 		for _, v := range slices.Backward(constraints) {
 			if tr.Count%v.Size == 0 {
 				effectiveSliceSize = v.Size
@@ -1398,8 +1402,8 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	newAssignment := s.mergeTopologyAssignments(replacementAssignment[tr.PodSet.Name], existingAssignment)
 	// Merging orders the domains by their level values, which may leave the
 	// partial slice somewhere other than last.
-	s.normalizeTailLast(newAssignment, tr.PodSet.TopologyRequest, sliceSize)
-	if !s.assignmentSliceAligned(newAssignment, tr.PodSet.TopologyRequest, sliceSize) {
+	s.normalizeTailLast(newAssignment, topologyRequest, sliceSize)
+	if !s.assignmentSliceAligned(newAssignment, topologyRequest, sliceSize) {
 		// The repair could not keep the slices whole, which the rank-based
 		// ungating relies on. Reject it and let the workload be rescheduled
 		// from scratch instead of publishing a misaligned assignment.
