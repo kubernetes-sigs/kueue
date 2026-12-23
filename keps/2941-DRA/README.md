@@ -1466,7 +1466,7 @@ follows the allocation rather than whichever class the lookup happened to return
    See [Risks and Mitigations](#risks-and-mitigations) for the full breakdown.
 
 3. DeviceClass `extendedResourceName` updated: the DeviceClass event handler triggers the
-   workload controller's Reconcile, and only the pending workloads requesting the affected
+   workload controller's Reconcile, and the pending workloads requesting the affected
    `extendedResourceName` are requeued (resolved via the workload index). The same TOCTOU
    considerations as scenario 2 apply.
 
@@ -1479,10 +1479,10 @@ ClusterQueue only has quota for the DeviceClass-mapped logical name.
 The workload controller watches DeviceClass objects for create, update, and delete events.
 When a DeviceClass changes, the pending workloads requesting the specific
 `extendedResourceName` from that DeviceClass are requeued for re-evaluation. When a
-DeviceClass is created or deleted, every pending workload that uses ResourceClaimTemplates
-is also requeued, so Kueue checks again that the DeviceClasses it names exist. Workloads
-with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu` without
-a corresponding DeviceClass) skip DRA processing entirely.
+DeviceClass is created, deleted, or its spec changes, every pending workload that uses
+ResourceClaimTemplates is also requeued, so Kueue checks the DeviceClasses it names again.
+Workloads with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu`
+without a corresponding DeviceClass) skip DRA processing entirely.
 
 ### Partitionable Devices
 
