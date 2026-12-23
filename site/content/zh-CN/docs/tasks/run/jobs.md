@@ -66,7 +66,8 @@ user-queue   cluster-queue   3
 kubectl create -f sample-job.yaml
 ```
 
-在内部，Kueue 将为此 Job 创建一个与名称匹配的相应[Workload](/zh-cn/docs/concepts/workload)。
+Kueue 会为此 Job 创建一个 [Workload](/zh-cn/docs/concepts/workload)。
+列出 Job 所在命名空间中的 Workload，查看 Kueue 生成的名称：
 
 ```shell
 kubectl -n default get workloads.kueue.x-k8s.io
@@ -75,23 +76,26 @@ kubectl -n default get workloads.kueue.x-k8s.io
 输出将类似于以下内容：
 
 ```shell
-NAME               QUEUE         RESERVED IN   ADMITTED   AGE
-sample-job-sl4bm   user-queue                             1s
+NAME                         QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-sl4bm-8d56e   user-queue                                         1s
 ```
 
 ## 3. （可选）监控 Workload 的状态 {#3-optional-monitor-the-status-of-the-workload}
 
-您可以使用以下命令查看 Workload 状态：
+在以下 `kubectl describe workload` 命令中，请将 `job-sample-job-sl4bm-8d56e` 替换为上方输出中
+`NAME` 列显示的实际 Workload 名称。
+在后面的 `kubectl describe job` 命令中，请将 `sample-job-sl4bm` 替换为
+`kubectl create` 返回的实际 Job 名称。
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 如果 ClusterQueue 没有足够的配额来运行 Workload，
 输出将类似于以下内容：
 
 ```shell
-Name:         sample-job-sl4bm
+Name:         job-sample-job-sl4bm-8d56e
 Namespace:    default
 Labels:       <none>
 Annotations:  <none>
@@ -122,14 +126,14 @@ kubectl -n default get workloads.kueue.x-k8s.io
 输出类似于以下内容：
 
 ```shell
-NAME               QUEUE         RESERVED IN   ADMITTED   AGE
-sample-job-sl4bm   user-queue    cluster-queue True       1s
+NAME                         QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-sl4bm-8d56e   user-queue   cluster-queue   True                  1s
 ```
 
 要查看 Workload 准入的事件，运行以下命令：
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 输出类似于以下内容：
@@ -145,7 +149,7 @@ Events:
 要继续监控 Workload 进度，您可以运行以下命令：
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 一旦 Workload 完成运行，输出类似于以下内容：
@@ -186,7 +190,7 @@ Events:
   Type    Reason            Age   From                  Message
   ----    ------            ----  ----                  -------
   Normal  Suspended         22m   job-controller        Job suspended
-  Normal  CreatedWorkload   22m   kueue-job-controller  Created Workload: default/sample-job-sl4bm
+  Normal  CreatedWorkload   22m   kueue-job-controller  Created Workload: default/job-sample-job-sl4bm-8d56e
   Normal  SuccessfulCreate  19m   job-controller        Created pod: sample-job-sl4bm-7bqld
   Normal  Started           19m   kueue-job-controller  Admitted by clusterQueue cluster-queue
   Normal  SuccessfulCreate  19m   job-controller        Created pod: sample-job-sl4bm-7jw4z
