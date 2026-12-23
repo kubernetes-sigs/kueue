@@ -28,9 +28,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
+	schedlibsim "sigs.k8s.io/scheduler-library/pkg/simulator"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -40,22 +39,10 @@ import (
 
 var _ simulator.Factory = (*wasSimulatorFactory)(nil)
 
-// offlineHost is the API server address used when no rest config is given, e.g. in
-// unit tests. Nothing is expected to contact it: the informers are backed by a fake
-// clientset (see newWASSimulatorFactory), and the simulation does not otherwise read
-// through the client. As safety nets, the ".invalid" TLD never resolves, and the
-// read-only client rejects mutating requests before they leave the process.
-const offlineHost = "https://no-apiserver.invalid"
-
 type wasSimulatorFactory struct {
-	schedSim    *schedLibSimulator.SchedulingSimulator
+	schedSim    *schedlibsim.SchedulingSimulator
 	virtualPods *virtualPodsPerWorkload
 }
-
-const (
-	feasibilityProfileScheduler = "feasibilityProfileScheduler"
-	placementProfileScheduler   = "placementProfileScheduler"
-)
 
 // newWASSimulatorFactory builds the factory for the given scheduler configuration.
 // A nil restConfig means there is no API server to talk to, e.g. in unit tests.
@@ -63,7 +50,7 @@ func newWASSimulatorFactory(
 	ctx context.Context,
 	restConfig *rest.Config,
 	cfg *schedulerconfig.KubeSchedulerConfiguration,
-	opts ...schedLibSimulator.SimulatorOption,
+	opts ...schedlibsim.SimulatorOption,
 ) (*wasSimulatorFactory, error) {
 	schedSim, err := newSchedulingSimulator(ctx, restConfig, cfg, opts...)
 	if err != nil {
@@ -80,7 +67,7 @@ func (s *wasSimulatorFactory) newSnapshot(
 	pods []*corev1.Pod,
 	nodes []*corev1.Node,
 	podGroups []*schedulingv1beta1.PodGroup,
-) (schedLibSimulator.Simulator, error) {
+) (schedlibsim.Simulator, error) {
 	return s.schedSim.NewClusterSnapshot(withWASLogger(ctx), pods, nodes, podGroups, nil)
 }
 
@@ -97,7 +84,7 @@ func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (simul
 func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
 	tracker := pods.Clone()
 
-	assumedWls := simulator.AssumedWorkloads(options...)
+	assumedWls := simulator.BuildOptions(options...).AssumedWorkloads
 	activeUIDs := sets.New[types.UID]()
 
 	for _, wl := range assumedWls {
@@ -130,7 +117,7 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
-	snapshot.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
+	snapshot.emptyCluster.build = func(ctx context.Context) (schedlibsim.Simulator, error) {
 		return s.newSnapshot(ctx, podsNotManagedByKueue(allPods), nodes, nil)
 	}
 
@@ -143,7 +130,7 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 func podsNotManagedByKueue(allPods []*corev1.Pod) []*corev1.Pod {
 	var kept []*corev1.Pod
 	for _, pod := range allPods {
-		if pod.Annotations[kueue.WorkloadAnnotation] == "" {
+		if !isManagedByKueue(pod) {
 			kept = append(kept, pod)
 		}
 	}
@@ -165,8 +152,4 @@ func (s *wasSimulatorFactory) getVirtualPods(wl *kueue.Workload) []*corev1.Pod {
 	}
 
 	return vPods.Pods()
-}
-
-func withWASLogger(ctx context.Context) context.Context {
-	return ctrl.LoggerInto(ctx, ctrl.LoggerFrom(ctx).WithName("was"))
 }

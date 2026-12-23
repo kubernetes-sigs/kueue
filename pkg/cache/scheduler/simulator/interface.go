@@ -31,18 +31,23 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+// SimulatorOptions holds configuration options for simulator construction.
 type SimulatorOptions struct {
-	assumedWorkloads []*kueue.Workload
+	// AssumedWorkloads specifies assumed Workloads for virtual Pod generation and deduplication.
+	AssumedWorkloads []*kueue.Workload
+	// ConfigureShallow requests a shallow-integration SchedulerSimulator from ClusterState.NewSimulators.
 	ConfigureShallow bool
-	ConfigureDeep    bool
+	// ConfigureDeep requests a deep-integration SchedulerSimulator from ClusterState.NewSimulators.
+	ConfigureDeep bool
 }
 
+// Option configures SimulatorOptions.
 type Option func(*SimulatorOptions)
 
-// WithAssumedWorkloads configures the assumed workloads for virtual pod generation and deduplication
+// WithAssumedWorkloads configures the assumed Workloads for virtual Pod generation and deduplication.
 func WithAssumedWorkloads(wls []*kueue.Workload) Option {
 	return func(o *SimulatorOptions) {
-		o.assumedWorkloads = wls
+		o.AssumedWorkloads = wls
 	}
 }
 
@@ -71,11 +76,6 @@ func BuildOptions(options ...Option) *SimulatorOptions {
 	return opts
 }
 
-// AssumedWorkloads extracts the assumed workloads from the given snapshot options.
-func AssumedWorkloads(options ...Option) []*kueue.Workload {
-	return BuildOptions(options...).assumedWorkloads
-}
-
 // Factory allows building instances of SchedulerSimulator
 // based on a snapshot of its internal state.
 // This interface is purposed to control Kueue-WAS integration.
@@ -86,6 +86,8 @@ type Factory interface {
 // Simulators holds the per-cycle SchedulerSimulator instances built from a
 // single consistent snapshot of ClusterState. Either field is nil if that
 // integration mode was not requested or is disabled.
+// Shallow and Deep may be used sequentially within the same scheduling cycle,
+// but are not safe for concurrent use across goroutines.
 type Simulators struct {
 	Shallow SchedulerSimulator
 	Deep    SchedulerSimulator
@@ -97,21 +99,27 @@ type Simulators struct {
 type ClusterState interface {
 	// NewSimulators builds Shallow and/or Deep SchedulerSimulator instances
 	// from a single consistent snapshot of the currently recorded cluster state.
+	// Subsequent calls sync the snapshots to the latest state; simulators returned
+	// reuse updated instances of snaphots.
 	NewSimulators(ctx context.Context, options ...Option) (Simulators, error)
 
 	// SyncPods updates the state of the provided Pods.
 	// New Pods are added to the state cache,
 	// while Pods that match an existing Pod reference are updated.
+	// Callers must pass non-nil Pods with unique UIDs and must not mutate them after syncing.
+	// Unbound (empty Spec.NodeName) and terminated Pods are skipped; callers must use
+	// DeletePods to remove previously tracked Pods.
 	SyncPods(ctx context.Context, pods ...*corev1.Pod) error
 	// DeletePods removes all matching Pods from the state cache.
-	DeletePods(ctx context.Context, pods ...client.ObjectKey) error
+	DeletePods(ctx context.Context, podKeys ...client.ObjectKey) error
 
 	// SyncNodes updates the state of the provided Nodes.
 	// New Nodes are added to the state cache,
 	// while Nodes that match an existing Node reference are updated.
+	// Callers must pass non-nil Nodes with non-empty Names and must not mutate them after syncing.
 	SyncNodes(ctx context.Context, nodes ...*corev1.Node) error
 	// DeleteNodes removes all matching Nodes from the state cache.
-	DeleteNodes(ctx context.Context, nodes ...string) error
+	DeleteNodes(ctx context.Context, nodeNames ...string) error
 }
 
 // SchedulerSimulator allows running simulations on a snapshotted cluster state.
