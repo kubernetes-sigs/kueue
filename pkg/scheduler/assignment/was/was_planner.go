@@ -120,21 +120,23 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	return
 }
 
-func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) map[kueue.PodSetReference][][]string {
-	levelsByPodSet := make(map[kueue.PodSetReference][][]string, len(assignment.PodSets))
+func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) map[kueue.PodSetReference]wassim.TopologyInfo {
+	levelsByPodSet := make(map[kueue.PodSetReference]wassim.TopologyInfo, len(assignment.PodSets))
 	for _, podSet := range assignment.PodSets {
 		assignedFlavors := sets.New[kueue.ResourceFlavorReference]()
 		for _, flavorAssignment := range podSet.Flavors {
 			assignedFlavors.Insert(flavorAssignment.Name)
 		}
 		flavorNames := sets.List(assignedFlavors)
-		levels := make([][]string, 0, len(flavorNames))
 		for _, name := range flavorNames {
 			if flavor, ok := cq.TASFlavors[name]; ok && flavor != nil {
-				levels = append(levels, flavor.TopologyLevels())
+				levelsByPodSet[podSet.Name] = wassim.TopologyInfo{
+					Levels:         flavor.TopologyLevels(),
+					RepeatedValues: flavor.RepeatedTopologyValues(),
+				}
+				break
 			}
 		}
-		levelsByPodSet[podSet.Name] = levels
 	}
 	return levelsByPodSet
 }

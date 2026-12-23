@@ -165,8 +165,15 @@ func newVCPG(name schedulingGroupName, namespace, topology string, groupCount in
 	return cpg
 }
 
+// TopologyInfo contains the ordered topology levels and the levels whose domain
+// values repeat across different ancestor paths.
+type TopologyInfo struct {
+	Levels         []string
+	RepeatedValues map[string]bool
+}
+
 // BuildVirtualPodGroups creates the virtual PodGroup hierarchy for a workload
-func BuildVirtualPodGroups(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference][][]string) (*WorkloadVirtualPodGroups, error) {
+func BuildVirtualPodGroups(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference]TopologyInfo) (*WorkloadVirtualPodGroups, error) {
 	if wl == nil {
 		return nil, errWorkloadIsNil
 	}
@@ -235,14 +242,14 @@ type podSetLeafMapping struct {
 // virtualPodGroupFactory builds and tracks the virtual PodGroup hierarchy for a workload
 type virtualPodGroupFactory struct {
 	wl             *kueue.Workload
-	topologyLevels map[kueue.PodSetReference][][]string
+	topologyLevels map[kueue.PodSetReference]TopologyInfo
 	podToLeafPG    map[kueue.PodSetReference]podSetLeafMapping
 	vpgMap         map[schedulingGroupName]*schedulingv1beta1.PodGroup
 	vcpgMap        map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup
 	cpgHeights     map[schedulingGroupName]int
 }
 
-func newVirtualPodGroupFactory(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference][][]string) *virtualPodGroupFactory {
+func newVirtualPodGroupFactory(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference]TopologyInfo) *virtualPodGroupFactory {
 	return &virtualPodGroupFactory{
 		wl:             wl,
 		topologyLevels: topologyLevels,
@@ -387,25 +394,23 @@ func (f *virtualPodGroupFactory) ancestorTopologies(podSets []*kueue.PodSet, gro
 	}
 	var ancestors []string
 	for _, podSet := range podSets {
-		levelsList := f.topologyLevels[podSet.Name]
-		if len(levelsList) == 0 {
+		info := f.topologyLevels[podSet.Name]
+		if len(info.Levels) == 0 || !info.RepeatedValues[groupTopology] {
 			return nil, nil
 		}
-		for _, levels := range levelsList {
-			idx := slices.Index(levels, groupTopology)
-			if idx < 0 {
-				return nil, nil
-			}
-			candidate := levels[:idx]
-			if ancestors != nil && !slices.Equal(ancestors, candidate) {
-				return nil, &ErrUnsupportableWorkload{
-					WorkloadName: f.wl.Name,
-					Reason:       ReasonInconsistentTopologyLevels,
-					Message:      fmt.Sprintf("podset %q has inconsistent topology levels for required topology %q", podSet.Name, groupTopology),
-				}
-			}
-			ancestors = candidate
+		idx := slices.Index(info.Levels, groupTopology)
+		if idx < 0 {
+			return nil, nil
 		}
+		candidate := info.Levels[:idx]
+		if ancestors != nil && !slices.Equal(ancestors, candidate) {
+			return nil, &ErrUnsupportableWorkload{
+				WorkloadName: f.wl.Name,
+				Reason:       ReasonInconsistentTopologyLevels,
+				Message:      fmt.Sprintf("podset %q has inconsistent topology levels for required topology %q", podSet.Name, groupTopology),
+			}
+		}
+		ancestors = candidate
 	}
 	return ancestors, nil
 }

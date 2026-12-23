@@ -1207,15 +1207,26 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 
 	const rackLabel = "cloud.com/topology-rack"
 	cases := map[string]struct {
-		count         int
-		wantMode      flavorassigner.FlavorAssignmentMode
-		wantSameBlock bool
+		count             int
+		wantMode          flavorassigner.FlavorAssignmentMode
+		wantSameBlock     bool
+		repeatedRack      bool
+		compositePodGroup bool
 	}{
 		"same rack name in different blocks does not provide combined capacity": {
-			count:    3,
-			wantMode: flavorassigner.NoFit,
+			count:             3,
+			wantMode:          flavorassigner.NoFit,
+			repeatedRack:      true,
+			compositePodGroup: true,
 		},
 		"pods fitting in one rack are admitted": {
+			count:             2,
+			wantMode:          flavorassigner.Fit,
+			wantSameBlock:     true,
+			repeatedRack:      true,
+			compositePodGroup: true,
+		},
+		"unique rack names work with composite pod groups disabled": {
 			count:         2,
 			wantMode:      flavorassigner.Fit,
 			wantSameBlock: true,
@@ -1224,6 +1235,9 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				kubefeatures.CompositePodGroup: tc.compositePodGroup,
+			})
 			log := testr.New(t)
 			ctx := ctrllog.IntoContext(t.Context(), log)
 			simFactory, err := wascache.NewWASSimulatorFactory(ctx, nil)
@@ -1244,10 +1258,14 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 				{name: "node-3", block: "block-2"},
 				{name: "node-4", block: "block-2"},
 			} {
+				rackValue := "rack-1"
+				if !tc.repeatedRack {
+					rackValue = "rack-" + node.block
+				}
 				cache.TASCache().SyncNode(testingnode.MakeNode(node.name).
 					Label("tas", testFlavor).
 					Label(testBlockLabel, node.block).
-					Label(rackLabel, "rack-1").
+					Label(rackLabel, rackValue).
 					Label(corev1.LabelHostname, node.name).
 					StatusAllocatable(corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("1"),
@@ -1257,6 +1275,7 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 					Obj())
 			}
 			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(testCQ).
+				Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 				ResourceGroup(cpuQuota(testFlavor, "20")).Obj()); err != nil {
 				t.Fatalf("adding ClusterQueue: %v", err)
 			}
@@ -1805,7 +1824,7 @@ func TestAssignedTopologyLevels(t *testing.T) {
 	cases := map[string]struct {
 		assignment *flavorassigner.Assignment
 		nilFlavor  kueue.ResourceFlavorReference
-		want       map[kueue.PodSetReference][][]string
+		want       map[kueue.PodSetReference]wascache.TopologyInfo
 	}{
 		"nil TAS flavor is skipped": {
 			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
@@ -1815,7 +1834,7 @@ func TestAssignedTopologyLevels(t *testing.T) {
 				},
 			}}},
 			nilFlavor: "nil-flavor",
-			want:      map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {}},
+			want:      map[kueue.PodSetReference]wascache.TopologyInfo{},
 		},
 		"only the assigned flavor": {
 			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
@@ -1824,25 +1843,14 @@ func TestAssignedTopologyLevels(t *testing.T) {
 					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
 				},
 			}}},
-			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {mainLevels}},
-		},
-		"all flavors assigned to the PodSet": {
-			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
-				Name: kueue.DefaultPodSetName,
-				Flavors: flavorassigner.ResourceAssignment{
-					corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
-					corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
-				},
-			}}},
-			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {otherLevels, mainLevels}},
+			want: map[kueue.PodSetReference]wascache.TopologyInfo{kueue.DefaultPodSetName: {Levels: mainLevels, RepeatedValues: map[string]bool{}}},
 		},
 		"topology levels isolated between PodSets": {
 			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{
 				{
 					Name: kueue.DefaultPodSetName,
 					Flavors: flavorassigner.ResourceAssignment{
-						corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
-						corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+						corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
 					},
 				},
 				{
@@ -1852,9 +1860,9 @@ func TestAssignedTopologyLevels(t *testing.T) {
 					},
 				},
 			}},
-			want: map[kueue.PodSetReference][][]string{
-				kueue.DefaultPodSetName: {otherLevels, mainLevels},
-				"other":                 {otherLevels},
+			want: map[kueue.PodSetReference]wascache.TopologyInfo{
+				kueue.DefaultPodSetName: {Levels: mainLevels, RepeatedValues: map[string]bool{}},
+				"other":                 {Levels: otherLevels, RepeatedValues: map[string]bool{}},
 			},
 		},
 	}

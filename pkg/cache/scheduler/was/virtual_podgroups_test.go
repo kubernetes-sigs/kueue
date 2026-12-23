@@ -233,8 +233,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 
 	cases := map[string]struct {
 		workload               *kueue.Workload
-		topologyLevels         [][]string
-		topologyLevelsByPodSet map[kueue.PodSetReference][][]string
+		topologyLevels         []string
+		topologyLevelsByPodSet map[kueue.PodSetReference]TopologyInfo
+		repeatedTopologyValues map[string]bool
 		wantPodGroups          []*schedulingv1beta1.PodGroup
 		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
 		wantUnsupportable      *UnsupportableReason
@@ -286,17 +287,15 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 			},
 		},
-		"required topology adds its ancestor constraints with identical flavor definitions": {
+		"required topology adds ancestors when domain values repeat": {
 			workload: utiltestingapi.MakeWorkload("wl-ancestor", "default").
 				PodSets(
 					*utiltestingapi.MakePodSet("main", 3).
 						RequiredTopologyRequest("cloud.com/rack").
 						Obj(),
 				).Obj(),
-			topologyLevels: [][]string{
-				{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
-				{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
-			},
+			topologyLevels:         []string{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+			repeatedTopologyValues: map[string]bool{"cloud.com/rack": true},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-ancestor", "p.main", "cloud.com/rack", 3, "a.podset.main.1"),
 			},
@@ -305,10 +304,18 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testCPG("wl-ancestor", "a.podset.main.0", "cloud.com/datacenter", 1, ""),
 			},
 		},
+		"unique domain values do not add ancestors": {
+			workload: utiltestingapi.MakeWorkload("wl-unique", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 2).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
+			topologyLevels: []string{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/room", "cloud.com/rack", "kubernetes.io/hostname"},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-unique", "p.main", "cloud.com/rack", 2, ""),
+			},
+		},
 		"top-level topology does not add ancestor groups": {
 			workload: utiltestingapi.MakeWorkload("wl-top-level", "default").
 				PodSets(*utiltestingapi.MakePodSet("main", 2).RequiredTopologyRequest("cloud.com/datacenter").Obj()).Obj(),
-			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block"}},
+			topologyLevels: []string{"cloud.com/datacenter", "cloud.com/block"},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-top-level", "p.main", "cloud.com/datacenter", 2, ""),
 			},
@@ -316,7 +323,8 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 		"long topology key uses a short ancestor index": {
 			workload: utiltestingapi.MakeWorkload("wl-long-topology", "default").
 				PodSets(*utiltestingapi.MakePodSet("main", 2).RequiredTopologyRequest(strings.Repeat("t", 240)).Obj()).Obj(),
-			topologyLevels: [][]string{{"cloud.com/block", strings.Repeat("t", 240)}},
+			topologyLevels:         []string{"cloud.com/block", strings.Repeat("t", 240)},
+			repeatedTopologyValues: map[string]bool{strings.Repeat("t", 240): true},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-long-topology", "p.main", strings.Repeat("t", 240), 2, "a.podset.main.0"),
 			},
@@ -330,9 +338,12 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 					*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
 					*utiltestingapi.MakePodSet("other", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
 				).Obj(),
-			topologyLevelsByPodSet: map[kueue.PodSetReference][][]string{
-				"main":  {{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
-				"other": {{"cloud.com/rack", "kubernetes.io/hostname"}},
+			topologyLevelsByPodSet: map[kueue.PodSetReference]TopologyInfo{
+				"main": {
+					Levels:         []string{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+					RepeatedValues: map[string]bool{"cloud.com/rack": true},
+				},
+				"other": {Levels: []string{"cloud.com/rack", "kubernetes.io/hostname"}},
 			},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-per-podset", "p.main", "cloud.com/rack", 1, "a.podset.main.0"),
@@ -346,19 +357,10 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 		"hostname required topology skips ancestor constraints": {
 			workload: utiltestingapi.MakeWorkload("wl-hostname", "default").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
-			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			topologyLevels: []string{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-hostname", "p.main", "kubernetes.io/hostname", 1, ""),
 			},
-		},
-		"mixed topology prefixes are unsupportable": {
-			workload: utiltestingapi.MakeWorkload("wl-mixed-prefix", "default").
-				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
-			topologyLevels: [][]string{
-				{"cloud.com/rack", "kubernetes.io/hostname"},
-				{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
-			},
-			wantUnsupportable: new(ReasonInconsistentTopologyLevels),
 		},
 		"grouped PodSets with mixed topology levels are unsupportable": {
 			workload: utiltestingapi.MakeWorkload("wl-grouped-mixed", "default").
@@ -372,17 +374,24 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 						PodSetGroup("group-a").
 						Obj(),
 				).Obj(),
-			topologyLevelsByPodSet: map[kueue.PodSetReference][][]string{
-				"leader":  {{"cloud.com/rack", "kubernetes.io/hostname"}},
-				"workers": {{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			topologyLevelsByPodSet: map[kueue.PodSetReference]TopologyInfo{
+				"leader": {
+					Levels:         []string{"cloud.com/rack", "kubernetes.io/hostname"},
+					RepeatedValues: map[string]bool{"cloud.com/rack": true},
+				},
+				"workers": {
+					Levels:         []string{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+					RepeatedValues: map[string]bool{"cloud.com/rack": true},
+				},
 			},
 			wantUnsupportable: new(ReasonInconsistentTopologyLevels),
 		},
 		"four ancestor levels exceed the hierarchy depth limit": {
 			workload: utiltestingapi.MakeWorkload("wl-depth-exceeded", "default").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
-			topologyLevels:    [][]string{{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/room", "cloud.com/rack", "kubernetes.io/hostname"}},
-			wantUnsupportable: new(ReasonHierarchyDepthExceeded),
+			topologyLevels:         []string{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/room", "cloud.com/rack", "kubernetes.io/hostname"},
+			repeatedTopologyValues: map[string]bool{"cloud.com/rack": true},
+			wantUnsupportable:      new(ReasonHierarchyDepthExceeded),
 		},
 		"hostname ancestor skipping keeps independent PodSets within the depth limit": {
 			workload: utiltestingapi.MakeWorkload("wl-depth-root", "default").
@@ -390,7 +399,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 					*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
 					*utiltestingapi.MakePodSet("other", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
 				).Obj(),
-			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			topologyLevels: []string{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-depth-root", "p.main", "kubernetes.io/hostname", 1, "r.root"),
 				testPG("wl-depth-root", "p.other", "kubernetes.io/hostname", 1, "r.root"),
@@ -781,9 +790,12 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			topologyLevels := tc.topologyLevelsByPodSet
 			if topologyLevels == nil && len(tc.topologyLevels) > 0 {
-				topologyLevels = make(map[kueue.PodSetReference][][]string, len(tc.workload.Spec.PodSets))
+				topologyLevels = make(map[kueue.PodSetReference]TopologyInfo, len(tc.workload.Spec.PodSets))
 				for _, podSet := range tc.workload.Spec.PodSets {
-					topologyLevels[podSet.Name] = tc.topologyLevels
+					topologyLevels[podSet.Name] = TopologyInfo{
+						Levels:         tc.topologyLevels,
+						RepeatedValues: tc.repeatedTopologyValues,
+					}
 				}
 			}
 			res, err := BuildVirtualPodGroups(tc.workload, topologyLevels)
