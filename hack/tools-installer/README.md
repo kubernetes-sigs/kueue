@@ -18,15 +18,12 @@ attempts and backoff as `hack/testing/retry.sh`, then fails. Missing
 releases (HTTP 404), unsupported platforms, untrusted TLS certificates, and
 checksum failures fail immediately without retrying.
 
-Optional `data.json` fields:
+Optional `data.json` field:
 
 - `targets` maps `<goos>/<goarch>` to a platform name exposed to the `tag`,
   `asset`, and `checksum` templates as `{target}`, for example a Rust target
   triple. Hosts missing from the map are unsupported platforms: binary-only
   tools fail, and tools with a module build from source.
-- `checksums` maps each asset filename to its SHA256, pinning digests in
-  `data.json` instead of downloading a checksum file. Each tool needs exactly one
-  of `checksum` or `checksums`, and an asset without an entry fails.
 
 Source installation requires the Go module and its dependencies to be available
 through the configured Go module proxy or cache. A failed source installation
