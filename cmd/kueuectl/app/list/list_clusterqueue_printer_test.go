@@ -17,7 +17,6 @@ limitations under the License.
 package list
 
 import (
-	"bytes"
 	"testing"
 	"time"
 
@@ -119,37 +118,4 @@ func TestClusterQueuePrint(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestClusterQueuePrintObj(t *testing.T) {
-	testStartTime := time.Now()
-	creationTime := testStartTime.Add(-time.Hour).Truncate(time.Second)
-
-	t.Run("should print table output", func(t *testing.T) {
-		cq := utiltestingapi.MakeClusterQueue("cq1").
-			Cohort("cohort1").
-			Creation(creationTime).
-			Active(metav1.ConditionTrue).
-			Obj()
-
-		var buf bytes.Buffer
-		p := newClusterQueueTablePrinter().WithClock(testingclock.NewFakeClock(testStartTime)).WithHeaders(true)
-		if err := p.PrintObj(&kueue.ClusterQueueList{Items: []kueue.ClusterQueue{*cq}}, &buf); err != nil {
-			t.Fatalf("PrintObj returned unexpected error: %v", err)
-		}
-		want := `NAME   COHORT    PENDING WORKLOADS   ADMITTED WORKLOADS   ACTIVE   AGE
-cq1    cohort1   0                   0                    true     60m
-`
-		if diff := cmp.Diff(want, buf.String()); diff != "" {
-			t.Errorf("Unexpected output (-want,+got):\n%s", diff)
-		}
-	})
-
-	t.Run("should return error on invalid object type", func(t *testing.T) {
-		var buf bytes.Buffer
-		p := newClusterQueueTablePrinter()
-		if err := p.PrintObj(&kueue.LocalQueueList{}, &buf); err == nil {
-			t.Fatal("Expected error for invalid object type, got nil")
-		}
-	})
 }

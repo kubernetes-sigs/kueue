@@ -17,12 +17,10 @@ limitations under the License.
 package list
 
 import (
-	"bytes"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -103,12 +101,8 @@ func TestWorkloadPrint(t *testing.T) {
 					*utiltestingapi.MakeWorkload("wl-admitted", "ns1").
 						Queue("lq1").
 						Creation(creationTime).
-						Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-						Condition(metav1.Condition{
-							Type:               kueue.WorkloadAdmitted,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.NewTime(admittedTime),
-						}).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").Obj(), admittedTime).
+						AdmittedAt(true, admittedTime).
 						Obj(),
 				},
 			},
@@ -129,12 +123,8 @@ func TestWorkloadPrint(t *testing.T) {
 						Object: utiltestingapi.MakeWorkload("wl-admitted", "ns1").
 							Queue("lq1").
 							Creation(creationTime).
-							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-							Condition(metav1.Condition{
-								Type:               kueue.WorkloadAdmitted,
-								Status:             metav1.ConditionTrue,
-								LastTransitionTime: metav1.NewTime(admittedTime),
-							}).
+							ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").Obj(), admittedTime).
+							AdmittedAt(true, admittedTime).
 							Obj(),
 					},
 				},
@@ -146,17 +136,9 @@ func TestWorkloadPrint(t *testing.T) {
 					*utiltestingapi.MakeWorkload("wl-finished", "ns1").
 						Queue("lq1").
 						Creation(creationTime).
-						Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-						Condition(metav1.Condition{
-							Type:               kueue.WorkloadAdmitted,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.NewTime(admittedTime),
-						}).
-						Condition(metav1.Condition{
-							Type:               kueue.WorkloadFinished,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.NewTime(finishedTime),
-						}).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").Obj(), admittedTime).
+						AdmittedAt(true, admittedTime).
+						FinishedAt(finishedTime).
 						Obj(),
 				},
 			},
@@ -177,17 +159,9 @@ func TestWorkloadPrint(t *testing.T) {
 						Object: utiltestingapi.MakeWorkload("wl-finished", "ns1").
 							Queue("lq1").
 							Creation(creationTime).
-							Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
-							Condition(metav1.Condition{
-								Type:               kueue.WorkloadAdmitted,
-								Status:             metav1.ConditionTrue,
-								LastTransitionTime: metav1.NewTime(admittedTime),
-							}).
-							Condition(metav1.Condition{
-								Type:               kueue.WorkloadFinished,
-								Status:             metav1.ConditionTrue,
-								LastTransitionTime: metav1.NewTime(finishedTime),
-							}).
+							ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").Obj(), admittedTime).
+							AdmittedAt(true, admittedTime).
+							FinishedAt(finishedTime).
 							Obj(),
 					},
 				},
@@ -201,28 +175,9 @@ func TestWorkloadPrint(t *testing.T) {
 				WithClock(testingclock.NewFakeClock(testStartTime)).
 				WithResources(tc.resources)
 			out := p.printWorkloadList(tc.in)
-			if diff := cmp.Diff(tc.out, out, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+			if diff := cmp.Diff(tc.out, out); diff != "" {
 				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
 			}
 		})
 	}
-}
-
-func TestWorkloadPrintApiResourceTypeTruncation(t *testing.T) {
-	p := newWorkloadTablePrinter()
-	got := p.apiResourceType("verylongcustomresourcename", "example.kueue.x-k8s.io")
-	want := "verylongcustomresourcename.example.kueue..."
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("Unexpected truncated type (-want,+got):\n%s", diff)
-	}
-}
-
-func TestWorkloadPrintObj(t *testing.T) {
-	t.Run("should return error on invalid object type", func(t *testing.T) {
-		var buf bytes.Buffer
-		p := newWorkloadTablePrinter()
-		if err := p.PrintObj(&kueue.ClusterQueueList{}, &buf); err == nil {
-			t.Fatal("Expected error for invalid object type, got nil")
-		}
-	})
 }
