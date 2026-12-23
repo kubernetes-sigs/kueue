@@ -28,7 +28,6 @@ GOTESTSUM_VERSION ?= $(call module_version,$(TOOLS_DIR),gotest.tools/gotestsum)
 KIND_VERSION ?= $(call module_version,$(TOOLS_DIR),sigs.k8s.io/kind)
 KUBECTL_VERSION ?= v$(E2E_K8S_FULL_VERSION)
 KUBECTL_DOWNLOAD_TIMEOUT ?= 300
-# Update the per-platform archive checksums in hack/tools-installer/data.json together with this version.
 # Linux uses the static musl builds, which run on any glibc or musl distribution.
 LYCHEE_VERSION ?= 0.24.2
 YQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/mikefarah/yq/v4)
