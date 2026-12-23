@@ -299,11 +299,24 @@ function prepare_local_branch() {
 
 # $1 - base branch
 # $2 - remote branch
+function find_open_pr() {
+  local rel
+  rel="$(basename "$1")"
+  gh pr list \
+    --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
+    --state open \
+    --base "${rel}" \
+    --head "$2" \
+    --json number,headRepositoryOwner \
+    --jq "map(select((.headRepositoryOwner.login // \"\" | ascii_downcase) == (\"${GITHUB_USER}\" | ascii_downcase))) | first | .number // empty"
+}
+
+# $1 - base branch
+# $2 - remote branch
 # $3 - pr name
 function make_pr() {
   local rel
   rel="$(basename "$1")"
-
   echo
   echo "+++ Creating a pull request on GitHub at ${GITHUB_USER}:$2 for ${rel}"
 
@@ -335,10 +348,42 @@ EOF
 # $3 - local branch
 # $4 - pr name
 function push_and_create_pr() {
+  local rel
+  rel="$(basename "$1")"
+  local existing_pr
+  existing_pr="$(find_open_pr "$1" "$2")"
+
+  if [[ -n "${existing_pr}" ]]; then
+    local pr_url="https://github.com/${MAIN_REPO_ORG}/${MAIN_REPO_NAME}/pull/${existing_pr}"
+    echo
+    echo "+++ An open PR already exists for ${GITHUB_USER}:${2} -> ${rel}: #${existing_pr} (${pr_url})"
+    echo "+++ Choose how to proceed:"
+    echo "  [o]verwrite - force-push (git push ${FORK_REMOTE} -f ${3}:${2}) to refresh PR #${existing_pr}"
+    echo "  [r]euse     - keep remote branch as-is without force-pushing and reuse PR #${existing_pr}"
+    echo "  [a]bort     - exit without modifying the remote branch or release issue"
+    echo
+    read -p "+++ Action? [o]verwrite / [r]euse / [a]bort: " -r
+    case "${REPLY}" in
+      o|O)
+        git push "${FORK_REMOTE}" -f "${3}:${2}"
+        ;;
+      r|R)
+        echo "+++ Keeping existing remote branch without force-pushing."
+        ;;
+      *)
+        echo "Aborting." >&2
+        exit 1
+        ;;
+    esac
+    echo
+    echo "+++ Reusing existing open PR #${existing_pr} (${pr_url}) (${4}); skipping gh pr create."
+    return 0
+  fi
+
   echo
   echo "+++ I'm about to do the following to push to GitHub (and I'm assuming ${FORK_REMOTE} is your personal fork):"
   echo
-  echo "  git push ${FORK_REMOTE} ${3}:${2}"
+  echo "  git push ${FORK_REMOTE} -f ${3}:${2}"
   echo
 
   read -p "+++ Proceed (anything other than 'y' aborts it)? [y/n] " -r
@@ -351,8 +396,30 @@ function push_and_create_pr() {
   fi
 }
 
+# $1 - checklist PR placeholder marker
+# $2 - pull request number
+# $3 - checklist step name
+function update_release_issue() {
+  local marker="$1"
+  local pr_number="$2"
+  local step="$3"
+  if [[ -z "${pr_number}" ]]; then
+    echo "!!! Could not find open PR for ${step}; please link the PR in release issue \"${RELEASE_ISSUE_NAME}\" (#${RELEASE_ISSUE_NUMBER}) manually."
+    return 0
+  fi
+  local orig_body body
+  orig_body=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
+  body=${orig_body//"${marker}"/#${pr_number}}
+  body=$(printf '%s' "${body}" | python3 -c "${MARK_STEP_DONE_PY}" "${step}")
+  if [[ "${body}" != "${orig_body}" ]]; then
+    printf '%s' "${body}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+      echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
+    }
+  fi
+}
+
 if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
-  PREPARE_RELEASE_BRANCH="prepare-${RELEASE_BRANCH}"
+  PREPARE_RELEASE_BRANCH="prepare-release-${RELEASE_VERSION}"
   declare -r PREPARE_RELEASE_BRANCH
   PREPARE_RELEASE_BRANCH_UNIQUE="${PREPARE_RELEASE_BRANCH}-$(date +%s)"
   declare -r PREPARE_RELEASE_BRANCH_UNIQUE
@@ -365,15 +432,8 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
-    PREPARE_RELEASE_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${PREPARE_RELEASE_PR_NAME}" | awk '{print $1}' || true)
-    if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
-      RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
-      RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
-      RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release)
-      printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
-        echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
-      }
-    fi
+    PREPARE_RELEASE_PR_NUMBER=$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" || true)
+    update_release_issue "<!-- PREPARE_PULL_RELEASE -->" "${PREPARE_RELEASE_PR_NUMBER}" prepare-pull-release
   else
     echo "!!! Skipping git push, PR creation and issue update because you set DRY_RUN."
   fi
@@ -395,13 +455,6 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   fi
 
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
-  PREPARE_MAIN_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${UPDATE_MAIN_WITH_LATEST_PR_NAME}" | awk '{print $1}' || true)
-  if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
-    RELEASE_ISSUE_BODY=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" --json body | jq -r '.body')
-    RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
-    RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main)
-    printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
-      echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
-    }
-  fi
+  PREPARE_MAIN_PR_NUMBER=$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" || true)
+  update_release_issue "<!-- PREPARE_PULL_MAIN -->" "${PREPARE_MAIN_PR_NUMBER}" prepare-pull-main
 fi
