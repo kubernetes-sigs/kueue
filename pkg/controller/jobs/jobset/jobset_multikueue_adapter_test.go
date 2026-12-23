@@ -353,23 +353,38 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingJobSet.Finalizers = []string{"test/finalizer"}
 	deletingJobSet.DeletionTimestamp = &metav1.Time{Time: now}
 
+	matchingJobSet := baseJobSet.Clone().Suspend(true).
+		JobsStatus(
+			jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1},
+			jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+		).Obj()
+	matchingJobSet.UID = "uid-1"
+	matchingWantJobSet := baseJobSet.Clone().Suspend(true).
+		JobsStatus(
+			jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 0, Ready: 1, Failed: 1},
+			jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+		).Obj()
+	matchingWantJobSet.UID = "uid-1"
+	recreatedJobSet := baseJobSet.Clone().Suspend(true).
+		JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1}).Obj()
+	recreatedJobSet.UID = "uid-2"
+
 	cases := map[string]struct {
 		localJobSet *jobsetapi.JobSet
+		expectedUID types.UID
 		wantJobSet  *jobsetapi.JobSet
 		wantPatches int
 	}{
 		"JobSet with active status copied from remote": {
-			localJobSet: baseJobSet.Clone().Suspend(true).
-				JobsStatus(
-					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1},
-					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
-				).Obj(),
-			wantJobSet: baseJobSet.Clone().Suspend(true).
-				JobsStatus(
-					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 0, Ready: 1, Failed: 1},
-					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
-				).Obj(),
+			localJobSet: matchingJobSet.DeepCopy(),
+			expectedUID: "uid-1",
+			wantJobSet:  matchingWantJobSet.DeepCopy(),
 			wantPatches: 1,
+		},
+		"JobSet with mismatched UID": {
+			localJobSet: recreatedJobSet.DeepCopy(),
+			expectedUID: "uid-1",
+			wantJobSet:  recreatedJobSet.DeepCopy(),
 		},
 		"nothing to reset": {
 			localJobSet: baseJobSet.Clone().Suspend(true).
@@ -414,7 +429,7 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 			}).Build()
 
 			key := types.NamespacedName{Name: "jobset1", Namespace: TestNamespace}
-			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key, tc.expectedUID); err != nil {
 				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
 			}
 			if patches != tc.wantPatches {

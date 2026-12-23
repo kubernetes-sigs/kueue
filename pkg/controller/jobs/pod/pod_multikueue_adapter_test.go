@@ -92,7 +92,7 @@ func TestMultiKueueAdapter(t *testing.T) {
 		MakePodGroupWrappers(groupSize)
 
 	resetLocalStatus := func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
-		return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace})
+		return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace}, "")
 	}
 
 	cases := map[string]struct {
@@ -506,13 +506,74 @@ func TestMultiKueueAdapter(t *testing.T) {
 			operation:           resetLocalStatus,
 			wantNoManagerWrites: true,
 		},
+		"reset status when expected UID matches manager pod": {
+			managersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *basePodBuilder.Clone().
+						KueueSchedulingGate().
+						StatusPhase(corev1.PodRunning).
+						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+						StatusPodIP("10.0.0.1").
+						StatusContainerStatuses(runningContainer).
+						Obj()
+					p.UID = "uid-1"
+					return p
+				}(),
+			},
+			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
+				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace}, "uid-1")
+			},
+			wantManagersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *basePodBuilder.Clone().
+						KueueSchedulingGate().
+						StatusPhase(corev1.PodPending).
+						StatusConditions(schedulingGatedCondition).
+						Obj()
+					p.UID = "uid-1"
+					return p
+				}(),
+			},
+		},
+		"reset skips manager pod with mismatched UID": {
+			managersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *basePodBuilder.Clone().
+						KueueSchedulingGate().
+						StatusPhase(corev1.PodRunning).
+						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+						StatusPodIP("10.0.0.1").
+						StatusContainerStatuses(runningContainer).
+						Obj()
+					p.UID = "uid-2"
+					return p
+				}(),
+			},
+			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
+				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace}, "uid-1")
+			},
+			wantNoManagerWrites: true,
+			wantManagersPods: []corev1.Pod{
+				func() corev1.Pod {
+					p := *basePodBuilder.Clone().
+						KueueSchedulingGate().
+						StatusPhase(corev1.PodRunning).
+						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+						StatusPodIP("10.0.0.1").
+						StatusContainerStatuses(runningContainer).
+						Obj()
+					p.UID = "uid-2"
+					return p
+				}(),
+			},
+		},
 		"reset writes a gated manager pod group": {
 			managersPods: []corev1.Pod{
 				*gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.1").Obj(),
 				*gatedPodGroup[1].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.2").Obj(),
 			},
 			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
-				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace})
+				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}, "")
 			},
 			wantManagersPods: []corev1.Pod{
 				*gatedPodGroup[0].Clone().

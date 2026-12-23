@@ -126,10 +126,13 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 // ResetLocalStatus clears the running application state copied from the remote
 // SparkApplication so an evicted Workload whose remote SparkApplication was lost
 // can finish eviction and release quota.
-func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	localJob := sparkv1beta2.SparkApplication{}
 	if err := localClient.Get(ctx, key, &localJob); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if expectedUID != "" && localJob.UID != expectedUID {
+		return nil
 	}
 	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
 		return nil

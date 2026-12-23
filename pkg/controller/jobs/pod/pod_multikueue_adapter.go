@@ -108,10 +108,13 @@ func (b *multiKueueAdapter) resetPodStatus(ctx context.Context, localClient clie
 // ResetLocalStatus resets the status copied from the remote Pod back to the
 // status of a gated Pod. Pods that are ungated, terminated, terminating, or
 // were never synced with a remote Pod are left unchanged.
-func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	localPod := corev1.Pod{}
 	if err := localClient.Get(ctx, key, &localPod); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if expectedUID != "" && localPod.UID != expectedUID {
+		return nil
 	}
 
 	if groupName := utilpod.GetPodGroupName(&localPod); groupName != "" {

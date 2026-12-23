@@ -310,15 +310,29 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingSparkApp.Finalizers = []string{"test/finalizer"}
 	deletingSparkApp.DeletionTimestamp = &metav1.Time{Time: now}
 
+	matchingSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
+	matchingSparkApp.UID = "uid-1"
+	matchingWantSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateNew).Obj()
+	matchingWantSparkApp.UID = "uid-1"
+	recreatedSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
+	recreatedSparkApp.UID = "uid-2"
+
 	cases := map[string]struct {
 		localSparkApp *sparkappv1beta2.SparkApplication
+		expectedUID   types.UID
 		wantSparkApp  *sparkappv1beta2.SparkApplication
 		wantUpdates   int
 	}{
 		"SparkApplication with running state copied from remote": {
-			localSparkApp: baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
-			wantSparkApp:  baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateNew).Obj(),
+			localSparkApp: matchingSparkApp.DeepCopy(),
+			expectedUID:   "uid-1",
+			wantSparkApp:  matchingWantSparkApp.DeepCopy(),
 			wantUpdates:   1,
+		},
+		"SparkApplication with mismatched UID": {
+			localSparkApp: recreatedSparkApp.DeepCopy(),
+			expectedUID:   "uid-1",
+			wantSparkApp:  recreatedSparkApp.DeepCopy(),
 		},
 		"nothing to reset": {
 			localSparkApp: baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSubmitted).Obj(),
@@ -355,7 +369,7 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 			}).Build()
 
 			key := types.NamespacedName{Name: "sparkapp1", Namespace: "ns"}
-			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key, tc.expectedUID); err != nil {
 				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
 			}
 			if updates != tc.wantUpdates {

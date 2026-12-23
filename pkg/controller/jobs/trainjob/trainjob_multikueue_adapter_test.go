@@ -373,23 +373,38 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		Obj()
 	finishedTrainJob.Status.Conditions = []metav1.Condition{{Type: kftrainerapi.TrainJobComplete, Status: metav1.ConditionTrue}}
 
+	matchingTrainJob := baseTrainJob.Clone().Suspend(true).
+		JobsStatus(
+			testingtrainjob.MakeJobStatus("node").Active(2).Ready(1).Succeeded(0).Obj(),
+			testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
+		).Obj()
+	matchingTrainJob.UID = "uid-1"
+	matchingWantTrainJob := baseTrainJob.Clone().Suspend(true).
+		JobsStatus(
+			testingtrainjob.MakeJobStatus("node").Active(0).Ready(1).Succeeded(0).Obj(),
+			testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
+		).Obj()
+	matchingWantTrainJob.UID = "uid-1"
+	recreatedTrainJob := baseTrainJob.Clone().Suspend(true).
+		JobsStatus(testingtrainjob.MakeJobStatus("node").Active(2).Ready(1).Succeeded(0).Obj()).Obj()
+	recreatedTrainJob.UID = "uid-2"
+
 	cases := map[string]struct {
 		localTrainJob *kftrainerapi.TrainJob
+		expectedUID   types.UID
 		wantTrainJob  *kftrainerapi.TrainJob
 		wantPatches   int
 	}{
 		"TrainJob with active status copied from remote": {
-			localTrainJob: baseTrainJob.Clone().Suspend(true).
-				JobsStatus(
-					testingtrainjob.MakeJobStatus("node").Active(2).Ready(1).Succeeded(0).Obj(),
-					testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
-				).Obj(),
-			wantTrainJob: baseTrainJob.Clone().Suspend(true).
-				JobsStatus(
-					testingtrainjob.MakeJobStatus("node").Active(0).Ready(1).Succeeded(0).Obj(),
-					testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
-				).Obj(),
-			wantPatches: 1,
+			localTrainJob: matchingTrainJob.DeepCopy(),
+			expectedUID:   "uid-1",
+			wantTrainJob:  matchingWantTrainJob.DeepCopy(),
+			wantPatches:   1,
+		},
+		"TrainJob with mismatched UID": {
+			localTrainJob: recreatedTrainJob.DeepCopy(),
+			expectedUID:   "uid-1",
+			wantTrainJob:  recreatedTrainJob.DeepCopy(),
 		},
 		"nothing to reset": {
 			localTrainJob: baseTrainJob.Clone().Suspend(true).
@@ -430,7 +445,7 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 			}).Build()
 
 			key := types.NamespacedName{Name: "trainjob1", Namespace: TestNamespace}
-			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key, tc.expectedUID); err != nil {
 				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
 			}
 			if patches != tc.wantPatches {

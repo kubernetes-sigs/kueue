@@ -4710,13 +4710,15 @@ func TestOrphanedRemoteWorkloadCleanedAfterReconnect(t *testing.T) {
 type localStatusResettingAdapter struct {
 	jobframework.MultiKueueAdapter
 	resetKeys []types.NamespacedName
+	resetUIDs []types.UID
 	resetErr  error
 }
 
 var _ jobframework.MultiKueueLocalStatusResetter = (*localStatusResettingAdapter)(nil)
 
-func (a *localStatusResettingAdapter) ResetLocalStatus(_ context.Context, _ client.Client, key types.NamespacedName) error {
+func (a *localStatusResettingAdapter) ResetLocalStatus(_ context.Context, _ client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	a.resetKeys = append(a.resetKeys, key)
+	a.resetUIDs = append(a.resetUIDs, expectedUID)
 	return a.resetErr
 }
 
@@ -4972,6 +4974,13 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantResetKeys, adapter.resetKeys); diff != "" {
 				t.Errorf("unexpected reset keys (-want/+got):\n%s", diff)
+			}
+			var wantResetUIDs []types.UID
+			for range tc.wantResetKeys {
+				wantResetUIDs = append(wantResetUIDs, "uid1")
+			}
+			if diff := cmp.Diff(wantResetUIDs, adapter.resetUIDs); diff != "" {
+				t.Errorf("unexpected reset UIDs (-want/+got):\n%s", diff)
 			}
 			err := w1remoteClient.client.Get(ctx, types.NamespacedName{Name: "wl1", Namespace: TestNamespace}, &kueue.Workload{})
 			if gotWorker1Workload := err == nil; gotWorker1Workload != tc.wantWorker1Workload {

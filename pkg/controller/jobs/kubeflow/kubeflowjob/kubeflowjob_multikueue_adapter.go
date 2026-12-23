@@ -155,10 +155,13 @@ func (a adapter[PtrT, T]) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 // ResetLocalStatus clears the active replica counts copied from the remote
 // Kubeflow job so an evicted Workload whose remote job was lost can finish
 // eviction and release quota.
-func (a adapter[PtrT, T]) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+func (a adapter[PtrT, T]) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	localJob := PtrT(new(T))
 	if err := localClient.Get(ctx, key, localJob); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if expectedUID != "" && localJob.GetUID() != expectedUID {
+		return nil
 	}
 	kJob := a.fromObject(localJob)
 	if ptr.Deref(kJob.KFJobControl.RunPolicy().ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.GetDeletionTimestamp().IsZero() {

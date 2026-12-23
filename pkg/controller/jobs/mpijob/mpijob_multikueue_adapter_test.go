@@ -288,21 +288,37 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingMPIJob.Finalizers = []string{"test/finalizer"}
 	deletingMPIJob.DeletionTimestamp = &metav1.Time{Time: now}
 
+	matchingMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+		kfmpi.MPIReplicaTypeLauncher: {Active: 1, Succeeded: 0},
+		kfmpi.MPIReplicaTypeWorker:   {Active: 2, Failed: 1},
+	})
+	matchingMPIJob.UID = "uid-1"
+	matchingWantMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+		kfmpi.MPIReplicaTypeLauncher: {Active: 0, Succeeded: 0},
+		kfmpi.MPIReplicaTypeWorker:   {Active: 0, Failed: 1},
+	})
+	matchingWantMPIJob.UID = "uid-1"
+	recreatedMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+		kfmpi.MPIReplicaTypeWorker: {Active: 2, Failed: 1},
+	})
+	recreatedMPIJob.UID = "uid-2"
+
 	cases := map[string]struct {
 		localMPIJob *kfmpi.MPIJob
+		expectedUID types.UID
 		wantMPIJob  *kfmpi.MPIJob
 		wantPatches int
 	}{
 		"MPIJob with active replicas copied from remote": {
-			localMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
-				kfmpi.MPIReplicaTypeLauncher: {Active: 1, Succeeded: 0},
-				kfmpi.MPIReplicaTypeWorker:   {Active: 2, Failed: 1},
-			}),
-			wantMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
-				kfmpi.MPIReplicaTypeLauncher: {Active: 0, Succeeded: 0},
-				kfmpi.MPIReplicaTypeWorker:   {Active: 0, Failed: 1},
-			}),
+			localMPIJob: matchingMPIJob.DeepCopy(),
+			expectedUID: "uid-1",
+			wantMPIJob:  matchingWantMPIJob.DeepCopy(),
 			wantPatches: 1,
+		},
+		"MPIJob with mismatched UID": {
+			localMPIJob: recreatedMPIJob.DeepCopy(),
+			expectedUID: "uid-1",
+			wantMPIJob:  recreatedMPIJob.DeepCopy(),
 		},
 		"nothing to reset": {
 			localMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
@@ -353,7 +369,7 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 			}).Build()
 
 			key := types.NamespacedName{Name: "mpijob1", Namespace: TestNamespace}
-			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key, tc.expectedUID); err != nil {
 				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
 			}
 			if patches != tc.wantPatches {

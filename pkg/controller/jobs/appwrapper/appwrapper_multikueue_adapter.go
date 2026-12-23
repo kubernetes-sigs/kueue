@@ -124,10 +124,13 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 // ResetLocalStatus clears the QuotaReserved condition copied from the remote
 // AppWrapper so an evicted Workload whose remote AppWrapper was lost can
 // finish eviction and release quota.
-func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName, expectedUID types.UID) error {
 	localAW := awv1beta2.AppWrapper{}
 	if err := localClient.Get(ctx, key, &localAW); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if expectedUID != "" && localAW.UID != expectedUID {
+		return nil
 	}
 	if ptr.Deref(localAW.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localAW.DeletionTimestamp.IsZero() {
 		return nil
