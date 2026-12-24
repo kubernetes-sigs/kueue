@@ -248,6 +248,10 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(5).Info("Syncing variants if needed")
+	podsReadyBackoff, err := r.syncPodsReadyTimeoutToVariants(ctx, parent, variants)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("syncing PodsReady timeout to variants: %w", err)
+	}
 	parentEvicted, err := r.syncVariantEvictionStatus(ctx, parent, variants)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("syncing variant eviction status: %w", err)
@@ -261,9 +265,20 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		return ctrl.Result{}, fmt.Errorf("deactivating variants: %w", err)
 	}
 
-	log.V(5).Info("Activating variants if needed")
-	if err := r.activateVariants(ctx, parent, variants, cq, flavorOrder); err != nil {
-		return ctrl.Result{}, fmt.Errorf("activating variants: %w", err)
+	// Only the evicted variants carry the requeuing backoff of the parent. Another variant could
+	// be admitted before the backoff ends, so keep the variants without quota inactive until then.
+	if podsReadyBackoff > 0 {
+		log.V(3).Info("Deactivating variants without quota during the PodsReady requeuing backoff of the parent", "backoff", podsReadyBackoff)
+		if err := r.deactivateMatchingVariants(ctx, variants, "the PodsReady requeuing backoff of the parent",
+			func(v *kueue.Workload) bool { return workload.IsActive(v) && !workload.HasQuotaReservation(v) },
+		); err != nil {
+			return ctrl.Result{}, fmt.Errorf("deactivating variants during the PodsReady requeuing backoff: %w", err)
+		}
+	} else {
+		log.V(5).Info("Activating variants if needed")
+		if err := r.activateVariants(ctx, parent, variants, cq, flavorOrder); err != nil {
+			return ctrl.Result{}, fmt.Errorf("activating variants: %w", err)
+		}
 	}
 
 	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmission", "No variant is running"); err != nil {
@@ -275,6 +290,9 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		if err := r.openPreemptionGate(ctx, candidate); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+	if podsReadyBackoff > 0 && (timeToWait == 0 || podsReadyBackoff < timeToWait) {
+		timeToWait = podsReadyBackoff
 	}
 	return ctrl.Result{RequeueAfter: timeToWait}, nil
 }
@@ -487,6 +505,49 @@ func sortVariantsByFlavorOrder(variants []kueue.Workload, flavorOrder map[kueue.
 		return flavorOrder[aFlavor] - flavorOrder[bFlavor]
 	})
 	return variants
+}
+
+// syncPodsReadyTimeoutToVariants passes the PodsReady timeout eviction of the parent on to the
+// admitted variant. The scheduler admits variants, not the parent, so the admitted variant is
+// evicted with the requeuing backoff of the parent. It then releases its quota and waits for the
+// backoff, instead of admitting the parent again right away.
+//
+// A variant that reserved quota after the parent was evicted is not evicted, as the timeout was
+// about the previous admission.
+//
+// It returns the time left until the backoff of the parent ends, or zero when the parent is not
+// waiting for a PodsReady requeuing backoff.
+func (r *variantReconciler) syncPodsReadyTimeoutToVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload) (time.Duration, error) {
+	evCond, evictedByTimeout := workload.IsEvictedByPodsReadyTimeout(parent)
+	if !evictedByTimeout || parent.Status.RequeueState == nil || parent.Status.RequeueState.RequeueAt == nil {
+		return 0, nil
+	}
+	backoff := parent.Status.RequeueState.RequeueAt.Sub(r.clock.Now())
+	if backoff <= 0 {
+		return 0, nil
+	}
+	log := ctrl.LoggerFrom(ctx)
+	for i := range variants {
+		v := &variants[i]
+		if !workload.HasQuotaReservation(v) || workload.IsEvicted(v) || quotaReservedAfter(v, evCond.LastTransitionTime) {
+			continue
+		}
+		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, v, r.clock, func(w *kueue.Workload) (bool, error) {
+			w.Status.RequeueState = parent.Status.RequeueState.DeepCopy()
+			workload.SetEvictedCondition(w, r.clock.Now(), kueue.WorkloadEvictedByPodsReadyTimeout, evCond.Message)
+			return true, nil
+		}); err != nil {
+			return 0, client.IgnoreNotFound(err)
+		}
+		log.V(3).Info("Evicted variant because its parent exceeded the PodsReady timeout", "variant", klog.KObj(v))
+	}
+	return backoff, nil
+}
+
+// quotaReservedAfter reports whether the workload reserved quota after the given time.
+func quotaReservedAfter(wl *kueue.Workload, t metav1.Time) bool {
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	return cond != nil && cond.LastTransitionTime.After(t.Time)
 }
 
 func (r *variantReconciler) syncVariantEvictionStatus(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload) (bool, error) {
