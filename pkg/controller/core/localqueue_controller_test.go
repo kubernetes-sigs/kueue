@@ -1284,7 +1284,13 @@ func TestLocalQueueReconcile(t *testing.T) {
 					t.Fatalf("Unexpected error: %v", err)
 				}
 			}
-			_ = cqCache.AddLocalQueue(tc.localQueue)
+			// AddClusterQueue lists LocalQueues from the client and may have
+			// registered this one already. Adding it again then returns an error.
+			if err := cqCache.AddLocalQueue(tc.localQueue); err != nil {
+				if _, getErr := cqCache.GetCacheLocalQueue(tc.localQueue.Spec.ClusterQueue, utilqueue.Key(tc.localQueue)); getErr != nil {
+					t.Fatalf("Failed to add LocalQueue to cq cache: %v", err)
+				}
+			}
 			for _, wl := range tc.runningWls {
 				cqCache.AddOrUpdateWorkload(t.Context(), log, &wl)
 			}
@@ -1371,47 +1377,35 @@ func TestLocalQueueReconcile(t *testing.T) {
 }
 
 // TestLocalQueueReconcileAdmissionFairSharingUsageMetric checks the AFS usage
-// series of an active LocalQueue, of a stopped LocalQueue, whose sample must not
-// recreate the series that stopping it cleared, and of a LocalQueue that
-// resumes after a sample taken while it was stopped.
+// series for a nil StopPolicy and for None, Hold, and HoldAndDrain. A stopped
+// LocalQueue is still sampled, and that sample must not recreate the series
+// that stopping it cleared. Resuming after a stopped sample reports again.
 func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 	cases := map[string]struct {
-		localQueue *kueue.LocalQueue
+		stopPolicy *kueue.StopPolicy
 		resume     bool
 		// wantUsage is nil when no series is expected.
 		wantUsage *float64
 	}{
-		"active LocalQueue": {
-			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-				ClusterQueue("cq-afs-metric").
-				FairSharing(&kueue.FairSharing{
-					Weight: new(resource.MustParse("2")),
-				}).
-				Active(metav1.ConditionTrue).
-				Obj(),
+		"local queue with nil StopPolicy": {
 			// One half-life decays cached usage to CPU=4 and GPU=2.
 			// Pending penalties add CPU=1 and GPU=1: ((4+1)*2 + (2+1)*10) / 2 = 20.
 			wantUsage: new(float64(20)),
 		},
-		"stopped LocalQueue": {
-			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-				ClusterQueue("cq-afs-metric").
-				FairSharing(&kueue.FairSharing{
-					Weight: new(resource.MustParse("2")),
-				}).
-				StopPolicy(kueue.Hold).
-				Obj(),
+		"local queue with None StopPolicy": {
+			stopPolicy: new(kueue.None),
+			wantUsage:  new(float64(20)),
 		},
-		"LocalQueue resumed after a sample while stopped": {
-			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-				ClusterQueue("cq-afs-metric").
-				FairSharing(&kueue.FairSharing{
-					Weight: new(resource.MustParse("2")),
-				}).
-				StopPolicy(kueue.Hold).
-				Obj(),
-			resume:    true,
-			wantUsage: new(float64(20)),
+		"local queue with Hold StopPolicy": {
+			stopPolicy: new(kueue.Hold),
+		},
+		"local queue with HoldAndDrain StopPolicy": {
+			stopPolicy: new(kueue.HoldAndDrain),
+		},
+		"local queue resumed after a sample while stopped": {
+			stopPolicy: new(kueue.Hold),
+			resume:     true,
+			wantUsage:  new(float64(20)),
 		},
 	}
 	for name, tc := range cases {
@@ -1429,7 +1423,20 @@ func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 			clusterQueue := utiltestingapi.MakeClusterQueue("cq-afs-metric").
 				Active(metav1.ConditionTrue).
 				Obj()
-			localQueue := tc.localQueue.DeepCopy()
+			lqWrapper := utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				})
+			// An unset policy and None both admit, so they start active.
+			// Hold and HoldAndDrain do not.
+			if tc.stopPolicy == nil || *tc.stopPolicy == kueue.None {
+				lqWrapper = lqWrapper.Active(metav1.ConditionTrue)
+			}
+			if tc.stopPolicy != nil {
+				lqWrapper = lqWrapper.StopPolicy(*tc.stopPolicy)
+			}
+			localQueue := lqWrapper.Obj()
 			lqKey := utilqueue.Key(localQueue)
 			defer kueuemetrics.ClearLocalQueueMetrics(kueuemetrics.LocalQueueReference{
 				Name:      kueue.LocalQueueName(localQueue.Name),
@@ -1448,17 +1455,24 @@ func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cqCache := schdcache.New(cl)
 			if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
-				t.Fatalf("Unexpected error: %v", err)
+				t.Fatalf("Failed to add ClusterQueue to cq cache: %v", err)
 			}
-			_ = cqCache.AddLocalQueue(localQueue)
+			// AddClusterQueue lists LocalQueues from the client and may have
+			// registered this one already. Adding it again then returns an error.
+			if err := cqCache.AddLocalQueue(localQueue); err != nil {
+				if _, getErr := cqCache.GetCacheLocalQueue(localQueue.Spec.ClusterQueue, lqKey); getErr != nil {
+					t.Fatalf("Failed to add LocalQueue to cq cache: %v", err)
+				}
+			}
 			qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithAdmissionFairSharing(afsConfig))
 			if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
-				t.Fatalf("Unexpected error: %v", err)
+				t.Fatalf("Failed to add ClusterQueue to queue manager: %v", err)
 			}
-			// Like the Create handler, only a LocalQueue that isn't stopped joins the queue manager.
-			if localQueue.Spec.StopPolicy == nil {
+			// Like the Create handler, a LocalQueue joins the queue manager only
+			// when its stop policy is unset or None.
+			if localQueue.Spec.StopPolicy == nil || *localQueue.Spec.StopPolicy == kueue.None {
 				if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
-					t.Fatalf("Unexpected error: %v", err)
+					t.Fatalf("Failed to add LocalQueue to queue manager: %v", err)
 				}
 			}
 			qManager.AfsUsageLedger.SetForTest(lqKey, corev1.ResourceList{
