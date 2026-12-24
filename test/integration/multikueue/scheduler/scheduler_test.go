@@ -386,7 +386,23 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 
 		createdVictim := &batchv1.Job{}
 		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(victimJob), createdVictim)).To(gomega.Succeed())
-		victimWlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(victimJob.Name, createdVictim.UID), Namespace: managerNs.Name}
+		// The victim is an elastic Job, so its Workload name carries the Job's generation rather than
+		// the plain Job name. Take the key from the Workload's own owner reference once, then every
+		// step below reads that same Workload inline.
+		victimWlKey := types.NamespacedName{Namespace: managerNs.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			wls := &kueue.WorkloadList{}
+			g.Expect(managerTestCluster.client.List(managerTestCluster.ctx, wls, client.InNamespace(managerNs.Name))).To(gomega.Succeed())
+			for index := range wls.Items {
+				for _, owner := range wls.Items[index].OwnerReferences {
+					if owner.UID == createdVictim.UID {
+						victimWlKey.Name = wls.Items[index].Name
+						return
+					}
+				}
+			}
+			g.Expect(victimWlKey.Name).NotTo(gomega.BeEmpty(), "no Workload owned by the victim Job yet")
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("Reserving manager quota while the MultiKueue check is still Pending and no worker is chosen", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
