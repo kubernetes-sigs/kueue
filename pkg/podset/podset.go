@@ -71,15 +71,7 @@ func FromAssignment(ctx context.Context, client client.Client, assignment *kueue
 		Annotations:  make(map[string]string),
 	}
 	log := logr.FromContextOrDiscard(ctx)
-	if features.Enabled(features.TopologyAwareScheduling) && assignment.TopologyAssignment != nil {
-		// For implicit TAS we inject the "unconstrained" topology by default, even if unspecified.
-		if utiltas.IsUnconstrainedByDefault(podSet.TopologyRequest) {
-			info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
-		}
-		info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{
-			Name: kueue.TopologySchedulingGate,
-		})
-	}
+	topologyFlavor := false
 	for _, resName := range slices.Sorted(maps.Keys(assignment.Flavors)) {
 		flvRef := assignment.Flavors[resName]
 		if processedFlvs.Has(flvRef) {
@@ -104,8 +96,23 @@ func FromAssignment(ctx context.Context, client client.Client, assignment *kueue
 				"ignoredValue", ignored)
 		})
 		info.Tolerations = append(info.Tolerations, flv.Spec.Tolerations...)
+		topologyFlavor = topologyFlavor || flv.Spec.TopologyName != nil
 
 		processedFlvs.Insert(flvRef)
+	}
+	// A zero-count elastic slice has no topology assignment, but the Pods of its
+	// later slices are created from the template injected here, and the
+	// topology ungater only places Pods that carry the gate.
+	zeroCountElasticTAS := info.Count == 0 && topologyFlavor &&
+		features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)
+	if features.Enabled(features.TopologyAwareScheduling) && (assignment.TopologyAssignment != nil || zeroCountElasticTAS) {
+		// For implicit TAS we inject the "unconstrained" topology by default, even if unspecified.
+		if utiltas.IsUnconstrainedByDefault(podSet.TopologyRequest) {
+			info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
+		}
+		info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{
+			Name: kueue.TopologySchedulingGate,
+		})
 	}
 	return info, nil
 }
