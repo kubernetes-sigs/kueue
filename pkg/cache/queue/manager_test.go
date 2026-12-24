@@ -4974,10 +4974,15 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 	// A spec update bumps metadata.generation. PushOrUpdate skips it while the
 	// workload is inflight, so the scheduler gives back an evaluation of the old
 	// spec, and RequeueWorkload is the only place that can see the new one.
+	// SchedulingEquivalenceHashing records the hash of a NoFit workload as failed,
+	// which must not happen for a spec the scheduler did not evaluate.
 	specUpdateCases := map[string]struct {
-		mutateSpec    func(w *kueue.Workload)
-		requeueReason RequeueReason
-		wantActive    bool
+		mutateSpec func(w *kueue.Workload)
+		// backoff sets a requeueAt in the future together with the spec update.
+		backoff        bool
+		requeueReason  RequeueReason
+		wantActive     bool
+		wantHashFailed bool
 	}{
 		"spec changed while inflight": {
 			mutateSpec: func(w *kueue.Workload) {
@@ -4986,9 +4991,18 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			requeueReason: RequeueReasonNoFit,
 			wantActive:    true,
 		},
-		"unchanged spec stays inadmissible": {
+		"spec changed while inflight during backoff stays inadmissible without recording the new hash": {
+			mutateSpec: func(w *kueue.Workload) {
+				w.Spec.PodSets[0].Count = 3
+			},
+			backoff:       true,
 			requeueReason: RequeueReasonNoFit,
 			wantActive:    false,
+		},
+		"unchanged spec stays inadmissible": {
+			requeueReason:  RequeueReasonNoFit,
+			wantActive:     false,
+			wantHashFailed: true,
 		},
 		"namespace mismatch stays inadmissible after spec changed while inflight": {
 			mutateSpec: func(w *kueue.Workload) {
@@ -5000,6 +5014,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 	}
 	for name, tc := range specUpdateCases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 			clk := testingclock.NewFakeClock(time.Now())
 			wl := utiltestingapi.MakeWorkload("a", "earth").
 				Queue("foo").
@@ -5035,6 +5050,12 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 				if err := cl.Update(ctx, &w); err != nil {
 					t.Fatalf("Failed updating workload: %v", err)
 				}
+				if tc.backoff {
+					w.Status.RequeueState = &kueue.RequeueState{RequeueAt: new(metav1.NewTime(clk.Now().Add(time.Minute)))}
+					if err := cl.Status().Update(ctx, &w); err != nil {
+						t.Fatalf("Failed updating workload status: %v", err)
+					}
+				}
 				if err := manager.AddOrUpdateWorkload(ctx, log, &w); err != nil {
 					t.Fatalf("Failed updating workload in queue manager: %v", err)
 				}
@@ -5044,8 +5065,9 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			if !manager.RequeueWorkload(ctx, &popped.Info, tc.requeueReason, QuotaReservedReason(kueue.WorkloadQuotaReservedReasonWaitingForQuota)) {
 				t.Fatal("RequeueWorkload did not requeue the workload")
 			}
+			var got *workload.Info
 			if tc.wantActive {
-				if got := cqImpl.workloads.GetActive("earth/a"); got == nil {
+				if got = cqImpl.workloads.GetActive("earth/a"); got == nil {
 					t.Error("workload whose spec changed while inflight was not placed in active heap")
 				} else if diff := gocmp.Diff(wantWl, got.Obj, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("active workload mismatch (-want,+got):\n%s", diff)
@@ -5057,10 +5079,18 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 				if cqImpl.workloads.GetActive("earth/a") != nil {
 					t.Error("workload was unexpectedly placed in active heap")
 				}
-				if got := cqImpl.workloads.GetInadmissible("earth/a"); got == nil {
+				if got = cqImpl.workloads.GetInadmissible("earth/a"); got == nil {
 					t.Error("workload was not placed in inadmissible")
 				} else if diff := gocmp.Diff(wantWl, got.Obj, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("inadmissible workload mismatch (-want,+got):\n%s", diff)
+				}
+			}
+			if got != nil {
+				if got.SchedulingHash == workload.SchedulingHashUnknown {
+					t.Fatal("expected a computed SchedulingHash, got unknown")
+				}
+				if _, gotHashFailed := cqImpl.hashToBulkMoveReason[got.SchedulingHash]; gotHashFailed != tc.wantHashFailed {
+					t.Errorf("hashToBulkMoveReason[%q] present = %t, want %t", got.SchedulingHash, gotHashFailed, tc.wantHashFailed)
 				}
 			}
 		})

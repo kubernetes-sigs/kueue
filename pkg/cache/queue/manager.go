@@ -924,15 +924,15 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
-	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
-	// and requeue serializes this with AddOrUpdateWorkload so a status change
-	// right after Get is still handled by PushOrUpdate. Unlike spec updates,
-	// status updates do not bump metadata.generation, so PushOrUpdate cannot
-	// detect them via LastEvaluatedGeneration if the update arrived while inflight.
+	// PushOrUpdate skips updates that arrive while the workload is inflight, so
+	// this requeue is the only place that sees them. The scheduler evaluated the
+	// workload it popped: compare against it before info.Update overwrites
+	// info.Obj. Status updates do not bump metadata.generation, so they are
+	// compared field by field; spec updates are detected by the generation.
+	// Holding m.Lock() across Get and requeue serializes this with
+	// AddOrUpdateWorkload, so an update right after Get is still handled by
+	// PushOrUpdate.
 	statusChanged := admissibilityStatusChanged(info.Obj, &w)
-	// A spec update that arrived while inflight was skipped by PushOrUpdate, so
-	// this requeue is the only place that sees it. The scheduler evaluated the
-	// generation it popped, not this one.
 	specChangedSinceEval := info.LastEvaluatedGeneration != 0 && w.Generation != info.LastEvaluatedGeneration
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
