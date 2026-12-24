@@ -106,13 +106,13 @@ func ExtractPodSetCountsFromWorkload(wl *kueue.Workload) PodSetsCounts {
 
 // CanReduceMinCountOnScaleDown reports whether an elastic Workload can lower
 // its PodSet minimums when partial scale-up is enabled: when it is admitted,
-// or when it is a scale-up slice that is not admitted yet. The initial Workload
-// keeps its minimums until it is admitted, so its first admission stays
-// all-or-nothing.
+// has a quota reservation, is evicted, or is a scale-up slice that is not
+// admitted yet. The initial Workload keeps its minimums until it reserves
+// quota, so its first admission stays all-or-nothing.
 func CanReduceMinCountOnScaleDown(wl *kueue.Workload) bool {
 	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 		IsElasticWorkload(wl) &&
-		(IsAdmitted(wl) || wl.Annotations[constants.WorkloadSliceReplacementForAnnotation] != "")
+		(IsAdmitted(wl) || HasQuotaReservation(wl) || IsEvicted(wl) || wl.Annotations[constants.WorkloadSliceReplacementForAnnotation] != "")
 }
 
 // ApplyPodSetCounts updates a Workload's PodSet counts. For elastic Workloads
