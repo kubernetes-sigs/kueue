@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -152,7 +153,10 @@ func (r *Manager) resizeExistingSlice(
 }
 
 // isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
+// An assignment without a count, as for a workload admitted before the field was added, admits the whole pod set.
 func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool {
 	return workload.IsAdmitted(wl) &&
-		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
+		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool {
+			return counts[psa.Name] > ptr.Deref(psa.Count, counts[psa.Name])
+		})
 }
