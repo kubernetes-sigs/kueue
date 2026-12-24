@@ -98,7 +98,7 @@ The job controller (the per-job-kind reconciler that builds the Workload for `ba
 On in-place scale-down of an admitted Workload, Kueue caps the stored `minCount` at the new `count`.
 For a scale-up replacement Workload (a workload-slice replacement, annotated via `kueue.x-k8s.io/workload-slice-replacement-for`), Kueue copies the stored `minCount` from the replaced Workload, matching PodSets by name and capping at the new `count`.
 While the replacement Workload is not admitted yet, Kueue also caps its stored `minCount` when the job scales down below it.
-The initial Workload keeps its `minCount` until it is admitted, so that its admission stays all-or-nothing.
+The initial Workload for `batch/v1 Job` and Ray integrations keeps its `minCount` until it is admitted, so that its admission stays all-or-nothing.
 This stored minimum is the baseline whenever there is no admitted predecessor (after eviction, or while the predecessor waits for admission checks).
 
 The reducer returns an assignment (`granted[i]`) satisfying, for every PodSet `i`:
@@ -279,6 +279,12 @@ quota is insufficient, and ungates the admitted Pods.
 
 With partial scale up enabled, the initial Workload's `minCount` is set to its `PodSet.Count`; `kueue.x-k8s.io/job-min-parallelism` is not consulted.
 For `Indexed` Jobs, the `ElasticJobUngater` ungates Pods in ascending `batch.kubernetes.io/job-completion-index` order when indexes are valid and unique, and in name order otherwise.
+
+### SparkApplication integration
+
+For an elastic SparkApplication using the partial scale-up strategy and dynamic allocation, the initial Workload's `minCount` is `minExecutors` when set, or the initial executor target otherwise. This allows the first slice to be admitted partially when `minExecutors` is below the initial target. Without dynamic allocation, the initial executor count remains the minimum and admission is all-or-nothing.
+
+After the initial executors have been created, the executor count follows the active executor Pods and is capped at `maxExecutors`; `minExecutors` does not retain quota for executors that have stopped. Scale-up replacement Workloads preserve the stored minimum as described in [Baseline and target semantics](#baseline-and-target-semantics).
 
 ### Partial ScaleUp for multiple PodSets
 
