@@ -806,6 +806,21 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 	}
 }
 
+func TestTASPodBecomingAnUnmanagedPreemptionCandidateNotifiesNode(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+	cache := &nonTasUsageCache{}
+	log := logr.Discard()
+	pod := makePod("pod", "ns", "node-a", "1")
+	pod.Annotations = map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"}
+	pod.Labels = map[string]string{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue}
+	cache.updateTAS(pod, log)
+
+	delete(pod.Labels, constants.ManagedByKueueLabelKey)
+	if got := cache.updateTAS(pod, log); got != pod.Spec.NodeName {
+		t.Errorf("node to notify = %q, want %q", got, pod.Spec.NodeName)
+	}
+}
+
 func BenchmarkUnreservedTASUsage(b *testing.B) {
 	cache := &nonTasUsageCache{}
 	for i := range 1000 {

@@ -19,6 +19,8 @@ package assignment
 import (
 	"context"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 )
@@ -57,6 +59,12 @@ func (p *Plan) CanFit() bool {
 	return arm == flavorassigner.Fit || (arm == flavorassigner.Preempt && len(p.PreemptionTargets) > 0)
 }
 
-type options struct{}
+type PlannerOptions struct {
+	Client client.Client
+}
 
-type PlannerOption func(*options)
+type PlannerOption func(*PlannerOptions)
+
+func WithClient(cl client.Client) PlannerOption {
+	return func(opts *PlannerOptions) { opts.Client = cl }
+}
