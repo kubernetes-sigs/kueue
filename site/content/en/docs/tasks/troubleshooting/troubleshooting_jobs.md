@@ -164,18 +164,46 @@ the Workload should have a status similar to the following:
 ```yaml
 status:
   conditions:
-  - lastTransitionTime: "2024-03-21T13:43:00Z"
-    message: 'couldn''t assign flavors to pod set main: insufficient quota for cpu
-      in flavor default-flavor in ClusterQueue'
-    reason: Pending
+  - lastTransitionTime: "2026-12-21T17:07:54Z"
+    message: 'couldn''t assign flavors to pod set main: insufficient unused quota
+      for cpu in flavor default-flavor, 600m more needed'
+    reason: WaitingForQuota
     status: "False"
     type: QuotaReserved
+  - lastTransitionTime: "2026-12-21T17:07:54Z"
+    message: The workload has no reservation
+    reason: NoReservation
+    status: "False"
+    type: Admitted
   resourceRequests:
-    name: main
+  - name: main
     resources:
-      cpu:    3
-      Memory: 600Mi
+      cpu: 800m
 ```
+
+The `reason` of the `QuotaReserved` condition tells you why the Workload is pending:
+
+| Reason | Meaning | What to check |
+|---|---|---|
+| `WaitingForQuota` | The Workload fits in the ClusterQueue, but the quota is in use by other Workloads. | Wait for quota to be released, or see [Does my ClusterQueue have the resource requests that the job requires?](#does-my-clusterqueue-have-the-resource-requests-that-the-job-requires) |
+| `ExceedsMaxQuota` | The Workload requests more than the ClusterQueue can ever provide, even with borrowing. | Reduce the requests, or ask an administrator to raise the quota. |
+| `NoMatchingFlavor` | No ResourceFlavor fits the Workload, for example because of the Pods' node selector, affinity, or tolerations, or because the ClusterQueue has no quota for a requested resource. | If the message says `resource <name> unavailable in ClusterQueue`, see [Does my ClusterQueue have the resource requests that the job requires?](#does-my-clusterqueue-have-the-resource-requests-that-the-job-requires). If it says `doesn't match node affinity` or `untolerated taint`, compare the Pod template with the flavor's `nodeLabels` and `nodeTaints`. |
+| `Misconfigured` | The queue setup or the Workload is invalid, for example a missing LocalQueue. | For a LocalQueue or ClusterQueue that is missing or being deleted, see [Misconfigured LocalQueues or ClusterQueues](#misconfigured-localqueues-or-clusterqueues). For `workload namespace doesn't match ClusterQueue selector`, the ClusterQueue's `namespaceSelector` excludes your namespace; use another LocalQueue or ask an administrator. For `resources validation failed` or `resources didn't satisfy LimitRange constraints`, fix the Pods' requests and limits. Otherwise, the message describes the problem. |
+| `Suspended` | The LocalQueue or ClusterQueue is stopped or inactive. | See [Troubleshooting Queues](/docs/tasks/troubleshooting/troubleshooting_queues). |
+| `WaitingForPreemptedWorkloads` | Kueue preempted other Workloads to make room and waits for them to release their quota. | No action needed; Kueue retries. |
+| `PendingEvaluation` | The Workload is back in the queue, for example after it was evicted or an admission check failed. | If the message is `The workload has failed admission checks`, see [Pending Admission Checks](#pending-admission-checks). If `status.requeueState.requeueAt` is set, the Workload waits for that time before Kueue retries it. |
+| `WaitingForPodsReady` | With [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready), Kueue waits for the Pods of earlier Workloads to be ready. | Check the Pods of the Workloads admitted before yours. |
+| `TopologyPlacementFailed` | [Topology Aware Scheduling](/docs/concepts/topology_aware_scheduling) cannot place the Pods. | The message explains which topology request does not fit. |
+
+For other reasons, read the condition `message`.
+
+{{% alert title="Note" color="primary" %}}
+These reasons need the `UnadmittedWorkloadsObservability` feature gate, which is enabled
+by default since Kueue v0.20. With the feature gate disabled, which is the default before
+v0.20, the reason is `Inadmissible` when the queue is missing, stopped, or inactive, and `Pending` in
+most other cases, and the `Admitted` condition is missing until the Workload is admitted.
+The `message` is the same in both cases.
+{{% /alert %}}
 
 ### Does my ClusterQueue have the resource requests that the job requires?
 
@@ -255,9 +283,9 @@ that it references is misconfigured, the Workload status would look like the fol
 ```yaml
 status:
   conditions:
-  - lastTransitionTime: "2024-03-21T13:55:21Z"
-    message: LocalQueue user-queue doesn't exist
-    reason: Inadmissible
+  - lastTransitionTime: "2026-12-21T17:07:54Z"
+    message: LocalQueue missing-queue doesn't exist
+    reason: Misconfigured
     status: "False"
     type: QuotaReserved
 ```
