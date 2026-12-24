@@ -386,28 +386,12 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 
 		createdVictim := &batchv1.Job{}
 		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(victimJob), createdVictim)).To(gomega.Succeed())
-		victimWorkload := func() *kueue.Workload {
-			workloads := &kueue.WorkloadList{}
-			if err := managerTestCluster.client.List(managerTestCluster.ctx, workloads, client.InNamespace(managerNs.Name)); err != nil {
-				return nil
-			}
-			for index := range workloads.Items {
-				for _, owner := range workloads.Items[index].OwnerReferences {
-					if owner.UID == createdVictim.UID {
-						return &workloads.Items[index]
-					}
-				}
-			}
-			return nil
-		}
+		victimWlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(victimJob.Name, createdVictim.UID), Namespace: managerNs.Name}
 
 		ginkgo.By("Reserving manager quota while the MultiKueue check is still Pending and no worker is chosen", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				wl := victimWorkload()
-				g.Expect(wl).To(gomega.Not(gomega.BeNil()), "no Workload owned by the victim Job")
-				if wl == nil {
-					return
-				}
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeTrue(), "the manager did not reserve quota: %v", wl.Status.Conditions)
 				g.Expect(wl.Status.AdmissionChecks).To(gomega.HaveLen(1))
 				g.Expect(wl.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending), "the manager already moved past the window: %v", wl.Status.AdmissionChecks)
@@ -420,11 +404,8 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 
 		ginkgo.By("Holding that state through the preemption decision", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
-				wl := victimWorkload()
-				g.Expect(wl).To(gomega.Not(gomega.BeNil()))
-				if wl == nil {
-					return
-				}
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
 				g.Expect(ptr.Deref(wl.Status.ClusterName, "")).To(gomega.BeEmpty())
 				g.Expect(wl.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
@@ -445,11 +426,8 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 
 		ginkgo.By("Evicting the victim whole, by preemption", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				wl := victimWorkload()
-				g.Expect(wl).To(gomega.Not(gomega.BeNil()), "no Workload owned by the victim Job")
-				if wl == nil {
-					return
-				}
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
 				if !workload.IsEvicted(wl) {
 					retained := int32(-1)
 					if wl.Status.Admission != nil && len(wl.Status.Admission.PodSetAssignments) > 0 && wl.Status.Admission.PodSetAssignments[0].PartialPreemption != nil {
