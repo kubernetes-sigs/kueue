@@ -120,6 +120,7 @@ type InfoOptions struct {
 	effectivePodSpecs        *[]corev1.PodSpec
 	excludedResourcePrefixes []string
 	resourceTransformations  map[corev1.ResourceName]*config.ResourceTransformation
+	flavorTransformations    map[kueue.ResourceFlavorReference][]config.ResourceTransformation
 	preserveTotalRequests    bool
 	skipSchedulingHash       bool
 	dra
@@ -138,8 +139,26 @@ func WithExcludedResourcePrefixes(n []string) InfoOption {
 
 // WithResourceTransformations sets the resource transformations.
 func WithResourceTransformations(transforms []config.ResourceTransformation) InfoOption {
+	var global map[corev1.ResourceName]*config.ResourceTransformation
+	var scoped map[kueue.ResourceFlavorReference][]config.ResourceTransformation
+	for idx := range transforms {
+		transform := &transforms[idx]
+		if transform.Flavor == "" {
+			if global == nil {
+				global = make(map[corev1.ResourceName]*config.ResourceTransformation)
+			}
+			global[transform.Input] = transform
+		} else {
+			if scoped == nil {
+				scoped = make(map[kueue.ResourceFlavorReference][]config.ResourceTransformation)
+			}
+			flavor := kueue.ResourceFlavorReference(transform.Flavor)
+			scoped[flavor] = append(scoped[flavor], *transform)
+		}
+	}
 	return func(o *InfoOptions) {
-		o.resourceTransformations = utilslices.ToRefMap(transforms, func(e *config.ResourceTransformation) corev1.ResourceName { return e.Input })
+		o.resourceTransformations = global
+		o.flavorTransformations = scoped
 	}
 }
 
@@ -189,6 +208,8 @@ type Info struct {
 	EffectivePodSpecs []corev1.PodSpec
 	// list of total resources requested by the podsets.
 	TotalRequests []PodSetResources
+	// FlavorTransformations are immutable rules applied when evaluating a flavor.
+	FlavorTransformations map[kueue.ResourceFlavorReference][]config.ResourceTransformation
 	// Populated from the queue during admission or from the admission field if
 	// already admitted.
 	ClusterQueue kueue.ClusterQueueReference
@@ -333,6 +354,7 @@ func (i *Info) Update(log logr.Logger, wl *kueue.Workload, opts ...InfoOption) {
 	}
 	prev := i.snapshotHashInputs()
 	i.Obj = wl
+	i.FlavorTransformations = options.flavorTransformations
 	i.rebuildTotalRequests(&options)
 	if i.shouldUpdateDerivedFields(prev) {
 		i.updateDerivedFields(log, options.skipSchedulingHash)
