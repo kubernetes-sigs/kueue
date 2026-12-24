@@ -151,3 +151,56 @@ For more details [see](/docs/tasks/manage/setup_wait_for_pods_ready).
 | `kueue_ready_wait_time_seconds` | Histogram | The time between a workload was created or requeued until ready, per 'cluster_queue' | `cluster_queue`: the name of the ClusterQueue<br> `priority_class`: the priority class name<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `kueue_workload_recovery_wait_time_seconds` | Histogram | The time between a workload entered recovery until ready, per 'cluster_queue' | `cluster_queue`: the name of the ClusterQueue<br> `priority_class`: the priority class name<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 <!-- END GENERATED TABLE: optional_wait_for_pods_ready -->
+
+## Fixed-size RayJob workers
+
+When the RayJob integration is enabled, the controller leader reports the following
+metrics across all locally observed fixed-size RayJobs. They do not require
+`waitForPodsReady` and have no job, group, pod or node labels.
+
+| Metric | Type | What it measures |
+| --- | --- | --- |
+| `kueue_rayjob_admitted_until_workers_ready_seconds` | Histogram | Time from the Workload's `Admitted=True` transition until every worker group has its requested number of pods with `Ready=True`, once per admission. |
+| `kueue_rayjob_partial_placement_held_gpus` | Gauge | Sum of the GPU requests on bound workers while at least one worker is bound and at least one requested worker is missing a binding. |
+| `kueue_rayjob_partial_placement_held_gpu_seconds_total` | Counter | Integral of the held-GPU gauge over time, including ongoing waits. |
+| `kueue_rayjob_partial_placement_duration_seconds` | Histogram | Time from the first observed worker binding to the first full placement (`outcome="fully_placed"`), Workload eviction (`evicted`), or other end of the attempt (`cancelled`, for example deletion). Attempts ending before any binding have no sample. |
+
+A binding is a nonempty pod `spec.nodeName`. Only live, non-terminating worker
+pods owned by the RayJob's child RayCluster count. Counts are checked **per
+group**, including all hosts of multi-host replicas. Head and submitter pods
+do not count. Jobs using an existing cluster, in-tree autoscaling or elastic
+workload slices are out of scope. The existing
+`kueue_admitted_until_ready_wait_time_seconds` uses KubeRay's cluster-level
+Ready state for RayJobs, which does not check the requested worker count per group.
+
+GPU capacity is the effective pod request for extended resources ending in
+`/gpu` (for example, `nvidia.com/gpu` or `amd.com/gpu`). MIG slices, DRA
+claims and GPU utilization are not measured. Once all workers bind, held GPUs
+drop to zero for that attempt, even if container startup takes longer or a
+worker later restarts.
+
+The intervals use controller observation times. Transitions between observations
+can be missed; if all workers first appear bound together, placement duration
+is zero. Counters reset on restart or leader change.
+
+Kueue checkpoints each tracked admission in the Workload annotation
+`kueue.x-k8s.io/rayjob-worker-placement`. A new leader resumes a known
+partial placement from its first observation. It does not charge GPU time
+while replacing workers after full placement, or record a readiness latency
+for a job already Ready at takeover. If an admission was recorded before
+the second leadership began and has no matching checkpoint (for example,
+on first installation), the new leader omits it because its history is unknown.
+A later admission starts fresh.
+
+Time without an observer is not added to held GPU-seconds. If full placement
+and worker loss both go unobserved, the checkpoint cannot distinguish replacement
+from an ongoing partial wait. If a leader stops between checkpointing and reporting
+a milestone, that histogram sample can be missed.
+
+Three workers requesting four GPUs each, bound for ten minutes waiting for a
+fourth worker, contribute 7,200 GPU-seconds (2 GPU-hours). To see GPU-hours
+held over the past 24 hours, including attempts still in progress:
+
+```promql
+sum(increase(kueue_rayjob_partial_placement_held_gpu_seconds_total[24h])) / 3600
+```
