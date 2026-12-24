@@ -24,6 +24,7 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -841,7 +842,7 @@ func (m *Manager) RequeueWorkload(ctx context.Context, info *workload.Info, reas
 	requeued, draWorkload := m.requeueWorkloadLocked(ctx, info, reason, quotaReservedReason)
 	if draWorkload != nil {
 		m.draReconcileChannel <- event.TypedGenericEvent[*kueue.Workload]{Object: draWorkload}
-		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel due to a generation change while inflight",
+		ctrl.LoggerFrom(ctx).V(4).Info("Sent DRA workload to reconcile channel because its charges went stale while inflight",
 			"workload", klog.KObj(draWorkload), "generation", draWorkload.Generation)
 	}
 	return requeued
@@ -921,9 +922,19 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 			draRequestsRefreshed = draRequestsChanged(info, queuedInfo)
 			info.TotalRequests = queuedInfo.TotalRequests
 			info.SchedulingHash = ""
+		} else if features.Enabled(features.KueueDRAIntegration) && podRequestsChanged(info, fresh) {
+			// A RuntimeClass overhead or LimitRange change moved the requests
+			// without a generation bump, and no reconcile has charged them yet.
+			return false, w.DeepCopy()
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// The scheduler judged the effective PodSpecs this Info carried at checkout,
+	// or skipped it because they predate a RuntimeClass change. A RuntimeClass or
+	// LimitRange change reaches a DRA workload's queued copy only through the
+	// reconcile it triggers, and that reconcile pushes the same charges, which
+	// leaves the workload where this requeue puts it, so retry it right away.
+	effectiveSpecsRefreshed := !equality.Semantic.DeepEqual(info.EffectivePodSpecs, fresh.EffectivePodSpecs)
 	// Check before info.Update overwrites info.Obj. Holding m.Lock() across Get
 	// and requeue serializes this with AddOrUpdateWorkload so a status change
 	// right after Get is still handled by PushOrUpdate. Unlike spec updates,
@@ -941,7 +952,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 
 	var requeueImmediate bool
 	if reason != RequeueReasonNamespaceMismatch {
-		requeueImmediate = draRequestsRefreshed || statusChanged
+		requeueImmediate = draRequestsRefreshed || effectiveSpecsRefreshed || statusChanged
 	}
 	var added bool
 	if requeueImmediate {
@@ -1406,4 +1417,15 @@ func (m *Manager) LocalQueueExists(lqRef queue.LocalQueueReference) bool {
 func (m *Manager) LocalQueueExistsWithoutLock(lqRef queue.LocalQueueReference) bool {
 	_, ok := m.localQueues[lqRef]
 	return ok
+}
+
+// podRequestsChanged reports whether the effective PodSpecs of two Infos for
+// the same workload generation request different resources.
+func podRequestsChanged(oldInfo, newInfo *workload.Info) bool {
+	for i := range newInfo.Obj.Spec.PodSets {
+		if !equality.Semantic.DeepEqual(resources.PodRequests(oldInfo.PodSpec(i)), resources.PodRequests(newInfo.PodSpec(i))) {
+			return true
+		}
+	}
+	return false
 }
