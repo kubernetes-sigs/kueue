@@ -19,6 +19,7 @@ package jobs
 import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +37,7 @@ import (
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("Pod Webhook", func() {
@@ -336,6 +338,184 @@ var _ = ginkgo.Describe("Pod Webhook", func() {
 				gomega.Expect(createdPod.Finalizers).NotTo(gomega.ContainElement(constants.ManagedByKueueLabelKey),
 					"Pod shouldn't have finalizer set")
 			})
+		})
+	})
+
+	ginkgo.When("with matchConditions matching Kueue Pod markers", func() {
+		const usesKueueExpression = `(has(object.metadata.labels) && ('kueue.x-k8s.io/queue-name' in object.metadata.labels || 'kueue.x-k8s.io/managed' in object.metadata.labels || 'kueue.x-k8s.io/pod-group-name' in object.metadata.labels))` +
+			` || (has(object.metadata.annotations) && ('kueue.x-k8s.io/pod-suspending-parent' in object.metadata.annotations || 'kueue.x-k8s.io/pod-group-name' in object.metadata.annotations))` +
+			` || (oldObject != null && ((has(oldObject.metadata.labels) && ('kueue.x-k8s.io/queue-name' in oldObject.metadata.labels || 'kueue.x-k8s.io/managed' in oldObject.metadata.labels || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.labels)) || (has(oldObject.metadata.annotations) && ('kueue.x-k8s.io/pod-suspending-parent' in oldObject.metadata.annotations || 'kueue.x-k8s.io/pod-group-name' in oldObject.metadata.annotations))))`
+
+		ginkgo.BeforeEach(func() {
+			discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			serverVersionFetcher = kubeversion.NewServerVersionFetcher(discoveryClient)
+			gomega.Expect(serverVersionFetcher.FetchServerVersion()).To(gomega.Succeed())
+			nsSelector := &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      corev1.LabelMetadataName,
+						Operator: metav1.LabelSelectorOpNotIn,
+						Values:   []string{"kube-system", "kueue-system"},
+					},
+				},
+			}
+			mjnsSelector, err := metav1.LabelSelectorAsSelector(nsSelector)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+				podcontroller.SetupWebhook,
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(mjnsSelector),
+				jobframework.WithKubeServerVersion(serverVersionFetcher),
+			))
+			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "pod-match-")
+
+			matchConditions := []admissionregistrationv1.MatchCondition{
+				{
+					Name:       "uses-kueue",
+					Expression: usesKueueExpression,
+				},
+			}
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				mwh := &admissionregistrationv1.MutatingWebhookConfiguration{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "mutating-webhook-configuration"}, mwh)).To(gomega.Succeed())
+				for i := range mwh.Webhooks {
+					if mwh.Webhooks[i].Name == "mpod.kb.io" {
+						mwh.Webhooks[i].MatchConditions = matchConditions
+					}
+				}
+				g.Expect(k8sClient.Update(ctx, mwh)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				vwh := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "validating-webhook-configuration"}, vwh)).To(gomega.Succeed())
+				for i := range vwh.Webhooks {
+					if vwh.Webhooks[i].Name == "vpod.kb.io" {
+						vwh.Webhooks[i].MatchConditions = matchConditions
+					}
+				}
+				g.Expect(k8sClient.Update(ctx, vwh)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.DeferCleanup(func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					mwh := &admissionregistrationv1.MutatingWebhookConfiguration{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "mutating-webhook-configuration"}, mwh)).To(gomega.Succeed())
+					for i := range mwh.Webhooks {
+						if mwh.Webhooks[i].Name == "mpod.kb.io" {
+							mwh.Webhooks[i].MatchConditions = nil
+						}
+					}
+					g.Expect(k8sClient.Update(ctx, mwh)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				gomega.Eventually(func(g gomega.Gomega) {
+					vwh := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "validating-webhook-configuration"}, vwh)).To(gomega.Succeed())
+					for i := range vwh.Webhooks {
+						if vwh.Webhooks[i].Name == "vpod.kb.io" {
+							vwh.Webhooks[i].MatchConditions = nil
+						}
+					}
+					g.Expect(k8sClient.Update(ctx, vwh)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				gomega.Eventually(func(g gomega.Gomega) {
+					mutatedProbe := testingpod.MakePod("probe-mutated", "default").Obj()
+					g.Expect(k8sClient.Create(ctx, mutatedProbe, client.DryRunAll)).To(gomega.Succeed())
+					g.Expect(mutatedProbe.Spec.SchedulingGates).To(
+						gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}),
+					)
+					validatedProbe := testingpod.MakePod("probe-validated", "default").
+						Annotation(constants.AdmissionGatedByAnnotation, "invalid gate").
+						Obj()
+					g.Expect(k8sClient.Create(ctx, validatedProbe, client.DryRunAll)).To(
+						behavioralintegration.BeForbiddenErrorWithMessage(constants.AdmissionGatedByAnnotation),
+					)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				probe := testingpod.MakePod("probe-active", "default").
+					Annotation(constants.AdmissionGatedByAnnotation, "invalid gate").
+					Obj()
+				g.Expect(k8sClient.Create(ctx, probe, client.DryRunAll)).To(gomega.Succeed())
+				g.Expect(probe.Spec.SchedulingGates).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		})
+
+		ginkgo.It("Should skip Pods without Kueue markers even with manageJobsWithoutQueueName enabled", func() {
+			pod := testingpod.MakePod("unmarked-pod", ns.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, pod)
+
+			createdPod := &corev1.Pod{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), createdPod)).To(gomega.Succeed())
+			gomega.Expect(createdPod.Spec.SchedulingGates).NotTo(
+				gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}),
+			)
+			gomega.Expect(createdPod.Labels).NotTo(gomega.HaveKey(constants.ManagedByKueueLabelKey))
+		})
+
+		ginkgo.It("Should gate a parent-suspended Pod without queue-name and validate updates that strip parent or managed markers", func() {
+			pod := testingpod.MakePod("child-pod", ns.Name).
+				SuspendedByParent("statefulset").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, pod)
+
+			createdPod := &corev1.Pod{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), createdPod)).To(gomega.Succeed())
+			gomega.Expect(createdPod.Spec.SchedulingGates).To(
+				gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}),
+			)
+
+			// Removing pod-suspending-parent on a Pod without queue-name still matches oldObject in vpod.kb.io.
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), createdPod)).To(gomega.Succeed())
+				delete(createdPod.Annotations, podconstants.SuspendedByParentAnnotation)
+				if createdPod.Labels == nil {
+					createdPod.Labels = make(map[string]string)
+				}
+				createdPod.Labels[constants.ManagedByKueueLabelKey] = "false"
+				g.Expect(k8sClient.Update(ctx, createdPod)).To(
+					behavioralintegration.BeForbiddenErrorWithMessage("managed label value can only be 'true'"),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// Once reconciled with managed=true, removing pod-suspending-parent in step 1 still leaves step 2 matched via managed.
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), createdPod)).To(gomega.Succeed())
+				if createdPod.Labels == nil {
+					createdPod.Labels = make(map[string]string)
+				}
+				createdPod.Labels[constants.ManagedByKueueLabelKey] = constants.ManagedByKueueLabelValue
+				delete(createdPod.Annotations, podconstants.SuspendedByParentAnnotation)
+				g.Expect(k8sClient.Update(ctx, createdPod)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), createdPod)).To(gomega.Succeed())
+				createdPod.Labels[constants.ManagedByKueueLabelKey] = "false"
+				g.Expect(k8sClient.Update(ctx, createdPod)).To(
+					behavioralintegration.BeForbiddenErrorWithMessage("managed label value can only be 'true'"),
+				)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should validate Pods carrying only pod-group-name annotation", func() {
+			pod := testingpod.MakePod("group-pod", ns.Name).
+				GroupNameAnnotation("victim-group").
+				GroupTotalCount("not-a-number").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, pod)).To(
+				behavioralintegration.BeForbiddenErrorWithMessage("strconv.Atoi"),
+			)
 		})
 	})
 })

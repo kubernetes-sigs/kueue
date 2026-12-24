@@ -261,13 +261,14 @@ func resetThenReuseValues(c chartBuilder, values string) step {
 // containing it. With notes or unexpectedNotes, the release notes must or must
 // not contain that text.
 type upgradeCase struct {
-	steps           []step
-	config, saved   map[string]string
-	images          map[string]string
-	noKueueConfig   bool
-	wantErr         string
-	notes           string
-	unexpectedNotes string
+	steps                  []step
+	config, saved          map[string]string
+	images                 map[string]string
+	webhookMatchConditions map[string][]string
+	noKueueConfig          bool
+	wantErr                string
+	notes                  string
+	unexpectedNotes        string
 }
 
 func runCases(t *testing.T, cases map[string]upgradeCase) {
@@ -306,6 +307,7 @@ func runCase(t *testing.T, tc upgradeCase) {
 	}
 	check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
 	check(t, "container images", tc.images, containerImages(t, rel.Manifest))
+	checkWebhookMatchConditions(t, tc.webhookMatchConditions, rel.Manifest)
 	check(t, "saved values", tc.saved, rel.Config)
 	if tc.notes != "" || tc.unexpectedNotes != "" {
 		if rel.Info == nil {
@@ -409,6 +411,49 @@ func containerImages(t *testing.T, manifest string) map[string]any {
 		images[deployment.Metadata.Name] = containers
 	}
 	return images
+}
+
+func checkWebhookMatchConditions(t *testing.T, want map[string][]string, manifest string) {
+	t.Helper()
+	if want == nil {
+		return
+	}
+	all := map[string][]string{}
+	for _, doc := range releaseutil.SplitManifests(manifest) {
+		var whCfg struct {
+			Kind     string
+			Webhooks []struct {
+				Name            string
+				MatchConditions []struct {
+					Name string
+				} `json:"matchConditions"`
+			}
+		}
+		if err := yaml.Unmarshal([]byte(doc), &whCfg); err != nil {
+			t.Fatalf("Parsing a rendered manifest: %v", err)
+		}
+		if whCfg.Kind != "MutatingWebhookConfiguration" && whCfg.Kind != "ValidatingWebhookConfiguration" {
+			continue
+		}
+		for _, wh := range whCfg.Webhooks {
+			var names []string
+			for _, mc := range wh.MatchConditions {
+				names = append(names, mc.Name)
+			}
+			all[wh.Name] = names
+		}
+	}
+	got := map[string][]string{}
+	for name := range want {
+		names, ok := all[name]
+		if !ok {
+			t.Fatalf("Webhook %q not rendered", name)
+		}
+		got[name] = names
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected webhook matchConditions (-want,+got):\n%s", diff)
+	}
 }
 
 func check(t *testing.T, what string, want map[string]string, got map[string]any) {
