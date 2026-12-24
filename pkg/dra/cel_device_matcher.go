@@ -395,7 +395,7 @@ func shortageError(cr celDeviceRequest, reqPath *field.Path, matchCounts []int64
 		}
 		return field.InternalError(
 			cr.selectorsPath(reqPath, alt),
-			fmt.Errorf("insufficient matching devices for CEL selector in DeviceClass %s: %d device(s) match in the cluster but %d requested",
+			fmt.Errorf("insufficient matching devices for CEL selector in DeviceClass %s: %d device(s) match on the node but %d requested",
 				alt.deviceClassName, matchCounts[0], alt.count),
 		)
 	}

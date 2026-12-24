@@ -571,20 +571,53 @@ func nodeSelectionMatches(
 	return true
 }
 
+// nodeIndexedSlices groups the eligible slices once per claim so that each
+// allowed node only visits the slices that can apply to it. Slices selected by
+// node name are listed under that name; slices with per-device node selection,
+// AllNodes, a node selector, or no node selection at all are checked for every
+// node. Order within each list follows the eligible slice order.
+type nodeIndexedSlices struct {
+	eligible []*resourcev1.ResourceSlice
+	byName   map[string][]int
+	shared   []int
+}
+
+func indexSlicesByNode(eligible []*resourcev1.ResourceSlice) *nodeIndexedSlices {
+	idx := &nodeIndexedSlices{eligible: eligible, byName: make(map[string][]int)}
+	for i, slice := range eligible {
+		perDevice := slice.Spec.PerDeviceNodeSelection != nil && *slice.Spec.PerDeviceNodeSelection
+		if !perDevice && slice.Spec.NodeName != nil && *slice.Spec.NodeName != "" {
+			idx.byName[*slice.Spec.NodeName] = append(idx.byName[*slice.Spec.NodeName], i)
+			continue
+		}
+		idx.shared = append(idx.shared, i)
+	}
+	return idx
+}
+
 // devicesForNode returns the devices that kube-scheduler considers for node,
 // in listing order, and for each of them whether it can be allocated on node.
 // A slice with per-device node selection is considered whole when any of its
 // devices belongs to node, and the scheduler evaluates the CEL selectors of
 // every device in it before checking that device's node, so devices of other
 // nodes stay in the list but cannot satisfy a request.
-func devicesForNode(
-	eligible []*resourcev1.ResourceSlice,
+func (idx *nodeIndexedSlices) devicesForNode(
 	node *corev1.Node,
 	selectorCache map[*corev1.NodeSelector]*nodeaffinity.NodeSelector,
 ) ([]dracel.Device, []bool) {
 	var devices []dracel.Device
 	var selectable []bool
-	for _, slice := range eligible {
+	named := idx.byName[node.Name]
+	shared := idx.shared
+	for len(named) > 0 || len(shared) > 0 {
+		var slice *resourcev1.ResourceSlice
+		if len(shared) == 0 || (len(named) > 0 && named[0] < shared[0]) {
+			slice = idx.eligible[named[0]]
+			named = named[1:]
+		} else {
+			slice = idx.eligible[shared[0]]
+			shared = shared[1:]
+		}
 		if slice.Spec.PerDeviceNodeSelection != nil && *slice.Spec.PerDeviceNodeSelection {
 			onNode := make([]bool, len(slice.Spec.Devices))
 			relevant := false
@@ -628,12 +661,13 @@ func checkCELPerNode(
 ) field.ErrorList {
 	classCache := make(map[string]*resourcev1.DeviceClass)
 	selectorCache := make(map[*corev1.NodeSelector]*nodeaffinity.NodeSelector)
+	slicesByNode := indexSlicesByNode(eligible)
 	steps := 0
 
 	anyNodeFits := false
 	var firstShortage *field.Error
 	for i := range allowedNodes {
-		nodeDevices, selectable := devicesForNode(eligible, &allowedNodes[i], selectorCache)
+		nodeDevices, selectable := slicesByNode.devicesForNode(&allowedNodes[i], selectorCache)
 		if len(nodeDevices) == 0 {
 			continue
 		}

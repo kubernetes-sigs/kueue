@@ -2740,6 +2740,66 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(exactlyErrPath, nil, ""),
 			},
 		},
+		"CEL node scope: exactly: PerDeviceNodeSelection matching device assigned to another node is a shortage": {
+			extraObjects: []runtime.Object{
+				nodeScopeExactlyTemplate(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
+				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
+				func() *resourcev1.ResourceSlice {
+					s := testingdra.MakeResourceSlice("per-device-slice", "test-driver").
+						Pool("shared-pool", 1, 1).
+						Device("dev-b").
+						Attribute("test-driver/tier", "slow").
+						Device("dev-a").
+						Attribute("test-driver/tier", "fast").
+						Obj()
+					s.Spec.NodeName = nil
+					s.Spec.PerDeviceNodeSelection = new(true)
+					s.Spec.Devices[0].NodeName = new("node-b")
+					s.Spec.Devices[1].NodeName = new("node-a")
+					return s
+				}(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					NodeSelector(map[string]string{"pool": "a"}).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.InternalError(exactlyErrPath, errors.New("")),
+			},
+		},
+		"CEL node scope: exactly: PerDeviceNodeSelection matching device assigned to the allowed node is charged": {
+			extraObjects: []runtime.Object{
+				nodeScopeExactlyTemplate(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
+				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
+				func() *resourcev1.ResourceSlice {
+					s := testingdra.MakeResourceSlice("per-device-slice", "test-driver").
+						Pool("shared-pool", 1, 1).
+						Device("dev-b").
+						Attribute("test-driver/tier", "fast").
+						Device("dev-a").
+						Attribute("test-driver/tier", "slow").
+						Obj()
+					s.Spec.NodeName = nil
+					s.Spec.PerDeviceNodeSelection = new(true)
+					s.Spec.Devices[0].NodeName = new("node-b")
+					s.Spec.Devices[1].NodeName = new("node-a")
+					return s
+				}(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					NodeSelector(map[string]string{"pool": "a"}).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			want: wantSingleGPU,
+		},
 		"CEL node scope: exactly: succeeds when one allowed node fits and another allowed node simply does not match": {
 			extraObjects: []runtime.Object{
 				nodeScopeExactlyTemplate(),
