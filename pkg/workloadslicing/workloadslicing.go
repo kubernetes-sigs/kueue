@@ -188,15 +188,47 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 	if err != nil {
 		return nil, err
 	}
-	var latestAdmittedWl *kueue.Workload
+	return latestUnreplaced(wls), nil
+}
+
+// latestUnreplaced returns the newest Workload in wls that no other Workload in
+// wls replaces, or the newest Workload if every one of them is replaced.
+// A creation timestamp has 1-second resolution, and the UID used to break ties
+// is random, so a replacement created in the same second as the slice it
+// replaces could otherwise sort before it.
+func latestUnreplaced(wls []kueue.Workload) *kueue.Workload {
+	replaced := sets.New[workload.Reference]()
 	for i := range wls {
-		wl := &wls[i]
-		if latestAdmittedWl == nil || wl.CreationTimestamp.After(latestAdmittedWl.CreationTimestamp.Time) ||
-			(wl.CreationTimestamp.Equal(&latestAdmittedWl.CreationTimestamp) && cmp.Compare(wl.UID, latestAdmittedWl.UID) > 0) {
-			latestAdmittedWl = wl
+		if key := ReplacementForKey(&wls[i]); key != nil {
+			replaced.Insert(*key)
 		}
 	}
-	return latestAdmittedWl, nil
+	var newest, newestUnreplaced *kueue.Workload
+	for i := range wls {
+		wl := &wls[i]
+		if createdAfter(wl, newest) {
+			newest = wl
+		}
+		if !replaced.Has(workload.Key(wl)) && createdAfter(wl, newestUnreplaced) {
+			newestUnreplaced = wl
+		}
+	}
+	if newestUnreplaced != nil {
+		return newestUnreplaced
+	}
+	return newest
+}
+
+// createdAfter reports whether a was created after b, breaking same-second
+// ties by UID so that the order is stable. A nil b is older than any a.
+func createdAfter(a, b *kueue.Workload) bool {
+	if b == nil {
+		return true
+	}
+	if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+		return c > 0
+	}
+	return cmp.Compare(a.UID, b.UID) > 0
 }
 
 // PreviousAdmittedSlice returns the latest admitted, non-evicted slice in wl's
@@ -286,12 +318,10 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 	if err != nil {
 		return nil, err
 	}
-	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
-			return &workloads[i], nil
-		}
-	}
-	return nil, nil
+	active := slicesutil.Pick(workloads, func(wl *kueue.Workload) bool {
+		return workload.HasQuotaReservation(wl) && !workload.IsEvicted(wl)
+	})
+	return latestUnreplaced(active), nil
 }
 
 // ScaledDown returns true if the new pod sets represent a scale-down operation.
