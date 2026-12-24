@@ -1967,9 +1967,10 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 			}
 			return false
 		}
-		// Only an admitted predecessor can already be running these PodSets. A predecessor
-		// that only holds quota may still be waiting for admission checks and needs the baseline back.
-		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
+		// A replacement that holds quota has already finished the slice it replaced,
+		// and that slice's Pods may still run.
+		mustGrow := replaceableWorkloadSlice != nil && (workload.IsAdmitted(replaceableWorkloadSlice.Obj) ||
+			(workload.HasQuotaReservation(replaceableWorkloadSlice.Obj) && workloadslicing.ScaledUp(replaceableWorkloadSlice.Obj)))
 		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), fitsFn)
 		if _, found := reducer.Reduce(mustGrow); found {
 			assignmentPlan = *bestPartialPlan

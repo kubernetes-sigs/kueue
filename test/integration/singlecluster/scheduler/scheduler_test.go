@@ -4879,6 +4879,203 @@ var _ = ginkgo.Describe("Scheduler", func() {
 		})
 	})
 
+	ginkgo.When("Workload slicing with partial replica scale up has a predecessor waiting for an admission check", func() {
+		var (
+			resourceFlavor *kueue.ResourceFlavor
+			admissionCheck *kueue.AdmissionCheck
+			clusterQueue   *kueue.ClusterQueue
+			localQueue     *kueue.LocalQueue
+		)
+
+		ginkgo.BeforeEach(func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
+
+			resourceFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
+			behavioral.MustCreate(ctx, k8sClient, resourceFlavor)
+
+			admissionCheck = utiltestingapi.MakeAdmissionCheck("check").ControllerName("ctrl").Obj()
+			behavioral.MustCreate(ctx, k8sClient, admissionCheck)
+			behavioral.SetAdmissionCheckActive(ctx, k8sClient, admissionCheck, metav1.ConditionTrue)
+
+			clusterQueue = utiltestingapi.MakeClusterQueue("partial-cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
+					Resource(corev1.ResourceCPU, "6").Obj()).
+				AdmissionChecks(kueue.AdmissionCheckReference(admissionCheck.Name)).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+
+			localQueue = utiltestingapi.MakeLocalQueue("partial-lq", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
+		})
+
+		ginkgo.AfterEach(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, admissionCheck, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
+		})
+
+		ginkgo.It("should keep the live grant and require progress when the predecessor is a replacement that only holds quota", func() {
+			var wl1 *kueue.Workload
+			ginkgo.By("admitting the initial slice with (1, 4)", func() {
+				wl1 = utiltestingapi.MakeWorkload("wl-1", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 1).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 4).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl1)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl1)
+				behavioral.SetWorkloadsAdmissionCheck(ctx, k8sClient, wl1, kueue.AdmissionCheckReference(admissionCheck.Name), kueue.CheckStateReady, true)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
+				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl1, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "4").Count(4).Obj(),
+					).
+					Obj())
+				behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(clusterQueue.Name), 1)
+			})
+
+			var wl2 *kueue.Workload
+			ginkgo.By("reserving quota for a replacement slice at (2, 4) while leaving its admission check pending", func() {
+				wl2 = utiltestingapi.MakeWorkload("wl-2", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(wl1))).
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 3).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 4).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl2)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl2)
+				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl2, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "2").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "4").Count(4).Obj(),
+					).
+					Obj())
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl1), metav1.Condition{
+					Type:   kueue.WorkloadFinished,
+					Status: metav1.ConditionTrue,
+					Reason: kueue.WorkloadSliceReplaced,
+				})
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl2), metav1.Condition{
+					Type:   kueue.WorkloadAdmitted,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadAdmittedReasonUnsatisfiedAdmissionChecks,
+				})
+				behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(clusterQueue.Name), 0)
+				behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			})
+
+			var wl3 *kueue.Workload
+			ginkgo.By("keeping the next replacement pending when no extra quota is available above (2, 4)", func() {
+				wl3 = utiltestingapi.MakeWorkload("wl-3", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(wl2))).
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl3)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl3)
+				behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 1)
+				behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			})
+
+			ginkgo.By("growing to (3, 4) without dropping below the (2, 4) grant once 1 extra CPU is available", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cq kueue.ClusterQueue
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &cq)).To(gomega.Succeed())
+					cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota = resource.MustParse("7")
+					g.Expect(k8sClient.Update(ctx, &cq)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl3)
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl2), metav1.Condition{
+					Type:   kueue.WorkloadFinished,
+					Status: metav1.ConditionTrue,
+					Reason: kueue.WorkloadSliceReplaced,
+				})
+				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl3, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "3").Count(3).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "4").Count(4).Obj(),
+					).
+					Obj())
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl3), metav1.Condition{
+					Type:   kueue.WorkloadAdmitted,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadAdmittedReasonUnsatisfiedAdmissionChecks,
+				})
+			})
+		})
+
+		ginkgo.It("should reserve quota from the minimum count when the predecessor is an initial slice that only holds quota", func() {
+			var wl1 *kueue.Workload
+			ginkgo.By("reserving quota for an initial slice at (2, 4) while leaving its admission check pending", func() {
+				wl1 = utiltestingapi.MakeWorkload("wl-1", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 2).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 4).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl1)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl1)
+				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl1, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "2").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "4").Count(4).Obj(),
+					).
+					Obj())
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl1), metav1.Condition{
+					Type:   kueue.WorkloadAdmitted,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadAdmittedReasonUnsatisfiedAdmissionChecks,
+				})
+				behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			})
+
+			ginkgo.By("replacing the reserved initial slice using its minimum counts to get (5, 1)", func() {
+				wl2 := utiltestingapi.MakeWorkload("wl-2", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(wl1))).
+					PodSets(
+						*utiltestingapi.MakePodSet("workers-a", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 5).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl2)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl2)
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl1), metav1.Condition{
+					Type:   kueue.WorkloadFinished,
+					Status: metav1.ConditionTrue,
+					Reason: kueue.WorkloadSliceReplaced,
+				})
+				behavioral.ExpectWorkloadToBeAdmittedAs(ctx, k8sClient, wl2, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueue.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("workers-a").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "5").Count(5).Obj(),
+						utiltestingapi.MakePodSetAssignment("workers-b").Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(resourceFlavor.Name), "1").Count(1).Obj(),
+					).
+					Obj())
+				behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(wl2), metav1.Condition{
+					Type:   kueue.WorkloadAdmitted,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadAdmittedReasonUnsatisfiedAdmissionChecks,
+				})
+			})
+		})
+	})
+
 	ginkgo.When("The admission goroutine races with preemptions in the next scheduling cycle", func() {
 		// This deterministically reproduces a race condition in the scheduler, where the asynchronous
 		// admission goroutine does not finish before the next scheduling cycle starts.
