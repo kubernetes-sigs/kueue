@@ -121,6 +121,15 @@ controller-gen: ## Build and reuse the pinned controller-gen tool.
 envtest: ## Build and reuse the pinned setup-envtest tool.
 	GO_CMD="$(GO_CMD)" bash $(PROJECT_DIR)/hack/tools-installer/source.sh "$(ENVTEST)" "sigs.k8s.io/controller-runtime/tools/setup-envtest" "$(ENVTEST_VERSION)" "sigs.k8s.io/controller-runtime/tools/setup-envtest"
 
+# Fail in CI when cmd/go auto-downloaded a toolchain (lagging golang image).
+# Wire only into golang-image Prow entry points (test, test-fuzz,
+# test-integration, performance wrappers, ...). Do not attach to tool installers
+# such as ginkgo or gotestsum: setup-e2e-env installs them on kubekins, whose Go
+# we do not control.
+.PHONY: verify-go-toolchain
+verify-go-toolchain: ## Report Go toolchain; in CI fail if auto-downloaded.
+	GO_CMD="$(GO_CMD)" GO_MOD="$(PROJECT_DIR)/go.mod" bash $(PROJECT_DIR)/hack/testing/verify-go-toolchain.sh
+
 .PHONY: ginkgo
 ginkgo: ## Build and reuse the pinned Ginkgo test runner.
 	GO_CMD="$(GO_CMD)" bash $(PROJECT_DIR)/hack/tools-installer/source.sh "$(GINKGO)" "github.com/onsi/ginkgo/v2" "$(GINKGO_VERSION)" "github.com/onsi/ginkgo/v2/ginkgo"
