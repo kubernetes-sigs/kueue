@@ -34,6 +34,8 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -441,60 +443,231 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 	}
 }
 
-func TestFetchWorkloadEvents(t *testing.T) {
-	errList := errors.New("boom")
-	event := corev1.Event{
-		Namespace: "ns-1", Name: "wl-1.123",
-		InvolvedObject: corev1.ObjectReference{Name: "wl-1"},
-		Reason:         "QuotaReserved",
+func TestWorkloadEventFilter(t *testing.T) {
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "original"
+	replacement := wl.DeepCopy()
+	replacement.UID = "replacement"
+	event := &corev1.Event{
+		Namespace:      wl.Namespace,
+		Name:           "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: wl.Namespace, Name: wl.Name, UID: wl.UID},
 	}
+	jobEvent := event.DeepCopy()
+	jobEvent.InvolvedObject.Kind = "Job"
+	jobEvent.InvolvedObject.UID = "job"
+	otherNamespace := event.DeepCopy()
+	otherNamespace.Namespace = "ns-2"
+	otherNamespace.InvolvedObject.Namespace = "ns-2"
+	otherNamespace.InvolvedObject.UID = "other-namespace"
+	otherWorkload := event.DeepCopy()
+	otherWorkload.InvolvedObject.Name = "wl-2"
+	otherWorkload.InvolvedObject.UID = "other-workload"
+	withoutName := event.DeepCopy()
+	withoutName.InvolvedObject.Name = ""
+	withoutKind := event.DeepCopy()
+	withoutKind.InvolvedObject.Kind = ""
 
 	tests := map[string]struct {
-		listErr error
+		gvk         schema.GroupVersionKind
+		oldObj      any
+		obj         any
+		wantRefresh bool
+	}{
+		"workload added": {
+			gvk:         WorkloadsGVK(),
+			obj:         wl,
+			wantRefresh: true,
+		},
+		"workload in another namespace": {
+			gvk: WorkloadsGVK(),
+			obj: makeWorkloadObj("ns-2", wl.Name, "lq-1"),
+		},
+		"workload updated with the same UID": {
+			gvk:    WorkloadsGVK(),
+			oldObj: wl,
+			obj:    wl.DeepCopy(),
+		},
+		"workload replaced": {
+			gvk:         WorkloadsGVK(),
+			oldObj:      wl,
+			obj:         replacement,
+			wantRefresh: true,
+		},
+		"workload deleted": {
+			gvk:         WorkloadsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1"},
+			wantRefresh: true,
+		},
+		"workload event": {
+			gvk:         EventsGVK(),
+			obj:         event,
+			wantRefresh: true,
+		},
+		"event for a job with the same name": {
+			gvk: EventsGVK(),
+			obj: jobEvent,
+		},
+		"event in another namespace": {
+			gvk: EventsGVK(),
+			obj: otherNamespace,
+		},
+		"event for another workload": {
+			gvk: EventsGVK(),
+			obj: otherWorkload,
+		},
+		"event without an involved object name": {
+			gvk: EventsGVK(),
+			obj: withoutName,
+		},
+		"event without an involved object kind": {
+			gvk: EventsGVK(),
+			obj: withoutKind,
+		},
+		"event no longer references the workload": {
+			gvk:         EventsGVK(),
+			oldObj:      event,
+			obj:         otherWorkload,
+			wantRefresh: true,
+		},
+		"workload event deleted": {
+			gvk:         EventsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123", Obj: event},
+			wantRefresh: true,
+		},
+		"event deleted with only a key": {
+			gvk:         EventsGVK(),
+			obj:         cache.DeletedFinalStateUnknown{Key: "ns-1/wl-1.123"},
+			wantRefresh: true,
+		},
+		"event deleted with only a key in another namespace": {
+			gvk: EventsGVK(),
+			obj: cache.DeletedFinalStateUnknown{Key: "ns-2/wl-1.123"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			filter := workloadEventFilter(cache.NewObjectName(wl.Namespace, wl.Name))
+			got := filter(tc.gvk, tc.oldObj, tc.obj)
+			if diff := cmp.Diff(tc.wantRefresh, got); diff != "" {
+				t.Errorf("unexpected refresh decision (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
+	old := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	old.UID = "previous"
+	current := old.DeepCopy()
+	current.UID = "current"
+	event := &corev1.Event{
+		Namespace: current.Namespace, Name: "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: current.Namespace, Name: current.Name, UID: current.UID},
+	}
+	client := newFakeClient(t, nil, old).(fakeReaderClient)
+	writer := client.Reader.(ctrlclient.Client)
+	events := client.informer.(*mockInformer)
+	events.handlersRegistered = make(chan struct{}, 1)
+	authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+		return attrs.Verb != "watch" || attrs.Resource != WorkloadsGVR().Resource, nil
+	})
+	conn := dialWebSocketRoute(t, New(client, nil, authorizer), "/ws/workload/ns-1/wl-1/events")
+	readTextMessage(t, conn)
+	select {
+	case <-events.handlersRegistered:
+	case <-time.After(testTimeout):
+		t.Fatal("Event handler was not registered")
+	}
+	// With no Workload watch, the Event alone must trigger a fresh UID lookup.
+	if err := writer.Delete(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(t.Context(), current); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(t.Context(), event); err != nil {
+		t.Fatal(err)
+	}
+	events.triggerAdd(event)
+	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var got []corev1.Event
+	if err := conn.ReadJSON(&got); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]corev1.Event{*event}, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+		t.Errorf("unexpected events after replacement (-want,+got):\n%s", diff)
+	}
+}
+
+func TestFetchWorkloadEvents(t *testing.T) {
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "current"
+	event := corev1.Event{
+		Namespace: wl.Namespace, Name: "wl-1.123",
+		InvolvedObject: corev1.ObjectReference{Kind: "Workload", Namespace: wl.Namespace, Name: wl.Name, UID: wl.UID},
+		Reason:         "QuotaReserved",
+	}
+	previous := event.DeepCopy()
+	previous.Name = "wl-1.111"
+	previous.InvolvedObject.UID = "previous"
+	jobEvent := event.DeepCopy()
+	jobEvent.Name = "wl-1.222"
+	jobEvent.InvolvedObject.Kind = "Job"
+	jobEvent.InvolvedObject.UID = "job-uid"
+
+	errGet := errors.New("get workload")
+	errList := errors.New("list events")
+	tests := map[string]struct {
+		objs    []ctrlclient.Object
+		funcs   *interceptor.Funcs
 		want    []corev1.Event
 		wantErr error
 	}{
-		"returns events for the workload": {
+		"only events for the current workload": {
+			objs: []ctrlclient.Object{wl, &event, previous, jobEvent},
 			want: []corev1.Event{event},
 		},
+		"recreated workload has no events yet": {
+			objs: []ctrlclient.Object{wl, previous},
+			want: []corev1.Event{},
+		},
+		"workload deleted while events remain": {
+			objs: []ctrlclient.Object{previous},
+			want: []corev1.Event{},
+		},
+		"workload lookup error is returned": {
+			funcs: &interceptor.Funcs{
+				Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+					return errGet
+				},
+			},
+			wantErr: errGet,
+		},
 		"list error is returned": {
-			listErr: errList,
+			objs: []ctrlclient.Object{wl},
+			funcs: &interceptor.Funcs{
+				List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
+					return errList
+				},
+			},
 			wantErr: errList,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			var gotOpts ctrlclient.ListOptions
-			funcs := &interceptor.Funcs{
-				List: func(_ context.Context, _ ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-					gotOpts.ApplyOptions(opts)
-					if tc.listErr != nil {
-						return tc.listErr
-					}
-					// The fake client needs an index for field selectors,
-					// so return the event directly and check the options.
-					list.(*corev1.EventList).Items = []corev1.Event{event}
-					return nil
-				},
-			}
-			h := New(newFakeClient(t, funcs), nil, nil)
-
-			got, err := h.fetchWorkloadEvents(t.Context(), "ns-1", "wl-1")
+			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
+			got, err := h.fetchWorkloadEvents(t.Context(), cache.NewObjectName(wl.Namespace, wl.Name))
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("fetchWorkloadEvents() error (-want,+got):\n%s", diff)
-			}
-
-			if gotOpts.Namespace != "ns-1" {
-				t.Errorf("namespace = %q, want %q", gotOpts.Namespace, "ns-1")
-			}
-			if gotOpts.FieldSelector == nil || gotOpts.FieldSelector.String() != "involvedObject.name=wl-1" {
-				t.Errorf("field selector = %v, want %q", gotOpts.FieldSelector, "involvedObject.name=wl-1")
 			}
 			if err != nil {
 				return
 			}
-			if diff := cmp.Diff(tc.want, got.([]corev1.Event)); diff != "" {
+			if diff := cmp.Diff(tc.want, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
 				t.Errorf("unexpected events (-want,+got):\n%s", diff)
 			}
 		})
