@@ -18,6 +18,7 @@ package jobframework
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,6 +76,13 @@ type GenericJob interface {
 
 	// GVK returns the GroupVersionKind for the job.
 	GVK() schema.GroupVersionKind
+}
+
+// JobWithActiveRecheck is implemented by jobs that can schedule a recheck of their activity.
+type JobWithActiveRecheck interface {
+	// IsActiveWithRecheck reports whether the job is active and when to check again.
+	// A positive delay schedules a recheck. Zero leaves rechecks to job or Workload events.
+	IsActiveWithRecheck() (active bool, recheckAfter time.Duration)
 }
 
 type podsReadyOptions struct {
