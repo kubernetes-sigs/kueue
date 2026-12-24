@@ -164,7 +164,7 @@ func newVCPG(name schedulingGroupName, namespace, topology string, groupCount in
 }
 
 // BuildVirtualPodGroups creates the virtual PodGroup hierarchy for a workload
-func BuildVirtualPodGroups(wl *kueue.Workload) (*WorkloadVirtualPodGroups, error) {
+func BuildVirtualPodGroups(wl *kueue.Workload, includePodSets ...kueue.PodSetReference) (*WorkloadVirtualPodGroups, error) {
 	if wl == nil {
 		return nil, errWorkloadIsNil
 	}
@@ -177,9 +177,12 @@ func BuildVirtualPodGroups(wl *kueue.Workload) (*WorkloadVirtualPodGroups, error
 		return nil, nil
 	}
 
-	groups, psgOrder, err := groupPodSets(wl)
+	groups, psgOrder, err := groupPodSets(wl, includePodSets)
 	if err != nil {
 		return nil, err
+	}
+	if len(groups) == 0 {
+		return nil, nil
 	}
 
 	f := newVirtualPodGroupFactory(wl)
@@ -198,12 +201,15 @@ func validateNonNegativePodCount(wl *kueue.Workload) (int64, error) {
 }
 
 // groupPodSets groups non-empty PodSets by group name and rejects preferred topology
-func groupPodSets(wl *kueue.Workload) (map[utiltas.PodSetGroupKey][]*kueue.PodSet, []utiltas.PodSetGroupKey, error) {
+func groupPodSets(wl *kueue.Workload, includePodSets []kueue.PodSetReference) (map[utiltas.PodSetGroupKey][]*kueue.PodSet, []utiltas.PodSetGroupKey, error) {
 	groups := make(map[utiltas.PodSetGroupKey][]*kueue.PodSet)
 	var psgOrder []utiltas.PodSetGroupKey
 
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
+		if len(includePodSets) > 0 && !slices.Contains(includePodSets, ps.Name) {
+			continue
+		}
 		if tr := ps.TopologyRequest; tr != nil && tr.Preferred != nil {
 			return nil, nil, &ErrUnsupportableWorkload{
 				WorkloadName: wl.Name,
