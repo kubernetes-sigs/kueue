@@ -85,11 +85,10 @@ else:
         self.assertEqual(commands[0]["args"], ["buildx", "create", "--driver", "docker-container"])
         self.assertEqual(commands[-1]["args"], ["buildx", "rm", "test-builder"])
         builds = commands[1:-1]
-        self.assertEqual(len(builds), 4)
+        self.assertEqual(len(builds), 3)
         dockerfiles = ["Dockerfile", "./cmd/kueueviz/backend/Dockerfile",
-                       "./cmd/kueueviz/frontend/Dockerfile", "Dockerfile"]
-        images = ["kueue", "kueueviz-backend", "kueueviz-frontend",
-                  "kueue-priority-booster"]
+                       "./cmd/kueueviz/frontend/Dockerfile"]
+        images = ["kueue", "kueueviz-backend", "kueueviz-frontend"]
         for index, (command, dockerfile) in enumerate(zip(builds, dockerfiles)):
             with self.subTest(image=index):
                 self.assertEqual(command["builder"], "test-builder")
