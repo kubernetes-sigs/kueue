@@ -18,10 +18,13 @@ package workload
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -39,12 +42,17 @@ const (
 	ReasonFailedCreateWorkload = "FailedCreateWorkload"
 )
 
+// errWorkloadNotOwned means that a Workload with the name to create exists
+// and the object that creates it does not own it.
+var errWorkloadNotOwned = errors.New("workload with the same name exists and is not owned by the object")
+
 // Create creates wl, records a Normal CreatedWorkload event on owner, and
 // records workload creation latency on success. If creation fails with
-// AlreadyExists (for example, when the informer cache has not yet seen the
-// Workload), it returns (false, nil) without recording an event or latency. On
-// any other error, it records a truncated Warning FailedCreateWorkload event on
-// owner and returns (false, err).
+// AlreadyExists and the existing Workload is owned by owner, or is not in the
+// informer cache yet, it returns (false, nil) without recording an event or
+// latency. On any other error, including an existing Workload that owner does
+// not own, it records a truncated Warning FailedCreateWorkload event on owner
+// and returns (false, err).
 func Create(
 	ctx context.Context,
 	c client.Client,
@@ -58,8 +66,10 @@ func Create(
 ) (bool, error) {
 	if err := c.Create(ctx, wl); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			ctrl.LoggerFrom(ctx).V(3).Info("Workload already exists but is not in the cache yet", "workload", klog.KObj(wl))
-			return false, nil
+			err = checkExistingWorkloadOwner(ctx, c, owner, ownerKind, wl)
+			if err == nil {
+				return false, nil
+			}
 		}
 		message := api.TruncateEventMessage(fmt.Sprintf("Failed to create Workload: %v", err))
 		recorder.Eventf(
@@ -76,6 +86,27 @@ func Create(
 	)
 	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, recordLocalQueueMetrics, customLabels, tracker)
 	return true, nil
+}
+
+// checkExistingWorkloadOwner returns nil when the Workload named like wl is owned
+// by owner, or is not in the informer cache yet, so the caller only lags behind.
+func checkExistingWorkloadOwner(ctx context.Context, c client.Client, owner client.Object, ownerKind string, wl *kueue.Workload) error {
+	log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(wl))
+	existing := &kueue.Workload{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(wl), existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.V(3).Info("Workload already exists but is not in the cache yet")
+			return nil
+		}
+		return fmt.Errorf("getting existing Workload: %w", err)
+	}
+	if slices.ContainsFunc(existing.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return ref.UID == owner.GetUID()
+	}) {
+		log.V(3).Info("Workload already exists")
+		return nil
+	}
+	return fmt.Errorf("%w: %s %s, Workload %s", errWorkloadNotOwned, ownerKind, klog.KObj(owner), klog.KObj(wl))
 }
 
 func recordWorkloadCreationLatency(
