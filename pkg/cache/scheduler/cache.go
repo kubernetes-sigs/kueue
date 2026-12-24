@@ -1107,12 +1107,16 @@ func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, req
 	if cq == nil {
 		return
 	}
-	wi := cq.Workloads[workload.Key(w)]
+	key := workload.Key(w)
+	wi := cq.Workloads[key]
 	if wi == nil || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 {
 		return
 	}
-	wi.SetDRADeviceRequests(reqs)
-	cq.updateWorkloadDRAUsage(wi, add)
+	// Scheduling snapshots share cached Infos. Publish the restored requests on a copy.
+	updated := *wi
+	updated.SetDRADeviceRequests(reqs)
+	cq.Workloads[key] = &updated
+	cq.updateWorkloadDRAUsage(&updated, add)
 	c.finalizeDRAResourceMetrics(cq)
 }
 

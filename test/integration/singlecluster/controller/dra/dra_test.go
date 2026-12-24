@@ -338,10 +338,15 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 
 			fwk.StopManager(ctx)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rct, true)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now().Truncate(time.Second)).To(gomega.BeTemporally(">", wl.CreationTimestamp.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			// The replacement fits the recorded reservation; only the template history makes it ineligible.
 			replacement := utiltesting.MakeResourceClaimTemplate("restart-template", ns.Name).
-				DeviceRequest("device-request", "foo.example.com", 3).Obj()
+				DeviceRequest("device-request", "foo.example.com", 1).Obj()
 			gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
 			gomega.Expect(replacement.UID).NotTo(gomega.Equal(rct.UID))
+			gomega.Expect(replacement.CreationTimestamp.Time).To(gomega.BeTemporally(">", wl.CreationTimestamp.Time))
 			metrics.ClusterQueueDRADevicesReserved.Reset()
 			metrics.ReservingActiveWorkloads.Reset()
 			fwk.StartManager(ctx, cfg, managerSetup(nil))

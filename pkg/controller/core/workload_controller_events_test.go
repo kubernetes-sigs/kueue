@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -375,10 +376,17 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	deviceClass := testingdra.MakeDeviceClass("gpu.example.com").Obj()
 
 	var templateUnavailable bool
+	var missingTemplateLookups int
+	var missingTemplateErr error
 	cl := utiltesting.NewClientBuilder().
 		WithObjects(claimTemplate, deviceClass, utiltestingapi.MakeClusterQueue("cq").Obj()).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isTemplate := obj.(*resourcev1.ResourceClaimTemplate); isTemplate && key == (client.ObjectKey{Namespace: "ns", Name: "missing-template"}) {
+					missingTemplateLookups++
+					missingTemplateErr = c.Get(ctx, key, obj, opts...)
+					return missingTemplateErr
+				}
 				if key == client.ObjectKeyFromObject(claimTemplate) && templateUnavailable {
 					return apierrors.NewServiceUnavailable("template cache not ready")
 				}
@@ -518,7 +526,14 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 		}, time.Now()).
 		Obj()
 
+	admittedMissingTemplateWL.CreationTimestamp = metav1.Now()
 	h.Create(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: admittedMissingTemplateWL}, q)
+	if missingTemplateLookups == 0 {
+		t.Fatal("missing ResourceClaimTemplate was not looked up")
+	}
+	if !apierrors.IsNotFound(missingTemplateErr) {
+		t.Fatalf("Expected ResourceClaimTemplate lookup to return NotFound, got %v", missingTemplateErr)
+	}
 
 	cqSnapshot, err = cache.Snapshot(ctx)
 	if err != nil {

@@ -835,3 +835,55 @@ func TestClusterQueueRestoresDRADeviceMetricsAfterWorkloadEvent(t *testing.T) {
 		t.Fatalf("Expected unchanged reservation after workload update, got %v", got)
 	}
 }
+
+func TestRestoreDRADeviceRequestsPreservesSnapshot(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	defer metrics.InitMetricVectors(nil)
+	ctx, log := utiltesting.ContextWithLog(t)
+	const logical corev1.ResourceName = "example.com/gpu"
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("device", "template").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(logical, "default", "2").Obj()).
+			Obj(), time.Now()).Obj()
+	cache := New(utiltesting.NewFakeClient(wl), WithResourceMetrics(true))
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+	cq := utiltestingapi.MakeClusterQueue("cq1").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "5").Obj()).Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatal(err)
+	}
+	if !cache.AddOrUpdateWorkload(ctx, log, wl) {
+		t.Fatal("expected workload to be cached without DRA requests")
+	}
+	before, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := workload.Key(wl)
+	previous := before.ClusterQueue("cq1").Workloads[key]
+	if len(previous.DRADeviceRequests()) != 0 {
+		t.Fatalf("expected empty DRA requests before restoration, got %v", previous.DRADeviceRequests())
+	}
+
+	requests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: "class", LogicalResource: logical, CountPerPod: 2}}
+	cache.RestoreDRADeviceRequests(log, wl, requests)
+	if len(previous.DRADeviceRequests()) != 0 {
+		t.Errorf("restoration changed a workload already in the scheduling snapshot: %v", previous.DRADeviceRequests())
+	}
+	after, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := after.ClusterQueue("cq1").Workloads[key]
+	if diff := cmp.Diff(requests, current.DRADeviceRequests()); diff != "" {
+		t.Errorf("Unexpected restored DRA requests (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(previous.ResourceUsage(), current.ResourceUsage()); diff != "" {
+		t.Errorf("Restoration changed quota usage (-want,+got):\n%s", diff)
+	}
+	labels := map[string]string{"cluster_queue": "cq1", "device_class": "class", "flavor": "default", "replica_role": roletracker.RoleStandalone}
+	if got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels); len(got) != 1 || got[0].Value != 2 {
+		t.Fatalf("Expected 2 devices after recovery, got %v", got)
+	}
+}
