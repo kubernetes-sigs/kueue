@@ -288,17 +288,24 @@ func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
 		ret.PerPodRequests = p.PerPodRequests.Clone()
 	}
 
-	if p.Count != 0 && p.Count != newCount {
+	if p.Count != newCount {
 		switch {
 		case p.PerPodRequests != nil:
 			// The total over all Pods may have saturated, so a pending PodSet
-			// is rebuilt from its per-Pod request rather than divided down.
+			// is rebuilt from its per-Pod request rather than divided down. This
+			// also covers a PodSet with count 0, whose total is 0 but whose
+			// per-Pod request is known.
 			ret.Requests = p.PerPodRequests.ScaledUp(int64(newCount))
-		case ret.Requests != nil:
-			ret.Requests.Divide(int64(ret.Count))
-			ret.Requests.Mul(int64(newCount))
+			ret.Count = newCount
+		case p.Count != 0:
+			if ret.Requests != nil {
+				ret.Requests.Divide(int64(ret.Count))
+				ret.Requests.Mul(int64(newCount))
+			}
+			ret.Count = newCount
 		}
-		ret.Count = newCount
+		// A PodSet with count 0 and no per-Pod request is returned unscaled,
+		// as the size of one Pod can't be derived from a total of 0.
 	}
 	return ret
 }
