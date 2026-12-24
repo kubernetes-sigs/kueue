@@ -187,6 +187,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.21"
+- name: ElasticJobsViaWorkloadSlicesReplaceAtAdmission
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp
   versionedSpecs:
   - default: false
