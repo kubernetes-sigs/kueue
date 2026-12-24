@@ -249,6 +249,7 @@ def install(name, version, destination):
         LOG.info("%s; using a source build", error)
         # Source installation retains its own retries; integrity failures must still fail.
         install_source(name, version, destination)
+        marker.unlink(missing_ok=True)
         marker.write_text(identity + "source\n")
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
