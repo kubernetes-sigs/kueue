@@ -19,8 +19,12 @@ and unknown duration can starve peers. With **LowerPriority**, workloads with th
 same effective priority do not preempt each other. During `timeSharingWindow` the
 controller leaves the field unset, so the admitted workload keeps its base
 effective priority. After the window, the controller sets a negative boost
-so same–base-priority pending workloads can preempt, producing round-robin style
-fairness at admission time.
+so same–base-priority pending workloads can preempt it and take turns.
+`timeSharing.ordering` sets where the preempted workload waits for its next turn:
+
+- `DefaultOrder` (default): by its creation time, so ahead of the workloads
+  created after it.
+- `RoundRobin`: behind the workloads that were already pending.
 
 **Why not `LowerOrNewerEqualPriority` or `Any`?** Those policies allow preemption
 against equal or higher effective priority in ways that do not match this
@@ -99,6 +103,7 @@ The controller reads `--config` YAML:
 |-------|------|-------------------|-------------|
 | `timeSharing.interval` | duration | `"0"` | How long after admission to leave the boost **unset**. After that, while still admitted, set **negative** boost. `"0"` disables the controller behavior. |
 | `timeSharing.negativeBoost` | int32 | `100000` | Magnitude of the **negative** boost after the window (stored as `-timeSharing.negativeBoost` in `spec.priorityBoost`). |
+| `timeSharing.ordering` | string | `DefaultOrder` | `DefaultOrder` or `RoundRobin`. See [Round-robin ordering](#round-robin-ordering). Any other value makes the controller fail to start. |
 | `workloadSelector` | `LabelSelector` | omit | If set, only workloads whose labels match are managed; others have any boost **removed**. |
 | `maxWorkloadPriority` | int32 | omit | If set, workloads with `spec.priority` **greater** than this are out of scope (unset `spec.priority` is treated as `0`). |
 
@@ -110,10 +115,55 @@ Example manifests: `config/manager/controller_config_map.yaml`.
 timeSharing:
   interval: "30m"
   negativeBoost: 100000
+  # ordering: RoundRobin
 # workloadSelector:
 #   matchLabels:
 #     tier: batch
 # maxWorkloadPriority: 1000
+```
+
+## Round-robin ordering
+
+With `DefaultOrder`, Kueue orders a preempted workload by its creation time
+when it returns to the queue, so it waits ahead of the workloads of the same
+priority created after it. As a result, only the oldest workloads take turns.
+
+With `ordering: RoundRobin`, the workloads of the same priority take turns in
+the order they entered the queue. When the controller removes the negative
+boost from a workload that used its interval and was preempted (`Evicted` with
+reason `Preempted`), it also sets `spec.yieldTime` to the time when the
+workload returned to the queue (the time when `QuotaReserved` became `False`),
+and records a `YieldTimeSet` event. Kueue orders that workload by
+`spec.yieldTime` within its `ClusterQueue`, so it waits behind the workloads of
+the same priority that were already pending. A workload preempted before its
+interval ends has no negative boost, so its `spec.yieldTime` does not change and
+it keeps its place, unless it is still admitted when the interval ends.
+See KEP-11980 for the design.
+
+Round robin needs both of the following:
+
+- Kueue: the `YieldTime` feature gate (alpha, disabled by default) enabled in
+  kueue-controller-manager, in addition to `PriorityBoost`.
+- This controller: `timeSharing.ordering: RoundRobin`.
+
+Change both when you enable or disable round robin. The controller cannot see
+the Kueue feature gates:
+
+- If only `ordering: RoundRobin` is set, the controller writes `spec.yieldTime`,
+  but Kueue does not use it, and the order stays as with `DefaultOrder`.
+- If only `ordering` is set back to `DefaultOrder`, the `spec.yieldTime` values
+  already written remain, and Kueue keeps ordering those workloads by them.
+
+```yaml
+# kueue-controller-manager Configuration
+featureGates:
+  PriorityBoost: true
+  YieldTime: true
+---
+# kueue-priority-booster configuration
+timeSharing:
+  interval: "30m"
+  ordering: RoundRobin
 ```
 
 ## Helm

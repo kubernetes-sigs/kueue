@@ -63,14 +63,23 @@ var _ = ginkgo.AfterSuite(func() {
 
 func managerSetup(ctx context.Context, mgr manager.Manager) {
 	ginkgo.GinkgoHelper()
-	failedWebhook, err := webhooks.Setup(mgr, nil)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "webhook", failedWebhook)
+	managerSetupWithOptions()(ctx, mgr)
+}
 
-	r := boostctrl.NewPriorityBoostReconciler(
-		mgr.GetClient(),
-		mgr.GetEventRecorder(boostconstants.ControllerName),
-		boostctrl.WithTimeSharingInterval(integrationTimeSharingWindow),
-		boostctrl.WithNegativeBoostValue(integrationNegativeBoost),
-	)
-	gomega.Expect(r.SetupWithManager(mgr)).To(gomega.Succeed())
+func managerSetupWithOptions(opts ...boostctrl.PriorityBoostReconcilerOption) func(ctx context.Context, mgr manager.Manager) {
+	return func(ctx context.Context, mgr manager.Manager) {
+		ginkgo.GinkgoHelper()
+		failedWebhook, err := webhooks.Setup(mgr, nil)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "webhook", failedWebhook)
+
+		r := boostctrl.NewPriorityBoostReconciler(
+			mgr.GetClient(),
+			mgr.GetEventRecorder(boostconstants.ControllerName),
+			append([]boostctrl.PriorityBoostReconcilerOption{
+				boostctrl.WithTimeSharingInterval(integrationTimeSharingWindow),
+				boostctrl.WithNegativeBoostValue(integrationNegativeBoost),
+			}, opts...)...,
+		)
+		gomega.Expect(r.SetupWithManager(mgr)).To(gomega.Succeed())
+	}
 }

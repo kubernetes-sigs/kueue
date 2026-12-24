@@ -24,11 +24,15 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
 
 // ErrInvalidNegativeBoost is returned by Parse when timeSharing.negativeBoost is negative.
 var ErrInvalidNegativeBoost = errors.New("invalid timeSharing.negativeBoost")
+
+// ErrInvalidOrdering indicates an unsupported timeSharing.ordering value.
+var ErrInvalidOrdering = errors.New("invalid timeSharing.ordering")
 
 // TimeSharing groups the parameters that control the time-sharing mode
 // (no boost while admitted for Interval, then a negative boost of
@@ -44,7 +48,26 @@ type TimeSharing struct {
 	// after Interval while the workload remains admitted (see README).
 	// Defaults to 100000.
 	NegativeBoost int32 `json:"negativeBoost,omitempty"`
+
+	// Ordering selects where a workload waits after it used its Interval and was preempted.
+	// - DefaultOrder: when a preempted workload returns to the queue, the booster removes the negative boost.
+	// - RoundRobin (requires the YieldTime feature gate of kueue-controller-manager): the booster also sets
+	//   spec.yieldTime, in the same patch that removes the negative boost, to the time when the workload's
+	//   QuotaReserved condition became False.
+	// Defaults to DefaultOrder when omitted.
+	Ordering *TimeSharingOrdering `json:"ordering,omitempty"`
 }
+
+// TimeSharingOrdering is the order in which workloads take turns in time sharing.
+type TimeSharingOrdering string
+
+const (
+	// DefaultOrder keeps the queue order of Kueue for a workload preempted after its interval.
+	DefaultOrder TimeSharingOrdering = "DefaultOrder"
+	// RoundRobin makes a workload preempted after its interval wait behind the
+	// workloads of the same priority that were already pending.
+	RoundRobin TimeSharingOrdering = "RoundRobin"
+)
 
 // Configuration defines the configuration for the kueue-priority-booster.
 type Configuration struct {
@@ -78,6 +101,7 @@ func Default() Configuration {
 type ParsedConfiguration struct {
 	TimeSharingInterval time.Duration
 	NegativeBoostValue  int32
+	Ordering            TimeSharingOrdering
 	WorkloadSelector    labels.Selector
 	MaxWorkloadPriority *int32
 }
@@ -90,7 +114,14 @@ func Parse(cfg Configuration) (*ParsedConfiguration, error) {
 
 	out := &ParsedConfiguration{
 		NegativeBoostValue:  cfg.TimeSharing.NegativeBoost,
+		Ordering:            ptr.Deref(cfg.TimeSharing.Ordering, DefaultOrder),
 		MaxWorkloadPriority: cfg.MaxWorkloadPriority,
+	}
+
+	switch out.Ordering {
+	case DefaultOrder, RoundRobin:
+	default:
+		return nil, fmt.Errorf("%w %q: must be %q or %q", ErrInvalidOrdering, out.Ordering, DefaultOrder, RoundRobin)
 	}
 
 	if cfg.TimeSharing.Interval != "" && cfg.TimeSharing.Interval != "0" {

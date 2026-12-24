@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -729,6 +730,239 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlAdmitted)
 			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlAdmitted)
 			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlPending)
+		})
+
+		ginkgo.It("when a Workload preempted after its interval returns to the queue with a yield time and the YieldTime gate is enabled, "+
+			"it waits behind the Workloads that were already pending and ahead of the Workloads created after its yield time", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PriorityBoost, true)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.YieldTime, true)
+
+			// preemptionClusterQ has 3 CPU, so it runs one of these Workloads at a time.
+			// The requests differ so that Kueue does not treat the Workloads as equivalent.
+			wlYielded := utiltestingapi.MakeWorkload("wl-yielded", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlYielded)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlYielded)
+
+			behavioral.WaitForNextSecondAfterCreation(wlYielded)
+
+			wlA := utiltestingapi.MakeWorkload("wl-a", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1800m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA)
+
+			behavioral.WaitForNextSecondAfterCreation(wlA)
+
+			wlB := utiltestingapi.MakeWorkload("wl-b", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1900m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlB)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlA, wlB)
+
+			ginkgo.By("setting a negative boost on wl-yielded, as the booster does after the interval")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlYielded), &wl)).To(gomega.Succeed())
+				wl.Spec.PriorityBoost = new(int32(-100))
+				g.Expect(k8sClient.Update(ctx, &wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlYielded)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlYielded)
+
+			ginkgo.By("checking that wl-a, the oldest pending Workload, is admitted")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlA)
+
+			ginkgo.By("removing the negative boost from wl-yielded and writing a yield time one second after wl-b was created, as the booster does with RoundRobin")
+			yieldTime := metav1.NewTime(wlB.CreationTimestamp.Add(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlYielded), &wl)).To(gomega.Succeed())
+				wl.Spec.PriorityBoost = nil
+				wl.Spec.YieldTime = &yieldTime
+				g.Expect(k8sClient.Update(ctx, &wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlYielded, wlB)
+
+			// The yield time can be later than the time it was written, so wait from the yield time.
+			ginkgo.By("waiting until the second after the yield time, so that wl-c is created after the yield time")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now()).To(gomega.BeTemporally(">", yieldTime.Add(time.Second)))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			wlC := utiltestingapi.MakeWorkload("wl-c", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1700m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlC)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlYielded, wlB, wlC)
+
+			ginkgo.By("finishing wl-a")
+			integration.FinishWorkloads(ctx, k8sClient, wlA)
+
+			ginkgo.By("checking that wl-b, which was pending before the yield time, is admitted before wl-yielded")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlB)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlYielded, wlC)
+
+			ginkgo.By("finishing wl-b")
+			integration.FinishWorkloads(ctx, k8sClient, wlB)
+
+			ginkgo.By("checking that wl-yielded is admitted before wl-c, which was created after the yield time")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlYielded)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlC)
+		})
+
+		ginkgo.It("when a Workload preempted after its interval returns to the queue with a yield time and the YieldTime gate is disabled, Kueue ignores the yield time", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PriorityBoost, true)
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.YieldTime, false)
+
+			// preemptionClusterQ has 3 CPU, so it runs one of these Workloads at a time.
+			// The requests differ so that Kueue does not treat the Workloads as equivalent.
+			wlYielded := utiltestingapi.MakeWorkload("wl-yielded", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlYielded)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlYielded)
+
+			behavioral.WaitForNextSecondAfterCreation(wlYielded)
+
+			wlA := utiltestingapi.MakeWorkload("wl-a", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1800m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA)
+
+			behavioral.WaitForNextSecondAfterCreation(wlA)
+
+			wlB := utiltestingapi.MakeWorkload("wl-b", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1900m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlB)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlA, wlB)
+
+			ginkgo.By("setting a negative boost on wl-yielded, as the booster does after the interval")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlYielded), &wl)).To(gomega.Succeed())
+				wl.Spec.PriorityBoost = new(int32(-100))
+				g.Expect(k8sClient.Update(ctx, &wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlYielded)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlYielded)
+
+			ginkgo.By("checking that wl-a, the oldest pending Workload, is admitted")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlA)
+
+			ginkgo.By("removing the negative boost from wl-yielded and writing a yield time one second after wl-b was created, as the booster does with RoundRobin")
+			yieldTime := metav1.NewTime(wlB.CreationTimestamp.Add(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlYielded), &wl)).To(gomega.Succeed())
+				wl.Spec.PriorityBoost = nil
+				wl.Spec.YieldTime = &yieldTime
+				g.Expect(k8sClient.Update(ctx, &wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("checking that the API server stores the yield time")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlYielded), &wl)).To(gomega.Succeed())
+				g.Expect(wl.Spec.YieldTime).NotTo(gomega.BeNil())
+				g.Expect(wl.Spec.YieldTime.Time).To(gomega.BeTemporally("==", yieldTime.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlYielded, wlB)
+
+			ginkgo.By("finishing wl-a")
+			integration.FinishWorkloads(ctx, k8sClient, wlA)
+
+			ginkgo.By("checking that wl-yielded, which was created first, is admitted before wl-b")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, wlYielded)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlB)
+		})
+
+		ginkgo.It("when a Workload with a yield time is preempted by a higher-priority Workload, it keeps the yield time and returns to its place in the queue", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.YieldTime, true)
+
+			// preemptionClusterQ has 3 CPU, so it runs one of these Workloads at a time.
+			// The requests differ so that Kueue does not treat the Workloads as equivalent.
+			preempted := utiltestingapi.MakeWorkload("wl-preempted", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, preempted)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, preempted)
+
+			behavioral.WaitForNextSecondAfterCreation(preempted)
+
+			queuedBefore := utiltestingapi.MakeWorkload("wl-queued-before-yield", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1800m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, queuedBefore)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, queuedBefore)
+
+			// Without the yield time, the admitted Workload would return ahead of queuedBefore, because it was created first.
+			ginkgo.By("writing on the admitted Workload a yield time one second after the pending Workload was created")
+			yieldTime := metav1.NewTime(queuedBefore.CreationTimestamp.Add(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preempted), &wl)).To(gomega.Succeed())
+				wl.Spec.YieldTime = &yieldTime
+				g.Expect(k8sClient.Update(ctx, &wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// The yield time can be later than the time it was written, so wait from the yield time.
+			ginkgo.By("waiting until the second after the yield time, so that the next Workload is created after the yield time")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now()).To(gomega.BeTemporally(">", yieldTime.Add(time.Second)))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			queuedAfter := utiltestingapi.MakeWorkload("wl-queued-after-yield", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "1900m").
+				Priority(0).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, queuedAfter)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, queuedBefore, queuedAfter)
+
+			ginkgo.By("creating a higher-priority Workload that preempts the admitted Workload during its interval")
+			high := utiltestingapi.MakeWorkload("wl-high", ns.Name).
+				Queue(kueue.LocalQueueName(preemptionQueue.Name)).
+				Request(corev1.ResourceCPU, "3").
+				Priority(100).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, high)
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, preempted)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, preempted)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, high)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preempted, queuedBefore, queuedAfter)
+
+			ginkgo.By("finishing the higher-priority Workload")
+			integration.FinishWorkloads(ctx, k8sClient, high)
+
+			ginkgo.By("the Workload that was pending before the yield time is admitted before the preempted Workload")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, queuedBefore)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preempted, queuedAfter)
+
+			ginkgo.By("the preempted Workload is admitted before the Workload created after the yield time")
+			integration.FinishWorkloads(ctx, k8sClient, queuedBefore)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, preemptionClusterQ.Name, preempted)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, queuedAfter)
 		})
 
 		ginkgo.DescribeTable("when PriorityBoost is enabled, changing an admitted Workload's boost with a Pod PriorityClass re-evaluates pending Workloads", func(newBoost *int32) {
