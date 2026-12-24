@@ -473,6 +473,12 @@ func setupControllers(
 		}
 	}
 
+	// With the CapacityBufferACC feature gate disabled, the CapacityBuffer controller
+	// does not run, so its AdmissionChecks are marked inactive instead.
+	if err := capacitybuffer.SetupInactiveAdmissionCheckReconciler(mgr, opts.RoleTracker); err != nil {
+		return fmt.Errorf("could not setup capacity buffer inactive admission check reconciler: %w", err)
+	}
+
 	// setup provision admission check controller
 	if err := provisioning.ServerSupportsProvisioningRequest(mgr); err != nil {
 		setupLog.Info(
