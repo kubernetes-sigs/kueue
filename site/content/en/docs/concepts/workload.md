@@ -268,6 +268,23 @@ If `maximumExecutionTimeSeconds` is not specified, the workload has no execution
 
 You can configure the `maximumExecutionTimeSeconds` of the Workload associated with any supported Kueue Job by specifying the desired value as `kueue.x-k8s.io/max-exec-time-seconds` label of the job.
 
+## Unsupported planner requests
+
+A ClusterQueue uses the `KubeSchedulerDeepIntegration` assignment planner when
+it has the `kueue.x-k8s.io/scheduling-assignment-planner: KubeSchedulerDeepIntegration`
+annotation and the alpha `SchedulerLibraryDeepIntegration` feature gate is
+enabled. This planner does not support some requests, such as preferred topology
+or DRA devices.
+
+When the assignment planner rejects a Workload because it requests a feature the
+planner cannot handle, and `UnadmittedWorkloadsObservability` is enabled, the
+Workload has `QuotaReserved=False` with reason `UnsupportedByPlanner`. A
+Workload that also does not fit in the available quota shows the quota reason
+instead, because Kueue checks quota first. Check the condition message for the
+unsupported feature. If the administrator switches the ClusterQueue to a
+compatible planner, Kueue retries the Workload and updates the condition on the
+next scheduling attempt.
+
 ## Workload updates by Kueue
 
 {{< feature-state state="alpha" for_version="v0.14" >}}
