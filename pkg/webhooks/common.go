@@ -52,9 +52,9 @@ func validateFairSharing(fs *kueue.FairSharing, fldPath *field.Path) field.Error
 	}
 
 	// validate that not a value which will collapse:
-	// 0 < value <= 10e-9
+	// 0 < value <= 1e-9
 	if fs.Weight.Cmp(resource.Quantity{}) > 0 && fs.Weight.Cmp(resource.MustParse("1n")) <= 0 {
-		allErrs = append(allErrs, field.Invalid(fldPath, fs.Weight.String(), "When not 0, weight must be > 10e-9"))
+		allErrs = append(allErrs, field.Invalid(fldPath, fs.Weight.String(), "When not 0, weight must be > 1e-9"))
 	}
 	return allErrs
 }
