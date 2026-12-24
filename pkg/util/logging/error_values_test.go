@@ -34,7 +34,7 @@ func TestErrorWithValues(t *testing.T) {
 	testCases := map[string]struct {
 		err           error
 		keysAndValues []any
-		// wrap wraps the result of ErrorWithValues after message and identity checks.
+		// wrap wraps the result of ErrorWithValues after the message and values checks.
 		wrap         func(error) error
 		wantErr      error
 		wantNotFound bool
