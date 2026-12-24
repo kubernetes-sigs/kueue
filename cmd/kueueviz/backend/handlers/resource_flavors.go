@@ -216,10 +216,11 @@ func (h *Handlers) getNodesForFlavor(ctx context.Context, nodeLabels map[string]
 	return matchingNodes, nil
 }
 
-// hasMatchingLabels checks if a node's labels contain all the labels specified in nodeLabels.
+// hasMatchingLabels checks if a node's labels contain all the labels specified in flavorLabels.
+// A required label matches only when the node has it, even if the required value is empty.
 func hasMatchingLabels(nodeLabels map[string]string, flavorLabels map[string]string) bool {
 	for key, value := range flavorLabels {
-		if nodeLabels[key] != value {
+		if nodeValue, ok := nodeLabels[key]; !ok || nodeValue != value {
 			return false
 		}
 	}
