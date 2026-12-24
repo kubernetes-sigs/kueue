@@ -150,7 +150,7 @@ kubectl: ## Download kubectl locally if necessary.
 
 .PHONY: lychee
 lychee: ## Download the pinned upstream lychee link checker if necessary.
-	GO_CMD="$(GO_CMD)" python3 $(PROJECT_DIR)/hack/tools-installer/install.py lychee "$(LYCHEE_VERSION)" "$(LYCHEE)"
+	$(NETWORK_INSTALL_RETRY) GO_CMD="$(GO_CMD)" python3 $(PROJECT_DIR)/hack/tools-installer/install.py lychee "$(LYCHEE_VERSION)" "$(LYCHEE)"
 
 .PHONY: yq
 yq: ## Download the pinned upstream yq binary if necessary.
