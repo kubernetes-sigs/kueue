@@ -1235,33 +1235,32 @@ func (m *Manager) DeleteSecondPassWithoutLock(wlKey workload.Reference) {
 // On true, the second-pass queue owns the Workload, which still holds its quota
 // reservation, so the caller must neither requeue it nor release that reservation.
 func (m *Manager) QueueSecondPassIfNeeded(ctx context.Context, w *kueue.Workload, iteration int) bool {
-	log := ctrl.LoggerFrom(ctx)
-	wlKey := workload.Key(w)
 	if workload.NeedsSecondPass(w) {
-		if !m.secondPassQueue.prequeueIfAbsent(w) {
-			return true
+		if request := m.secondPassQueue.prequeueIfAbsent(w, iteration+1); request != nil {
+			m.scheduleSecondPass(ctx, request)
 		}
-		iteration++
-		delay := m.secondPassQueue.nextDelay(iteration)
-		log.V(3).Info("Workload pre-queued for second pass (with backoff)", "workload", klog.KObj(w), "delay", delay)
-		nsName := client.ObjectKeyFromObject(w)
-		// Callers pass the controller or scheduler lifetime, which also owns delayed reads.
-		m.clock.AfterFunc(delay, func() {
-			m.queueSecondPass(ctx, nsName, iteration)
-		})
 		return true
 	} else if iteration > 0 {
 		// Remove the workload from the second-pass queue only after at least one
 		// retry iteration, to avoid canceling the initial backoff window.
 		// See https://github.com/kubernetes-sigs/kueue/issues/8357.
-		log.V(3).Info("Workload removed from second pass queue", "workload", klog.KObj(w))
-		m.secondPassQueue.deleteByKey(wlKey)
+		ctrl.LoggerFrom(ctx).V(3).Info("Workload removed from second pass queue", "workload", klog.KObj(w))
+		m.secondPassQueue.deleteByKey(workload.Key(w))
 	}
 	return false
 }
 
+// Callers pass the controller or scheduler lifetime, which also owns delayed reads.
+func (m *Manager) scheduleSecondPass(ctx context.Context, request *secondPassRequest) {
+	delay := m.secondPassQueue.nextDelay(request.iteration)
+	ctrl.LoggerFrom(ctx).V(3).Info("Workload pre-queued for second pass (with backoff)", "workload", klog.KRef(request.key.Namespace, request.key.Name), "delay", delay)
+	m.clock.AfterFunc(delay, func() {
+		m.queueSecondPass(ctx, request)
+	})
+}
+
 // queueSecondPass re-reads the live Workload by key and queues it for a second pass if it still needs one.
-func (m *Manager) queueSecondPass(ctx context.Context, nsName client.ObjectKey, iteration int) {
+func (m *Manager) queueSecondPass(ctx context.Context, request *secondPassRequest) {
 	m.Lock()
 	defer m.Unlock()
 	// A request that finds a pass pending leaves ownership to it, so the pass must
@@ -1270,8 +1269,13 @@ func (m *Manager) queueSecondPass(ctx context.Context, nsName client.ObjectKey, 
 	m.secondPassQueue.Lock()
 	defer m.secondPassQueue.Unlock()
 
-	log := ctrl.LoggerFrom(ctx)
+	nsName := request.key
 	wlKey := workload.NewReference(nsName.Namespace, nsName.Name)
+	// A cancelled timer must not consume a later request for the same key.
+	if m.secondPassQueue.prequeued[wlKey] != request {
+		return
+	}
+	log := ctrl.LoggerFrom(ctx)
 	var w kueue.Workload
 	// Re-read the live object; the request-time snapshot may be healed or deleted.
 	if err := m.client.Get(ctx, nsName, &w); err != nil {
@@ -1286,24 +1290,17 @@ func (m *Manager) queueSecondPass(ctx context.Context, nsName client.ObjectKey, 
 		}
 		// Keep ownership of the pass: a transient read error retries after backoff.
 		log.Error(err, "Failed to re-read workload for second pass; will retry", "workload", klog.KRef(nsName.Namespace, nsName.Name))
-		m.retrySecondPassRead(ctx, nsName, iteration+1)
+		request.iteration++
+		// Clock callbacks may not support registering a timer from inside a callback.
+		go m.scheduleSecondPass(ctx, request)
 		return
 	}
 	wInfo := workload.NewInfoFromClient(ctx, m.client, &w, m.workloadInfoOptions...)
-	wInfo.SecondPassIteration = iteration
+	wInfo.SecondPassIteration = request.iteration
 	if m.secondPassQueue.queueLocked(wInfo) {
 		log.V(3).Info("Workload queued for second pass of scheduling", "workload", klog.KObj(&w))
 		m.Broadcast()
 	}
-}
-
-// retrySecondPassRead re-arms a delayed second pass after a transient re-read failure.
-func (m *Manager) retrySecondPassRead(ctx context.Context, nsName client.ObjectKey, iteration int) {
-	delay := m.secondPassQueue.nextDelay(iteration)
-	// Clock callbacks may not support registering a timer from inside a callback.
-	go m.clock.AfterFunc(delay, func() {
-		m.queueSecondPass(ctx, nsName, iteration)
-	})
 }
 
 func (m *Manager) resyncClusterQueueGaugeMetricsLocked(cq *ClusterQueue) {
