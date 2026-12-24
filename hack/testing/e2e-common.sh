@@ -1353,8 +1353,7 @@ function install_mpi {
     fi
 
     cluster_kind_load_image "${name}" "${KUBEFLOW_MPI_IMAGE/#v}"
-    curl -sSL "${KUBEFLOW_MPI_MANIFEST}" \
-        | kubectl apply --kubeconfig="${kubeconfig}" --server-side -f -
+    e2e_kubectl_apply_url "${KUBEFLOW_MPI_MANIFEST}" --kubeconfig="${kubeconfig}"
 
     e2e_wait_for_operator_in_install "${kubeconfig}" "${ns}" "${deployment_name}"
 }
