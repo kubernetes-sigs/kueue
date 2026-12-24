@@ -722,12 +722,15 @@ func (l *watchLoop) run(ctx context.Context, watcher watch.Interface) {
 // means the attempt failed and the backoff before the next attempt has elapsed.
 func (l *watchLoop) open(ctx context.Context) (watch.Interface, bool) {
 	watcher, err := l.rc.newWatcher(ctx, l.kind, l.w)
-	if err != nil {
-		if ctx.Err() != nil {
-			// StopWatchers cancelled the open, so the watch did not fail. Its caller
-			// reconnects, disconnects or removes the worker.
-			return nil, false
+	if ctx.Err() != nil {
+		// StopWatchers cancelled the open, so the watch did not fail. Its caller
+		// reconnects, disconnects or removes the worker.
+		if watcher != nil {
+			watcher.Stop()
 		}
+		return nil, false
+	}
+	if err != nil {
 		if l.isWorkload {
 			l.disconnectWorker(ctx)
 			return nil, false
@@ -740,9 +743,7 @@ func (l *watchLoop) open(ctx context.Context) (watch.Interface, bool) {
 		l.log.Error(err, "Unable to establish the watcher; retrying", "retryAfter", retryAfter(l.failedAttempts))
 		return nil, l.rc.waitOrDone(ctx, retryAfter(l.failedAttempts))
 	}
-	if ctx.Err() == nil {
-		l.afterWatchOpened(ctx)
-	}
+	l.afterWatchOpened(ctx)
 	return watcher, true
 }
 
