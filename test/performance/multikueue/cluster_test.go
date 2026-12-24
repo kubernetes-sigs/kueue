@@ -30,7 +30,7 @@ import (
 )
 
 func TestBenchmarkEnvironmentDoesNotUseExistingCluster(t *testing.T) {
-	testEnv := benchmarkEnvironment("crds", runtime.NewScheme())
+	testEnv := benchmarkEnvironment("crds", runtime.NewScheme(), apiServerOptions{})
 	if testEnv.UseExistingCluster == nil || *testEnv.UseExistingCluster {
 		t.Fatal("UseExistingCluster must be explicitly disabled")
 	}
