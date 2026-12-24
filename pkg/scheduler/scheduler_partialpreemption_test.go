@@ -84,6 +84,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -134,6 +135,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
@@ -174,6 +176,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -218,6 +221,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadEvicted,
 						Status:             metav1.ConditionTrue,
@@ -279,6 +283,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(1).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -329,6 +334,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
@@ -384,6 +390,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(3).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
@@ -401,6 +408,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(4).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -419,6 +427,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(4).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -461,6 +470,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(3).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
@@ -538,6 +548,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("q", "default").
 					Queue("b").
@@ -548,6 +559,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(0).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -592,6 +604,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("q", "default").
 					Queue("b").
@@ -602,6 +615,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(0).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			wantAssignments: map[workload.Reference]kueue.Admission{
@@ -659,6 +673,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("q", "default").
 					Queue("b").
@@ -669,6 +684,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 						PartialPreemptionMinRetainedCount(2).
 						Obj()).
 					SimpleReserveQuota("b", "default", now).
+					AdmittedAt(true, now).
 					Obj(),
 				*utiltestingapi.MakeWorkload("in", "default").
 					UID("wl-in").
@@ -719,6 +735,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,
@@ -742,6 +759,7 @@ func TestScheduleForPartialPreemption(t *testing.T) {
 							PartialPreemptionRetainedCount(2).
 							Obj()).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadPartiallyPreempted,
 						Status:             metav1.ConditionTrue,

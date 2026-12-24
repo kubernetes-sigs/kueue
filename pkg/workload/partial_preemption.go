@@ -40,7 +40,9 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 
 // PartialPreemptionPodSet returns the single PodSet that can be shrunk.
 //
-// In Alpha, two kinds of Workloads are evicted whole:
+// In Alpha, three kinds of Workloads are evicted whole:
+//   - a Workload that is not admitted, for example because its AdmissionChecks
+//     are pending: only an admitted Workload releases quota;
 //   - a Workload with the MultiKueue origin label, which MultiKueue dispatched
 //     to a worker cluster: the manager cannot learn about a partial release on
 //     the worker yet;
@@ -50,7 +52,7 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 //     stays shrinkable. A Workload without the PodsReady condition, where
 //     readiness is not tracked, stays shrinkable too.
 func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (kueue.PodSetReference, bool) {
-	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
+	if !IsPartialPreemptionJob(wl) || !IsAdmitted(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
 		return "", false
 	}
 
