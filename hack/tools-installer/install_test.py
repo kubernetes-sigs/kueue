@@ -521,9 +521,10 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(marker.read_text(), "v1 linux/amd64\n")
 
     def test_failed_install_keeps_binary_and_marker_consistent(self):
-        for failing, binary_after, marker_after in (
-            ("write_text", b"new", None),
-            ("write_bytes", b"old", "v1 linux/amd64\n"),
+        for failing, release, binary_after, marker_after in (
+            ("write_text", [b"new"], b"new", None),
+            ("write_bytes", [b"new"], b"old", "v1 linux/amd64\n"),
+            ("write_text", installer.NoReleaseBinary("no release"), b"new", None),
         ):
             with (
                 self.subTest(failing=failing),
@@ -536,7 +537,8 @@ class InstallTest(unittest.TestCase):
                 marker = binary.with_name("kind.release-version")
                 marker.write_text("v1 linux/amd64\n")
                 with (
-                    patch.object(installer, "release_binary", return_value=b"new"),
+                    patch.object(installer, "release_binary", side_effect=release),
+                    patch.object(installer, "install_source", side_effect=lambda n, v, d: d.write_bytes(b"new")),
                     patch.object(Path, failing, side_effect=OSError("disk full")),
                 ):
                     with self.assertRaisesRegex(OSError, "disk full"):
