@@ -1035,9 +1035,16 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	trs FlavorTASRequests,
 	laterGroups bool,
 ) string {
-	// The placement paths below can assign at most a leader and a worker PodSet.
-	if len(trs) > 2 {
-		reason := fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
+	// Not all Workloads go through a job webhook that validates grouping.
+	// TAS places at most two PodSets together and reserves only one Pod for the leader.
+	var reason string
+	switch {
+	case len(trs) > 2:
+		reason = fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
+	case len(trs) == 2 && trs[0].Count > 1 && trs[1].Count > 1:
+		reason = fmt.Sprintf("PodSet group requires at least one PodSet with a single replica, got %d and %d", trs[0].Count, trs[1].Count)
+	}
+	if reason != "" {
 		for _, tr := range trs {
 			state.result[tr.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
 		}
