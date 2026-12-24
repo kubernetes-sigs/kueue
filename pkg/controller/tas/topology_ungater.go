@@ -204,6 +204,14 @@ func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) 
 	if workload.IsFinished(wl) || workload.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
 		return reconcile.Result{}, nil
 	}
+	if !workload.IsActive(wl) || !wl.DeletionTimestamp.IsZero() {
+		for _, ps := range wl.Spec.PodSets {
+			// Retained admission protects draining Pods, not new independent-group Pods.
+			if ps.TopologyRequest != nil && ps.TopologyRequest.PodSetGroupRequiredTopology != nil {
+				return reconcile.Result{}, nil
+			}
+		}
+	}
 	workloadSliceName := workloadslicing.SliceName(wl)
 	sliceKey := types.NamespacedName{Namespace: wl.Namespace, Name: workloadSliceName}
 	if !r.expectationsStore.Satisfied(log, sliceKey) {

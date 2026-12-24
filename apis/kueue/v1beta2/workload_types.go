@@ -200,7 +200,13 @@ type PriorityClassRef struct {
 	Name string `json:"name,omitempty"`
 }
 
+// MaxIndependentPodSetGroupSize limits the number of independently placed PodSets in a group.
+const MaxIndependentPodSetGroupSize = 5
+
 // PodSetTopologyRequest defines the topology request for a PodSet.
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (has(self.required) && size(self.required) > 0)",message="independent PodSet groups require nonempty required topology"
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (has(self.podSetGroupName) && size(self.podSetGroupName) > 0)",message="independent PodSet groups require a nonempty podSetGroupName"
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (!has(self.preferred) && !has(self.unconstrained))",message="independent PodSet groups forbid preferred and unconstrained topology"
 type PodSetTopologyRequest struct {
 	// required indicates the topology level required by the PodSet, as
 	// indicated by the `kueue.x-k8s.io/podset-required-topology` PodSet
@@ -257,6 +263,23 @@ type PodSetTopologyRequest struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	PodSetGroupName *string `json:"podSetGroupName,omitempty"`
+
+	// podSetGroupRequiredTopology opts this PodSet into independent placement
+	// within the single domain selected for its PodSet group at this topology
+	// level. Each member's required field selects its own domain at that level
+	// or a finer level; member domains may differ. Pod indices are local to each
+	// member, rather than shared across the group.
+	// When unset, existing PodSet grouping behavior is unchanged.
+	// The value must be a nonempty topology label name.
+	// Requires the TASIndependentPodSetGroups feature gate, which is alpha and
+	// disabled by default. Groups support one to five fixed, positive-count
+	// PodSets with required topology.
+	// All Workload PodSets become immutable when this field is set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=317
+	PodSetGroupRequiredTopology *string `json:"podSetGroupRequiredTopology,omitempty"`
 
 	// podSetSliceRequiredTopology indicates the topology level required by the PodSet slice, as
 	// indicated by the `kueue.x-k8s.io/podset-slice-required-topology` annotation.

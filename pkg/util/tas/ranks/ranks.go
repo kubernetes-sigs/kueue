@@ -68,16 +68,20 @@ func PodSetRankOffsets(
 	psNameToTopologyRequest map[kueue.PodSetReference]*kueue.PodSetTopologyRequest,
 ) map[kueue.PodSetReference]int32 {
 	groupedPodSetAssignments := make(map[string][]*kueue.PodSetAssignment)
+	rankOffsets := make(map[kueue.PodSetReference]int32)
 	for i := range psas {
 		psa := &psas[i]
 		groupName := strconv.Itoa(i)
+		if tr := psNameToTopologyRequest[psa.Name]; tr != nil && tr.PodSetGroupRequiredTopology != nil {
+			rankOffsets[psa.Name] = 0
+			continue
+		}
 		if tr := psNameToTopologyRequest[psa.Name]; tr != nil && tr.PodSetGroupName != nil {
 			groupName = *tr.PodSetGroupName
 		}
 		groupedPodSetAssignments[groupName] = append(groupedPodSetAssignments[groupName], psa)
 	}
 
-	rankOffsets := make(map[kueue.PodSetReference]int32)
 	for _, group := range groupedPodSetAssignments {
 		if len(group) > 1 {
 			// In case of LeaderWorkerSet, in each Workload there will be

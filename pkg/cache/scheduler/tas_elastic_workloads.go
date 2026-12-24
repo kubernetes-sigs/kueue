@@ -126,7 +126,7 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 		placementLeader,
 		assumedUsage,
 		opts.simulateEmpty,
-		"",
+		nil,
 		opts.workload,
 		podSetGroupCountByDomain,
 		opts.nodesEvaluator,

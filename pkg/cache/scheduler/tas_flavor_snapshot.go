@@ -769,8 +769,18 @@ type topologyAssignmentPodRequirements struct {
 	podRequirements           simulator.PodRequirements
 	leader                    *leaderRequirements
 	assumedUsage              *assumedUsage
-	requiredReplacementDomain utiltas.TopologyDomainID
+	requiredReplacementDomain *utiltas.TopologyDomainID
 	matchKey                  *podSetMatchKey
+}
+
+func (r *topologyAssignmentPodRequirements) matchesDomain(leaf *leafDomain) bool {
+	if r.requiredReplacementDomain == nil {
+		return true
+	}
+	if *r.requiredReplacementDomain == "" {
+		return leaf.levelValues[0] == ""
+	}
+	return utiltas.DomainID(leaf.levelValues).BelongsTo(*r.requiredReplacementDomain)
 }
 
 // leaderRequirements is what TAS needs to place the leader Pod of a PodSet group.
@@ -1035,6 +1045,13 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	trs FlavorTASRequests,
 	laterGroups bool,
 ) string {
+	opts := state.opts
+	// Independent groups enforce their own member limit.
+	if slices.ContainsFunc(trs, func(tr TASPodSetRequests) bool {
+		return tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodSetGroupRequiredTopology != nil
+	}) {
+		return s.assignIndependentPodSetGroup(ctx, trs, state.assumedUsage, opts, state.result)
+	}
 	// The placement paths below can assign at most a leader and a worker PodSet.
 	if len(trs) > 2 {
 		reason := fmt.Sprintf("PodSet group has %d PodSets, exceeding the TAS limit of 2", len(trs))
@@ -1044,7 +1061,6 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 		return reason
 	}
 
-	opts := state.opts
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload
 	if opts.workload != nil {
@@ -1190,7 +1206,7 @@ func (s *TASFlavorSnapshot) assignPodSetGroup(
 		leader,
 		state.assumedUsage,
 		opts.simulateEmpty,
-		"",
+		nil,
 		opts.workload,
 		podSetGroupCounts,
 		opts.nodesEvaluator,
@@ -1448,13 +1464,17 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	}
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
 	// counts are passed and a domain over its spreading limit isn't excluded.
+	var requiredDomain *utiltas.TopologyDomainID
+	if requiredReplacementDomain != "" {
+		requiredDomain = &requiredReplacementDomain
+	}
 	replacementAssignment, _, reason := s.findTopologyAssignment(
 		ctx,
 		trCopy,
 		nil,
 		assumedUsage,
 		false,
-		requiredReplacementDomain,
+		requiredDomain,
 		wl,
 		nil,
 		nodesEvaluator,
@@ -1836,7 +1856,7 @@ func (s *TASFlavorSnapshot) findTopologyAssignment(
 	leaderTasPodSetRequests *TASPodSetRequests,
 	assumedUsage *assumedUsage,
 	simulateEmpty bool,
-	requiredReplacementDomain utiltas.TopologyDomainID,
+	requiredReplacementDomain *utiltas.TopologyDomainID,
 	wl *workload.Info,
 	podSetGroupCounts *SpreadTreeCount,
 	nodesEvaluator simulator.NodeFeasibilityEvaluator,
@@ -1967,7 +1987,7 @@ func (s *TASFlavorSnapshot) newTopologyAssignmentPodRequirements(
 	leaderTasPodSetRequests *TASPodSetRequests,
 	assumedUsage *assumedUsage,
 	simulateEmpty bool,
-	requiredReplacementDomain utiltas.TopologyDomainID,
+	requiredReplacementDomain *utiltas.TopologyDomainID,
 	wl *workload.Info,
 	draChecker *schddra.Checker,
 ) (*topologyAssignmentPodRequirements, string) {
@@ -3341,7 +3361,7 @@ func (s *TASFlavorSnapshot) fillLeaderOnlyLeafCounts(
 	}
 	for id := range state.leaderFeasibleLeaves.Difference(workerFeasible) {
 		leaf := s.leaves[id]
-		if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+		if !requirements.matchesDomain(leaf) {
 			continue
 		}
 		remainingCapacity := s.availableCapacityForLeaf(leaf, requirements, cachingRemainingResourcesEnabled)
@@ -3450,7 +3470,7 @@ func (s *TASFlavorSnapshot) remainingCapacityForLeaf(leaf *leafDomain, simulateE
 func (s *TASFlavorSnapshot) fillLeafCounts(leaf *leafDomain, requirements *topologyAssignmentPodRequirements, state *findTopologyAssignmentState, cachingRemainingResourcesEnabled bool) {
 	// leaf.id contains only the hostname for hostname-level topologies, while
 	// levelValues retain the full domain path needed for this ancestry check.
-	if requirements.requiredReplacementDomain != "" && !utiltas.DomainID(leaf.levelValues).BelongsTo(requirements.requiredReplacementDomain) {
+	if !requirements.matchesDomain(leaf) {
 		state.stats.TopologyDomain++
 		return
 	}
