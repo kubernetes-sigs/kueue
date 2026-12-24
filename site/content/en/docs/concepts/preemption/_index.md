@@ -74,6 +74,10 @@ Kueue offers two built-in preemption algorithms, alongside a declarative configu
   and candidate selectors (priority comparisons, priority class selectors, time constraints, relational scopes, custom numeric labels, and workload/queue selectors)
   via the `PreemptionConfig` CRD, and rate-limit configurable preemptions via the `PreemptionLimit` CRD. In Alpha, candidates from `PreemptionConfig` are appended after candidates from Classic or Fair Sharing preemption.
 
+Each of these algorithms evicts a preempted Workload as a whole. With
+[Partial Preemption](/docs/concepts/preemption/partial_preemption), Classic Preemption and Fair Sharing can
+instead remove some of the Pods of an elastic Workload that opts in.
+
 ## Classic Preemption
 
 An incoming Workload, which does not fit within the unused quota, is eligible

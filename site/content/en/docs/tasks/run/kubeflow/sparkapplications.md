@@ -176,6 +176,45 @@ Dynamic allocation with Kueue has the following limitations:
   The new executors are gated too.
 - MultiKueue does not support dynamic allocation, see [Run SparkApplications in Multi-Cluster](/docs/tasks/run/multikueue/sparkapplication/#limitations).
 
+### e. Partial preemption
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+With [partial preemption](/docs/concepts/preemption/partial_preemption), Kueue can reclaim quota from a running
+SparkApplication by evicting executors, instead of suspending the SparkApplication. The driver keeps running.
+
+To use partial preemption, run the SparkApplication as an elastic job, as described in steps 1 and 2 of
+[dynamic allocation](#d-dynamic-allocation), and also do the following:
+
+1. Activate the `PartialPreemption` feature gate.
+2. Annotate the SparkApplication with `kueue.x-k8s.io/partial-preemption: "true"`.
+3. In the executor annotations, set the lowest number of executors to keep. With dynamic allocation, the value
+   must be lower than `maxExecutors`, if it is set. Without dynamic allocation, the value must be lower than
+   the number of executor instances:
+
+   ```yaml
+   spec:
+     executor:
+       annotations:
+         kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "1"
+   ```
+
+Kueue evicts the newest executors first. The driver requests new executors, which stay `SchedulingGated` until
+quota is available again.
+
+An evicted executor loses the tasks that are still running when it stops. To reduce the lost work, consider
+enabling Spark decommissioning in `spec.sparkConf`:
+
+- With `spark.decommission.enabled: "true"`, an evicted executor stops taking new tasks. It stops when its
+  running tasks finish, or when its termination grace period ends.
+- With `spark.storage.decommission.enabled: "true"`, the executor also migrates its shuffle and cached blocks
+  to other executors before it stops. Before Spark 3.4, also set
+  `spark.storage.decommission.shuffleBlocks.enabled` and `spark.storage.decommission.rddBlocks.enabled` to
+  `"true"`.
+
+Decommissioning requires Spark 3.1 or later and an executor image that contains the decommissioning script,
+by default `/opt/decom.sh`, as the Apache Spark images do.
+
 ## Sample SparkApplication
 
 {{< include "examples/jobs/sample-sparkapplication.yaml" "yaml" >}}
