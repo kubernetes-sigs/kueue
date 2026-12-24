@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/config/filters"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
@@ -76,6 +77,9 @@ type PreemptionEvaluator struct {
 	// name). If selection is blocked and the limit is not expected to elapse at
 	// any point, RetryAt is nil; otherwise retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// diagnostics holds user-facing diagnostics recorded while evaluating
+	// candidates for the preemptor.
+	diagnostics diagnostics.PreemptionDiagnosticReport
 }
 
 // NewPreemptionEvaluator returns the PreemptionEvaluator of the given preemptor for the
@@ -153,6 +157,15 @@ func (p *PreemptionEvaluator) BlockingLimit() *policy.BlockingPreemptionLimit {
 		return nil
 	}
 	return p.blockingLimit
+}
+
+// Diagnostics returns user-facing diagnostics recorded while evaluating
+// candidates for the preemptor.
+func (p *PreemptionEvaluator) Diagnostics() diagnostics.PreemptionDiagnosticReport {
+	if p == nil {
+		return diagnostics.PreemptionDiagnosticReport{}
+	}
+	return p.diagnostics
 }
 
 // FindCandidates evaluates candidates across applicable PreemptionConfig
@@ -332,7 +345,10 @@ func (p *PreemptionEvaluator) candidatesFor(
 	// to avoid duplicates. Additionally map's value is used as index of already recorded candidate
 	// for effective look up to add another selector's index in case of another match.
 	seen := map[types.UID]int{}
-	var retryAt *time.Time
+	var (
+		retryAt *time.Time
+		diags   []diagnostics.PreemptionDiagnostic
+	)
 	for _, rule := range p.config.Spec.Rules {
 		if rule.ActivationPolicy.Trigger != trigger {
 			continue
@@ -356,6 +372,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 				}
 				continue
 			}
+			diags = append(diags, filter.Diagnostics...)
 
 			p.addMatchingCandidates(&filter, snapshot, flavorsNeedPreemption, neededFlavors, ruleReference, seen, retryAtByUID, &candidates, selectorIndex)
 		}
@@ -372,6 +389,9 @@ func (p *PreemptionEvaluator) candidatesFor(
 	}
 
 	p.retryAt = cmputil.EarliestTime(p.retryAt, retryAt)
+	for _, d := range diags {
+		p.diagnostics.Add(d)
+	}
 	return candidates, nil
 }
 

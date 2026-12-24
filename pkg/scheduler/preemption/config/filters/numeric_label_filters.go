@@ -23,6 +23,7 @@ import (
 	"k8s.io/klog/v2"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -35,6 +36,11 @@ type numericLabelFilter struct {
 // NewNumericLabelFilter creates a WorkloadFilter to evaluate candidate workloads
 // based on customized integer labels and numeric comparisons against the preemptor workload.
 func NewNumericLabelFilter(log logr.Logger, constraint kueuealpha.PreemptionConfigNumericLabelConstraint, preemptor *workload.Info) WorkloadFilter {
+	f, _ := newNumericLabelFilter(log, constraint, preemptor)
+	return f
+}
+
+func newNumericLabelFilter(log logr.Logger, constraint kueuealpha.PreemptionConfigNumericLabelConstraint, preemptor *workload.Info) (WorkloadFilter, diagnostics.PreemptionDiagnostic) {
 	filterLog := log.WithValues("filter", "NumericLabels", "key", constraint.Key)
 	if constraint.FallbackValue != nil {
 		filterLog = filterLog.WithValues("fallback", *constraint.FallbackValue)
@@ -45,16 +51,22 @@ func NewNumericLabelFilter(log logr.Logger, constraint kueuealpha.PreemptionConf
 		constraint: constraint,
 	}
 
+	var diag diagnostics.PreemptionDiagnostic
 	if constraint.Comparison != nil {
 		preemptorLog := filterLog.WithValues("preemptor", klog.KObj(preemptor.Obj))
 		if val, ok := tryGetLabelValue(preemptorLog, preemptor, constraint.Key, constraint.FallbackValue); ok {
 			f.preemptorVal = new(val)
 		} else {
 			preemptorLog.V(4).Info("Preemptor numeric label is missing or invalid and no fallback is configured; the comparison will not match any candidates")
+			if _, exists := preemptor.Obj.Labels[constraint.Key]; !exists {
+				diag = diagnostics.NewMissingPreemptorNumericLabel(constraint.Key)
+			} else {
+				diag = diagnostics.NewInvalidPreemptorNumericLabel(constraint.Key)
+			}
 		}
 	}
 
-	return f
+	return f, diag
 }
 
 // Matches evaluates a candidate workload against absolute bounds and numeric comparisons against the preemptor.

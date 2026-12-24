@@ -20,6 +20,7 @@ import (
 	"time"
 
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -48,4 +49,7 @@ type CandidateFilters struct {
 	CQFilters     []ClusterQueueFilter
 	WLFilters     []WorkloadFilter
 	WLTimeFilters []WorkloadTimeFilter
+	// Diagnostics holds user-facing notices recorded while building filters
+	// for the preemptor that may explain why candidates were skipped.
+	Diagnostics []diagnostics.PreemptionDiagnostic
 }

@@ -25,6 +25,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -55,7 +56,7 @@ func NewCandidateFilters(
 	if err != nil {
 		errs = append(errs, err)
 	}
-	wlNumericFilters, nErrs := buildNumericLabelFilters(log, selector.NumericLabels, preemptor)
+	wlNumericFilters, diags, nErrs := buildNumericLabelFilters(log, selector.NumericLabels, preemptor)
 	if len(nErrs) > 0 {
 		errs = append(errs, nErrs...)
 	}
@@ -102,6 +103,7 @@ func NewCandidateFilters(
 		CQFilters:     cqFilters,
 		WLFilters:     wlFilters,
 		WLTimeFilters: wlTimeFilters,
+		Diagnostics:   diags,
 	}, nil
 }
 
@@ -140,11 +142,14 @@ func buildNumericLabelFilters(
 	log logr.Logger,
 	labels []kueuealpha.PreemptionConfigNumericLabelConstraint,
 	preemptor *workload.Info,
-) ([]WorkloadFilter, []*FilterBuildError) {
+) ([]WorkloadFilter, []diagnostics.PreemptionDiagnostic, []*FilterBuildError) {
 	if len(labels) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var errs []*FilterBuildError
+	var (
+		errs  []*FilterBuildError
+		diags []diagnostics.PreemptionDiagnostic
+	)
 	filters := make([]WorkloadFilter, 0, len(labels))
 	for _, numConstraint := range labels {
 		if numConstraint.Comparison != nil && !isSupportedComparison(*numConstraint.Comparison) {
@@ -155,12 +160,16 @@ func buildNumericLabelFilters(
 			})
 			continue
 		}
-		filters = append(filters, NewNumericLabelFilter(log, numConstraint, preemptor))
+		f, diag := newNumericLabelFilter(log, numConstraint, preemptor)
+		if diag != nil {
+			diags = append(diags, diag)
+		}
+		filters = append(filters, f)
 	}
 	if len(errs) > 0 {
-		return nil, errs
+		return nil, nil, errs
 	}
-	return filters, nil
+	return filters, diags, nil
 }
 
 func buildWorkloadLabelFilter(
