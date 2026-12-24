@@ -24,13 +24,10 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -80,14 +77,6 @@ def collect_logs():
 
 class NoReleaseBinary(ValueError):
     """The requested release or a verified binary for this host is unavailable."""
-
-
-class TransientDownloadError(NoReleaseBinary):
-    """A release download failed in a way that may succeed on a later attempt."""
-
-
-RETRY_ATTEMPTS = 7
-RETRY_DELAY = 2
 
 
 def require_pinned_version(name, version):
@@ -165,14 +154,6 @@ def parse_checksums(text, filename=None):
     return checksums
 
 
-def network_failure(error, repo, tag):
-    """Classify a connection failure; an untrusted certificate will not fix itself on retry."""
-    causes = (error, getattr(error, "reason", None))
-    untrusted = any(isinstance(cause, ssl.SSLCertVerificationError) for cause in causes)
-    failure = NoReleaseBinary if untrusted else TransientDownloadError
-    return failure(f"Could not download upstream release {repo}@{tag}: {error}")
-
-
 def release_binary(name, version, goos, goarch):
     repo, tag, filename = release(name, version, goos, goarch)
     LOG.debug("Selected release %s@%s, asset %s", repo, tag, filename)
@@ -190,10 +171,10 @@ def release_binary(name, version, goos, goarch):
         # GitHub's release CDN for expired signed download URLs.
         if error.code not in (404, 408, 429, 618) and not 500 <= error.code < 600:
             raise
-        failure = NoReleaseBinary if error.code == 404 else TransientDownloadError
-        raise failure(f"Upstream release {repo}@{tag} is unavailable: {error}") from error
-    except (URLError, TimeoutError, socket.timeout, HTTPException, ConnectionError, ssl.SSLError) as error:
-        raise network_failure(error, repo, tag) from error
+        # The pinned Go module can remain available while GitHub releases are unavailable.
+        raise NoReleaseBinary(f"Upstream release {repo}@{tag} is unavailable: {error}") from error
+    except (URLError, TimeoutError, HTTPException, ConnectionError) as error:
+        raise NoReleaseBinary(f"Could not download upstream release {repo}@{tag}: {error}") from error
     expected = checksums[filename]
     if hashlib.sha256(content).hexdigest() != expected.lower():
         raise ValueError(f"SHA256 mismatch for {filename}")
@@ -207,18 +188,6 @@ def release_binary(name, version, goos, goarch):
     return content
 
 
-def release_binary_only(name, version, goos, goarch):
-    for attempt in range(1, RETRY_ATTEMPTS + 1):
-        try:
-            return release_binary(name, version, goos, goarch)
-        except TransientDownloadError as error:
-            if attempt == RETRY_ATTEMPTS:
-                raise NoReleaseBinary(f"{error} (gave up after {attempt} attempts)") from error
-            delay = RETRY_DELAY * 2 ** (attempt - 1)
-            LOG.warning("%s; retrying in %ds (attempt %d of %d)", error, delay, attempt, RETRY_ATTEMPTS)
-            time.sleep(delay)
-
-
 def install(name, version, destination):
     require_pinned_version(name, version)
     goos, goarch = subprocess.check_output(
@@ -227,29 +196,24 @@ def install(name, version, destination):
     destination = Path(destination)
     marker = destination.with_name(destination.name + ".release-version")
     identity = f"{version} {goos}/{goarch}\n"
-    has_source = "module" in TOOLS.get(name, {})
     LOG.debug("Installing %s %s for %s/%s into %s", name, version, goos, goarch, destination)
     if destination.is_file() and os.access(destination, os.X_OK) and marker.is_file():
         if marker.read_text() == identity:
             LOG.info("Reusing %s %s for %s/%s", name, version, goos, goarch)
             return
-        if has_source and marker.read_text() == identity + "source\n":
+        if marker.read_text() == identity + "source\n":
             LOG.debug("Checking cached source build for %s", name)
             install_source(name, version, destination)
             return
     LOG.info("Downloading %s %s for %s/%s", name, version, goos, goarch)
     try:
-        if has_source:
-            binary = release_binary(name, version, goos, goarch)
-        else:
-            binary = release_binary_only(name, version, goos, goarch)
+        binary = release_binary(name, version, goos, goarch)
     except NoReleaseBinary as error:
-        if not has_source:
+        if "module" not in TOOLS[name]:
             raise NoReleaseBinary(f"{error}; {name} has no Go module to build from") from error
         LOG.info("%s; using a source build", error)
         # Source installation retains its own retries; integrity failures must still fail.
         install_source(name, version, destination)
-        marker.unlink(missing_ok=True)
         marker.write_text(identity + "source\n")
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -258,8 +222,6 @@ def install(name, version, destination):
         staged = Path(temp) / name
         staged.write_bytes(binary)
         staged.chmod(0o755)
-        # A failure after the move must not leave a marker claiming the replaced version.
-        marker.unlink(missing_ok=True)
         shutil.move(staged, destination)
     marker.write_text(identity)
     LOG.info("Installed %s %s into %s", name, version, destination)
