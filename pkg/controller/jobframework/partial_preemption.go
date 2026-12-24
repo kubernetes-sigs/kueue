@@ -29,6 +29,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +41,7 @@ import (
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -155,8 +157,8 @@ func ParsePartialPreemptionMinRetainedCount(annotations map[string]string) (*int
 }
 
 // PodsAboveTargets returns the Pods to evict so that each PodSet keeps at most its target of
-// ungated, non-terminating Pods. Unscheduled Pods go first, then the lowest pod-deletion-cost,
-// then the newest.
+// ungated, non-terminating Pods. Pods outside the topology domains that the PodSet keeps go
+// first, then unscheduled Pods, then the lowest pod-deletion-cost, then the newest.
 func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, c, wl.Namespace, workloadslicing.SliceName(wl))
 	if err != nil {
@@ -173,6 +175,7 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 		candidates = append(candidates, p)
 	}
 	slices.SortFunc(candidates, compareForEviction)
+	SortOutsideKeptDomainsFirst(wl, candidates, targets)
 	var toEvict []*corev1.Pod
 	for _, p := range candidates {
 		ps := utilpod.PodSetName(p)
@@ -182,6 +185,41 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 		}
 	}
 	return toEvict, nil
+}
+
+// SortOutsideKeptDomainsFirst moves to the front of pods, which lists Pods in eviction order, the
+// Pods outside the topology domains that the shrink of their PodSet keeps: the domains of the first
+// target Pods of the assignment (see TruncateAssignment), which the scheduler simulated. The last
+// Pods take the kept slots first. It keeps the order of pods otherwise.
+func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) {
+	if wl.Status.Admission == nil {
+		return
+	}
+	outside := sets.New[*corev1.Pod]()
+	for _, psa := range wl.Status.Admission.PodSetAssignments {
+		target, ok := targets[psa.Name]
+		if !ok || psa.TopologyAssignment == nil {
+			continue
+		}
+		kept := make(map[utiltas.TopologyDomainID]int32)
+		for _, domain := range utiltas.TruncateAssignment(utiltas.InternalFrom(psa.TopologyAssignment), target).Domains {
+			kept[utiltas.DomainID(domain.Values)] = domain.Count
+		}
+		for _, p := range slices.Backward(pods) {
+			if kueue.PodSetReference(p.Labels[constants.PodSetLabel]) != psa.Name {
+				continue
+			}
+			domain := utiltas.DomainID(utiltas.LevelValues(psa.TopologyAssignment.Levels, p.Spec.NodeSelector))
+			if kept[domain] > 0 {
+				kept[domain]--
+			} else {
+				outside.Insert(p)
+			}
+		}
+	}
+	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
+		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
+	})
 }
 
 // compareForEviction orders Pods so that the ones to evict first come first.

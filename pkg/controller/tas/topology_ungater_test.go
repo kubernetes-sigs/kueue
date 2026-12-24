@@ -4416,6 +4416,18 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
 				Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj(),
 	).Obj()
+	// Partial preemption keeps 2 of the 4 Pods: the survivors on n2.
+	partiallyPreempted := replacement.Clone().
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("workers").Count(4).ResourceUsage(corev1.ResourceCPU, "4").
+				PartialPreemptionRetainedCount(2).TopologyAssignment(originalAssignment).Obj(),
+		).Obj(), now).AdmittedAt(true, now)
+	// A Pod recreated above the target waits for both gates, without a domain.
+	recreated := basePod.Clone().Name("recreated").UID("recreated").Gate(kueue.ElasticJobSchedulingGate).TopologySchedulingGate()
+	// A Pod that got a domain on n1 while it still had the elastic gate.
+	held := basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate)
 
 	// Each host holds two slots, so a slice of four Pods spans two hosts.
 	sliceNodes := []corev1.Node{
@@ -4472,6 +4484,7 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 		nodes                   []corev1.Node
 		podListErrs             map[kueue.PodSetReference]error
 		elasticTAS              bool
+		partialPreemption       bool
 		disableReclaimable      bool
 		wantTopologyAssignments map[string]*kueue.TopologyAssignment
 		wantAdmissions          map[string]*kueue.Admission
@@ -5114,11 +5127,75 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 				*runningPod.Clone().Obj(),
 			},
 		},
+		"partial preemption shrink releases the domains and the quota of the Pods that left": {
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+			wantAdmissions: map[string]*kueue.Admission{"replacement": utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment("workers").Count(2).ResourceUsage(corev1.ResourceCPU, "2").
+					PartialPreemptionRetainedCount(2).TopologyAssignment(survivorAssignment).Obj(),
+			).Obj()},
+		},
+		"partial preemption gives no Pod the domain of a Pod that holds it behind the elastic gate": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().
+				PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("workers").Count(3).PartialPreemptionRetainedCount(2).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
+								utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj()).Obj(),
+				).Obj(), now).AdmittedAt(true, now).Obj()},
+			pods: []corev1.Pod{
+				*survivor.Clone().Obj(),
+				*secondSurvivor.Clone().Obj(),
+				*held.Clone().Obj(),
+				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*survivor.Clone().Obj(),
+				*secondSurvivor.Clone().Obj(),
+				*held.Clone().Obj(),
+				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
+			},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+		},
+		"partial preemption gives a recreated Pod no domain while a Pod above the target is still running": {
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
+		},
+		"partial preemption shrink keeps the domain of a Pod that holds it behind the elastic gate": {
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
+		},
+		"shrink keeps the domain of a Pod that holds it behind the elastic gate": {
+			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
+			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			nodes:                   shrinkNodes,
+			elasticTAS:              true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
 			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, !tc.disableReclaimable)
 			ctx, log := utiltesting.ContextWithLog(t)
 
