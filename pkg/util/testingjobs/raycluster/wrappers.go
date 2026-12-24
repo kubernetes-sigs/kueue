@@ -18,11 +18,13 @@ package raycluster
 
 import (
 	"fmt"
+	"time"
 
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -110,6 +112,12 @@ func (w *WorkerGroupWrapper) PodAnnotation(key, value string) *WorkerGroupWrappe
 		w.Template.Annotations = make(map[string]string)
 	}
 	w.Template.Annotations[key] = value
+	return w
+}
+
+// SchedulingGate adds a scheduling gate to the group's pod template.
+func (w *WorkerGroupWrapper) SchedulingGate(name string) *WorkerGroupWrapper {
+	w.Template.Spec.SchedulingGates = append(w.Template.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: name})
 	return w
 }
 
@@ -238,6 +246,24 @@ func (j *ClusterWrapper) SetAnnotation(key, content string) *ClusterWrapper {
 // UID updates the uid of the RayCluster.
 func (j *ClusterWrapper) UID(uid string) *ClusterWrapper {
 	j.ObjectMeta.UID = types.UID(uid)
+	return j
+}
+
+// OwnerReferenceWithUID adds a controller ownerReference with a custom UID.
+func (j *ClusterWrapper) OwnerReferenceWithUID(ownerName string, ownerGVK schema.GroupVersionKind, uid string) *ClusterWrapper {
+	utiltesting.AppendOwnerReference(&j.RayCluster, ownerGVK, ownerName, uid, new(true), new(true))
+	return j
+}
+
+// DeletionTimestamp sets the deletionTimestamp of the RayCluster.
+func (j *ClusterWrapper) DeletionTimestamp(t time.Time) *ClusterWrapper {
+	j.ObjectMeta.DeletionTimestamp = &metav1.Time{Time: t}
+	return j
+}
+
+// Finalizers sets the finalizers of the RayCluster.
+func (j *ClusterWrapper) Finalizers(finalizers ...string) *ClusterWrapper {
+	j.ObjectMeta.Finalizers = finalizers
 	return j
 }
 
