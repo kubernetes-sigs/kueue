@@ -17,8 +17,6 @@ limitations under the License.
 package scheduler
 
 import (
-	"slices"
-
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -70,14 +68,16 @@ func covers(a, b *workload.Info) bool {
 type workloadSliceTracker struct {
 	// charged holds the slices of each chain that are in the ClusterQueue's Workloads.
 	charged map[sliceChainKey]sets.Set[workload.Reference]
-	// covered holds the slices that are left out of the ClusterQueue's Workloads.
-	covered map[workload.Reference]*workload.Info
+	// coveredByChain groups uncharged slices for restoration. coveredChain locates their chain by workload key.
+	coveredByChain map[sliceChainKey]map[workload.Reference]*workload.Info
+	coveredChain   map[workload.Reference]sliceChainKey
 }
 
 func newWorkloadSliceTracker() workloadSliceTracker {
 	return workloadSliceTracker{
-		charged: make(map[sliceChainKey]sets.Set[workload.Reference]),
-		covered: make(map[workload.Reference]*workload.Info),
+		charged:        make(map[sliceChainKey]sets.Set[workload.Reference]),
+		coveredByChain: make(map[sliceChainKey]map[workload.Reference]*workload.Info),
+		coveredChain:   make(map[workload.Reference]sliceChainKey),
 	}
 }
 
@@ -96,25 +96,47 @@ func (t *workloadSliceTracker) uncharge(chain sliceChainKey, k workload.Referenc
 }
 
 func (t *workloadSliceTracker) cover(k workload.Reference, wi *workload.Info) {
-	t.covered[k] = wi
+	chain, ok := sliceChainOf(wi)
+	if !ok {
+		return
+	}
+	if previous, found := t.coveredChain[k]; found && previous != chain {
+		t.forget(k)
+	}
+	if t.coveredByChain[chain] == nil {
+		t.coveredByChain[chain] = make(map[workload.Reference]*workload.Info)
+	}
+	t.coveredByChain[chain][k] = wi
+	t.coveredChain[k] = chain
 }
 
 // forget stops tracking k as a covered slice.
 func (t *workloadSliceTracker) forget(k workload.Reference) {
-	delete(t.covered, k)
+	chain, found := t.coveredChain[k]
+	if !found {
+		return
+	}
+	delete(t.coveredChain, k)
+	delete(t.coveredByChain[chain], k)
+	if len(t.coveredByChain[chain]) == 0 {
+		delete(t.coveredByChain, chain)
+	}
 }
 
 func (t *workloadSliceTracker) coveredSlice(k workload.Reference) (*workload.Info, bool) {
-	wi, found := t.covered[k]
+	wi, found := t.coveredByChain[t.coveredChain[k]][k]
 	return wi, found
 }
 
 func (t *workloadSliceTracker) coveredSlicesOf(chain sliceChainKey) []*workload.Info {
-	var out []*workload.Info
-	for _, wi := range t.covered {
-		if c, ok := sliceChainOf(wi); ok && c == chain {
-			out = append(out, wi)
-		}
+	// Restoring a slice can change the set of covered slices while the caller walks it.
+	covered := t.coveredByChain[chain]
+	if len(covered) == 0 {
+		return nil
 	}
-	return slices.Clip(out)
+	out := make([]*workload.Info, 0, len(covered))
+	for _, wi := range covered {
+		out = append(out, wi)
+	}
+	return out
 }
