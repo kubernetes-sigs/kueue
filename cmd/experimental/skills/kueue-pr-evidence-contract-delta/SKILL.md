@@ -26,9 +26,7 @@ For runtime behavior, use
 [kueue-pr-evidence-state-diff](../kueue-pr-evidence-state-diff/SKILL.md).
 For the release-note text, use
 [kueue-release-notes](../kueue-release-notes/SKILL.md). This skill flags
-that a note is likely ACTION REQUIRED. The author writes the note. When
-every surface you checked is unchanged, publish one line that names those
-surfaces.
+that a note is likely ACTION REQUIRED. The author writes the note.
 
 ## What to compare
 
@@ -38,8 +36,7 @@ when the user-facing value differs. Choose from:
 - API and CRD. Fields, types, required markers, defaults, enums, bounds,
   validation, CEL, printer columns, short names (`spec.names.shortNames`),
   and the Configuration API. Read `apis/` and `config/components/crd/bases/`.
-- Install config. The Helm CRD copy under `charts/kueue/templates/crd/`,
-  plus controller flags and config files the PR edits.
+- Install config. Controller flags and config files the PR edits.
 - Webhook admission messages.
 - Condition reasons, event reasons, and constants that users or other
   controllers match on.
@@ -97,11 +94,14 @@ Visible part, in this order:
    reworded lines, additions, removals, and key renames.
 4. A **Compatibility** table when an API or CRD change can affect existing
    manifests or clients. Each result is a static finding, or `unverified`.
-5. One ACTION REQUIRED line when a metric name, label, annotation, or log
-   key is renamed or removed, a default changes, a gate default flips, a
-   gate is removed or locked, a short name is removed, or a required field,
-   removed field, flag, or column forces a user change on upgrade.
+5. One ACTION REQUIRED line when a Compatibility row shows that existing
+   manifests, clients, or configs break, or when
+   [kueue-release-notes](../kueue-release-notes/SKILL.md) asks for it, for
+   example a renamed or removed metric, flag, gate, or short name.
 6. One `Unchanged:` line listing surfaces you checked and found the same.
+
+When every surface you checked is unchanged, show only the verdict and the
+`Unchanged:` line.
 
 Put file locations, and changed rows past the visible table, in
 `<details>`.
@@ -131,7 +131,7 @@ Runner: static · surfaces: Workload CRD, admission metric, job reconciler logs,
 | Existing manifests accepted | accepted; nothing removed or newly required |
 | Defaults of existing fields | changed: `spec.mode` Strict to Lenient |
 
-Likely **ACTION REQUIRED**: the `spec.mode` default changed, and the metric label was renamed. Draft the note with `kueue-release-notes`.
+Likely **ACTION REQUIRED**: the metric label was renamed. Draft the note with `kueue-release-notes`.
 Unchanged: feature gates, kueuectl flags, webhook messages.
 
 <details><summary>Locations</summary>
