@@ -47,6 +47,9 @@ type celDeviceRequest struct {
 	firstAvailable bool
 	// allDevices marks an adminAccess request in allocationMode All.
 	allDevices bool
+	// capacityRequests holds capacity.requests of the request. For an
+	// allocationMode All request, the allocator skips devices without them.
+	capacityRequests map[resourcev1.QualifiedName]resource.Quantity
 	// alternatives holds the exactly request, or the firstAvailable entries in order.
 	alternatives []celAlternative
 }
@@ -453,7 +456,7 @@ func extractCELRequests(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resourc
 		if req.Exactly == nil || !slices.ContainsFunc(req.Exactly.Selectors, hasCEL) || mapper.isExcluded(corev1.ResourceName(req.Exactly.DeviceClassName)) {
 			continue
 		}
-		result = append(result, celDeviceRequest{
+		cr := celDeviceRequest{
 			index:      i,
 			allDevices: req.Exactly.AllocationMode == resourcev1.DeviceAllocationModeAll,
 			alternatives: []celAlternative{{
@@ -461,7 +464,11 @@ func extractCELRequests(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resourc
 				deviceClassName: req.Exactly.DeviceClassName,
 				selectors:       req.Exactly.Selectors,
 			}},
-		})
+		}
+		if req.Exactly.Capacity != nil {
+			cr.capacityRequests = req.Exactly.Capacity.Requests
+		}
+		result = append(result, cr)
 	}
 	return result
 }
