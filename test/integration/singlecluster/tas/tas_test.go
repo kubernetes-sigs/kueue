@@ -41,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -12406,6 +12407,7 @@ var _ = ginkgo.Describe("Topology validations", func() {
 var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with UnhealthyNodes", func() {
 	var (
 		ns           *corev1.Namespace
+		mgrClient    client.Client
 		topology     *kueue.Topology
 		tasFlavor    *kueue.ResourceFlavor
 		clusterQueue *kueue.ClusterQueue
@@ -12414,16 +12416,19 @@ var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with Unh
 	)
 
 	ginkgo.BeforeEach(func() {
-		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfig(&config.Configuration{
-			WaitForPodsReady: &config.WaitForPodsReady{
-				Timeout:         metav1.Duration{Duration: 5 * time.Minute},
-				RecoveryTimeout: &metav1.Duration{Duration: 1 * time.Second},
-				RequeuingStrategy: &config.RequeuingStrategy{
-					BackoffLimitCount:  new(int32(100)),
-					BackoffBaseSeconds: new(int32(1)),
+		fwk.StartManagerForSpec(ctx, cfg, func(ctx context.Context, mgr manager.Manager) {
+			managerSetupWithConfig(&config.Configuration{
+				WaitForPodsReady: &config.WaitForPodsReady{
+					Timeout:         metav1.Duration{Duration: 5 * time.Minute},
+					RecoveryTimeout: &metav1.Duration{Duration: 1 * time.Second},
+					RequeuingStrategy: &config.RequeuingStrategy{
+						BackoffLimitCount:  new(int32(100)),
+						BackoffBaseSeconds: new(int32(1)),
+					},
 				},
-			},
-		}))
+			})(ctx, mgr)
+			mgrClient = mgr.GetClient()
+		})
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-podsready-")
 
 		topology = utiltestingapi.MakeDefaultThreeLevelTopology("default")
@@ -12540,6 +12545,147 @@ var _ = ginkgo.Describe("Topology Aware Scheduling – WaitForPodsReady with Unh
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(wl.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadEvictedByPodsReadyTimeout))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.When("a NoSchedule-tainted node has a running pod and a pending replacement pod", func() {
+		var (
+			wl         *kueue.Workload
+			wlKey      client.ObjectKey
+			pod1, pod2 *corev1.Pod
+		)
+
+		ginkgo.BeforeEach(func() {
+			ginkgo.By("admitting a workload with two pods on one node", func() {
+				wl = utiltestingapi.MakeWorkload("wl", ns.Name).
+					PodSets(*utiltestingapi.MakePodSet("worker", 2).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "500m").
+						Obj()).
+					Queue(kueue.LocalQueueName(localQueue.Name)).Obj()
+				wlKey = client.ObjectKeyFromObject(wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(clusterQueue.Name), 1)
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Status.Admission).NotTo(gomega.BeNil())
+				gomega.Expect(wl.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(
+					utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+						Levels:  []string{corev1.LabelHostname},
+						Domains: []utiltas.TopologyDomainAssignment{{Count: 2, Values: []string{"x1"}}},
+					}),
+				))
+			})
+
+			ginkgo.By("tainting the node while one pod is running", func() {
+				pod1 = testingpod.MakePod("pod1", ns.Name).
+					Annotation(kueue.WorkloadAnnotation, wl.Name).
+					Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+					NodeSelector(corev1.LabelHostname, "x1").
+					NodeName("x1").
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod1)
+				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod1)
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cached corev1.Pod
+					g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(pod1), &cached)).To(gomega.Succeed())
+					g.Expect(cached.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				node := &corev1.Node{}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "x1"}, node)).To(gomega.Succeed())
+					node.Spec.Taints = append(node.Spec.Taints, corev1.Taint{
+						Key:    "example.com/unschedulable",
+						Effect: corev1.TaintEffectNoSchedule,
+					})
+					g.Expect(k8sClient.Update(ctx, node)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("creating a replacement pod, which stays pending", func() {
+				pod2 = testingpod.MakePod("pod2", ns.Name).
+					Annotation(kueue.WorkloadAnnotation, wl.Name).
+					Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+					NodeSelector(corev1.LabelHostname, "x1").
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod2)
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					g.Expect(wl.Status.UnhealthyNodes).To(gomega.BeEmpty())
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod2), pod2)).To(gomega.Succeed())
+					g.Expect(pod2.Status.Phase).To(gomega.Equal(corev1.PodPending))
+				}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+		})
+
+		ginkgo.It("should replace the node once the running pod terminates", func() {
+			integration.SetPodsPhase(ctx, k8sClient, corev1.PodFailed, pod1)
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod2), pod2)).To(gomega.Succeed())
+				g.Expect(pod2.Status.Phase).To(gomega.Equal(corev1.PodFailed))
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				g.Expect(wl.Status.Admission).NotTo(gomega.BeNil())
+				g.Expect(wl.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(
+					utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+						Levels:  []string{corev1.LabelHostname},
+						Domains: []utiltas.TopologyDomainAssignment{{Count: 2, Values: []string{"x2"}}},
+					}),
+				))
+				g.Expect(wl.Status.UnhealthyNodes).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should evict and re-admit the workload when PodsReady recovery timeout is exceeded", func() {
+			ginkgo.By("exceeding the recovery timeout", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+						Type:               kueue.WorkloadPodsReady,
+						Status:             metav1.ConditionFalse,
+						LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Second)),
+						Reason:             kueue.WorkloadWaitForRecovery,
+						Message:            "At least one pod has failed, waiting for recovery",
+					})
+					g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					g.Expect(wl.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadEvictedByPodsReadyTimeout))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("finishing the eviction", func() {
+				// No job reconciler runs for this Workload, so reset PodsReady as it does for
+				// an evicted Workload. Otherwise the stale WaitForRecovery condition triggers
+				// another eviction right after the re-admission.
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+						Type:    kueue.WorkloadPodsReady,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadWaitForStart,
+						Message: "Not all pods are ready or succeeded",
+					})
+					g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Delete(ctx, pod1, client.GracePeriodSeconds(0))).To(gomega.Succeed())
+				gomega.Expect(k8sClient.Delete(ctx, pod2, client.GracePeriodSeconds(0))).To(gomega.Succeed())
+				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wl)
+			})
+
+			ginkgo.By("verifying the workload is re-admitted on the other node", func() {
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				gomega.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				gomega.Expect(wl.Status.Admission).NotTo(gomega.BeNil())
+				gomega.Expect(wl.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(
+					utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+						Levels:  []string{corev1.LabelHostname},
+						Domains: []utiltas.TopologyDomainAssignment{{Count: 2, Values: []string{"x2"}}},
+					}),
+				))
+			})
 		})
 	})
 })
