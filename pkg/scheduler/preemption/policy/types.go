@@ -206,7 +206,10 @@ type yieldCandidate = func(*Target) bool
 // logic removing the candidate from the provided snapshot.
 func YieldFromSnapshot(snapshot *scheduler.Snapshot, yield yieldCandidate) yieldCandidate {
 	return func(t *Target) bool {
-		snapshot.RemoveWorkload(t.WorkloadInfo)
+		cq := snapshot.ClusterQueue(t.WorkloadInfo.ClusterQueue)
+		if current, ok := cq.Workloads[workload.Key(t.WorkloadInfo.Obj)]; ok {
+			snapshot.RemoveWorkload(current)
+		}
 		return yield(t)
 	}
 }
