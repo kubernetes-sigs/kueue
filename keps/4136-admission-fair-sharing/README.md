@@ -256,12 +256,14 @@ could keep holding quota while its accounted usage decayed, and a tenant able to
 checks, with a slow ProvisioningRequest for instance, could keep its usage understated.
 Over-counting a tenant's own usage is self-correcting; under-counting is not.
 
-**Sampling can lag during bursts.** If a LocalQueue receives reservations faster than
-`usageSamplingInterval`, its published `consumedResources` and the scheduling order derived from it
-may lag until the burst pauses. The underlying decaying usage history continues to update.
-
-This is not unique to the quota-reservation anchor. The existing `Admitted` anchor has the same behavior when
-Workloads are admitted faster than the sampling interval.
+**Sampling keeps its own interval.** At either anchor, Kueue samples a LocalQueue's usage once per
+`usageSamplingInterval`, timed from that LocalQueue's previous sample. Settling an entry penalty
+decays the usage history up to the settlement but does not restart the interval. If it did, a
+LocalQueue settling penalties faster than `usageSamplingInterval` would keep postponing its next
+sample, and its published `consumedResources`, the `kueue_local_queue_admission_fair_sharing_usage`
+metric and the scheduling order derived from them would stay stale until the burst paused. The
+interval only decides when usage is sampled, not which Workloads count, so settlement and sampling
+still share one anchor.
 
 **Repeated reservations are charged repeatedly.** The anchor prices reservations rather than one
 lifetime of a Workload. A Workload that loses quota before admission and later reserves again
@@ -333,6 +335,8 @@ In particular:
   Workload's entry penalty, that each crossing of the anchor settles one, and which LocalQueue usage
   the consumed history is sampled from, including that a ClusterQueue not admitting on usage keeps
   sampling admitted usage.
+* Settling an entry penalty does not postpone a LocalQueue's next usage sample, and a sample still
+  waits `usageSamplingInterval` after the previous one.
 
 
 #### Integration tests
