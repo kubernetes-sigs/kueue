@@ -1320,7 +1320,7 @@ func TestPartialPreemption(t *testing.T) {
 			//   b [3]  PPp QQq
 			//   c [2]  ..
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
-			fairSharing:  []*config.FairSharing{defaultStrategies, initialShare},
+			fairSharing:  []*config.FairSharing{defaultStrategies, finalShare, initialShare},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("a").
 					Cohort("cohort").
@@ -1370,7 +1370,7 @@ func TestPartialPreemption(t *testing.T) {
 			//   b [3]  PP(p) QQq
 			//   c [2]  ..
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
-			fairSharing:  []*config.FairSharing{defaultStrategies, initialShare},
+			fairSharing:  []*config.FairSharing{defaultStrategies, finalShare, initialShare},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("a").
 					Cohort("cohort").
@@ -1466,6 +1466,282 @@ func TestPartialPreemption(t *testing.T) {
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
 			wantTargets: []planTarget{shrink("elastic", 1)},
+		},
+		"fair sharing: a victim shrinks when whole removal would violate LessThanOrEqualToFinalShare": {
+			// Removing v whole would leave b at 0, below a's 1/6, so whole removal fails
+			// LessThanOrEqualToFinalShare. Shrinking v to its floor of 3 leaves b at 1/6,
+			// matching a's share.
+			//
+			//   a [2]  ..          <- in: 3 CPUs
+			//   b [2]  VVVvvv
+			//   c [2]  ..
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			fairSharing:  []*config.FairSharing{defaultStrategies, finalShare, initialShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("v", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 6).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(3).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
+			wantTargets: []planTarget{shrink("v", 3)},
+		},
+		"fair sharing: a victim with a low floor shrinks only as far as LessThanOrEqualToFinalShare allows": {
+			// Shrinking v all the way to its floor of 1 would leave b borrowing 0, below
+			// a's 1/6, yet shrinking it to 3 leaves b at 1/6 and satisfies the workload.
+			//
+			//   a [2]  ..          <- in: 3 CPUs
+			//   b [2]  Vvvvvv
+			//   c [2]  ..
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			fairSharing:  []*config.FairSharing{defaultStrategies, finalShare, initialShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("v", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 6).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
+			wantTargets: []planTarget{shrink("v", 3)},
+		},
+		"fair sharing: LessThanOrEqualToFinalShare returns no targets when fair shrinks cannot fit": {
+			// With LessThanOrEqualToFinalShare alone, b can only release 2 CPUs (down to 4,
+			// matching a's borrow of 2), which is not enough for a 4-CPU incoming workload.
+			//
+			//   a [2]  ..          <- in: 4 CPUs
+			//   b [2]  Vvvvvv
+			//   c [2]  ..
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			fairSharing:  []*config.FairSharing{finalShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("v", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 6).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
+		},
+		"fair sharing: LessThanOrEqualToFinalShare returns no targets even with final target verification disabled": {
+			// Without FairSharingVerifyFinalTargets, the shrink pass still respects the
+			// LessThanOrEqualToFinalShare bound and does not lower v below 4.
+			//
+			//   a [2]  ..          <- in: 4 CPUs
+			//   b [2]  Vvvvvv
+			//   c [2]  ..
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:             true,
+				features.FairSharingVerifyFinalTargets: false,
+			},
+			fairSharing: []*config.FairSharing{finalShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("v", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 6).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
+		},
+		"fair sharing: victims in two ClusterQueues each stop at their fair share": {
+			// a runs 2 CPUs and wants 2 more (borrowing 2). Both b and d borrow 3 with
+			// shrinkable workloads of floor 1. Each can release 1 CPU under
+			// LessThanOrEqualToFinalShare, so both shrink to 4.
+			//
+			//   a [2]  HH          <- in: 2 CPUs
+			//   b [2]  Vvvvv
+			//   d [2]  Wwwww
+			//   c [6]  ......
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			fairSharing:  []*config.FairSharing{defaultStrategies, finalShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("d").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("h", "").
+					Priority(100).
+					Request(corev1.ResourceCPU, "2").
+					SimpleReserveQuota("a", "default", now).
+					Obj(),
+				utiltestingapi.MakeWorkload("v", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+				utiltestingapi.MakeWorkload("w", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("d", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "2").Obj(),
+			wantTargets: []planTarget{shrink("v", 4), shrink("w", 4)},
+		},
+		"fair sharing: falls back to whole-removal selection when shrink-aware selection stalls on a tie with LessThanInitialShare": {
+			// Shrink-aware selection accepts p at floor 1, leaving b borrowing 2 (tied
+			// with a's share), so q fails both LessThanOrEqualToFinalShare and
+			// LessThanInitialShare. Falling back to whole-removal selection skips p,
+			// offers q first (leaving b borrowing 2), shrinks q to 1 (leaving b
+			// borrowing 3), and then shrinks p under LessThanInitialShare; fill-back
+			// raises p to 2.
+			//
+			//   a [2]  ..          <- in: 4 CPUs
+			//   b [2]  Pppp Qqq
+			//   c [3]  ...
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			fairSharing:  []*config.FairSharing{defaultStrategies},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "3").Obj()).
+					Preemption(cohortPreemption).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("p", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 4).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+				utiltestingapi.MakeWorkload("q", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("main", 3).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("b", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{shrink("q", 1), shrink("p", 2)},
 		},
 	}
 	for name, tc := range cases {
