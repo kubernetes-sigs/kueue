@@ -117,6 +117,7 @@ type clusterQueue struct {
 	ConcurrentAdmissionPolicy *kueue.ConcurrentAdmissionPolicy
 
 	DynamicQuotaOrchestrator kueuealpha.DynamicQuotaOrchestratorReference
+	localCapacityObservation *kueue.LocalCapacityObservation
 
 	roleTracker *roletracker.RoleTracker
 
@@ -260,6 +261,10 @@ func (c *clusterQueue) updateClusterQueue(
 		c.ConcurrentAdmissionPolicy = in.Spec.ConcurrentAdmissionPolicy
 	}
 	c.DynamicQuotaOrchestrator = dqo.EffectiveOrchestrator(in.Status.EffectiveQuotas, in.Status.Conditions)
+	c.localCapacityObservation = nil
+	if features.Enabled(features.NonTASNodeFailureRecovery) && c.DynamicQuotaOrchestrator != "" && !c.HasParent() {
+		c.localCapacityObservation = in.Status.EffectiveQuotas.LocalCapacityObservation.DeepCopy()
+	}
 	return nil
 }
 

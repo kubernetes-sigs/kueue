@@ -360,6 +360,14 @@ type WaitForPodsReady struct {
 	// +optional
 	RecoveryTimeout *metav1.Duration `json:"recoveryTimeout,omitempty"`
 
+	// NodeFailureRecoveryGracePeriod is the time a previously ready non-TAS
+	// Job can recover after losing readiness before Kueue may requeue it early
+	// using confirmed local dynamic quota. It must be shorter than the
+	// recovery timeout. When unset, early recovery is disabled.
+	// Requires the NonTASNodeFailureRecovery feature gate.
+	// +optional
+	NodeFailureRecoveryGracePeriod *metav1.Duration `json:"nodeFailureRecoveryGracePeriod,omitempty"`
+
 	// UnscheduledTimeout defines a timeout, measured since the transition to the
 	// Admitted=True condition, for all the Pods required by the admission to be
 	// scheduled or to have succeeded. The deadline never exceeds timeout since

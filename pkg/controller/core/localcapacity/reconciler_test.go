@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -45,6 +46,38 @@ import (
 )
 
 const gpuResource corev1.ResourceName = "nvidia.com/gpu"
+
+func TestNodeCapacityChangedPredicateRecoveryObservation(t *testing.T) {
+	firstTransition := metav1.NewTime(time.Now().Truncate(time.Second))
+	secondTransition := metav1.NewTime(firstTransition.Add(time.Second))
+	for name, tc := range map[string]struct {
+		gate       bool
+		oldStatus  corev1.ConditionStatus
+		newStatus  corev1.ConditionStatus
+		transition metav1.Time
+		want       bool
+	}{
+		"node becomes unreachable":                          {gate: true, oldStatus: corev1.ConditionTrue, newStatus: corev1.ConditionUnknown, transition: firstTransition, want: true},
+		"unreachable node becomes not ready":                {gate: true, oldStatus: corev1.ConditionUnknown, newStatus: corev1.ConditionFalse, transition: secondTransition, want: true},
+		"another transition with the same unhealthy status": {gate: true, oldStatus: corev1.ConditionUnknown, newStatus: corev1.ConditionUnknown, transition: secondTransition, want: true},
+		"heartbeat alone":                                   {gate: true, oldStatus: corev1.ConditionUnknown, newStatus: corev1.ConditionUnknown, transition: firstTransition},
+		"unhealthy transition when the gate is disabled":    {oldStatus: corev1.ConditionUnknown, newStatus: corev1.ConditionFalse, transition: secondTransition},
+	} {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.NonTASNodeFailureRecovery, tc.gate)
+			oldNode := testingnode.MakeNode("worker").StatusConditions(corev1.NodeCondition{
+				Type: corev1.NodeReady, Status: tc.oldStatus, LastTransitionTime: firstTransition, LastHeartbeatTime: firstTransition,
+			}).Obj()
+			newNode := oldNode.DeepCopy()
+			newNode.Status.Conditions[0].Status = tc.newStatus
+			newNode.Status.Conditions[0].LastTransitionTime = tc.transition
+			newNode.Status.Conditions[0].LastHeartbeatTime = secondTransition
+			if got := nodeCapacityChangedPredicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}); got != tc.want {
+				t.Errorf("predicate Update() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func gpuNode(name, gpuType string) *testingnode.NodeWrapper {
 	return testingnode.MakeNode(name).

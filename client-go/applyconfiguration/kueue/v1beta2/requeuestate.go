@@ -24,6 +24,8 @@ import (
 
 // RequeueStateApplyConfiguration represents a declarative configuration of the RequeueState type for use
 // with apply.
+//
+// RequeueState records the delay and retry count after an eviction.
 type RequeueStateApplyConfiguration struct {
 	// count records the number of times a workload has been re-queued
 	// When a deactivated (`.spec.activate`=`false`) workload is reactivated (`.spec.activate`=`true`),

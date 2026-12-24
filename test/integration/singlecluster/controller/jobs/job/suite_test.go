@@ -180,6 +180,7 @@ func managerAndControllersSetup(
 
 		if enableScheduler {
 			sched := scheduler.New(queues, cCache, mgr.GetClient(), mgr.GetEventRecorder(constants.AdmissionName),
+				scheduler.WithNodeFailureRecoveryAPIReader(mgr.GetAPIReader()),
 				scheduler.WithPreemptionExpectations(preemptionExpectations),
 				scheduler.WithCustomLabels(customLabels))
 			err = mgr.Add(sched)
