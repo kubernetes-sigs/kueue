@@ -391,6 +391,15 @@ func (s *Scheduler) reportSkippedPreemptions(p map[kueue.ClusterQueueReference]i
 	}
 }
 
+// recordSkippedPreemption tallies a skipped preemption both into the per-cycle map
+// that feeds the admission_cycle_preemption_skips gauge and into the cumulative
+// admission_cycle_preemption_skips_total counter, labelled by reason. Keeping the two
+// updates together ensures the gauge and counter never diverge.
+func (s *Scheduler) recordSkippedPreemption(cqName kueue.ClusterQueueReference, reason string, skipped map[kueue.ClusterQueueReference]int) {
+	skipped[cqName]++
+	metrics.ReportAdmissionCyclePreemptionSkipTotal(cqName, reason, s.customLabels.CQGet(cqName), s.roleTracker)
+}
+
 func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	s.schedulingCycle++
 	log := roletracker.WithReplicaRole(ctrl.LoggerFrom(ctx), s.roleTracker).WithValues("schedulingCycle", s.schedulingCycle)
@@ -575,7 +584,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 
-	if skipOverlappingOrNoLongerFits(e, fits, mode, cq.Name, preemptedWorkloads, skippedPreemptions) {
+	if s.skipOverlappingOrNoLongerFits(e, fits, mode, cq.Name, preemptedWorkloads, skippedPreemptions) {
 		return
 	}
 	preemptedWorkloads.Insert(e.preemptionTargets)
@@ -721,7 +730,7 @@ func setDeferredFitMessage(e *entry) {
 // its preemption targets overlap with those of another entry in this cycle,
 // or because it no longer fits after processing another entry. Skipped
 // preemptions are counted per ClusterQueue.
-func skipOverlappingOrNoLongerFits(
+func (s *Scheduler) skipOverlappingOrNoLongerFits(
 	e *entry,
 	fits bool,
 	mode flavorassigner.FlavorAssignmentMode,
@@ -733,14 +742,14 @@ func skipOverlappingOrNoLongerFits(
 	if preemptedWorkloads.HasAny(e.preemptionTargets) {
 		e.markSkipped("Workload has overlapping preemption targets with another workload")
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
-		skippedPreemptions[cqName]++
+		s.recordSkippedPreemption(cqName, metrics.PreemptionSkipReasonOverlappingTargets, skippedPreemptions)
 		return true
 	}
 	if !fits {
 		e.markSkipped("Workload no longer fits after processing another workload")
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
 		if mode == flavorassigner.Preempt {
-			skippedPreemptions[cqName]++
+			s.recordSkippedPreemption(cqName, metrics.PreemptionSkipReasonNoLongerFits, skippedPreemptions)
 		}
 		return true
 	}
