@@ -814,6 +814,34 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 		},
+		"should set status QuotaReserved conditions to False with reason Misconfigured if quota not reserved ClusterQueue is inactive without a StopPolicy": {
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			// The ResourceFlavor does not exist, so the cache marks the ClusterQueue inactive.
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("missing-flavor").Resource(corev1.ResourceCPU, "1").Obj()).
+				Active(metav1.ConditionTrue).
+				Obj(),
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Active(true).
+				Queue("lq").
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Active(true).
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
+					Message: "ClusterQueue cq is inactive",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+		},
 		"should keep the conditions if quota not reserved LocalQueue is not created and QuotaReserved is already Misconfigured": {
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Active(true).
