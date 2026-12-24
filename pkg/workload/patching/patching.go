@@ -180,7 +180,7 @@ type patchStatusOptions struct {
 	StrictPatch             bool
 	StrictApply             bool
 	RetryOnConflictForPatch bool
-	UseMergePatch           bool
+	ForceApply              bool
 }
 
 // defaultPatchStatusOptions returns a new patchStatusOptions instance configured with default settings.
@@ -190,9 +190,8 @@ type patchStatusOptions struct {
 // patch. This ensures stricter version handling during patch application.
 func defaultPatchStatusOptions() *patchStatusOptions {
 	return &patchStatusOptions{
-		UseMergePatch: features.Enabled(features.WorkloadRequestUseMergePatch),
-		StrictPatch:   true, // default is strict
-		StrictApply:   true, // default is strict
+		StrictPatch: true, // default is strict
+		StrictApply: true, // default is strict
 	}
 }
 
@@ -241,14 +240,7 @@ func WithRetryOnConflict() PatchStatusOption {
 // WithForceApply is a PatchStatusOption that forces the use of the apply patch.
 func WithForceApply() PatchStatusOption {
 	return func(o *patchStatusOptions) {
-		o.UseMergePatch = false
-	}
-}
-
-// WithForceMergePatch forces a merge patch regardless of WorkloadRequestUseMergePatch.
-func WithForceMergePatch() PatchStatusOption {
-	return func(o *patchStatusOptions) {
-		o.UseMergePatch = true
+		o.ForceApply = true
 	}
 }
 
@@ -291,7 +283,7 @@ func applyWorkloadStatus(ctx context.Context, c client.Client, wlPatch, wl *kueu
 // Otherwise, it runs the update function and, if updated, applies the SSA Patch status.
 func patchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner client.FieldOwner, update UpdateFunc, opts *patchStatusOptions) error {
 	wlCopy := wl.DeepCopy()
-	if opts.UseMergePatch {
+	if !opts.ForceApply && features.Enabled(features.WorkloadRequestUseMergePatch) {
 		patchOptions := make([]clientutil.PatchOption, 0, 2)
 		if !opts.StrictPatch {
 			patchOptions = append(patchOptions, clientutil.WithLoose())
@@ -317,7 +309,7 @@ func patchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner
 func PatchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner client.FieldOwner, update UpdateFunc, options ...PatchStatusOption) error {
 	opts := convertPatchStatusOptions(options)
 	return patchStatus(ctx, c, wl, owner, func(wl *kueue.Workload) (bool, error) {
-		if !opts.UseMergePatch {
+		if opts.ForceApply || !features.Enabled(features.WorkloadRequestUseMergePatch) {
 			wlPatch := baseSSAWorkload(wl, opts.StrictApply)
 			wlPatch.DeepCopyInto(wl)
 		}
@@ -331,7 +323,7 @@ func PatchAdmissionStatus(ctx context.Context, c client.Client, wl *kueue.Worklo
 		if updated, err := update(wl); err != nil || !updated {
 			return updated, err
 		}
-		if !opts.UseMergePatch {
+		if opts.ForceApply || !features.Enabled(features.WorkloadRequestUseMergePatch) {
 			wlPatch := prepareWorkloadPatch(wl, opts.StrictApply, clk)
 			wlPatch.DeepCopyInto(wl)
 		}

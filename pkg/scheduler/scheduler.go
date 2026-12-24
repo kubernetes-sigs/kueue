@@ -57,6 +57,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/priority"
@@ -1387,17 +1388,26 @@ func (s *Scheduler) patchWorkloadAdmission(
 	// unhealthy node it was assigned to. A successful write that still places
 	// pods on that node is not a replacement.
 	replacingAssignedNode := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, replacedNodeName)
-	var patchOptions []workloadpatching.PatchStatusOption
-	switch {
-	case prunedRetries:
-		// SSA can retain checks owned by another manager. Remove stale retries
-		// atomically with the reservation, failing on any concurrent update.
-		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithForceMergePatch(), workloadpatching.WithStrictPatch()}
-	case workload.NeedsSecondPass(wl):
+	if prunedRetries && !features.Enabled(features.WorkloadRequestUseMergePatch) {
+		// SSA cannot remove a check co-owned by another manager. Prune it before
+		// reserving quota so SSA can later clear status.admission on eviction.
+		if err := clientutil.PatchStatus(ctx, s.client, wl, func() (bool, error) {
+			workload.SyncReservationChecks(wl, required)
+			return true, nil
+		}); err != nil {
+			return err
+		}
+	}
+	patchOptions := []workloadpatching.PatchStatusOption{
+		workloadpatching.WithRetryOnConflict(),
+		workloadpatching.WithLooseOnApply(),
+	}
+	if prunedRetries || workload.NeedsSecondPass(wl) {
 		// Fail on a concurrent update instead of retrying an outdated schedule.
-		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithStrictPatch(), workloadpatching.WithStrictApply()}
-	default:
-		patchOptions = []workloadpatching.PatchStatusOption{workloadpatching.WithRetryOnConflict(), workloadpatching.WithLooseOnApply()}
+		patchOptions = []workloadpatching.PatchStatusOption{
+			workloadpatching.WithStrictPatch(),
+			workloadpatching.WithStrictApply(),
+		}
 	}
 	err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
 		s.prepareWorkload(wl, required, admission)
