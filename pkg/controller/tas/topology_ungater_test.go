@@ -2843,6 +2843,56 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"ranks: missing Pod index label falls back to greedy assignment": {
+			workloads: []kueue.Workload{*rankedWorkload.Clone().Obj()},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod-a").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-b").Label(batchv1.JobCompletionIndexAnnotation, "1").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-running").Label(batchv1.JobCompletionIndexAnnotation, "0").
+					StatusPhase(corev1.PodRunning).NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+			},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod-a").NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod-b").Label(batchv1.JobCompletionIndexAnnotation, "1").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-running").Label(batchv1.JobCompletionIndexAnnotation, "0").
+					StatusPhase(corev1.PodRunning).NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+			},
+			wantCounts: []counts{countsR1, countsR2},
+		},
+		"ranks: repeated topology domains preserve assignment order": {
+			workloads: []kueue.Workload{
+				*rankedWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("worker", 4).
+						Request(corev1.ResourceCPU, "1").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+						PodSets(utiltestingapi.MakePodSetAssignment("worker").
+							Assignment(corev1.ResourceCPU, "unit-test-flavor", "4").
+							Count(4).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultTestLevels).
+								Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"b1", "r1"}, 2).Obj(), domainR2, domainR1).
+								Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+			},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod-a").Label(batchv1.JobCompletionIndexAnnotation, "2").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-b").Label(batchv1.JobCompletionIndexAnnotation, "0").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-c").Label(batchv1.JobCompletionIndexAnnotation, "3").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod-d").Label(batchv1.JobCompletionIndexAnnotation, "1").TopologySchedulingGate().Obj(),
+			},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod-a").Label(batchv1.JobCompletionIndexAnnotation, "2").NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod-b").Label(batchv1.JobCompletionIndexAnnotation, "0").NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod-c").Label(batchv1.JobCompletionIndexAnnotation, "3").NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod-d").Label(batchv1.JobCompletionIndexAnnotation, "1").NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+			},
+			wantCounts: []counts{
+				{NodeSelector: countsR1.NodeSelector, Count: 3},
+				countsR2,
+			},
+		},
 		"ranks: TopologyAssignment shorter than the PodSet count falls back to greedy assignment": {
 			// When the TopologyAssignment covers fewer pods than the PodSet Count
 			// (here Count 2 with a single-rank assignment), a Pod's rank can exceed
