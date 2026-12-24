@@ -314,8 +314,9 @@ func TestPartialPlan(t *testing.T) {
 		return true, ""
 	}
 	cases := map[string]struct {
-		partialPreemption bool
-		quota             string
+		partialPreemption     bool
+		inFlightPreemptionFit bool
+		quota                 string
 		// candidates are admitted and offered to the search in this order.
 		candidates []*kueue.Workload
 		// others are admitted but never offered.
@@ -369,6 +370,15 @@ func TestPartialPlan(t *testing.T) {
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("v", 2)},
 			wantYielded:       1,
+		},
+		"in-flight fit: the shrinking walk stops at the first fit": {
+			partialPreemption:     true,
+			inFlightPreemptionFit: true,
+			quota:                 "10",
+			candidates:            []*kueue.Workload{shrinkable("a", 6, 2).Obj(), shrinkable("b", 6, 1).Obj(), shrinkable("c", 1, 1).Obj()},
+			incomingCPU:           "4",
+			wantTargets:           []planTarget{shrink("a", 2), shrink("b", 3)},
+			wantYielded:           2,
 		},
 		"a later candidate shrinks instead of an earlier one being evicted": {
 			partialPreemption: true,
@@ -629,6 +639,7 @@ func TestPartialPlan(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			features.SetFeatureGateDuringTest(t, features.InFlightPreemptionFit, tc.inFlightPreemptionFit)
 			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)},
 				append(tc.candidates, tc.others...),
 				utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())

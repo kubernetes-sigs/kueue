@@ -142,6 +142,10 @@ type partialPlan struct {
 	byKey map[workload.Reference]*victim
 	// done tells that the plan has nothing to try: no victim can shrink.
 	done bool
+	// inFlightExcluded tells that the snapshot leaves the preemptions that are
+	// in progress out of its Workloads, so no candidate gives the plan anything
+	// for free and the shrink pass stops as soon as the workload fits.
+	inFlightExcluded bool
 }
 
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
@@ -151,9 +155,10 @@ func newPartialPlan(strategy PreemptionStrategy) *partialPlan {
 		return nil
 	}
 	return &partialPlan{
-		strategy: strategy,
-		byKey:    make(map[workload.Reference]*victim),
-		done:     strategy.pCtx.noShrinkableCandidates,
+		strategy:         strategy,
+		byKey:            make(map[workload.Reference]*victim),
+		done:             strategy.pCtx.noShrinkableCandidates,
+		inFlightExcluded: strategy.pCtx.snapshot.InFlightPreemptionsExcluded(),
 	}
 }
 
@@ -171,6 +176,7 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 	}
 	defer p.restore()
 	p.strategy.pCtx.shrinkingPlan = p
+	defer func() { p.strategy.pCtx.shrinkingPlan = nil }()
 
 	// The plan has something to try as soon as it leaves a victim with a count
 	// of Pods: a new shrink, or the shrink that is already in progress. A victim
@@ -188,8 +194,11 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 		p.victims = append(p.victims, v)
 		p.setKeep(v, keep)
 		shrinking = shrinking || keep != keepNone
+		// No candidate holds a preemption in progress: stop at the first fit.
+		if p.inFlightExcluded && keep != keepNone && p.fits(ctx) {
+			return p.buildTargets(ctx)
+		}
 	}
-	p.strategy.pCtx.shrinkingPlan = nil
 	if !shrinking {
 		// The search without partial preemption finds the same targets.
 		p.done = true
