@@ -107,6 +107,7 @@ const (
 var (
 	errWatchEstablishTimeout      = errors.New("watch establishment timed out")
 	errWatchEstablishInProgress   = errors.New("watch establishment is already in progress")
+	errQueueCacheSyncTimeout      = errors.New("waiting for the ClusterQueue and LocalQueue caches timed out")
 	errClusterProfileAPINotServed = errors.New("the ClusterProfile API is not served")
 	errClusterProfileGateDisabled = errors.New("MultiKueueClusterProfile feature gate is disabled")
 	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
@@ -491,7 +492,9 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 		startWatcherCallbacks = append(startWatcherCallbacks, startWatcher)
 	}
 	if features.Enabled(features.DQOMultiKueueCapacityProvider) {
-		if err := rc.startQueueWatchers(watchCtx); err != nil {
+		if err := rc.startQueueWatchers(watchCtx, rc.establishTimeout()); err != nil {
+			// Stop the remote cache now, so that its requests do not stay open until the next attempt.
+			rc.StopWatchers()
 			return false, rc.increaseFailedConnAttempt(), err
 		}
 	}
@@ -622,7 +625,12 @@ func (rc *remoteClient) establishWatcher(ctx context.Context, kind string, w job
 }
 
 func (rc *remoteClient) newWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (watch.Interface, error) {
-	return establishWatch(ctx, rc.getClient(), w.GetEmptyList(), rc.origin, establishBackoff.WaitTime(int(rc.getFailedConnAttempts())+1), rc.watchEstablishingFor(kind), !rc.usesExecCredentials())
+	return establishWatch(ctx, rc.getClient(), w.GetEmptyList(), rc.origin, rc.establishTimeout(), rc.watchEstablishingFor(kind), !rc.usesExecCredentials())
+}
+
+// establishTimeout bounds how long a connection attempt waits for the worker to open a watch or sync a cache.
+func (rc *remoteClient) establishTimeout() time.Duration {
+	return establishBackoff.WaitTime(int(rc.getFailedConnAttempts()) + 1)
 }
 
 // usesExecCredentials reports whether the client gets its credentials from an exec plugin.
@@ -910,8 +918,27 @@ func (rc *remoteClient) handleWatchEvent(ctx context.Context, log logr.Logger, r
 	}
 }
 
-func (rc *remoteClient) startQueueWatchers(ctx context.Context) error {
-	_, err := rc.client.AddCacheEventHandler(ctx, &kueue.ClusterQueue{}, cache.ResourceEventHandlerFuncs{
+// startQueueWatchers registers the ClusterQueue and LocalQueue event handlers, which waits for the
+// remote caches to sync. It returns errQueueCacheSyncTimeout after timeout. The wait does not rely on
+// ctx alone, because some requests made while setting up a cache, such as discovery, ignore it.
+// After a timeout the caller must cancel ctx to stop the remote cache.
+func (rc *remoteClient) startQueueWatchers(ctx context.Context, timeout time.Duration) error {
+	// The goroutine can outlive this call, so it must not read rc.client after a reconnect replaced it.
+	cachingClient := rc.getClient()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- rc.addQueueEventHandlers(ctx, cachingClient)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-rc.clock.After(timeout):
+		return errQueueCacheSyncTimeout
+	}
+}
+
+func (rc *remoteClient) addQueueEventHandlers(ctx context.Context, cachingClient SelectivelyCachingClient) error {
+	_, err := cachingClient.AddCacheEventHandler(ctx, &kueue.ClusterQueue{}, cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if cq, ok := obj.(*kueue.ClusterQueue); ok {
 				rc.queueEventsForCQ(ctx, cq)
@@ -936,7 +963,7 @@ func (rc *remoteClient) startQueueWatchers(ctx context.Context) error {
 		return fmt.Errorf("adding ClusterQueue event handler: %w", err)
 	}
 
-	_, err = rc.client.AddCacheEventHandler(ctx, &kueue.LocalQueue{}, cache.ResourceEventHandlerFuncs{
+	_, err = cachingClient.AddCacheEventHandler(ctx, &kueue.LocalQueue{}, cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if lq, ok := obj.(*kueue.LocalQueue); ok {
 				rc.queueEventsForLQ(ctx, lq)

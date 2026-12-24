@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
@@ -1164,6 +1165,111 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 	}
 	if !rc.connState.isConnected() {
 		t.Errorf("expected state to be connected")
+	}
+}
+
+// queueCacheTestClient is a remote client whose ClusterQueue and LocalQueue caches either sync at
+// once or never sync. A cache that never syncs waits until its context is cancelled.
+type queueCacheTestClient struct {
+	client.WithWatch
+	syncs   bool
+	stopped chan struct{}
+}
+
+func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, _ client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if c.syncs {
+		return nil, nil
+	}
+	<-ctx.Done()
+	close(c.stopped)
+	return nil, ctx.Err()
+}
+
+func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
+	cases := map[string]struct {
+		cacheSyncs         bool
+		wantErr            error
+		wantRetryAfter     *time.Duration
+		wantConnected      bool
+		wantFailedAttempts uint
+	}{
+		"queue caches sync": {
+			cacheSyncs:    true,
+			wantConnected: true,
+		},
+		"queue caches never sync": {
+			wantErr:            errQueueCacheSyncTimeout,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			fakeClock := testingclock.NewFakeClock(time.Now())
+
+			rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+			rc.clock = fakeClock
+			var cacheDone <-chan struct{}
+			cacheStopped := make(chan struct{})
+			rc.builderOverride = func(builderCtx context.Context, _ *clientConfig, _ client.Options) (SelectivelyCachingClient, error) {
+				cacheDone = builderCtx.Done()
+				return &queueCacheTestClient{WithWatch: getClientBuilder(ctx).Build(), syncs: tc.cacheSyncs, stopped: cacheStopped}, nil
+			}
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				resultCh <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			if !tc.cacheSyncs {
+				if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+					return fakeClock.HasWaiters(), nil
+				}); err != nil {
+					t.Fatalf("the reconnect did not wait for the queue caches: %v", err)
+				}
+				fakeClock.Step(initialEstablishTimeout)
+			}
+
+			var got result
+			select {
+			case got = <-resultCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the reconnect did not return")
+			}
+			if !errors.Is(got.err, tc.wantErr) {
+				t.Errorf("unexpected error: want %v, got %v", tc.wantErr, got.err)
+			}
+			if diff := cmp.Diff(tc.wantRetryAfter, got.retryAfter); diff != "" {
+				t.Errorf("unexpected retry interval (-want/+got):\n%s", diff)
+			}
+			if connected := rc.connState.isConnected(); connected != tc.wantConnected {
+				t.Errorf("connected: want %v, got %v", tc.wantConnected, connected)
+			}
+			if failedAttempts := rc.getFailedConnAttempts(); failedAttempts != tc.wantFailedAttempts {
+				t.Errorf("failedConnAttempts: want %d, got %d", tc.wantFailedAttempts, failedAttempts)
+			}
+			if !tc.cacheSyncs {
+				select {
+				case <-cacheDone:
+				default:
+					t.Error("the remote cache was not stopped")
+				}
+				select {
+				case <-cacheStopped:
+				case <-time.After(5 * time.Second):
+					t.Error("the wait for the queue caches did not end")
+				}
+			}
+		})
 	}
 }
 
