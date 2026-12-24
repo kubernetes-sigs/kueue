@@ -1445,6 +1445,11 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 		// so both must be configured for the slice grouping to take effect.
 		trCopy.PodSet.TopologyRequest.PodSetSliceRequiredTopology = effectiveSliceTopology
 		trCopy.PodSet.TopologyRequest.PodSetSliceSize = new(effectiveSliceSize)
+		if effectiveSliceTopology == nil && s.levelKey(trCopy.PodSet.TopologyRequest) == nil {
+			// The slice was the only topology constraint. requiredReplacementDomain
+			// still confines the replacement to the domain of the broken slice.
+			trCopy.PodSet.TopologyRequest.Unconstrained = new(true)
+		}
 	}
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
 	// counts are passed and a domain over its spreading limit isn't excluded.
