@@ -65,6 +65,7 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -700,6 +701,12 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			}
 			continue
 		}
+		// A ConcurrentAdmission parent copies the admission of its admitted Variant and is
+		// not held in the scheduler cache, so it cannot get a replacement in the second pass.
+		if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsParent(&wl) {
+			wlLog.V(3).Info("Skipping the ConcurrentAdmission parent; the node is replaced through its admitted Variant")
+			continue
+		}
 		// evict workload when workload already has a different node marked for replacement
 		evictedNow, err := r.evictWorkloadIfNeeded(ctx, wlLog, &wl, nodeName)
 		if err != nil {
@@ -887,7 +894,7 @@ func isProgressingPod(pod *corev1.Pod) bool {
 
 // listPodsOnNode returns the pods of the workload slice that are bound to the node.
 func (r *nodeReconciler) listPodsOnNode(ctx context.Context, wl *kueue.Workload, nodeName string) ([]*corev1.Pod, error) {
-	return workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl), client.MatchingFields{
+	return workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, podsSliceName(wl), client.MatchingFields{
 		indexer.PodNodeNameKey: nodeName,
 	})
 }
