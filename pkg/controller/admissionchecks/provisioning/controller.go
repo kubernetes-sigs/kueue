@@ -243,7 +243,7 @@ func (c *Controller) activeOrLastPRForChecks(
 			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
-				if keepLatest || (reqNeeded && provReqSyncedWithConfig(wl, req, prc)) {
+				if keepLatest || (reqNeeded && provReqSyncedWithConfig(wl, req, prc) && c.canKeepPodSets(ctx, wl, req, prc)) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
 						activeOrLastPRForChecks[checkName] = req
@@ -265,6 +265,44 @@ func isSettledCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.Admiss
 	return ac != nil && (ac.State == kueue.CheckStateReady || ac.State == kueue.CheckStateRejected) && workload.IsAdmitted(wl)
 }
 
+// canKeepPodSets reports whether req can keep its PodSets: prc has no merge policy,
+// req already has an outcome, its baseline slice is gone, or its PodSets match a
+// new merge of wl's PodSets. On an error req is kept, so that this check never
+// blocks the reconcile.
+func (c *Controller) canKeepPodSets(ctx context.Context, wl *kueue.Workload, req *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) bool {
+	// A provisioned request holds a booking, a failed or expired one counts toward
+	// the retries, and revoked capacity rejects the check.
+	if prc.Spec.PodSetMergePolicy == nil || isProvisioned(req) || isFailed(req) ||
+		isBookingExpired(req) || isCapacityRevoked(req) {
+		return true
+	}
+	log := ctrl.LoggerFrom(ctx)
+	previousCounts, sameBaseline, err := c.requestBaseline(ctx, wl)
+	if err != nil {
+		log.Error(err, "Failed to read the slices of the Workload, keeping its ProvisioningRequest", "provisioningRequest", klog.KObj(req))
+		return true
+	}
+	if !sameBaseline {
+		// Other counts would change the PodSets even if the merge did not.
+		return true
+	}
+	merged, err := mergePodSets(ctx, c.client, wl, &prc.Spec, previousCounts)
+	if err != nil {
+		log.Error(err, "Failed to merge PodSets again, keeping the ProvisioningRequest", "provisioningRequest", klog.KObj(req))
+		return true
+	}
+	synced := slices.EqualFunc(req.Spec.PodSets, merged, func(ps autoscaling.PodSet, m MergedPodSet) bool {
+		return ps == autoscaling.PodSet{
+			PodTemplateRef: autoscaling.Reference{Name: getProvisioningRequestPodTemplateName(req.Name, m.Name)},
+			Count:          m.Count,
+		}
+	})
+	if !synced {
+		log.V(3).Info("Replacing the ProvisioningRequest, its PodSets are out of date", "provisioningRequest", klog.KObj(req))
+	}
+	return synced
+}
+
 // deleteUnusedProvisioningRequests deletes every owned request whose name is not in keep.
 func (c *Controller) deleteUnusedProvisioningRequests(
 	ctx context.Context,
@@ -276,7 +314,9 @@ func (c *Controller) deleteUnusedProvisioningRequests(
 		if keep.Has(req.Name) {
 			continue
 		}
-		if err := c.client.Delete(ctx, req, client.Preconditions{UID: &req.UID}); client.IgnoreNotFound(err) != nil {
+		// The autoscaler can update req after it was read, for example to provision it.
+		preconditions := client.Preconditions{UID: &req.UID, ResourceVersion: &req.ResourceVersion}
+		if err := c.client.Delete(ctx, req, preconditions); client.IgnoreNotFound(err) != nil {
 			err = fmt.Errorf("deleting ProvisioningRequest %s: %w", klog.KObj(req), err)
 			return utillogging.ErrorWithValues(err, "provisioningRequest", klog.KObj(req))
 		}
@@ -1344,7 +1384,7 @@ func (c *Controller) previousSlicePodSetCounts(ctx context.Context, wl *kueue.Wo
 	return workloadslicing.PreviousAdmittedPodSetCounts(ctx, c.client, wl)
 }
 
-// requestBaseline returns the counts that wl's request was created against, read in
+// requestBaseline returns the counts that a request for wl is merged against, read in
 // the same lookup that checks they come from the slice wl replaces. It returns false
 // when that slice is no longer the latest admitted one, such as after it is deleted,
 // since merging again could then add PodSets that the request does not cover.

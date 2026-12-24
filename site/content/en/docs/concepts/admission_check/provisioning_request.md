@@ -122,6 +122,8 @@ When the field is not set, the PodTemplates are not merged when creating the Pro
 
 For example, setting the field as either `IdenticalPodTemplates` or `IdenticalWorkloadSchedulingRequirements`, 
 allows to create a ProvisioningRequest with a single PodTemplate when using PyTorchJob as in this sample: [`sample-pytorchjob.yaml`](/docs/tasks/run/kubeflow/pytorchjobs/#sample-pytorchjob). 
+
+While the field is set, Kueue compares the PodSets of a ProvisioningRequest that is still in progress with the current merge whenever it reconciles the Workload. If they differ, for example after an upgrade or a ResourceFlavor change, Kueue replaces the request. A request that is provisioned or failed, or that reports an expired booking or revoked capacity, is kept.
 {{% /alert %}}
 
 #### Retry strategy
