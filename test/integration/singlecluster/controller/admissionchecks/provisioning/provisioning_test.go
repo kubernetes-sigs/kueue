@@ -2885,6 +2885,164 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 	})
 
 	ginkgo.When("A workload is preempted from a flavor which uses an admission check", func() {
+		ginkgo.When("a ProvisioningRequest fails on flavor-1", framework.SlowSpec, func() {
+			ginkgo.JustBeforeEach(func() {
+				ginkgo.By("shorten the backoff between ProvisioningRequest retries", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prc), prc)).To(gomega.Succeed())
+						prc.Spec.RetryStrategy.BackoffBaseSeconds = new(int32(1))
+						g.Expect(k8sClient.Update(ctx, prc)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("set up ClusterQueue and LocalQueue, with the admission check only on flavor-1", func() {
+					cq = utiltestingapi.MakeClusterQueue("cluster-queue").
+						Preemption(kueue.ClusterQueuePreemption{
+							WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+						}).
+						ResourceGroup(
+							*utiltestingapi.MakeFlavorQuotas(rf1.Name).Resource(corev1.ResourceCPU, "0.75").Obj(),
+							*utiltestingapi.MakeFlavorQuotas(rf2.Name).Resource(corev1.ResourceCPU, "0.5").Obj(),
+						).
+						AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+							Name:      ac1Ref,
+							OnFlavors: []kueue.ResourceFlavorReference{flavor1Ref},
+						}).
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, cq)
+					behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
+
+					lq = utiltestingapi.MakeLocalQueue("queue", ns.Name).ClusterQueue(cq.Name).Obj()
+					behavioral.MustCreate(ctx, k8sClient, lq)
+					behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
+				})
+			})
+
+			submitJob := func(cpu string) {
+				ginkgo.GinkgoHelper()
+				job1 := testingjob.MakeJob("job1", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					Request(corev1.ResourceCPU, cpu).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, job1)
+				ginkgo.DeferCleanup(func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, job1, true)
+				})
+				wl1Key = types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job1.Name, job1.UID), Namespace: ns.Name}
+			}
+
+			failRequest := func(attempt int32) *autoscaling.ProvisioningRequest {
+				ginkgo.GinkgoHelper()
+				request := &autoscaling.ProvisioningRequest{}
+				requestKey := types.NamespacedName{
+					Namespace: wl1Key.Namespace,
+					Name:      provisioning.ProvisioningRequestName(wl1Key.Name, ac1Ref, attempt),
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, requestKey, request)).To(gomega.Succeed())
+					apimeta.SetStatusCondition(&request.Status.Conditions, metav1.Condition{
+						Type:   autoscaling.Failed,
+						Status: metav1.ConditionTrue,
+						Reason: autoscaling.Failed,
+					})
+					g.Expect(k8sClient.Status().Update(ctx, request)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				return request
+			}
+
+			ginkgo.It("Should preserve the retry count when waiting for quota on the same flavor", func() {
+				ginkgo.By("submit a job that only fits on flavor-1")
+				submitJob("750m")
+				behavioral.ExpectWorkloadsToHaveQuotaReservationByKey(ctx, k8sClient, cq.Name, wl1Key)
+
+				ginkgo.By("keep the workload pending until the failed request is deleted")
+				behavioral.UpdateClusterQueueResourceNominalQuota(ctx, k8sClient, cq, corev1.ResourceCPU, "0")
+				first := failRequest(1)
+				behavioral.ExpectWorkloadsToBePendingByKeys(ctx, k8sClient, wl1Key)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, first, false)
+
+				ginkgo.By("restore quota and exhaust the single retry on flavor-1")
+				behavioral.UpdateClusterQueueResourceNominalQuota(ctx, k8sClient, cq, corev1.ResourceCPU, "750m")
+				behavioral.ExpectAdmissionCheckRetried(ctx, k8sClient, wl1Key, ac1Name, 1)
+				failRequest(2)
+				gomega.Eventually(func(g gomega.Gomega) {
+					wl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, wl1Key, wl)).To(gomega.Succeed())
+					g.Expect(workload.IsActive(wl)).To(gomega.BeFalse())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.It("Should clear the admission when it is preempted again after a failed ProvisioningRequest", func() {
+				ginkgo.By("retry a job that fits on both flavors after its first request fails")
+				submitJob("500m")
+				failRequest(1)
+				behavioral.ExpectAdmissionCheckRetried(ctx, k8sClient, wl1Key, ac1Name, 1)
+
+				ginkgo.By("submit a high-priority job2, which fits only on flavor-1", func() {
+					job2 := testingjob.MakeJob("job2", ns.Name).
+						Queue(kueue.LocalQueueName(lq.Name)).
+						WorkloadPriorityClass(priorityClassName).
+						Request(corev1.ResourceCPU, "750m").
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, job2)
+					ginkgo.DeferCleanup(func() {
+						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, job2, true)
+					})
+					wl2Key = types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job2.Name, job2.UID), Namespace: ns.Name}
+				})
+
+				ginkgo.By("wait for job2 to have quota on flavor-1", func() {
+					behavioral.ExpectWorkloadsToHaveQuotaReservationByKey(ctx, k8sClient, cq.Name, wl2Key)
+				})
+
+				ginkgo.By("wait for job1 to be admitted on flavor-2, without the admission check", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						wl1 := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wl1Key, wl1)).To(gomega.Succeed())
+						g.Expect(workload.Status(wl1)).To(gomega.Equal(workload.StatusAdmitted))
+						g.Expect(wl1.Status.AdmissionChecks).To(gomega.BeEmpty())
+						psa := wl1.Status.Admission.PodSetAssignments
+						g.Expect(psa).To(gomega.HaveLen(1))
+						g.Expect(psa[0].Flavors).To(gomega.HaveKeyWithValue(corev1.ResourceCPU, flavor2Ref))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("submit a high-priority job3, which preempts job1 on flavor-2", func() {
+					job3 := testingjob.MakeJob("job3", ns.Name).
+						Queue(kueue.LocalQueueName(lq.Name)).
+						WorkloadPriorityClass(priorityClassName).
+						Request(corev1.ResourceCPU, "500m").
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, job3)
+					ginkgo.DeferCleanup(func() {
+						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, job3, true)
+					})
+				})
+
+				ginkgo.By("check that the preemption of job1 clears its admission", func() {
+					behavioral.ExpectWorkloadsToBePreemptedByKeys(ctx, k8sClient, wl1Key)
+					gomega.Eventually(func(g gomega.Gomega) {
+						wl1 := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wl1Key, wl1)).To(gomega.Succeed())
+						g.Expect(workload.HasQuotaReservation(wl1)).To(gomega.BeFalse())
+						g.Expect(wl1.Status.Admission).To(gomega.BeNil())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("check that job1 gets quota on flavor-1 again once it is free", func() {
+					integration.FinishWorkloads(ctx, k8sClient, utiltestingapi.MakeWorkload(wl2Key.Name, wl2Key.Namespace).Obj())
+					gomega.Eventually(func(g gomega.Gomega) {
+						wl1 := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wl1Key, wl1)).To(gomega.Succeed())
+						g.Expect(workload.Status(wl1)).To(gomega.Equal(workload.StatusQuotaReserved))
+						psa := wl1.Status.Admission.PodSetAssignments
+						g.Expect(psa).To(gomega.HaveLen(1))
+						g.Expect(psa[0].Flavors).To(gomega.HaveKeyWithValue(corev1.ResourceCPU, flavor1Ref))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+			})
+		})
+
 		ginkgo.It("Should be successfully re-admitted on another flavor without an admission check", framework.SlowSpec, func() {
 			ginkgo.By("Set up ClusterQueue and LocalQueue", func() {
 				cq = utiltestingapi.MakeClusterQueue("cluster-queue").
