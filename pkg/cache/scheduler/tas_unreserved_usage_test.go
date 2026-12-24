@@ -503,7 +503,7 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 			}
 			otherFlavor := snapshot.ClusterQueue("cq").TASFlavors["other-flavor"]
 			otherFlavor.storeMatchingLeaves(podSetMatchKey{WorkloadUID: "incoming", PodSetName: "main"}, nil, nil, nil, nil)
-			restore, found, _ := snapshot.SimulateResidualTASPodRelease(ctx, log,
+			restore, found, _, _ := snapshot.SimulateResidualTASPodRelease(ctx, log,
 				workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "ns").Obj()))
 			if found != tc.enabled {
 				t.Fatalf("release probe found=%t, want %t", found, tc.enabled)
@@ -804,6 +804,18 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 	if got := cache.updateTAS(pod, log); got != "node-a" {
 		t.Fatalf("node move freed node %q, want node-a", got)
 	}
+	deadline := metav1.NewTime(time.Now().Add(15 * time.Minute))
+	pod.DeletionTimestamp = &deadline
+	if diff := cmp.Diff("node-b", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by the deletion (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff("", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by an unchanged deletion deadline (-want,+got):\n%s", diff)
+	}
+	pod.DeletionTimestamp = new(metav1.NewTime(deadline.Add(-10 * time.Minute)))
+	if diff := cmp.Diff("node-b", cache.updateTAS(pod, log)); diff != "" {
+		t.Fatalf("Unexpected node freed by an earlier deletion deadline (-want,+got):\n%s", diff)
+	}
 }
 
 func BenchmarkUnreservedTASUsage(b *testing.B) {
@@ -978,6 +990,9 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 				}
 				if wlRef == sliceRef {
 					wantValue.workloadRefs[1] = ""
+				}
+				if pod.DeletionTimestamp != nil {
+					wantValue.deletionDeadline = pod.DeletionTimestamp.Time
 				}
 				indexDiffOpts := cmp.Options{
 					cmpopts.EquateEmpty(),

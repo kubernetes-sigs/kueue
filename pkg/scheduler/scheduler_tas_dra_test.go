@@ -2039,7 +2039,8 @@ func TestScheduleForTASDRA(t *testing.T) {
 					Obj(),
 			},
 			// The second Workload cannot take the GPU of x2, so it waits for the claim on x1 too.
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+			// Neither is a preemptor, so neither keeps the head of its ClusterQueue.
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main":   {"default/wl"},
 				"tas-second": {"default/second"},
 			},
@@ -2510,7 +2511,7 @@ func TestScheduleForTASDRA(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main": {"default/wl"},
 			},
 			// The reason of the pending event depends on UnadmittedWorkloadsObservability.
@@ -2938,7 +2939,7 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				cmpopts.SortSlices(utiltesting.SortEvents),
 			},
 			featureGates: crossPlannerGates,
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-shallow": {"default/wl-shallow"},
 				"cq-native":  {"default/wl-native"},
 			},
