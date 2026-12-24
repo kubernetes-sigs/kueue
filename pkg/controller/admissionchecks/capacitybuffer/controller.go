@@ -553,7 +553,6 @@ func (c *Controller) createCapacityBuffer(
 	if err != nil {
 		return nil, err
 	}
-	pt.Annotations = annotations
 	if err := c.syncPodTemplate(ctx, wl, pt); err != nil {
 		return nil, err
 	}
@@ -684,7 +683,7 @@ func (c *Controller) deleteCapacityBuffers(ctx context.Context, buffers []*autos
 // created by Kueue v0.21 record it in a label rather than the annotation; reading
 // the label keeps them matched to their check after an upgrade instead of
 // deleting them as stale.
-// TODO: stop reading the label once buffers created by v0.21 are gone.
+// TODO: stop reading the label in v0.23.
 func bufferCheck(cb *autoscaling.CapacityBuffer) kueue.AdmissionCheckReference {
 	if check, found := cb.Annotations[admissionCheckAnnotationKey]; found {
 		return kueue.AdmissionCheckReference(check)

@@ -937,11 +937,8 @@ func TestReconcile(t *testing.T) {
 						t.Errorf("Getting PodTemplate %q: %v", gotTemplateRef, err)
 						continue
 					}
-					// A kept PodTemplate keeps its own metadata.
-					if tc.wantKeptTemplateUID == "" {
-						if diff := cmp.Diff(wantAnnotations, pt.Annotations); diff != "" {
-							t.Errorf("Unexpected annotations for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
-						}
+					if diff := cmp.Diff(map[string]string(nil), pt.Annotations); diff != "" {
+						t.Errorf("Unexpected annotations for PodTemplate %q (-want/+got):\n%s", gotTemplateRef, diff)
 					}
 					if _, found := pt.Labels[admissionCheckAnnotationKey]; found {
 						t.Errorf("PodTemplate %q has the check in a label: %v", gotTemplateRef, pt.Labels)
