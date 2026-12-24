@@ -67,6 +67,7 @@ const clusterQueue = (overrides = {}) => ({
     ],
     flavorsReservation: [{ name: "on-demand", resources: [{ name: "cpu", total: 3 }] }],
   },
+  flavorPlacement: { "on-demand": {} },
   queues: [
     {
       namespace: "ns-1",
@@ -197,15 +198,69 @@ describe("ClusterQueueDetail", () => {
   it("renders quota, usage, borrowing and lending per resource", () => {
     render({ data: clusterQueue(), error: null });
 
-    // Flavor (rowspan, first row only), resource, quota, usage, borrowed,
+    // Flavor and placement (rowspan, first row only), resource, quota, usage, borrowed,
     // borrowing limit, lending limit and the utilization bar.
-    expect(cells(quotaRow("cpu"))).toEqual(["on-demand", "cpu", "4", "5", "1", "2", "1", "125%"]);
+    expect(cells(quotaRow("cpu"))).toEqual([
+      "on-demand",
+      "None",
+      "None",
+      "cpu",
+      "4",
+      "5",
+      "1",
+      "2",
+      "1",
+      "125%",
+    ]);
     // The second resource shares the flavor cell and has no limits.
     expect(cells(quotaRow("memory"))).toEqual(["memory", "2Gi", "1Gi", "0", "", "", "50%"]);
     expect(within(quotaRow("cpu")).getByRole("link", { name: "on-demand" })).toHaveAttribute(
       "href",
       "/resource-flavor/on-demand"
     );
+  });
+
+  it("shows each flavor's node labels and taints once across its quota rows", () => {
+    const queue = clusterQueue();
+    queue.spec.resourceGroups[0].flavors.push({
+      name: "spot",
+      resources: [{ name: "gpu", nominalQuota: 1 }],
+    });
+    queue.flavorPlacement = {
+      spot: { nodeLabels: { pool: "spot" } },
+      "on-demand": {
+        nodeLabels: { pool: "gpu", arch: "arm64" },
+        nodeTaints: [
+          { key: "dedicated", value: "training", effect: "NoSchedule" },
+          { key: "accelerator", effect: "NoExecute" },
+        ],
+      },
+    };
+    render({ data: queue, error: null });
+    const table = within(quotaTable());
+    expect(table.getByRole("columnheader", { name: "Node Labels" })).toBeVisible();
+    expect(table.getByRole("columnheader", { name: "Node Taints" })).toBeVisible();
+    const row = within(quotaRow("cpu"));
+    expect(row.getByRole("cell", { name: /arch: arm64\s+pool: gpu/ })).toHaveAttribute(
+      "rowspan",
+      "2"
+    );
+    expect(
+      row.getByRole("cell", { name: /accelerator:NoExecute\s+dedicated=training:NoSchedule/ })
+    ).toHaveAttribute("rowspan", "2");
+    expect(within(quotaRow("memory")).queryByText(/pool: gpu/)).not.toBeInTheDocument();
+    expect(within(quotaRow("gpu")).getByRole("cell", { name: "pool: spot" })).toBeVisible();
+    expect(within(quotaRow("gpu")).getByRole("cell", { name: "None" })).toBeVisible();
+  });
+
+  it("keeps quotas visible when referenced placement is omitted", () => {
+    render({ data: clusterQueue({ flavorPlacement: {}, omittedPanels: ["flavorPlacement"] }) });
+    const row = within(quotaRow("cpu"));
+    expect(row.getByRole("cell", { name: "Flavor details unavailable" })).toHaveAttribute(
+      "colspan",
+      "2"
+    );
+    expect(row.getByRole("cell", { name: "4" })).toBeVisible();
   });
 
   it("shows the reservation column only on request", () => {
@@ -232,7 +287,10 @@ describe("ClusterQueueDetail", () => {
     data.status.flavorsUsage = [];
     render({ data, error: null });
 
-    expect(cells(quotaRow("cpu")).slice(2, 4)).toEqual(["500m", "0"]);
+    const row = cells(quotaRow("cpu"));
+    const columns = headers(quotaTable());
+    expect(row[columns.indexOf("Nominal Quota")]).toBe("500m");
+    expect(row[columns.indexOf("Usage")]).toBe("0");
   });
 
   it("lists the local queues sorted by name with their namespace, reservation and usage", () => {

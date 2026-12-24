@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import {
+  Box,
   CircularProgress,
   Grid,
   Paper,
@@ -39,6 +40,28 @@ import UsageBar, {
   formatResourceValue,
   computeEffectiveQuota,
 } from "../components/UsageBar";
+import { NodeLabelChips, NodeTaintChips } from "../components/FlavorPlacementChips";
+
+const FlavorPlacementCells = ({ details, rowSpan }) => {
+  if (!details) {
+    return (
+      <TableCell rowSpan={rowSpan} colSpan={2}>
+        Flavor details unavailable
+      </TableCell>
+    );
+  }
+
+  return (
+    <>
+      <TableCell rowSpan={rowSpan}>
+        <NodeLabelChips labels={details.nodeLabels} />
+      </TableCell>
+      <TableCell rowSpan={rowSpan}>
+        <NodeTaintChips taints={details.nodeTaints} />
+      </TableCell>
+    </>
+  );
+};
 
 const ClusterQueueDetail = () => {
   const { clusterQueueName } = useParams();
@@ -163,7 +186,7 @@ const ClusterQueueDetail = () => {
       </Grid>
 
       {/* Resource Groups — Quota vs Usage */}
-      <div data-testid="resource-quotas-section">
+      <Box component="section" data-testid="resource-quotas-section" sx={{ alignSelf: "stretch" }}>
         <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
           Resource Quotas & Usage
           <FormControlLabel
@@ -180,11 +203,17 @@ const ClusterQueueDetail = () => {
         </Typography>
 
         {clusterQueue.spec?.resourceGroups && clusterQueue.spec.resourceGroups.length > 0 ? (
-          <TableContainer component={Paper} className="tableContainerWithBorder">
+          <TableContainer
+            component={Paper}
+            className="tableContainerWithBorder"
+            sx={{ boxSizing: "border-box", mx: "auto" }}
+          >
             <Table>
               <TableHead>
                 <TableRow>
                   <TableCell>Flavor</TableCell>
+                  <TableCell>Node Labels</TableCell>
+                  <TableCell>Node Taints</TableCell>
                   <TableCell>Resource</TableCell>
                   <TableCell>Nominal Quota</TableCell>
                   <TableCell>Usage</TableCell>
@@ -255,9 +284,20 @@ const ClusterQueueDetail = () => {
                           return (
                             <TableRow key={resource.name}>
                               {resourceIndex === 0 && (
-                                <TableCell rowSpan={flavor.resources.length}>
-                                  <Link to={`/resource-flavor/${flavor.name}`}>{flavor.name}</Link>
-                                </TableCell>
+                                <>
+                                  <TableCell
+                                    rowSpan={flavor.resources.length}
+                                    sx={{ whiteSpace: "nowrap" }}
+                                  >
+                                    <Link to={`/resource-flavor/${flavor.name}`}>
+                                      {flavor.name}
+                                    </Link>
+                                  </TableCell>
+                                  <FlavorPlacementCells
+                                    details={clusterQueue.flavorPlacement?.[flavor.name]}
+                                    rowSpan={flavor.resources.length}
+                                  />
+                                </>
                               )}
                               <TableCell>{resource.name}</TableCell>
                               <TableCell>{formatVal(quotaVal)}</TableCell>
@@ -297,7 +337,7 @@ const ClusterQueueDetail = () => {
         ) : (
           <Typography>No resource groups defined for this cluster queue.</Typography>
         )}
-      </div>
+      </Box>
 
       {/* Local Queues Section */}
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>

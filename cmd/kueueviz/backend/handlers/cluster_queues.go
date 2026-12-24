@@ -21,7 +21,9 @@ import (
 	"fmt"
 
 	"github.com/gin-gonic/gin"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -36,13 +38,14 @@ func (h *Handlers) ClusterQueuesWebSocketHandler() gin.HandlerFunc {
 }
 
 // ClusterQueueDetailsWebSocketHandler streams details for a specific cluster queue.
-// The LocalQueue informer follows cluster-wide watch permission.
+// Secondary informers are optional; placement reads require only get on the named flavor.
 func (h *Handlers) ClusterQueueDetailsWebSocketHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		clusterQueueName := c.Param("cluster_queue_name")
 		identity, _ := middleware.IdentityFromContext(c)
 		gvks := h.gvksWithAuthorizedSecondaryWatches(c, identity, []schema.GroupVersionKind{ClusterQueuesGVK()},
 			secondaryWatch{gvk: LocalQueuesGVK(), gvr: LocalQueuesGVR()},
+			secondaryWatch{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
 		)
 
 		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
@@ -157,6 +160,11 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 		omittedPanels = append(omittedPanels, "queues")
 	}
 
+	placement, omitted := h.referencedFlavorPlacement(ctx, cq, identity)
+	if omitted {
+		omittedPanels = append(omittedPanels, "flavorPlacement")
+	}
+
 	// Build result with converted numeric resource values
 	result := map[string]any{
 		"metadata": cq.ObjectMeta,
@@ -176,9 +184,44 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 			"flavorsReservation": convertFlavorsUsage(cq.Status.FlavorsReservation),
 			"fairSharing":        cq.Status.FairSharing,
 		},
-		"queues":        queuesUsingClusterQueue,
-		"omittedPanels": omittedPanels,
+		"queues":          queuesUsingClusterQueue,
+		"flavorPlacement": placement,
+		"omittedPanels":   omittedPanels,
 	}
 
 	return result, nil
+}
+
+type flavorPlacement struct {
+	NodeLabels map[string]string `json:"nodeLabels,omitempty"`
+	NodeTaints []corev1.Taint    `json:"nodeTaints,omitempty"`
+}
+
+func (h *Handlers) referencedFlavorPlacement(ctx context.Context, cq *kueue.ClusterQueue, identity middleware.Identity) (map[string]flavorPlacement, bool) {
+	placement := make(map[string]flavorPlacement)
+	seen := sets.New[string]()
+	omitted := false
+	for _, group := range cq.Spec.ResourceGroups {
+		for _, ref := range group.Flavors {
+			name := string(ref.Name)
+			if seen.Has(name) {
+				continue
+			}
+			seen.Insert(name)
+			if h.authorizer != nil {
+				allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", name))
+				if err != nil || !allowed {
+					omitted = true
+					continue
+				}
+			}
+			flavor := &kueue.ResourceFlavor{}
+			if err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: name}, flavor); err != nil {
+				omitted = true
+				continue
+			}
+			placement[name] = flavorPlacement{NodeLabels: flavor.Spec.NodeLabels, NodeTaints: flavor.Spec.NodeTaints}
+		}
+	}
+	return placement, omitted
 }
