@@ -83,6 +83,16 @@ CLI flags take precedence over environment variables.
 | `/ws/workload/{namespace}/{workload_name}`        | Streams updates for a specific workload |
 | `/ws/workload/{namespace}/{workload_name}/events` | Streams events for a specific workload  |
 
+### Workload pod counts
+
+The Workloads list requests pod counts only when a namespace is selected, using
+`/ws/workloads?namespace=<name>&includePodCounts=true`. The backend reads pods
+once for that namespace if there are admitted, unfinished workloads.
+`unschedulablePodCounts` maps Workload UIDs to positive counts; `podCountsOmitted`
+indicates that the counts could not be read. Counts refresh with workload updates
+or when the page is reopened. This endpoint does not subscribe to pod events and
+never lists pods in the all-namespaces view.
+
 ### Dashboard pagination
 
 `/ws/workloads/dashboard` accepts optional `page` (zero-based) and `pageSize`

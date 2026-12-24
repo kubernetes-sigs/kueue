@@ -340,6 +340,47 @@ describe("Dashboard page", () => {
       expect(row.textContent).not.toContain("Not admitted");
     });
 
+    it("summarizes only explicitly unschedulable pending pods on admitted workload rows", () => {
+      const pod = (name, phase, reason, status = "False") => ({
+        name,
+        status: { phase, conditions: [{ type: "PodScheduled", status, reason }] },
+      });
+      const blocked = pod("worker-a", "Pending", "Unschedulable");
+      const others = [
+        pod("gated", "Pending", "SchedulingGated"),
+        pod("unknown", "Pending", "Unschedulable", "Unknown"),
+        pod("scheduled", "Pending", "Scheduled", "True"),
+        pod("running", "Running", "Unschedulable"),
+        { name: "starting", status: { phase: "Pending" } },
+      ];
+      const admitted = { type: "Admitted", status: "True" };
+      const wl = (name, pods, conditions = [admitted]) =>
+        dashWorkload("ns-a", name, { pods, status: { conditions } });
+      renderDashboard(
+        payload({
+          workloads: [
+            wl("mixed", [blocked, ...others]),
+            wl("two-workers", [blocked, pod("worker-b", "Pending", "Unschedulable")]),
+            wl("no-evidence", others),
+            wl("pods-not-visible", undefined),
+            wl("finished", [blocked], [admitted, { type: "Finished", status: "True" }]),
+          ],
+        })
+      );
+
+      for (const [name, label] of [
+        ["mixed", "Admitted · 1 pod unschedulable"],
+        ["two-workers", "Admitted · 2 pods unschedulable"],
+      ]) {
+        const row = screen.getByRole("link", { name }).closest("tr");
+        expect(within(row).getByRole("cell", { name: label })).toBeVisible();
+      }
+      for (const name of ["no-evidence", "pods-not-visible", "finished"]) {
+        const row = screen.getByRole("link", { name }).closest("tr");
+        expect(within(row).queryByText(/pods? unschedulable/)).not.toBeInTheDocument();
+      }
+    });
+
     it("explains why a workload is not admitted", () => {
       renderDashboard(
         payload({

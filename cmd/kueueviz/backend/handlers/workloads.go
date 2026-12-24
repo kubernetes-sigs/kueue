@@ -26,6 +26,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -44,12 +45,9 @@ func (h *Handlers) WorkloadsWebSocketHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		namespace := c.Query("namespace")
 		identity, _ := middleware.IdentityFromContext(c)
+		includeCounts := c.Query("includePodCounts") == "true"
 		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
-			workloads, err := h.fetchWorkloads(ctx, namespace, identity)
-			result := map[string]any{
-				"workloads": workloads,
-			}
-			return result, err
+			return h.fetchWorkloads(ctx, namespace, identity, includeCounts)
 		}, WorkloadsGVK())(c)
 	}
 }
@@ -66,15 +64,62 @@ func (h *Handlers) WorkloadDetailsWebSocketHandler() gin.HandlerFunc {
 	}
 }
 
-func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identity middleware.Identity) (any, error) {
-	wl := &kueue.WorkloadList{}
-	err := h.client.List(ctx, wl, ctrlclient.InNamespace(namespace))
+type workloadsResponse struct {
+	PodCountsOmitted       bool                `json:"podCountsOmitted,omitempty"`
+	Workloads              *kueue.WorkloadList `json:"workloads"`
+	UnschedulablePodCounts map[types.UID]int   `json:"unschedulablePodCounts,omitempty"`
+}
 
-	if err != nil {
+func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identity middleware.Identity, includeCounts bool) (*workloadsResponse, error) {
+	wl := &kueue.WorkloadList{}
+	if err := h.client.List(ctx, wl, ctrlclient.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("error fetching workloads: %w", err)
 	}
+	result := &workloadsResponse{Workloads: wl}
+	if !includeCounts || namespace == "" {
+		return result, nil
+	}
 
-	return wl, nil
+	// The workload list refreshes on workload changes. A cluster-wide pod watch would
+	// rescan this namespace after unrelated pod churn.
+	var pods namespacePods[bool]
+	havePods := false
+	for i := range wl.Items {
+		w := &wl.Items[i]
+		if !apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadAdmitted) ||
+			apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadFinished) {
+			continue
+		}
+		if !havePods {
+			var err error
+			pods, result.PodCountsOmitted, err = fetchNamespacePods(ctx, h, identity, namespace, isPodUnschedulable)
+			if err != nil || result.PodCountsOmitted {
+				result.PodCountsOmitted = true
+				break
+			}
+			havePods = true
+		}
+		for _, blocked := range pods.podsFor(w) {
+			if blocked {
+				if result.UnschedulablePodCounts == nil {
+					result.UnschedulablePodCounts = make(map[types.UID]int)
+				}
+				result.UnschedulablePodCounts[w.UID]++
+			}
+		}
+	}
+	return result, nil
+}
+
+func isPodUnschedulable(p *corev1.Pod) bool {
+	if p.Status.Phase == corev1.PodPending {
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled {
+				return c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
+			}
+		}
+	}
+	return false
 }
 
 func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workloadName string, identity middleware.Identity) (any, error) {

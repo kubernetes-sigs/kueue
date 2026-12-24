@@ -33,12 +33,15 @@ import (
 	"github.com/gorilla/websocket"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 )
 
 func makeWorkloadObj(namespace, name, queueName string, conditions ...metav1.Condition) *kueue.Workload {
@@ -46,6 +49,95 @@ func makeWorkloadObj(namespace, name, queueName string, conditions ...metav1.Con
 		Namespace: namespace, Name: name,
 		Spec:   kueue.WorkloadSpec{QueueName: kueue.LocalQueueName(queueName)},
 		Status: kueue.WorkloadStatus{Conditions: conditions},
+	}
+}
+
+func TestFetchWorkloadPodCounts(t *testing.T) {
+	admitted := metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue}
+	finished := metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue}
+	job := makeDashboardWorkload("train", "allowed", "wl-job", "job-uid")
+	job.Status.Conditions = []metav1.Condition{admitted}
+	group := makeDashboardWorkload("group", "allowed", "wl-group", "")
+	group.Status.Conditions = []metav1.Condition{admitted}
+	hidden := makeDashboardWorkload("train", "denied", "wl-hidden", "job-uid")
+	hidden.Status.Conditions = []metav1.Condition{admitted}
+	done := makeDashboardWorkload("completed-train", "allowed", "wl-finished", "job-uid")
+	done.Status.Conditions = []metav1.Condition{admitted, finished}
+	pending := makeDashboardWorkload("waiting-train", "allowed", "wl-pending", "job-uid")
+
+	blocked := makeDashboardPod("blocked", "allowed", "job-uid")
+	blocked.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable},
+	}}
+	grouped := blocked.DeepCopy()
+	grouped.Name = "grouped"
+	grouped.Labels = map[string]string{podconstants.GroupNameLabel: group.Name}
+	running := blocked.DeepCopy()
+	running.Name, running.Status.Phase = "running", corev1.PodRunning
+	gated := blocked.DeepCopy()
+	gated.Name, gated.Status.Conditions[0].Reason = "gated", "SchedulingGated"
+	second := blocked.DeepCopy()
+	second.Name = "second"
+	client := &fakeDashboardClient{workloads: []kueue.Workload{job, group, hidden, done, pending},
+		pods: []corev1.Pod{blocked, *grouped, *second, *running, *gated}}
+	h := New(client, nil, authorizerFunc(func(a authorizationv1.ResourceAttributes) (bool, error) {
+		return a.Verb == "list" && a.Resource == "pods" && a.Namespace == "allowed", nil
+	}))
+	legacy, err := h.fetchWorkloads(t.Context(), "", middleware.Identity{}, false)
+	if err != nil || len(legacy.UnschedulablePodCounts) != 0 || len(client.podListCallsByNamespace) != 0 {
+		t.Fatalf("without opt-in: response %v, lists %v, err %v", legacy, client.podListCallsByNamespace, err)
+	}
+	all, err := h.fetchWorkloads(t.Context(), "", middleware.Identity{}, true)
+	if err != nil || len(all.Workloads.Items) != 5 || len(client.podListCallsByNamespace) != 0 {
+		t.Fatalf("all namespaces: response %v, lists %v, err %v", all, client.podListCallsByNamespace, err)
+	}
+	denied, err := h.fetchWorkloads(t.Context(), "denied", middleware.Identity{}, true)
+	if err != nil || !denied.PodCountsOmitted || len(denied.Workloads.Items) != 1 || len(client.podListCallsByNamespace) != 0 {
+		t.Fatalf("denied: response %v, lists %v, err %v", denied, client.podListCallsByNamespace, err)
+	}
+	got, err := h.fetchWorkloads(t.Context(), "allowed", middleware.Identity{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(map[types.UID]int{job.UID: 2, group.UID: 1}, got.UnschedulablePodCounts); diff != "" {
+		t.Errorf("counts (-want,+got):\n%s", diff)
+	}
+	if n := len(got.Workloads.Items); n != 4 {
+		t.Errorf("got %d workloads, want %d including workloads with no visible pods", n, 4)
+	}
+	if diff := cmp.Diff(map[string]int{"allowed": 1}, client.podListCallsByNamespace); diff != "" {
+		t.Errorf("pod lists (-want,+got):\n%s", diff)
+	}
+
+	for i := range client.pods {
+		client.pods[i].Status.Phase = corev1.PodRunning
+	}
+	got, err = h.fetchWorkloads(t.Context(), "allowed", middleware.Identity{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.UnschedulablePodCounts) != 0 {
+		t.Errorf("pods are now running, but counts remain: %v", got.UnschedulablePodCounts)
+	}
+}
+
+func TestWorkloadRemainsVisibleWhenPodListIsForbidden(t *testing.T) {
+	wl := makeWorkloadObj("ns", "train", "training", metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue})
+	h := New(newFakeClient(t, &interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				return apierrors.NewForbidden(PodsGVR().GroupResource(), "", errors.New("pod list denied"))
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}, wl), nil, nil)
+
+	got, err := h.fetchWorkloads(t.Context(), wl.Namespace, middleware.Identity{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Workloads.Items) != 1 || got.Workloads.Items[0].Name != wl.Name || len(got.UnschedulablePodCounts) != 0 || !got.PodCountsOmitted {
+		t.Errorf("want workload %q with no pod count, got %+v", wl.Name, got)
 	}
 }
 
@@ -79,7 +171,7 @@ func TestFetchWorkloads(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, objs...), nil, nil)
 
-			got, err := h.fetchWorkloads(t.Context(), tc.namespace, middleware.Identity{})
+			got, err := h.fetchWorkloads(t.Context(), tc.namespace, middleware.Identity{}, false)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("fetchWorkloads() error (-want,+got):\n%s", diff)
 			}
@@ -88,7 +180,7 @@ func TestFetchWorkloads(t *testing.T) {
 			}
 
 			var gotNames []string
-			for _, wl := range got.(*kueue.WorkloadList).Items {
+			for _, wl := range got.Workloads.Items {
 				gotNames = append(gotNames, wl.Namespace+"/"+wl.Name)
 			}
 			if diff := cmp.Diff(tc.want, gotNames); diff != "" {
