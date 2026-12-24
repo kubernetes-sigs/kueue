@@ -20,6 +20,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -308,6 +309,49 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 				terminatingChild.Finalizers = nil
 				gomega.Expect(k8sClient.Patch(ctx, &terminatingChild, patch)).To(gomega.Succeed())
 			})
+		})
+
+		ginkgo.It("Should reject resizing through the scale subresource", func() {
+			sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue("user-queue").Replicas(3).Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 5}}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				err := k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))
+				g.Expect(err).To(integration.BeForbiddenErrorWithMessage("field is immutable"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should allow scaling to zero through the scale subresource", func() {
+			sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue("user-queue").Replicas(3).Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 0}}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				g.Expect(k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should reject scaling up while scale-down is still in progress", func() {
+			sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue("user-queue").Replicas(0).Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			ginkgo.By("Setting status.replicas=1 through the status subresource")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				sts.Status.Replicas = 1
+				g.Expect(k8sClient.Status().Update(ctx, sts)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Rejecting scale-up through the scale subresource while pods are terminating")
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 3}}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				err := k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))
+				g.Expect(err).To(integration.BeForbiddenErrorWithMessage("scaling down is still in progress"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })

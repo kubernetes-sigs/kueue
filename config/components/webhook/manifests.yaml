@@ -818,6 +818,25 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
+      path: /validate-apps-v1-statefulset-scale
+  failurePolicy: Fail
+  name: vstatefulsetscale.kb.io
+  rules:
+  - apiGroups:
+    - apps
+    apiVersions:
+    - v1
+    operations:
+    - UPDATE
+    resources:
+    - statefulsets/scale
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
       path: /validate-kubeflow-org-v1-tfjob
   failurePolicy: Fail
   name: vtfjob.kb.io
