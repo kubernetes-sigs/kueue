@@ -102,6 +102,8 @@ type ClusterQueueSnapshot struct {
 
 	flavorsForProvReqACs sets.Set[kueue.ResourceFlavorReference]
 	hasMultiKueueAC      bool
+
+	inCycleTopologySpreading inCycleTopologySpreading
 }
 
 // RGByResource returns the ResourceGroup which contains capacity
