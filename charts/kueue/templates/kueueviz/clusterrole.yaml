@@ -23,7 +23,7 @@ metadata:
   name: '{{ include "kueue.fullname" . }}-kueueviz-backend-read-access'
 rules:
   - apiGroups: ["kueue.x-k8s.io"]
-    resources: ["workloads", "clusterqueues", "localqueues", "resourceflavors", "cohorts"]
+    resources: ["workloads", "clusterqueues", "localqueues", "resourceflavors", "cohorts", "topologies", "admissionchecks"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods", "events", "nodes"]

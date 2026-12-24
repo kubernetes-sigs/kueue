@@ -41,6 +41,8 @@ var resourceGVRMap = map[string]schema.GroupVersionResource{
 	"localqueue":     LocalQueuesGVR(),
 	"resourceflavor": ResourceFlavorsGVR(),
 	"cohort":         CohortsGVR(),
+	"topology":       TopologiesGVR(),
+	"admissioncheck": AdmissionChecksGVR(),
 	"event":          EventsGVR(),
 	"node":           NodesGVR(),
 	"pod":            PodsGVR(),

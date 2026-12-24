@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"kueueviz/middleware"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
@@ -134,6 +135,42 @@ func TestSecondaryWebSocketInformersRespectWatchAuthorization(t *testing.T) {
 			wantErrorCalls: []authorizationv1.ResourceAttributes{
 				middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "flavor-a"),
 				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", "flavor-a"),
+				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
+			},
+		},
+		"topology details": {
+			path:    "/ws/topology/topo-a",
+			primary: TopologiesGVK(),
+			secondary: []secondaryWatch{
+				{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", ""),
+				middleware.ResourceAccess("list", ResourceFlavorsGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", TopologiesGVR(), "", "topo-a"),
+				middleware.ResourceAccess("watch", ResourceFlavorsGVR(), "", ""),
+			},
+		},
+		"admission check details": {
+			path:    "/ws/admission-check/ac-a",
+			primary: AdmissionChecksGVK(),
+			secondary: []secondaryWatch{
+				{gvk: ClusterQueuesGVK(), gvr: ClusterQueuesGVR()},
+			},
+			wantCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
+				middleware.ResourceAccess("list", ClusterQueuesGVR(), "", ""),
+			},
+			wantErrorCalls: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", AdmissionChecksGVR(), "", "ac-a"),
+				middleware.ResourceAccess("watch", AdmissionChecksGVR(), "", "ac-a"),
 				middleware.ResourceAccess("watch", ClusterQueuesGVR(), "", ""),
 			},
 		},
@@ -266,6 +303,43 @@ func TestSecondaryWebSocketInformersRegisterOnlyAllowedWatches(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			runSecondaryWatchCase(t, tc)
+		})
+	}
+}
+
+func TestDetailRoutesCloseWithServiceUnavailableOnSecondaryListAuthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := map[string]struct {
+		path      string
+		secondary schema.GroupVersionResource
+		obj       ctrlclient.Object
+	}{
+		"topology details": {
+			path:      "/ws/topology/topo-a",
+			secondary: ResourceFlavorsGVR(),
+			obj:       makeTopology("topo-a", "kubernetes.io/hostname"),
+		},
+		"admission check details": {
+			path:      "/ws/admission-check/ac-a",
+			secondary: ClusterQueuesGVR(),
+			obj:       makeAdmissionCheck("ac-a", "kueue.x-k8s.io/multikueue"),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+				if attrs.Verb == "list" && attrs.Resource == tc.secondary.Resource {
+					return false, errors.New("sar failed")
+				}
+				return true, nil
+			})
+			handlers := New(newFakeClient(t, nil, tc.obj), nil, authorizer)
+			handlers.heartbeatInterval = 0
+
+			conn := dialWebSocketRoute(t, handlers, tc.path)
+			assertWebSocketClose(t, conn, middleware.WSCloseServiceUnavailable, "authorization service unavailable")
 		})
 	}
 }
