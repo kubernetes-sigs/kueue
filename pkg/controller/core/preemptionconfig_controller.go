@@ -40,9 +40,9 @@ import (
 )
 
 // PreemptionConfigReconciler keeps the PreemptionConfigs in the scheduler
-// cache, and retries the inadmissible Workloads of the ClusterQueues that
-// reference a PreemptionConfig when that PreemptionConfig is created, deleted,
-// or its rules or labels change.
+// cache and the queue manager, and retries the inadmissible Workloads of the
+// ClusterQueues that reference a PreemptionConfig when that PreemptionConfig is
+// created, deleted, or its rules or labels change.
 type PreemptionConfigReconciler struct {
 	client      client.Client
 	qManager    *qcache.Manager
@@ -62,9 +62,11 @@ func NewPreemptionConfigReconciler(client client.Client, qManager *qcache.Manage
 	}
 }
 
-// Reconcile stores the PreemptionConfig in the scheduler cache, or removes it
-// when it no longer exists, and then retries the inadmissible Workloads of the
-// ClusterQueues that reference it, so they are evaluated with the new rules.
+// Reconcile stores the PreemptionConfig in the scheduler cache and in the queue
+// manager, which derives the scheduling hashes of the Workloads from it, or
+// removes it when it no longer exists, and then retries the inadmissible
+// Workloads of the ClusterQueues that reference it, so they are evaluated with
+// the new rules.
 // It runs on every replica: it only changes the in-memory state of the cache
 // and the queues, which a follower keeps so it is ready when it takes the lease.
 func (r *PreemptionConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -76,8 +78,10 @@ func (r *PreemptionConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{}, err
 		}
 		r.cache.DeletePreemptionConfig(req.Name)
+		r.qManager.DeletePreemptionConfig(log, req.Name)
 	} else {
 		r.cache.AddOrUpdatePreemptionConfig(&pc)
+		r.qManager.AddOrUpdatePreemptionConfig(log, &pc)
 	}
 	if cqNames := r.cache.ClusterQueuesUsingPreemptionConfig(req.Name); len(cqNames) > 0 {
 		qcache.NotifyRetryInadmissible(r.qManager, sets.New(cqNames...))

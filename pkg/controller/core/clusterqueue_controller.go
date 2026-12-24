@@ -428,7 +428,7 @@ func (r *ClusterQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.ClusterQ
 	if err := r.cache.UpdateClusterQueue(log, e.ObjectNew); err != nil {
 		log.Error(err, "Failed to update clusterQueue in cache")
 	}
-	if err := r.qManager.UpdateClusterQueue(e.ObjectNew, requeueInadmissibleWorkloads); err != nil {
+	if err := r.qManager.UpdateClusterQueue(log, e.ObjectNew, requeueInadmissibleWorkloads); err != nil {
 		log.Error(err, "Failed to update clusterQueue in queue manager")
 	}
 
