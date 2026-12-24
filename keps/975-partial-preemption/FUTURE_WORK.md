@@ -7,7 +7,6 @@
 - [Fill-back order](#fill-back-order)
 - [Spreading reductions across victims](#spreading-reductions-across-victims)
 - [Multiple PodSets per Workload](#multiple-podsets-per-workload)
-- [Overlap recomputation](#overlap-recomputation)
 - [Timeout](#timeout)
 - [Proactive downscaling](#proactive-downscaling)
 <!-- /toc -->
@@ -88,18 +87,6 @@ Most elastic workloads in scope for Alpha (a Ray worker group, a Spark executor 
 shrinkable PodSet, so this does not block the primary use cases. Supporting several shrinkable
 PodSets per Workload is a Beta criterion; it needs the ordering, target selection and fill-back logic
 to reason about the combination of all of a Workload's floors rather than a single one.
-
-## Overlap recomputation
-
-In Alpha, `PartialPreemption` may be enabled together with
-`RecomputeAssignmentUponPreemptionTargetsOverlap`. The current overlap-recomputation path does not
-consistently account for the quota retained by partially preempted victims, so it may recompute an
-assignment using lower quota usage than will actually remain after partial preemption.
-
-Full support for this interaction is deferred to Beta. Both the simulated quota usage and the
-`preemptedWorkloads` handling during overlap resolution must consistently account for partially
-preempted Workloads' reduced assignments, including existing pending targets. Changing only the
-usage passed to the simulation is not sufficient.
 
 ## Timeout
 

@@ -2820,6 +2820,114 @@ func TestSimulateWorkloadRemovalWithPartialPreemption(t *testing.T) {
 	}
 }
 
+func TestSimulatePartialWorkloadPreemption(t *testing.T) {
+	fr := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
+	cases := map[string]struct {
+		partial        bool
+		wantUsageAfter int64
+	}{
+		"partial preemption hides the victim and keeps the quota of the Pods it retains": {
+			partial:        true,
+			wantUsageAfter: 4_000,
+		},
+		"an eviction removes the victim and all of its usage": {
+			wantUsageAfter: 0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now()
+
+			victim := workload.NewInfo(log, utiltestingapi.MakeWorkload("victim", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "default", "6").
+						Count(6).Obj()).Obj(), now).Obj())
+			victim.ClusterQueue = "cq"
+			reduced := workload.NewInfo(log, victim.Obj.DeepCopy())
+			reduced.ClusterQueue = "cq"
+			reduced.TotalRequests[0] = *victim.TotalRequests[0].ScaledTo(4)
+
+			evictedVictim := workload.NewInfo(log, utiltestingapi.MakeWorkload("evicted-victim", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "default", "2").
+						Count(2).Obj()).Obj(), now).Obj())
+			evictedVictim.ClusterQueue = "cq"
+
+			cohort := &CohortSnapshot{
+				Name:         "cohort",
+				ResourceNode: resourceNode{Usage: resources.FlavorResourceQuantities{fr: resources.NewAmount(8_000)}},
+				Cohort:       hierarchy.NewCohort[*ClusterQueueSnapshot, *CohortSnapshot](),
+			}
+			cq := &ClusterQueueSnapshot{
+				Name: "cq",
+				Workloads: map[workload.Reference]*workload.Info{
+					workload.Key(victim.Obj):        victim,
+					workload.Key(evictedVictim.Obj): evictedVictim,
+				},
+				ResourceNode: resourceNode{Usage: resources.FlavorResourceQuantities{fr: resources.NewAmount(8_000)}},
+			}
+			manager := hierarchy.NewManagerForTest(
+				map[kueue.CohortReference]*CohortSnapshot{"cohort": cohort},
+				map[kueue.ClusterQueueReference]*ClusterQueueSnapshot{"cq": cq},
+			)
+			manager.UpdateClusterQueueEdge("cq", "cohort")
+			snapshot := &Snapshot{Manager: manager}
+
+			var partialReverts []func()
+			evictions := []*workload.Info{evictedVictim}
+			if tc.partial {
+				preemptedUsage := workload.Usage{
+					Quota: workload.ResourceUsage{
+						Assigned: victim.ResourceUsage().Assigned.Sub(reduced.ResourceUsage().Assigned),
+					},
+				}
+				partialReverts = append(partialReverts, snapshot.SimulatePartialWorkloadPreemption(victim, preemptedUsage))
+			} else {
+				evictions = append(evictions, victim)
+			}
+			revertEvictions := snapshot.SimulateRemovals(ctx, log, cq, evictions)
+			revert := func() {
+				revertEvictions()
+				for _, revertPartial := range slices.Backward(partialReverts) {
+					revertPartial()
+				}
+			}
+
+			if got := cq.ResourceNode.Usage[fr].CmpInt64(tc.wantUsageAfter); got != 0 {
+				t.Errorf("ClusterQueue usage after the simulations = %v, want %d", cq.ResourceNode.Usage[fr], tc.wantUsageAfter)
+			}
+			if got := cohort.ResourceNode.Usage[fr].CmpInt64(tc.wantUsageAfter); got != 0 {
+				t.Errorf("Cohort usage after the simulations = %v, want %d", cohort.ResourceNode.Usage[fr], tc.wantUsageAfter)
+			}
+			for _, key := range []workload.Reference{workload.Key(victim.Obj), workload.Key(evictedVictim.Obj)} {
+				if _, kept := cq.Workloads[key]; kept {
+					t.Errorf("workload %q is still in the ClusterQueue", key)
+				}
+			}
+
+			revert()
+
+			if got := cq.ResourceNode.Usage[fr].CmpInt64(8_000); got != 0 {
+				t.Errorf("ClusterQueue usage after revert = %v, want 8000", cq.ResourceNode.Usage[fr])
+			}
+			if got := cohort.ResourceNode.Usage[fr].CmpInt64(8_000); got != 0 {
+				t.Errorf("Cohort usage after revert = %v, want 8000", cohort.ResourceNode.Usage[fr])
+			}
+			if got := cq.Workloads[workload.Key(victim.Obj)]; got != victim {
+				t.Error("the victim was not restored to its full info")
+			}
+			if got := cq.Workloads[workload.Key(evictedVictim.Obj)]; got != evictedVictim {
+				t.Error("the evicted workload was not restored to its full info")
+			}
+		})
+	}
+}
+
 func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	flavors := []*kueue.ResourceFlavor{
@@ -3753,6 +3861,15 @@ func TestSnapshotReleaseWorkloadUsage(t *testing.T) {
 		"removal simulation leaves the released workload's usage": {
 			operate: func(s *Snapshot, _, released *workload.Info) func() {
 				return s.SimulateWorkloadRemoval([]WorkloadReplacement{{Full: released}})
+			},
+			wantUsage:        1_000,
+			wantReleasedHeld: false,
+		},
+		"partial preemption hides a released workload without releasing quota twice": {
+			operate: func(s *Snapshot, _, released *workload.Info) func() {
+				return s.SimulatePartialWorkloadPreemption(released, workload.Usage{Quota: workload.ResourceUsage{
+					Assigned: resources.FlavorResourceQuantities{cpu: resources.NewAmount(1_000)},
+				}})
 			},
 			wantUsage:        1_000,
 			wantReleasedHeld: false,
