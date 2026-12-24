@@ -8842,7 +8842,7 @@ func TestReconciler(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{
 						Name:    "acName1",
 						State:   kueue.CheckStatePending,
-						Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+						Message: "GPU capacity is at 100%, failed: %s",
 					}).
 					PodSets(
 						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
@@ -8867,7 +8867,7 @@ func TestReconciler(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{
 						Name:    "acName1",
 						State:   kueue.CheckStatePending,
-						Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+						Message: "GPU capacity is at 100%, failed: %s",
 					}).
 					PodSets(
 						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
@@ -8888,7 +8888,7 @@ func TestReconciler(t *testing.T) {
 					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    jobframework.ReasonUpdatedAdmissionCheck,
-					Message:   "acName1: GPU capacity is at 100%: %s %v %!s(MISSING)",
+					Message:   "acName1: GPU capacity is at 100%, failed: %s",
 				},
 			},
 		},

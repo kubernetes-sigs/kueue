@@ -91,7 +91,7 @@ func TestReconcileEviction(t *testing.T) {
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:    "check",
 					State:   kueue.CheckStateRejected,
-					Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+					Message: "GPU capacity is at 100%, failed: %s",
 				}).
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
@@ -100,7 +100,7 @@ func TestReconcileEviction(t *testing.T) {
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:    "check",
 					State:   kueue.CheckStateRejected,
-					Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+					Message: "GPU capacity is at 100%, failed: %s",
 				}).
 				Conditions(
 					metav1.Condition{
@@ -113,7 +113,7 @@ func TestReconcileEviction(t *testing.T) {
 						Type:    kueue.WorkloadDeactivationTarget,
 						Status:  metav1.ConditionTrue,
 						Reason:  "AdmissionCheck",
-						Message: `AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+						Message: `AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 					},
 					metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -128,7 +128,7 @@ func TestReconcileEviction(t *testing.T) {
 					Key:       types.NamespacedName{Namespace: "ns", Name: "wl"},
 					EventType: "Warning",
 					Reason:    "AdmissionCheckRejected",
-					Message:   `Deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+					Message:   `Deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 				},
 			},
 		},

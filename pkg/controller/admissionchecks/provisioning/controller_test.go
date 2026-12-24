@@ -58,7 +58,7 @@ const placeholderImage = "kueue.x-k8s.io/placeholder-image:placeholder"
 
 var (
 	errInvalidPodTemplate         = errors.New("invalid PodTemplate error")
-	errPodTemplateWithPercent     = errors.New("GPU capacity is at 100%: %s %v %!s(MISSING)")
+	errPodTemplateWithPercent     = errors.New("GPU capacity is at 100%, failed: %s")
 	errGetResourceFlavor          = errors.New("get ResourceFlavor error")
 	errGetPodTemplate             = errors.New("get PodTemplate error")
 	errListWorkloads              = errors.New("list Workloads error")
@@ -3008,7 +3008,7 @@ func TestReconcile(t *testing.T) {
 				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{{
 					Type:    autoscaling.Provisioned,
 					Status:  metav1.ConditionTrue,
-					Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+					Message: "GPU capacity is at 100%, failed: %s",
 				}}),
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
@@ -3016,7 +3016,7 @@ func TestReconcile(t *testing.T) {
 				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:    "check1",
-						Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+						Message: "GPU capacity is at 100%, failed: %s",
 						State:   kueue.CheckStateReady,
 						PodSetUpdates: []kueue.PodSetUpdate{
 							{
@@ -3045,7 +3045,7 @@ func TestReconcile(t *testing.T) {
 					Key:       client.ObjectKeyFromObject(baseWorkload),
 					EventType: corev1.EventTypeNormal,
 					Reason:    "UpdatedAdmissionCheck",
-					Message:   `Admission check check1 updated state from Pending to Ready with message: GPU capacity is at 100%: %s %v %!s(MISSING)`,
+					Message:   `Admission check check1 updated state from Pending to Ready with message: GPU capacity is at 100%, failed: %s`,
 				},
 			},
 		},
@@ -3882,7 +3882,7 @@ func TestReconcile(t *testing.T) {
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:    "check1",
 						State:   kueue.CheckStatePending,
-						Message: `Error creating PodTemplate "ppt-wl-check1-1-main": GPU capacity is at 100%: %s %v %!s(MISSING)`,
+						Message: `Error creating PodTemplate "ppt-wl-check1-1-main": GPU capacity is at 100%, failed: %s`,
 					}).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Obj(),
@@ -3892,7 +3892,7 @@ func TestReconcile(t *testing.T) {
 					Key:       client.ObjectKeyFromObject(baseWorkload),
 					EventType: corev1.EventTypeWarning,
 					Reason:    "FailedCreate",
-					Message:   `Error creating PodTemplate "ppt-wl-check1-1-main": GPU capacity is at 100%: %s %v %!s(MISSING)`,
+					Message:   `Error creating PodTemplate "ppt-wl-check1-1-main": GPU capacity is at 100%, failed: %s`,
 				},
 			},
 		},

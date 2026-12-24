@@ -1549,7 +1549,7 @@ func TestReconciler(t *testing.T) {
 						Type:    kueue.WorkloadEvicted,
 						Status:  metav1.ConditionTrue,
 						Reason:  kueue.WorkloadDeactivated,
-						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 					}).
 					Obj(),
 			},
@@ -1567,19 +1567,19 @@ func TestReconciler(t *testing.T) {
 						Type:    kueue.WorkloadQuotaReserved,
 						Status:  metav1.ConditionFalse,
 						Reason:  workload.UnadmittedWorkloadReasonWithFallback(kueue.WorkloadQuotaReservedReasonPendingEvaluation, kueue.WorkloadPending), //nolint:staticcheck // SA1019: fallback
-						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 					}).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadRequeued,
 						Status:  metav1.ConditionFalse,
 						Reason:  kueue.WorkloadDeactivated,
-						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 					}).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadEvicted,
 						Status:  metav1.ConditionTrue,
 						Reason:  kueue.WorkloadDeactivated,
-						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+						Message: `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 					}).
 					Obj(),
 			},
@@ -1588,7 +1588,7 @@ func TestReconciler(t *testing.T) {
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "Stopped",
-					Message:   `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%: %s %v %!s(MISSING))`,
+					Message:   `The workload is deactivated due to AdmissionCheck in Rejected state: "check" (GPU capacity is at 100%, failed: %s)`,
 				},
 			},
 		},
@@ -5481,7 +5481,7 @@ func TestReconciler(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{
 						Name:    "acName",
 						State:   kueue.CheckStatePending,
-						Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+						Message: "GPU capacity is at 100%, failed: %s",
 					}).
 					Obj(),
 			},
@@ -5498,7 +5498,7 @@ func TestReconciler(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{
 						Name:    "acName",
 						State:   kueue.CheckStatePending,
-						Message: "GPU capacity is at 100%: %s %v %!s(MISSING)",
+						Message: "GPU capacity is at 100%, failed: %s",
 					}).
 					Obj(),
 			},
@@ -5507,7 +5507,7 @@ func TestReconciler(t *testing.T) {
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    jobframework.ReasonUpdatedAdmissionCheck,
-					Message:   "acName: GPU capacity is at 100%: %s %v %!s(MISSING)",
+					Message:   "acName: GPU capacity is at 100%, failed: %s",
 				},
 			},
 		},
