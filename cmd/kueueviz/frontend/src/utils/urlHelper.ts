@@ -52,7 +52,7 @@ export const getBackendHttpUrl = (): string => {
  */
 export const buildWebSocketUrl = (path: string): string => {
   const baseUrl = getBackendWebSocketUrl();
-  return `${baseUrl}${path}`;
+  return baseUrl.endsWith("/") && path.startsWith("/") ? baseUrl + path.slice(1) : baseUrl + path;
 };
 
 type QueryParameters = Record<string, string | null | undefined>;
