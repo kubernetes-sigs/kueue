@@ -716,6 +716,53 @@ func TestScheduleForTAS(t *testing.T) {
 			PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(corev1.LabelHostname).
 				NodeSelector(map[string]string{corev1.LabelHostname: "x1"}).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 	}
+	// x1 is unhealthy for the workload but Ready, untainted and with free capacity,
+	// as after a device taint eviction.
+	unhealthyReadyNodes := []corev1.Node{
+		*testingnode.MakeNode("x1").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "x1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("2"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+		*testingnode.MakeNode("x2").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "x2").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+	admissionOnX1 := utiltestingapi.MakeAdmission("tas-main").
+		PodSets(utiltestingapi.MakePodSetAssignment("one").
+			Assignment(corev1.ResourceCPU, "tas-default", "1").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+				Obj()).
+			Obj()).
+		Obj()
+	admissionOnX2 := utiltestingapi.MakeAdmission("tas-main").
+		PodSets(utiltestingapi.MakePodSetAssignment("one").
+			Assignment(corev1.ResourceCPU, "tas-default", "1").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+				Obj()).
+			Obj()).
+		Obj()
+	workloadOnUnhealthyX1 := utiltestingapi.MakeWorkload("replaced", "default").
+		UnhealthyNodes("x1").
+		Queue("tas-main").
+		PodSets(*utiltestingapi.MakePodSet("one", 1).
+			UnconstrainedTopologyRequest().
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		ReserveQuotaAt(admissionOnX1, now).
+		AdmittedAt(true, now)
 	cases := map[string]tasScheduleForTASCase{
 		"workload waits when a recovered node still holds a terminating pod left by failed-node replacement": {
 			nodes:           replacementNodes,
@@ -1508,6 +1555,58 @@ func TestScheduleForTAS(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"workload with non-empty unhealthyNodes; second pass; skips the unhealthy node although it has room": {
+			featureGates:    map[featuregate.Feature]bool{features.TASReplaceNodeOnDeviceTaintEviction: true},
+			nodes:           unhealthyReadyNodes,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       []kueue.Workload{*workloadOnUnhealthyX1.Clone().Obj()},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replaced": *admissionOnX2.DeepCopy(),
+			},
+		},
+		"workload with non-empty unhealthyNodes; second pass; no other node; does not fall back to the unhealthy node": {
+			featureGates:    map[featuregate.Feature]bool{features.TASFailedNodeReplacementFailFast: false, features.TASReplaceNodeOnDeviceTaintEviction: true},
+			nodes:           unhealthyReadyNodes[:1],
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       []kueue.Workload{*workloadOnUnhealthyX1.Clone().Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "replaced", "SecondPassFailed", corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s). Total nodes: 1; excluded: unhealthyNode: 1`).
+					Obj(),
+			},
+			// The workload keeps its admission on the unhealthy node.
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replaced": *admissionOnX1.DeepCopy(),
+			},
+		},
+		"workload with non-empty unhealthyNodes; second pass; TASReplaceNodeOnDeviceTaintEviction disabled; picks the unhealthy node with room": {
+			nodes:           unhealthyReadyNodes,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       []kueue.Workload{*workloadOnUnhealthyX1.Clone().Obj()},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replaced": *admissionOnX1.DeepCopy(),
+			},
+		},
+		"elastic workload with non-empty unhealthyNodes; second pass; picks the unhealthy node with room": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+			nodes:           unhealthyReadyNodes,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       []kueue.Workload{*workloadOnUnhealthyX1.Clone().Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replaced": *admissionOnX1.DeepCopy(),
 			},
 		},
 		"second pass replacement must not take a domain claimed by another workload in the same cycle": {
@@ -2998,6 +3097,54 @@ func TestScheduleForTAS(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).
 					Message(`couldn't assign flavors to pod set one: topology "tas-three-level" doesn't allow to fit any of 1 pod(s). Total nodes: 6; excluded: resource "cpu": 6`).
+					Obj(),
+			},
+		},
+		"workload with eight unhealthy nodes; second pass; no fit; FailFast disabled; TASReplaceNodeOnDeviceTaintEviction enabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASReplaceMultipleFailedNodes:       true,
+				features.TASFailedNodeReplacementFailFast:    false,
+			},
+			nodes:           defaultNodes,
+			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:      []kueue.Topology{defaultThreeLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASThreeLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					UnhealthyNodes("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						PreferredTopologyRequest(tasRackLabel).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(utiltestingapi.MakePodSetAssignment("one").
+								Assignment(corev1.ResourceCPU, "tas-default", "3000m").
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x0"}, 1).Obj()).
+									Obj()).
+								Obj()).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "tas-default", "3000m").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x0"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: topology "tas-three-level" doesn't allow to fit any of 1 pod(s). Total nodes: 6; excluded: unhealthyNode: 6`).
 					Obj(),
 			},
 		},

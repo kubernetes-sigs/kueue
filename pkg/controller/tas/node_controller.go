@@ -80,6 +80,11 @@ const (
 	podTerminatedByKueueConditionReason  = "UnschedulableOnAssignedNode"
 	podTerminatedByKueueConditionMessage = "Pod terminated by Kueue NodeController due to node taint"
 	podTerminatedByKueueEventReason      = "PodTerminatedByKueue"
+
+	// podReasonDeletionByDeviceTaintManager is the DisruptionTarget reason that the
+	// kube-controller-manager device taint eviction controller sets on a Pod before
+	// deleting it for an untolerated NoExecute device taint.
+	podReasonDeletionByDeviceTaintManager = "DeletionByDeviceTaintManager"
 )
 
 type workloadStatus int
@@ -147,6 +152,11 @@ type nodeReconciler struct {
 	roleTracker  *roletracker.RoleTracker
 	watchers     []NodeUpdateWatcher
 	customLabels *metrics.CustomLabels
+
+	// deviceTaintMarks remembers the Pods that the device taint eviction controller
+	// evicted. The evicted Pod is the only signal, and it can be gone before the
+	// Node is marked or replaced.
+	deviceTaintMarks deviceTaintMarks
 }
 
 func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -189,6 +199,7 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	if !nodeExists || readyCondition == nil {
 		if !nodeExists {
+			r.deviceTaintMarks.retainWorkloads(req.Name, nil)
 			log.V(3).Info("Node not found. Marking as failed immediately")
 		} else {
 			log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
@@ -295,7 +306,7 @@ func (r *nodeReconciler) notifyWatchers(oldNode, newNode *corev1.Node) {
 }
 
 func (r *nodeReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Configuration) (string, error) {
-	podHandler := &nodeFailurePodHandler{client: r.client}
+	podHandler := &nodeFailurePodHandler{client: r.client, deviceTaintMarks: &r.deviceTaintMarks, roleTracker: r.roleTracker}
 	return TASNodeController, builder.ControllerManagedBy(mgr).
 		Named("tas_node_controller").
 		WatchesRawSource(source.TypedKind(
@@ -412,6 +423,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 
 	switch {
 	case !hasTASAssignment:
+		r.deviceTaintMarks.removeWorkload(nodeName, wlKey)
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
 		// of the topology assignment, catch and fail the stray pod.
 		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
@@ -419,10 +431,8 @@ func (r *nodeReconciler) getWorkloadStatus(
 		if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
-	case !features.Enabled(features.TASReplaceNodeOnNodeTaints):
-		return workloadHealthCheck{status: workloadHealthy}, nil
-	case !hasSchedulingTaints(node.Spec.Taints):
-		return workloadHealthCheck{status: workloadHealthy}, nil
+	case !features.Enabled(features.TASReplaceNodeOnNodeTaints) || !hasSchedulingTaints(node.Spec.Taints):
+		return r.checkDeviceTaintEviction(ctx, node, wl, nodeSelectorAssignedPods)
 	default:
 		podSets, err := r.podSetsWithEffectiveTolerationsOnNode(ctx, wl, nodeName)
 		if err != nil {
@@ -433,12 +443,52 @@ func (r *nodeReconciler) getWorkloadStatus(
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
 		if len(untolerated) == 0 && len(temporarilyTolerated) == 0 {
-			return workloadHealthCheck{status: workloadHealthy}, nil
+			return r.checkDeviceTaintEviction(ctx, node, wl, nodeSelectorAssignedPods)
 		}
 	}
 	// The node is NotReady or has taints the workload does not tolerate permanently,
 	// so its health depends on whether its pods on the node are still progressing.
 	return r.checkPodsOnNode(ctx, node, wl, nodeSelectorAssignedPods)
+}
+
+// checkDeviceTaintEviction checks a Node whose taints the workload tolerates.
+// A NoExecute device taint evicts only the Pods that use the tainted device and
+// leaves the Node Ready and untainted, while the replacement Pods stay pinned to
+// the Node. Once all of the workload's Pods there are terminating or terminated,
+// the Node is marked unhealthy so that the scheduler replaces it.
+// Elastic workloads are not supported yet.
+func (r *nodeReconciler) checkDeviceTaintEviction(
+	ctx context.Context,
+	node *corev1.Node,
+	wl *kueue.Workload,
+	nodeSelectorAssignedPods []*corev1.Pod,
+) (workloadHealthCheck, error) {
+	if !deviceTaintEvictionEnabled() || workload.IsElasticWorkload(wl) {
+		return workloadHealthCheck{status: workloadHealthy}, nil
+	}
+	pods, err := r.listPodsOnNode(ctx, wl, node.Name)
+	if err != nil {
+		return workloadHealthCheck{status: workloadHealthUnknown}, err
+	}
+	hostname := utiltas.NodeHostname(node)
+	for _, pod := range pods {
+		if c := deviceTaintEvictionCondition(pod); c != nil && !pod.DeletionTimestamp.IsZero() && !isStaleEviction(pod, c, wl) {
+			r.deviceTaintMarks.recordEvictedPod(hostname, wl, pod.UID)
+		}
+	}
+	if features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, hostname, nodeSelectorAssignedPods) {
+		r.deviceTaintMarks.markNodeKept(hostname, wl)
+		return workloadHealthCheck{status: workloadHealthy}, nil
+	}
+	if hasProgressingPods(pods) {
+		r.deviceTaintMarks.markNodeReplaced(hostname, wl)
+		return workloadHealthCheck{status: workloadHealthy}, nil
+	}
+	status := r.deviceTaintMarks.checkNodeStatus(hostname, wl)
+	if status != workloadUnhealthy {
+		return workloadHealthCheck{status: status}, nil
+	}
+	return workloadHealthCheck{status: workloadUnhealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -501,8 +551,11 @@ func (r *nodeReconciler) checkPodsOnNode(
 		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", node.Name, err)
 	}
 	status := workloadUnhealthy
-	if hasProgressingPods(boundPods) ||
-		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, utiltas.NodeHostname(node), nodeSelectorAssignedPods)) {
+	hostname := utiltas.NodeHostname(node)
+	if hasProgressingPods(boundPods) {
+		status = workloadHealthy
+	} else if features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, hostname, nodeSelectorAssignedPods) {
+		r.deviceTaintMarks.markNodeKept(hostname, wl)
 		status = workloadHealthy
 	}
 	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
@@ -707,6 +760,7 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			continue
 		}
 		if evictedNow || workload.IsEvicted(&wl) {
+			r.deviceTaintMarks.forgetEvictedWorkload(&wl)
 			evictedWorkloads.Insert(wlKey)
 			continue
 		}
@@ -715,6 +769,7 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			continue
 		}
+		r.deviceTaintMarks.markNodeReported(nodeName, wlKey)
 	}
 	if len(workloadProcessingErrors) > 0 {
 		return evictedWorkloads, errors.Join(workloadProcessingErrors...)
@@ -729,6 +784,7 @@ func (r *nodeReconciler) reconcileWorkloadsOnNode(
 	allTASWorkloads sets.Set[types.NamespacedName],
 	nodeSelectorPodsByWorkload map[types.NamespacedName][]*corev1.Pod,
 ) (ctrl.Result, error) {
+	r.deviceTaintMarks.retainWorkloads(nodeName, allTASWorkloads)
 	if allTASWorkloads.Len() == 0 {
 		return ctrl.Result{}, nil
 	}
@@ -892,6 +948,34 @@ func (r *nodeReconciler) listPodsOnNode(ctx context.Context, wl *kueue.Workload,
 	})
 }
 
+func deviceTaintEvictionEnabled() bool {
+	return features.Enabled(features.TASFailedNodeReplacement) && features.Enabled(features.TASReplaceNodeOnDeviceTaintEviction)
+}
+
+func deviceTaintEvictionCondition(pod *corev1.Pod) *corev1.PodCondition {
+	i := slices.IndexFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue && c.Reason == podReasonDeletionByDeviceTaintManager
+	})
+	if i < 0 {
+		return nil
+	}
+	return &pod.Status.Conditions[i]
+}
+
+// Nested jobs can have different controllers. Only a different UID for
+// the same controller kind and name proves that the owner was recreated.
+func isStaleEviction(pod *corev1.Pod, evicted *corev1.PodCondition, wl *kueue.Workload) bool {
+	if p, w := metav1.GetControllerOf(pod), metav1.GetControllerOf(wl); p != nil && w != nil &&
+		p.UID != w.UID && p.APIVersion == w.APIVersion && p.Kind == w.Kind && p.Name == w.Name {
+		return true
+	}
+	evictedAt := evicted.LastTransitionTime.Time
+	if evictedAt.IsZero() && pod.DeletionTimestamp != nil {
+		evictedAt = pod.DeletionTimestamp.Time
+	}
+	return !evictedAt.IsZero() && evictedAt.Unix() < admissionStart(wl).Unix()
+}
+
 func checkTaintTolerations(logger logr.Logger, taint *corev1.Taint, podSets []kueue.PodSet) taintToleration {
 	isUntolerated := true
 	isPermanentlyTolerated := true
@@ -949,25 +1033,27 @@ func classifyTaints(ctx context.Context, taints []corev1.Taint, podSets []kueue.
 var _ handler.EventHandler = (*nodeFailurePodHandler)(nil)
 
 type nodeFailurePodHandler struct {
-	client client.Client
+	client           client.Client
+	deviceTaintMarks *deviceTaintMarks
+	roleTracker      *roletracker.RoleTracker
 }
 
-func (h *nodeFailurePodHandler) Create(_ context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	h.queueReconcileForPod(e.Object, q)
+func (h *nodeFailurePodHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.queueReconcileForPod(ctx, e.Object, false, q)
 }
 
-func (h *nodeFailurePodHandler) Update(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	h.queueReconcileForPod(e.ObjectNew, q)
+func (h *nodeFailurePodHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.queueReconcileForPod(ctx, e.ObjectNew, false, q)
 }
 
-func (h *nodeFailurePodHandler) Delete(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	h.queueReconcileForPod(e.Object, q)
+func (h *nodeFailurePodHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.queueReconcileForPod(ctx, e.Object, true, q)
 }
 
 func (h *nodeFailurePodHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
-func (h *nodeFailurePodHandler) queueReconcileForPod(object client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *nodeFailurePodHandler) queueReconcileForPod(ctx context.Context, object client.Object, deleted bool, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	pod, isPod := object.(*corev1.Pod)
 	if !isPod || !utiltas.IsTAS(pod) {
 		return
@@ -980,12 +1066,42 @@ func (h *nodeFailurePodHandler) queueReconcileForPod(object client.Object, q wor
 		}
 	}
 
-	// queue pods that are failed or being deleted
-	if len(pod.Spec.NodeName) > 0 && (!pod.DeletionTimestamp.IsZero() || utilpod.IsTerminated(pod)) {
+	if len(pod.Spec.NodeName) > 0 {
 		hostname := utiltas.PodNodeSelectorHostname(pod)
 		if hostname == "" {
 			hostname = pod.Spec.NodeName
 		}
-		q.AddAfter(reconcile.Request{Name: hostname}, reconcileBatchPeriod)
+		// Until the deletion, the eviction can be canceled and the condition left
+		// on a Pod that then terminates on its own.
+		evicted := (deleted || !pod.DeletionTimestamp.IsZero()) && h.recordDeviceTaintEviction(ctx, pod, hostname)
+		// queue pods that are failed, being deleted, or evicted for a device taint
+		if evicted || !pod.DeletionTimestamp.IsZero() || utilpod.IsTerminated(pod) {
+			q.AddAfter(reconcile.Request{Name: hostname}, reconcileBatchPeriod)
+		}
 	}
+}
+
+// recordDeviceTaintEviction records a Pod that the device taint eviction
+// controller evicted, since the Pod can be gone before the next reconcile.
+// It returns whether the Pod was evicted from its current workload.
+func (h *nodeFailurePodHandler) recordDeviceTaintEviction(ctx context.Context, pod *corev1.Pod, hostname string) bool {
+	if !deviceTaintEvictionEnabled() {
+		return false
+	}
+	evicted := deviceTaintEvictionCondition(pod)
+	// A follower does not reconcile, so it could never clear the record, and
+	// would act on it after it is elected.
+	if evicted == nil || roletracker.GetRole(h.roleTracker) == roletracker.RoleFollower {
+		return false
+	}
+	key := workloadslicing.KeyForPod(pod)
+	if key == nil {
+		return false
+	}
+	var wl kueue.Workload
+	if err := h.client.Get(ctx, *key, &wl); err != nil || workload.IsElasticWorkload(&wl) || isStaleEviction(pod, evicted, &wl) {
+		return false
+	}
+	h.deviceTaintMarks.recordEvictedPod(hostname, &wl, pod.UID)
+	return true
 }
