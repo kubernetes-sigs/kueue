@@ -1429,21 +1429,24 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	if len(existingAssignment.Domains) > 0 && slicesRequested(tr.PodSet.TopologyRequest) && requiredReplacementDomain != "" && (tr.Count%sliceSize != 0) {
 		trCopy.PodSet = tr.PodSet.DeepCopy()
 		// Find the innermost constraint whose size divides the number of replacement
-		// pods to preserve leaf-level grouping
+		// pods to preserve leaf-level grouping. If there is none, place the pods
+		// one by one, as slices of size 1 at the lowest level. The slice topology
+		// has to stay set, because it may be the only topology that the PodSet
+		// requests.
 		effectiveSliceSize := int32(1)
-		var effectiveSliceTopology *string
+		effectiveSliceTopology := s.explicitLowestLevel()
 		constraints := utiltas.PodSetSliceRequiredTopologyConstraints(tr.PodSet.TopologyRequest)
 		for _, v := range slices.Backward(constraints) {
 			if tr.Count%v.Size == 0 {
 				effectiveSliceSize = v.Size
-				effectiveSliceTopology = new(v.Topology)
+				effectiveSliceTopology = v.Topology
 				break
 			}
 		}
 		trCopy.PodSet.TopologyRequest.PodsetSliceRequiredTopologyConstraints = nil
 		// PodSetSliceSize is only read when PodSetSliceRequiredTopology is also set,
 		// so both must be configured for the slice grouping to take effect.
-		trCopy.PodSet.TopologyRequest.PodSetSliceRequiredTopology = effectiveSliceTopology
+		trCopy.PodSet.TopologyRequest.PodSetSliceRequiredTopology = new(effectiveSliceTopology)
 		trCopy.PodSet.TopologyRequest.PodSetSliceSize = new(effectiveSliceSize)
 	}
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
