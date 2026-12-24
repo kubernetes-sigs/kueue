@@ -441,6 +441,33 @@ func (s *TASFlavorSnapshot) NodeLabels() map[string]string {
 	return s.nodeLabels
 }
 
+// TopologyLevels returns the ordered topology keys for the flavor.
+func (s *TASFlavorSnapshot) TopologyLevels() []string {
+	levels := s.levelKeys
+	if s.virtualHostname {
+		levels = levels[:len(levels)-1]
+	}
+	return slices.Clone(levels)
+}
+
+// RepeatedTopologyValues returns the topology levels whose domain values repeat
+// across different ancestor paths.
+func (s *TASFlavorSnapshot) RepeatedTopologyValues() map[string]bool {
+	repeated := make(map[string]bool)
+	for levelIndex, domains := range s.domainsPerLevel {
+		seen := sets.New[string]()
+		for _, domain := range domains {
+			value := domain.levelValues[levelIndex]
+			if seen.Has(value) {
+				repeated[s.levelKeys[levelIndex]] = true
+				break
+			}
+			seen.Insert(value)
+		}
+	}
+	return repeated
+}
+
 // Tolerations returns the flavor's tolerations.
 func (s *TASFlavorSnapshot) Tolerations() []corev1.Toleration {
 	return s.tolerations
