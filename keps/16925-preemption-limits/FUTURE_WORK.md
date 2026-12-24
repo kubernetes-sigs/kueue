@@ -1,10 +1,6 @@
 # KEP-16925: Preemption Limits - Future Work
 
 <!-- toc -->
-- [Rule-Level Rate Limiting via <code>ruleNames</code>](#rule-level-rate-limiting-via-rulenames)
-  - [Multi-Rule Attribution Challenge](#multi-rule-attribution-challenge)
-  - [Proposed Approach: First Matching Rule Consumes the Limits](#proposed-approach-first-matching-rule-consumes-the-limits)
-  - [Alternatives Considered](#alternatives-considered)
 - [Pod-Level Rate Limiting via <code>mode</code>](#pod-level-rate-limiting-via-mode)
 - [Reconstructing Approximate In-Memory State on Restart from Status](#reconstructing-approximate-in-memory-state-on-restart-from-status)
   - [Advantages](#advantages)
@@ -13,47 +9,6 @@
   - [Combining Approaches via Two-Attempt Search](#combining-approaches-via-two-attempt-search)
   - [Advantages and Trade-offs](#advantages-and-trade-offs)
 <!-- /toc -->
-
-## Rule-Level Rate Limiting via `ruleNames`
-
-To enable safe evolution of `PreemptionConfig`s, a `ruleNames` field can be added to `PreemptionLimitSpec`, allowing administrators to restrict a limit to a specific subset of rules within matching `PreemptionConfig`s.
-
-This enables cluster administrators to define strict rate limits for a new or experimental rule to restrict its blast radius, and then relax or remove the limit once its stability in the cluster is verified.
-
-The addition to `PreemptionLimitSpec` would look like the following:
-
-```go
-	// ruleNames restricts the limit to specific rule names within matching PreemptionConfigs.
-	// If not set, it applies to all rules.
-	//
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=63
-	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	RuleNames []string `json:"ruleNames,omitempty"`
-```
-
-### Multi-Rule Attribution Challenge
-
-A key design challenge arises when a candidate workload matches multiple rules in a `PreemptionConfig`, especially when only some of the rules have associated preemption limits or remaining budget.
-
-### Proposed Approach: First Matching Rule Consumes the Limits
-
-The proposed approach is to **always choose the first matching rule** from the `PreemptionConfig` (according to the order in `spec.rules`) to evaluate and consume the limits.
-
-- **Deterministic behavior**: Using the first matching rule provides a predictable priority order for limit consumption based on the administrator's rule sequence.
-- **Maintainable conditions**: While this approach requires an update to the condition reporting defined in Configurable Preemptions (which originally concatenated all matching rules in the preemption condition message), it leads to more maintainable code as always exactly one rule is unambiguously responsible for the preemption and for consuming the limit.
-
-### Alternatives Considered
-
-Several alternative approaches for multi-rule attribution were considered:
-
-1. **Requiring available limits in all matching rules**:
-   - _Drawback_: Would not allow for a stable, safe rollout of new rules. If an existing stable rule permits preemption without limits, adding a new experimental rule with a strict limit would cause preemptions otherwise allowed by the stable rule to be blocked whenever the experimental limit is reached.
-2. **Consuming from only those rules that currently have limits available**:
-   - _Drawback_: Leads to poor user experience because the number of consumed limits and the attribution behavior would non-deterministically differ depending on whether multiple limits or only one are available at the exact moment of preemption.
 
 ## Pod-Level Rate Limiting via `mode`
 
