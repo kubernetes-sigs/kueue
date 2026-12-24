@@ -1,0 +1,72 @@
+# TAS contention for FairSharingRefill evaluation.
+#
+# The summed nominal quota is twice the topology capacity and nothing may
+# borrow, preempt or outrank anything else, so the topology, not quota, decides
+# whether a workload is admitted. Heads placed against the same snapshot compete
+# for the same free nodes, and a workload that finds no node or rack with room
+# stays pending until capacity is freed.
+#
+# Topology: 1 block × 32 racks × 16 nodes × 8 CPU = 512 nodes, 4,096 CPU.
+# Queues: 16 ClusterQueues × 512 CPU nominal = 8,192 CPU, in one cohort.
+# Workloads per ClusterQueue: 600 host-sized (8 CPU on one node) created at
+# the start, and 50 half-rack (64 CPU within one rack) arriving every 400 ms.
+# Total: 16 × 650 = 10,400 workloads.
+#
+# Workloads run longer than the inadmissible requeue batch period (1 s by
+# default), so a ClusterQueue parked on a failed placement is requeued before
+# the capacity it waits for has long been free.
+
+topology:
+  name: "default-topology"
+  levels:
+    - name: block
+      count: 1
+      nodeLabel: "cloud.provider.com/topology-block"
+    - name: rack
+      count: 32
+      nodeLabel: "cloud.provider.com/topology-rack"
+    - name: node
+      count: 16
+      nodeLabel: "kubernetes.io/hostname"
+      capacity:
+        cpu: "8"
+        memory: "64Gi"
+
+resourceFlavor:
+  name: "tas-flavor"
+  nodeLabel: "tas-node-group"
+  topologyName: "default-topology"
+
+cohorts:
+  - className: cohort
+    count: 1
+    queuesSets:
+    - className: cq
+      count: 16
+      nominalQuota: "512"
+      borrowingLimit: "0"
+      reclaimWithinCohort: Never
+      withinClusterQueue: Never
+      workloadsSets:
+      # Host-sized: 8 pods × 1 CPU on a single node.
+      - count: 600
+        creationIntervalMs: 0
+        workloads:
+        - className: host-required-node
+          runtimeMs: 3000
+          priority: 100
+          request: "1"
+          podCount: 8
+          tasConstraint: "required"
+          tasLevel: "kubernetes.io/hostname"
+      # Half-rack: 8 pods × 8 CPU within a single rack.
+      - count: 50
+        creationIntervalMs: 400
+        workloads:
+        - className: halfrack-required-rack
+          runtimeMs: 6000
+          priority: 100
+          request: "8"
+          podCount: 8
+          tasConstraint: "required"
+          tasLevel: "cloud.provider.com/topology-rack"
