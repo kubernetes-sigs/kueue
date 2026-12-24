@@ -1,0 +1,69 @@
+# Maintainers: run make update-integration-test-durations when shards drift,
+# suites change substantially, or CI resources, workers, or instrumentation change.
+# Review and commit the regenerated file. The target uses recent successful periodic
+# runs and rejects incomplete reports or incomparable resources/instrumentation.
+# If periodic CPU allocations differ, align them first or use comparable builds:
+# make update-integration-test-durations INTEGRATION_DURATION_ARGS='--build URL0 --build URL1 --build URL2 --build URL3'
+# Repeat groups of four --build URLs for multiple samples. Use --samples and --days
+# through INTEGRATION_DURATION_ARGS to adjust automatic discovery (defaults: 3, 14).
+# Check without updating: make update-integration-test-durations INTEGRATION_DURATION_ARGS=--check
+# Check fails above 25% drift for recorded suites; headers and new suites are ignored.
+#
+# Suite wall-clock milliseconds, including setup/teardown, excluding compilation
+# and shared preparation. Sampled on 2026-12-02 from PR 19291 with:
+# main 820c742d83327bc2f73fa4d1c5567b1f86abf581
+# PR head ece1d50d3fa48776eb1f8d823f97a955b73b7072
+# All jobs: 7 CPU / 16 GiB, Ginkgo -procs=5 --race, no label filter.
+# Values are artifacts/integration.json RunTime nanoseconds / 1000000, rounded.
+# https://prow.k8s.io/view/gs/kubernetes-ci-logs/pr-logs/pull/kubernetes-sigs_kueue/19291/pull-kueue-test-integration-shard-0-main/2128106022894571520
+# https://prow.k8s.io/view/gs/kubernetes-ci-logs/pr-logs/pull/kubernetes-sigs_kueue/19291/pull-kueue-test-integration-shard-1-main/2128106022961680384
+# https://prow.k8s.io/view/gs/kubernetes-ci-logs/pr-logs/pull/kubernetes-sigs_kueue/19291/pull-kueue-test-integration-shard-2-main/2128106023045566464
+# https://prow.k8s.io/view/gs/kubernetes-ci-logs/pr-logs/pull/kubernetes-sigs_kueue/19291/pull-kueue-test-integration-shard-3-main/2128106023230115840
+# These weights estimate load, not a measured CI speedup. Refresh from comparable
+# resources, parallelism and instrumentation. Unreported packages (including the
+# kubeflow helper) remain selected and use the lower median measured duration.
+# package milliseconds
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/admissionchecks/capacitybuffer 31666
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/admissionchecks/provisioning 44802
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/concurrentadmission 38299
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/core 105607
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/dra 61790
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/dynamicquotaorchestrator 14774
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/failover 13380
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/failurerecovery 7790
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobframework/setup 10571
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/appwrapper 14876
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/disaggregatedset 32195
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/jaxjob 15793
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/job 106667
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/jobset 14150
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/leaderworkerset 18930
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/mpijob 19004
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/paddlejob 14919
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/pod 86760
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/pytorchjob 16224
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/raycluster 36388
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/rayclusterwebhook 18697
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/rayjob 19717
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/rayservice 19252
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/sparkapplication 33880
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/statefulset 27895
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/tfjob 14169
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/trainjob 18020
+sigs.k8s.io/kueue/test/integration/singlecluster/controller/jobs/xgboostjob 15288
+sigs.k8s.io/kueue/test/integration/singlecluster/importer 9965
+sigs.k8s.io/kueue/test/integration/singlecluster/kueuectl 13253
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler 78544
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/configurablepreemptions 23002
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/delayedadmission 14516
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/excluderesources 11486
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/fairsharing 76655
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/inadmissible 11630
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/podsready 31839
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/quotacheckstrategy 10274
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/resourcetransformations 11718
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/was 21172
+sigs.k8s.io/kueue/test/integration/singlecluster/scheduler/was/deepintegration 21864
+sigs.k8s.io/kueue/test/integration/singlecluster/tas 171627
+sigs.k8s.io/kueue/test/integration/singlecluster/webhook/core 85735
+sigs.k8s.io/kueue/test/integration/singlecluster/webhook/jobs 75218
