@@ -160,6 +160,12 @@ func expectNoEviction(keys []types.NamespacedName, acName string, within time.Du
 
 func expectEventuallyRetried(keys []types.NamespacedName, acName string, within time.Duration) {
 	ginkgo.GinkgoHelper()
+	expectEventuallyRetriedSince(admissionCheckRetryCounts(keys, acName), acName, within)
+}
+
+// admissionCheckRetryCounts returns the current retry count of each workload's admission check.
+func admissionCheckRetryCounts(keys []types.NamespacedName, acName string) map[types.NamespacedName]int32 {
+	ginkgo.GinkgoHelper()
 
 	baseRetryCount := make(map[types.NamespacedName]int32, len(keys))
 	for _, key := range keys {
@@ -169,14 +175,21 @@ func expectEventuallyRetried(keys []types.NamespacedName, acName string, within 
 		gomega.Expect(acs).NotTo(gomega.BeNil())
 		baseRetryCount[key] = ptr.Deref(acs.RetryCount, 0)
 	}
+	return baseRetryCount
+}
+
+// expectEventuallyRetriedSince waits until each workload is retried past baseRetryCount. Use it when
+// the retry can happen before the caller gets to the assertion.
+func expectEventuallyRetriedSince(baseRetryCount map[types.NamespacedName]int32, acName string, within time.Duration) {
+	ginkgo.GinkgoHelper()
 
 	gomega.Eventually(func(g gomega.Gomega) {
-		for _, key := range keys {
+		for key, base := range baseRetryCount {
 			wl := &kueue.Workload{}
 			g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, key, wl)).To(gomega.Succeed())
 			acs := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, kueue.AdmissionCheckReference(acName))
 			g.Expect(acs).NotTo(gomega.BeNil())
-			g.Expect(ptr.Deref(acs.RetryCount, 0)).To(gomega.BeNumerically(">=", baseRetryCount[key]+1))
+			g.Expect(ptr.Deref(acs.RetryCount, 0)).To(gomega.BeNumerically(">=", base+1))
 		}
 	}, within, behavioral.Interval).Should(gomega.Succeed())
 }
