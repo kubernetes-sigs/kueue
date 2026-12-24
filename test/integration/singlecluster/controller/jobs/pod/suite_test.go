@@ -57,6 +57,8 @@ var (
 	// managerClient reads the manager's cache, which is what effective-resource
 	// resolution reads.
 	managerClient client.Client
+	// schedulerCache lets specs wait until the LocalQueue create handler has run.
+	schedulerCache *schdcache.Cache
 )
 
 func TestAPIs(t *testing.T) {
@@ -112,6 +114,7 @@ func managerSetup(
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		cCache := schdcache.New(mgr.GetClient(), schdcache.WithCustomLabels(customLabels))
+		schedulerCache = cCache
 		opts = append(opts, jobframework.WithCache(cCache))
 		managerClient = mgr.GetClient()
 
