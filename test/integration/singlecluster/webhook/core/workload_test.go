@@ -638,6 +638,51 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.It("Should reject decreasing or clearing quotaReleaseCount in status", func() {
+			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("setting initial quotaReleaseCount to 2", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					wl.Status.SchedulingStats = &kueue.SchedulingStats{QuotaReleaseCount: new(int64(2))}
+					g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("rejecting a lower quotaReleaseCount", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					wl.Status.SchedulingStats = &kueue.SchedulingStats{QuotaReleaseCount: new(int64(1))}
+					g.Expect(k8sClient.Status().Update(ctx, wl)).Should(utiltesting.BeInvalidError())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("rejecting clearing schedulingStats once quotaReleaseCount is set", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					wl.Status.SchedulingStats = nil
+					g.Expect(k8sClient.Status().Update(ctx, wl)).Should(utiltesting.BeInvalidError())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("rejecting clearing quotaReleaseCount inside schedulingStats", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					wl.Status.SchedulingStats = &kueue.SchedulingStats{}
+					g.Expect(k8sClient.Status().Update(ctx, wl)).Should(utiltesting.BeInvalidError())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("allowing quotaReleaseCount to increase", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					wl.Status.SchedulingStats = &kueue.SchedulingStats{QuotaReleaseCount: new(int64(3))}
+					g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
 		ginkgo.DescribeTable("Validate Workload on update",
 			func(w func() *kueue.Workload, setQuotaReservation bool, updateWl func(newWL *kueue.Workload), matcher gomegatypes.GomegaMatcher) {
 				ginkgo.By("Creating a new Workload")

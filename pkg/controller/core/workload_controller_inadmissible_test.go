@@ -55,6 +55,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -80,6 +81,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
@@ -120,6 +122,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -145,6 +148,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
@@ -184,6 +188,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -209,6 +214,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
@@ -245,6 +251,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -270,6 +277,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
@@ -312,6 +320,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -337,6 +346,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
@@ -376,6 +386,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				Queue("lq").
 				Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				Admission(utiltestingapi.MakeAdmission("cq").
 					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -401,6 +412,7 @@ func TestReconcileInadmissible(t *testing.T) {
 				}).
 				Obj(),
 			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				QuotaReleaseCount(1).
 				Active(true).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:  "check",
