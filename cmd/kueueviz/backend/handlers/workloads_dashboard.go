@@ -261,7 +261,7 @@ type workloadPodsIndex struct {
 }
 
 // namespacePods stores the pod details of one namespace by controller UID and
-// by the name of the Workload that a pod group Pod belongs to.
+// by the name of the Workload that the Pod belongs to.
 type namespacePods struct {
 	byControllerUID map[string][]map[string]any
 	byWorkloadName  map[string][]map[string]any
@@ -322,8 +322,8 @@ func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middlewa
 
 // podsFor returns the pod details of the workload. Pods created by a batch Job
 // match the workload's job UID. Pod group Pods, including those of StatefulSets
-// and LeaderWorkerSets, have no controller UID, so they are matched by the
-// workload name.
+// and LeaderWorkerSets, have no controller UID, and JobSet Pods have the UID of
+// their child Job instead, so they are matched by the workload name.
 func (i workloadPodsIndex) podsFor(wl *kueue.Workload) []map[string]any {
 	pods := i.podsByNamespace[wl.Namespace]
 	if jobPods := pods.byControllerUID[wl.Labels[controllerconstants.JobUIDLabel]]; len(jobPods) != 0 {
@@ -342,7 +342,11 @@ func podWorkloadName(pod *corev1.Pod) string {
 	if name := pod.GetLabels()[controllerconstants.PrebuiltWorkloadLabel]; name != "" {
 		return name
 	}
-	return podGroupName(pod)
+	if name := podGroupName(pod); name != "" {
+		return name
+	}
+	// Checked last so that a stale annotation cannot override the names above.
+	return pod.GetAnnotations()[kueue.WorkloadAnnotation]
 }
 
 // podGroupName returns the pod group name of the pod. Kueue writes it to the
