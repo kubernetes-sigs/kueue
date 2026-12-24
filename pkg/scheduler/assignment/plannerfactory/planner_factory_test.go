@@ -115,7 +115,7 @@ func TestNewPlanner(t *testing.T) {
 				DRAChecker:          draChecker,
 			},
 			wantUnsupportableReason: wassim.ReasonDRADevicesNotSupported,
-			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " +
+			wantErrSubstr: "DRA devices are not supported by ClusterQueue with " +
 				kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
 		},
 		"KubeSchedulerDeepIntegration returns was planner for non-DRA workload when DRAChecker is set": {

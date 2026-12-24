@@ -33,7 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/features"
+	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
@@ -890,7 +890,6 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 		)
 
 		ginkgo.It("Should preserve the unsupported planner reason and clear its metric when the native planner admits the workload", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsExplicitStatus, true)
 			setupCQ(kueue.KubeSchedulerDeepIntegration)
 			wl := utiltestingapi.MakeWorkload("wl-preferred", ns.Name).
 				Queue(kueue.LocalQueueName(lq.Name)).
@@ -915,6 +914,7 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 				g.Expect(cond).NotTo(gomega.BeNil())
 				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner))
+				g.Expect(cond.Message).To(gomega.ContainSubstring(string(wassim.ReasonPreferredTopologyNotSupported)))
 			}
 
 			ginkgo.By("Waiting for the scheduler diagnostic to reach both the workload and the queue metrics")

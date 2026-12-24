@@ -3426,8 +3426,6 @@ func TestReconcile(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{
 				features.UnadmittedWorkloadsObservability:  true,
 				features.UnadmittedWorkloadsExplicitStatus: true,
-				features.SchedulerLibraryIntegration:       true,
-				features.SchedulerLibraryDeepIntegration:   true,
 			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
@@ -3439,9 +3437,7 @@ func TestReconcile(t *testing.T) {
 					Message: "preferred topology is not supported by the planner",
 				}).
 				Obj(),
-			cq: utiltestingapi.MakeClusterQueue("cq").
-				Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
-				Active(metav1.ConditionTrue).Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj(),
 			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").

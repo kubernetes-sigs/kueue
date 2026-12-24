@@ -1983,7 +1983,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 			},
 			featureGates: deepIntegrationGates,
 		},
-		"native planner admits a workload previously unsupported by deep integration": {
+		"preferred topology is admitted on a KueueNative ClusterQueue when deep integration is enabled": {
 			nodes:           singleNode,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -2000,13 +2000,6 @@ func TestScheduleErrorHandling(t *testing.T) {
 						PreferredTopologyRequest(corev1.LabelHostname).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
-					Condition(metav1.Condition{
-						Type:               kueue.WorkloadQuotaReserved,
-						Status:             metav1.ConditionFalse,
-						Reason:             kueue.WorkloadQuotaReservedReasonUnsupportedByPlanner,
-						Message:            "preferred topology is not supported by the planner",
-						LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
-					}).
 					Obj(),
 			},
 			wantNewAssignments: map[workload.Reference]kueue.Admission{

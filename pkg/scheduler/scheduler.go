@@ -1952,6 +1952,10 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 
 	planner, err := plannerfactory.NewPlanner(log, wl, cq, snap, s.preemptor, flvAssigner)
 	if err != nil {
+		// An unsupported request is a user-facing diagnostic, not an internal failure, and it already names the workload.
+		if _, unsupported := errors.AsType[*wassim.ErrUnsupportableWorkload](err); unsupported {
+			return assignment.Plan{}, err
+		}
 		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
 	}
 

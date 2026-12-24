@@ -50,7 +50,7 @@ func NewPlanner(
 			err = &wassim.ErrUnsupportableWorkload{
 				WorkloadName: wl.Obj.Name,
 				Reason:       wassim.ReasonDRADevicesNotSupported,
-				Message: fmt.Sprintf("workload using DRA devices cannot be admitted by ClusterQueue with %s=%s",
+				Message: fmt.Sprintf("DRA devices are not supported by ClusterQueue with %s=%s",
 					kueue.PreferredAssignmentPlannerAnnotation, cq.AssignmentPlanner),
 			}
 		} else {
