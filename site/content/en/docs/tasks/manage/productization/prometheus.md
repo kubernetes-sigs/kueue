@@ -30,6 +30,7 @@ Kueue supports either Kustomize or installation via a Helm chart.
 ### Kustomize Installation
 
 1. Enable `prometheus` in `config/default/kustomization.yaml` and uncomment all sections with 'PROMETHEUS'.
+2. To authorize scrapes with a dedicated ServiceAccount token, also uncomment all sections with 'PROMETHEUS-SCRAPER'.
 
 #### Kustomize Prometheus with certificates
 
