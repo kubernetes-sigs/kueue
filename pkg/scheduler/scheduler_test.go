@@ -73,6 +73,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -534,6 +535,72 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					}
 				},
 			)
+		}
+	}
+}
+
+func TestReservationRetryChecks(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	retry := kueue.AdmissionCheckState{
+		Name: "scale", State: kueue.CheckStatePending, RetryCount: new(int32(1)), LastTransitionTime: metav1.NewTime(now),
+	}
+	checks := workload.AdmissionChecks{"scale": sets.New[kueue.ResourceFlavorReference]("burst"), "other": sets.New[kueue.ResourceFlavorReference]("spot")}
+	cases := map[string]struct {
+		flavor       kueue.ResourceFlavorReference
+		wantChecks   []kueue.AdmissionCheckState
+		wantAdmitted bool
+	}{
+		"different flavor waits for a missing check": {flavor: "spot"},
+		"same flavor preserves the retry":            {flavor: "burst", wantChecks: []kueue.AdmissionCheckState{retry}},
+		"different flavor drops the retry":           {flavor: "reserved", wantAdmitted: true},
+	}
+	for name, tc := range cases {
+		for _, mergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/WorkloadRequestUseMergePatch=%t", name, mergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, mergePatch)
+				ctx, log := utiltesting.ContextWithLog(t)
+				wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionCheck(retry).Obj()
+				cl := newSchedulerClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+				s := &Scheduler{client: cl, clock: testingclock.NewFakeClock(now)}
+				// Simulate a no-fit cycle so the scheduler owns resourceRequests under SSA.
+				if err := workloadpatching.PatchAdmissionStatus(ctx, cl, wl, s.clock, func(w *kueue.Workload) (bool, error) {
+					w.Status.ResourceRequests = []kueue.PodSetRequest{{
+						Name:      kueue.DefaultPodSetName,
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+					}}
+					return true, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if len(wl.Status.ResourceRequests) == 0 {
+					t.Fatal("Expected pending resource requests before reservation")
+				}
+				admission := utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, tc.flavor, "1").Obj(),
+				).Obj()
+				required := workload.AdmissionChecksForAdmission(checks, *admission)
+				assumed := wl.DeepCopy()
+				s.prepareWorkload(assumed, required, admission)
+				prunedRetries := len(assumed.Status.AdmissionChecks) < len(wl.Status.AdmissionChecks)
+				if err := s.patchWorkloadAdmission(ctx, log, wl, admission, required, prunedRetries); err != nil {
+					t.Fatal(err)
+				}
+				var stored kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err != nil {
+					t.Fatal(err)
+				}
+				for _, got := range []*kueue.Workload{assumed, &stored} {
+					if len(got.Status.ResourceRequests) != 0 {
+						t.Errorf("Expected empty resource requests after reservation, got %v", got.Status.ResourceRequests)
+					}
+					if diff := cmp.Diff(tc.wantChecks, got.Status.AdmissionChecks, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected checks (-want +got):\n%s", diff)
+					}
+					if !workload.HasQuotaReservation(got) || workload.IsAdmitted(got) != tc.wantAdmitted {
+						t.Errorf("Unexpected conditions: %v", got.Status.Conditions)
+					}
+				}
+			})
 		}
 	}
 }

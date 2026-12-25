@@ -57,6 +57,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/priority"
@@ -1308,14 +1309,16 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	}
 
 	consideredStr := flavorassigner.FormatFlavorAssignmentAttemptsForEvents(e.assignment)
-	cacheWl, err := s.assumeWorkload(ctx, log, e, cq, admission)
+	required := workload.AdmissionChecksForAdmission(cq.AdmissionChecks, *admission)
+	cacheWl, err := s.assumeWorkload(ctx, log, e, required, admission)
 	if err != nil {
 		return err
 	}
 
+	prunedRetries := len(cacheWl.Status.AdmissionChecks) < len(e.Obj.Status.AdmissionChecks)
 	newWorkload := e.Obj.DeepCopy()
 	s.admissionRoutineWrapper.Run(func() {
-		err := s.patchWorkloadAdmission(ctx, log, newWorkload, cq, admission)
+		err := s.patchWorkloadAdmission(ctx, log, newWorkload, admission, required, prunedRetries)
 		if err == nil {
 			// Make sure the preemption expectation for an assumed workload is satisfied.
 			// See: https://github.com/kubernetes-sigs/kueue/issues/11480
@@ -1373,27 +1376,38 @@ func (s *Scheduler) patchWorkloadAdmission(
 	ctx context.Context,
 	log logr.Logger,
 	wl *kueue.Workload,
-	cq *schdcache.ClusterQueueSnapshot,
 	admission *kueue.Admission,
+	required sets.Set[kueue.AdmissionCheckReference],
+	prunedRetries bool,
 ) error {
 	replacedNodeName := workload.FirstUnhealthyNodeName(wl)
 	// Count a replacement only when this admission moves the workload off the
 	// unhealthy node it was assigned to. A successful write that still places
 	// pods on that node is not a replacement.
 	replacingAssignedNode := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, replacedNodeName)
+	if prunedRetries && !features.Enabled(features.WorkloadRequestUseMergePatch) {
+		// SSA cannot remove a check co-owned by another manager. Prune it before
+		// reserving quota so SSA can later clear status.admission on eviction.
+		if err := clientutil.PatchStatus(ctx, s.client, wl, func() (bool, error) {
+			workload.SyncReservationChecks(wl, required)
+			return true, nil
+		}); err != nil {
+			return err
+		}
+	}
 	patchOptions := []workloadpatching.PatchStatusOption{
 		workloadpatching.WithRetryOnConflict(),
 		workloadpatching.WithLooseOnApply(),
 	}
-	if workload.NeedsSecondPass(wl) {
-		// Send the workload's resourceVersion, without retry, so a write based on an outdated copy fails with Conflict instead of overwriting newer state.
+	if prunedRetries || workload.NeedsSecondPass(wl) {
+		// Fail on a concurrent update instead of retrying an outdated schedule.
 		patchOptions = []workloadpatching.PatchStatusOption{
 			workloadpatching.WithStrictPatch(),
 			workloadpatching.WithStrictApply(),
 		}
 	}
 	err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
-		s.prepareWorkload(log, wl, cq, admission)
+		s.prepareWorkload(wl, required, admission)
 		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
 		return true, nil
 	}, patchOptions...)
@@ -1424,17 +1438,17 @@ func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload
 	wl.Status.UnhealthyNodes = nil
 }
 
-func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) {
+func (s *Scheduler) prepareWorkload(wl *kueue.Workload, required sets.Set[kueue.AdmissionCheckReference], admission *kueue.Admission) {
 	workload.SetQuotaReservation(wl, admission, s.clock)
-	if workload.HasAllRequiredChecks(log, wl, cq.AdmissionChecks) {
+	if workload.SyncReservationChecks(wl, required) {
 		// sync Admitted, ignore the result since an API update is always done.
 		_ = workload.SyncAdmittedCondition(wl, s.clock.Now())
 	}
 }
 
-func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entry, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) (*kueue.Workload, error) {
+func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entry, required sets.Set[kueue.AdmissionCheckReference], admission *kueue.Admission) (*kueue.Workload, error) {
 	cacheWl := e.Obj.DeepCopy()
-	s.prepareWorkload(log, cacheWl, cq, admission)
+	s.prepareWorkload(cacheWl, required, admission)
 	if workload.NeedsSecondPass(e.Obj) {
 		// A missing cache entry or another resourceVersion means the cache and this pass saw different versions, so retry the pass instead of overwriting the entry.
 		if !s.cache.UpdateWorkloadIfUnchanged(ctx, log, cacheWl, workload.WithEffectivePodSpecs(e.EffectivePodSpecs)) {
