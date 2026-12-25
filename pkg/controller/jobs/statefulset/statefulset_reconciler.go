@@ -285,6 +285,17 @@ func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet)
 	return wlName, nil, nil
 }
 
+// canScaleUpFromZero returns whether a StatefulSet scaled to zero can scale up
+// while keeping its Workload. The Workload must hold no quota reservation and must
+// not be up for admission, so that its pod set counts can still be updated.
+// A deactivated Workload is not put on hold, it qualifies once its quota is released.
+func canScaleUpFromZero(wl *kueue.Workload) bool {
+	if workload.IsOnHold(wl) {
+		return true
+	}
+	return !workload.IsActive(wl) && !workload.IsFinished(wl) && !workload.HasQuotaReservation(wl)
+}
+
 func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (time.Duration, error) {
 	replicas := ptr.Deref(sts.Spec.Replicas, 1)
 	queueName := jobframework.QueueNameForObject(sts)
@@ -336,9 +347,10 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	// Resync the pod set counts before the hold is released, otherwise a scale-up to a
-	// different size is re-admitted with the count captured at creation. A workload on
-	// hold holds no quota reservation, which is what makes spec.podSets mutable here.
-	if shouldClearOnHold {
+	// different size is re-admitted with the count captured at creation. The same applies
+	// to a deactivated workload, which is admitted after it is activated again. Neither
+	// holds a quota reservation, which is what makes spec.podSets mutable here.
+	if replicas > 0 && canScaleUpFromZero(wl) {
 		desiredCounts := workload.PodSetsCounts{kueue.DefaultPodSetName: replicas}
 		if !desiredCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
 			workload.ApplyPodSetCounts(wl, desiredCounts)
