@@ -62,23 +62,6 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	}
 
-	setDeploymentStatus := func(job *rayv1.RayJob, status rayv1.JobDeploymentStatus) {
-		ginkgo.GinkgoHelper()
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).Should(gomega.Succeed())
-			job.Status.JobDeploymentStatus = status
-			g.Expect(k8sClient.Status().Update(ctx, job)).Should(gomega.Succeed())
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-	}
-
-	expectSuspended := func(job *rayv1.RayJob, want bool) {
-		ginkgo.GinkgoHelper()
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).Should(gomega.Succeed())
-			g.Expect(job.Spec.Suspend).Should(gomega.Equal(want))
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-	}
-
 	ginkgo.BeforeEach(func() {
 		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -157,7 +140,7 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 	})
 
-	ginkgo.It("Should start the RayJob on the scale-up probe readmitted after its slice was preempted", func() {
+	ginkgo.It("Should unsuspend the RayJob on the scale-up probe readmitted after its slice was preempted", func() {
 		testRayJob := testingrayjob.MakeJob("preempted", ns.Name).
 			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
@@ -181,8 +164,15 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		setInitStatus(testRayJob.Name, ns.Name)
 		initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, initialSlice, workersGroupName, 2)
-		expectSuspended(testRayJob, false)
-		setDeploymentStatus(testRayJob, rayv1.JobDeploymentStatusRunning)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			testRayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusRunning
+			g.Expect(k8sClient.Status().Update(ctx, testRayJob)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		scaleFirstWorkerGroup(testRayJob, 5)
 		partialSlice := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, initialSlice)
@@ -198,14 +188,17 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, preemptor)
 		behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, partialSlice)
-		expectSuspended(testRayJob, true)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		// KubeRay deletes the RayCluster of a suspended RayJob.
-		// The quota of the evicted slice is released once the status says so.
-		setDeploymentStatus(testRayJob, rayv1.JobDeploymentStatusSuspended)
+		// The quota of the evicted slice is released once the status is Suspended, which setInitStatus sets.
+		setInitStatus(testRayJob.Name, ns.Name)
 		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
 
-		ginkgo.By("the probe stays pending while only 2 pods are free, below the head and its minCount of 2")
+		ginkgo.By("the probe stays pending: 2 pods are free, but the head and 2 workers (minCount) need 3")
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 
 		ginkgo.By("the preempted slice is finished while the preemptor still holds quota")
@@ -224,7 +217,10 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		nextProbe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, probe)
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, nextProbe)
 
-		ginkgo.By("the rayjob starts on the readmitted slice")
-		expectSuspended(testRayJob, false)
+		ginkgo.By("the rayjob is unsuspended on the readmitted slice")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 })
