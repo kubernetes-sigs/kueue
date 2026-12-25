@@ -1469,12 +1469,7 @@ func makeIterator(ctx context.Context, entries []entry, workloadOrdering workloa
 	return makeClassicalIterator(ctrl.LoggerFrom(ctx), entries, workloadOrdering)
 }
 
-// classicalIterator returns entries ordered on:
-// 1. entries with quota already reserved first, as such workloads may
-// be considered for a second pass.
-// 2. request under nominal quota before borrowing.
-// 3. higher priority first, when PrioritySortingWithinCohort is enabled.
-// 4. FIFO on eviction or creation timestamp.
+// classicalIterator returns entries in the order defined by compareEntries.
 //
 // Ordering on DominantResourceShare when Fair Sharing is enabled is
 // implemented separately by fairSharingIterator.
@@ -1495,8 +1490,7 @@ func (co *classicalIterator) pop() *entry {
 // compareEntries defines the classical admission order. Fair sharing also
 // uses it to order the entries within each ClusterQueue.
 func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *entry) int {
-	// First process workloads which already have quota reserved. Such workload
-	// may be considered if this is their second pass.
+	// 1. Prefer workloads with reserved quota, which may be on a second pass.
 	aHasQuota := workload.HasQuotaReservation(a.Obj)
 	bHasQuota := workload.HasQuotaReservation(b.Obj)
 	if aHasQuota != bHasQuota {
@@ -1506,7 +1500,8 @@ func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *e
 		return 1
 	}
 
-	// 1. Process workloads pending preemption if the feature is enabled.
+	// 2. Prefer workloads waiting for their preemptions to finish, when
+	// PrioritizePreemptorWorkloads is enabled.
 	if features.Enabled(features.PrioritizePreemptorWorkloads) {
 		if a.IsPreemptor != b.IsPreemptor {
 			if a.IsPreemptor {
@@ -1516,14 +1511,14 @@ func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *e
 		}
 	}
 
-	// 2. Request under nominal quota.
+	// 3. Prefer lower borrowing levels.
 	aBorrows := a.assignment.Borrows()
 	bBorrows := b.assignment.Borrows()
 	if aBorrows != bBorrows {
 		return cmp.Compare(aBorrows, bBorrows)
 	}
 
-	// 3. Higher priority first if not disabled.
+	// 4. Prefer higher priority when PrioritySortingWithinCohort is enabled.
 	if features.Enabled(features.PrioritySortingWithinCohort) {
 		p1 := priority.EffectivePriority(log, a.Obj)
 		p2 := priority.EffectivePriority(log, b.Obj)
@@ -1532,7 +1527,7 @@ func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *e
 		}
 	}
 
-	// 4. FIFO.
+	// 5. Break ties by queue order timestamp (FIFO).
 	aComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(a.Obj)
 	bComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(b.Obj)
 	if aComparisonTimestamp.Before(bComparisonTimestamp) {
