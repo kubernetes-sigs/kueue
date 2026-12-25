@@ -19,6 +19,7 @@ package dra
 import (
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -352,6 +353,33 @@ func (w *ResourceSliceWrapper) NodeName(name string) *ResourceSliceWrapper {
 func (w *ResourceSliceWrapper) AllNodes() *ResourceSliceWrapper {
 	w.Spec.NodeName = nil
 	w.Spec.AllNodes = new(true)
+	return w
+}
+
+// ClearNodeName removes the slice node name, so that another node selection
+// field, such as NodeSelector or PerDeviceNodeSelection, can apply.
+func (w *ResourceSliceWrapper) ClearNodeName() *ResourceSliceWrapper {
+	w.Spec.NodeName = nil
+	return w
+}
+
+// NodeSelector selects the nodes of the slice with a node selector instead of a node name.
+func (w *ResourceSliceWrapper) NodeSelector(selector *corev1.NodeSelector) *ResourceSliceWrapper {
+	w.Spec.NodeName = nil
+	w.Spec.NodeSelector = selector
+	return w
+}
+
+func (w *ResourceSliceWrapper) PerDeviceNodeSelection(enabled bool) *ResourceSliceWrapper {
+	w.Spec.PerDeviceNodeSelection = &enabled
+	return w
+}
+
+// DeviceNodeName sets the node name of the last device, for slices with per-device node selection.
+func (w *ResourceSliceWrapper) DeviceNodeName(name string) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		w.Spec.Devices[len(w.Spec.Devices)-1].NodeName = &name
+	}
 	return w
 }
 
