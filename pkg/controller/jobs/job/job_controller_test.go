@@ -4434,6 +4434,275 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		"a completed job whose label names a missing WorkloadPriorityClass still finishes its workload": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Generation(1).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadFinishedReasonSucceeded,
+						Message:            "Job finished successfully",
+						ObservedGeneration: 1,
+					}).
+					Generation(1).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "FinishedWorkload",
+					Message:   "Workload 'ns/wl' is declared finished",
+				},
+			},
+			// Returned after the workload is handled, so the job retries until
+			// the class is created.
+			wantErr: cmpopts.AnyError,
+		},
+		"a running job whose label names a missing WorkloadPriorityClass is still stopped when its workload is evicted": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				StartTime(now).
+				Active(10).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadEvicted,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(true).
+				WorkloadPriorityClass("missing-wpc").
+				Active(10).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadEvicted,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "Stopped",
+				},
+			},
+			// Returned after the workload is handled, so the job retries until
+			// the class is created.
+			wantErr: cmpopts.AnyError,
+		},
+		"a running job whose label names a missing WorkloadPriorityClass still updates WaitForPodsReady of its workload": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(200))}).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadPodsReady,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadWaitForStart,
+						Message: "Not all pods are ready or succeeded",
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    jobframework.ReasonUpdatedWorkload,
+					Message:   "Updated workload spec WaitForPodsReady to timeoutSeconds=200",
+				},
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		// Once the workload is finished, the missing class no longer fails the
+		// reconcile, so the completed job stops retrying.
+		"a completed job whose label names a missing WorkloadPriorityClass does not fail once its workload is finished": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadFinishedReasonSucceeded,
+						Message:            "Job finished successfully",
+						ObservedGeneration: 1,
+					}).
+					Generation(1).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Finalizers().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadFinishedReasonSucceeded,
+						Message:            "Job finished successfully",
+						ObservedGeneration: 1,
+					}).
+					Generation(1).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "FinishedWorkload",
+					Message:   "Workload 'ns/wl' is declared finished",
+				},
+			},
+		},
+		// The state a later reconcile finds once the missing class is created.
+		"a running job whose label names another existing WorkloadPriorityClass updates its workload": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass(highWPCWrapper.Name).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(), highWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass(highWPCWrapper.Name).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(highWPCWrapper.Value).
+					WorkloadPriorityClassRef(highWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "UpdatedWorkload",
+					Message:   "Updated workload priority class: ns/wl",
+				},
+			},
+		},
 		"when the workload is finished, its finalizer is removed": {
 			job: baseJobWrapper.DeepCopy(),
 			workloads: []kueue.Workload{

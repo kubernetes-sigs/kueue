@@ -135,6 +135,51 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 			wantWorkloadWrites: new(0),
 		},
 
+		// A missing class still fails the helper, also for a workload that reserved
+		// quota, so the job keeps retrying with backoff and picks up the class once
+		// it is created. ReconcileGenericJob carries on past this error.
+		"fails on a missing class when a reserved workload already names it": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("reserved", "ns").WorkloadPriorityClassRef("high").Priority(100).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             "AdmittedByTest",
+						Message:            "reserved",
+						LastTransitionTime: metav1.Now(),
+					}).Obj(),
+				utiltestingapi.MakeWorkload("pending", "ns").WorkloadPriorityClassRef("low").Priority(10).Obj(),
+			},
+			interceptors: countingWrites,
+			steps:        []step{{wantErr: cmpopts.AnyError}},
+			want: map[string]wantWorkload{
+				"reserved": {refName: new("high"), priority: new(int32(100))},
+				"pending":  {refName: new("low"), priority: new(int32(10))},
+			},
+			wantWorkloadWrites: new(0),
+		},
+
+		// A finished workload is not scheduled again, so a missing class must not
+		// keep its completed job retrying.
+		"leaves a finished workload alone when the class is missing": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("finished", "ns").WorkloadPriorityClassRef("low").Priority(10).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadFinishedReasonSucceeded,
+						Message:            "done",
+						LastTransitionTime: metav1.Now(),
+					}).Obj(),
+			},
+			interceptors: countingWrites,
+			steps:        []step{{}},
+			want: map[string]wantWorkload{
+				"finished": {refName: new("low"), priority: new(int32(10))},
+			},
+			wantWorkloadWrites: new(0),
+		},
+
 		// Group and kind are frozen while quota is reserved.
 		"leaves a quota-reserved workload alone when the owner falls back to a pod priority class": {
 			job: testingjob.MakeJob("job", "ns").PriorityClass("podpc").Obj(),
