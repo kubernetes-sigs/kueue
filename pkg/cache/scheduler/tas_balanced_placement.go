@@ -399,11 +399,10 @@ func (s *TASFlavorSnapshot) pruneDomainNodeBelowThreshold(d *domain, threshold i
 }
 
 func (s *TASFlavorSnapshot) pruneDomainsBelowThreshold(domains []*domain, threshold int32, sliceSize int32, sliceLevelIdx int, level int, sliceSizeAtLevel map[int]int32, leaderRequired bool) {
-	// An injected hostname level sits below the level slices are counted at, so
-	// its leaves carry no sliceCount and pruning would clear every one of them.
-	// The check is scoped to that case so topologies declaring hostname keep
-	// pruning exactly as before.
-	if !s.virtualHostname || level != s.usageLevelIdx() {
+	// sliceCount is only computed down to the slice level. Children below it,
+	// such as an injected hostname level or the nodes of a rack when slices are
+	// counted per rack, carry no sliceCount and pruning would clear every one of them.
+	if level < sliceLevelIdx {
 		for _, d := range domains {
 			for _, c := range d.children {
 				s.pruneDomainNodeBelowThreshold(c, threshold, leaderRequired)
