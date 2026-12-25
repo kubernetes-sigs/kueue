@@ -24,6 +24,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -33,6 +34,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	apiconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -351,6 +353,119 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, lowWlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, lowWlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("should evict whole a partially preemptable Job while its ClusterQueue waits for a worker", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
+
+		// The victim fits the manager ClusterQueue but no worker ClusterQueue: 2 Pods at 20G ephemeral
+		// storage each is 40G, against 15G on worker1 and 5G on worker2. MultiKueue therefore never
+		// reserves quota on a worker, which holds the manager in exactly the state the guard protects:
+		// quota reserved here, AdmissionCheck still Pending, no status.clusterName, and no origin label.
+		victimJob := testingjob.MakeJob("victim-job", managerNs.Name).
+			WorkloadPriorityClass(managerLowWPC.Name).
+			Queue(kueue.LocalQueueName(managerLq.Name)).
+			Parallelism(2).
+			Completions(2).
+			Indexed(true).
+			RequestAndLimit(corev1.ResourceCPU, "1").
+			RequestAndLimit(corev1.ResourceMemory, "100M").
+			RequestAndLimit(corev1.ResourceEphemeralStorage, "20G").
+			SetAnnotation(apiconstants.ElasticJobAnnotation, "true").
+			SetAnnotation(apiconstants.PartialPreemptionAnnotation, "true").
+			PodAnnotation(apiconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
+			Obj()
+		victimJob.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{
+			Rules: []batchv1.PodFailurePolicyRule{{
+				Action: batchv1.PodFailurePolicyActionIgnore,
+				OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
+					Type:   corev1.DisruptionTarget,
+					Status: corev1.ConditionTrue,
+				}},
+			}},
+		}
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, victimJob)
+
+		createdVictim := &batchv1.Job{}
+		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(victimJob), createdVictim)).To(gomega.Succeed())
+		// The victim is an elastic Job, so its Workload name carries the Job's generation rather than
+		// the plain Job name. Take the key from the Workload's own owner reference once, then every
+		// step below reads that same Workload inline.
+		victimWlKey := types.NamespacedName{Namespace: managerNs.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			wls := &kueue.WorkloadList{}
+			g.Expect(managerTestCluster.client.List(managerTestCluster.ctx, wls, client.InNamespace(managerNs.Name))).To(gomega.Succeed())
+			for index := range wls.Items {
+				for _, owner := range wls.Items[index].OwnerReferences {
+					if owner.UID == createdVictim.UID {
+						victimWlKey.Name = wls.Items[index].Name
+						return
+					}
+				}
+			}
+			g.Expect(victimWlKey.Name).NotTo(gomega.BeEmpty(), "no Workload owned by the victim Job yet")
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Reserving manager quota while the MultiKueue check is still Pending and no worker is chosen", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeTrue(), "the manager did not reserve quota: %v", wl.Status.Conditions)
+				g.Expect(wl.Status.AdmissionChecks).To(gomega.HaveLen(1))
+				g.Expect(wl.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending), "the manager already moved past the window: %v", wl.Status.AdmissionChecks)
+				g.Expect(ptr.Deref(wl.Status.ClusterName, "")).To(gomega.BeEmpty(), "a worker reserved quota, so the window is gone")
+				g.Expect(wl.Labels).NotTo(gomega.HaveKey(kueue.MultiKueueOriginLabel))
+				g.Expect(wl.Spec.PodSets[0].PartialPreemption).To(gomega.Not(gomega.BeNil()), "the victim is not shrinkable, so this spec would prove nothing")
+				g.Expect(ptr.Deref(wl.Spec.PodSets[0].PartialPreemption.MinRetainedCount, -1)).To(gomega.Equal(int32(1)))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Holding that state through the preemption decision", func() {
+			gomega.Consistently(func(g gomega.Gomega) {
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(wl.Status.ClusterName, "")).To(gomega.BeEmpty())
+				g.Expect(wl.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Creating a higher-priority Job that needs one CPU of the victim's quota", func() {
+			preemptorJob := testingjob.MakeJob("preemptor-job", managerNs.Name).
+				WorkloadPriorityClass(managerHighWPC.Name).
+				Queue(kueue.LocalQueueName(managerLq.Name)).
+				Parallelism(1).
+				Completions(1).
+				RequestAndLimit(corev1.ResourceCPU, "1").
+				RequestAndLimit(corev1.ResourceMemory, "100M").
+				RequestAndLimit(corev1.ResourceEphemeralStorage, "1G").
+				Obj()
+			behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, preemptorJob)
+		})
+
+		ginkgo.By("Evicting the victim whole, by preemption", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
+				if !workload.IsEvicted(wl) {
+					retained := int32(-1)
+					if wl.Status.Admission != nil && len(wl.Status.Admission.PodSetAssignments) > 0 && wl.Status.Admission.PodSetAssignments[0].PartialPreemption != nil {
+						retained = ptr.Deref(wl.Status.Admission.PodSetAssignments[0].PartialPreemption.RetainedCount, -1)
+					}
+					g.Expect(false).To(gomega.BeTrue(), "victim not evicted, retained count %d, conditions %v", retained, wl.Status.Conditions)
+					return
+				}
+				evicted := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
+				g.Expect(evicted).To(gomega.Not(gomega.BeNil()))
+				g.Expect(evicted.Reason).To(gomega.Equal(kueue.WorkloadEvictedByPreemption), "evicted for another reason: %v", evicted)
+				g.Expect(wl.Status.Conditions).NotTo(utiltesting.HaveConditionStatusTrue(kueue.WorkloadPartiallyPreempted))
+				if wl.Status.Admission != nil {
+					for _, assignment := range wl.Status.Admission.PodSetAssignments {
+						g.Expect(assignment.PartialPreemption).To(gomega.BeNil(), "a retained count was asked for pod set %s", assignment.Name)
+					}
+				}
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
