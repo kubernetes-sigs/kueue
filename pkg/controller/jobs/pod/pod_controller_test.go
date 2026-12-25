@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -4715,7 +4716,7 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 			wantEvents: []utiltesting.EventRecord{
 				{
-					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "FinishedWorkload",
 					Message:   "Workload 'ns/test-group' is declared finished",
@@ -6213,7 +6214,7 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 			wantEvents: []utiltesting.EventRecord{
 				{
-					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "FinishedWorkload",
 					Message:   "Workload 'ns/test-group' is declared finished",
@@ -6338,7 +6339,7 @@ func TestReconciler(t *testing.T) {
 			featureGates:    map[featuregate.Feature]bool{features.DeclareWorkloadFailureOnUnretriablePodGroups: false},
 			wantEvents: []utiltesting.EventRecord{
 				{
-					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "FinishedWorkload",
 					Message:   "Workload 'ns/test-group' is declared finished",
@@ -6645,6 +6646,75 @@ func TestReconciler(t *testing.T) {
 				Value:  1,
 			}},
 		},
+		"excess pods before wl creation, events go to a kept pod when the oldest pod is deleted": {
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue("nonexistent-cq").Obj(),
+			},
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			workloads: []kueue.Workload{},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "ExcessPodDeleted",
+					Message:   "Excess pod deleted",
+				},
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
+		},
 		"excess pods without a scheduler cache are counted with an empty ClusterQueue": {
 			withoutSchedulerCache: true,
 			pods: []corev1.Pod{
@@ -6942,6 +7012,78 @@ func TestReconciler(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "pod3", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "ExcessPodDeleted",
+					Message:   "Excess pod deleted",
+				},
+			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
+		},
+		"excess pods before admission, the queue name comes from a kept pod when the oldest pod is deleted": {
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueSchedulingGate().
+					Queue("other-queue").
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					CreationTimestamp(now.Add(time.Minute)).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
+							Request(corev1.ResourceCPU, "1").
+							Obj(),
+					).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					Queue(localUserQueueName).
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "ExcessPodDeleted",
 					Message:   "Excess pod deleted",
@@ -8385,6 +8527,118 @@ func TestReconciler(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+			},
+		},
+		"events of a pod group go to its oldest pod": {
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("0").
+					GroupTotalCount("2").
+					CreationTimestamp(now).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("1").
+					GroupTotalCount("2").
+					CreationTimestamp(now.Add(-time.Hour)).
+					Obj(),
+			},
+			wantPods: nil,
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 2).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+			},
+		},
+		"workload of a pod group is created when its oldest pod failed with another queue name": {
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					Queue("other-queue").
+					GroupNameLabel("test-group").
+					GroupIndex("0").
+					GroupTotalCount("2").
+					CreationTimestamp(now.Add(-2 * time.Hour)).
+					StatusPhase(corev1.PodFailed).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("0").
+					GroupTotalCount("2").
+					CreationTimestamp(now.Add(-time.Hour)).
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod3").
+					ManagedByKueueLabel().
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("1").
+					GroupTotalCount("2").
+					CreationTimestamp(now).
+					Obj(),
+			},
+			wantPods: nil,
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 2).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod3", "test-uid").
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod2", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "CreatedWorkload",
 					Message:   "Created Workload: ns/test-group",
@@ -11577,6 +11831,70 @@ func TestSortInactivePods(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPods, gotPods); diff != "" {
 				t.Errorf("sortInactivePods() ordering mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGroupRepresentative(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	tests := map[string]struct {
+		pods []corev1.Pod
+		want string
+	}{
+		"oldest pod": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("newer", "ns").CreationTimestamp(now).Obj(),
+				*testingpod.MakePod("older", "ns").CreationTimestamp(now.Add(-time.Hour)).Obj(),
+			},
+			want: "older",
+		},
+		"first name among pods created in the same second": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("pod-b", "ns").CreationTimestamp(now).Obj(),
+				*testingpod.MakePod("pod-a", "ns").CreationTimestamp(now).Obj(),
+			},
+			want: "pod-a",
+		},
+		"live pod over an older terminating pod": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("terminating", "ns").CreationTimestamp(now.Add(-time.Hour)).DeletionTimestamp(now).Obj(),
+				*testingpod.MakePod("live", "ns").CreationTimestamp(now).Obj(),
+			},
+			want: "live",
+		},
+		"newer pod over an older failed pod": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("failed", "ns").CreationTimestamp(now.Add(-time.Hour)).StatusPhase(corev1.PodFailed).Obj(),
+				*testingpod.MakePod("live", "ns").CreationTimestamp(now).Obj(),
+			},
+			want: "live",
+		},
+		"failed pod over a terminating pod": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("terminating", "ns").CreationTimestamp(now.Add(-time.Hour)).DeletionTimestamp(now).Obj(),
+				*testingpod.MakePod("failed", "ns").CreationTimestamp(now).StatusPhase(corev1.PodFailed).Obj(),
+			},
+			want: "failed",
+		},
+		"oldest pod when every pod is terminating": {
+			pods: []corev1.Pod{
+				*testingpod.MakePod("newer", "ns").CreationTimestamp(now).DeletionTimestamp(now).Obj(),
+				*testingpod.MakePod("older", "ns").CreationTimestamp(now.Add(-time.Hour)).DeletionTimestamp(now).Obj(),
+			},
+			want: "older",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			reversed := slices.Clone(tc.pods)
+			slices.Reverse(reversed)
+			for _, pods := range [][]corev1.Pod{tc.pods, reversed} {
+				got := groupRepresentative(pods)
+				if diff := cmp.Diff(tc.want, got.Name); diff != "" {
+					t.Errorf("groupRepresentative() mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}

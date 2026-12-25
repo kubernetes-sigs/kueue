@@ -281,7 +281,8 @@ func FromObject(o runtime.Object) *Pod {
 	return out
 }
 
-// Object returns the job instance.
+// Object returns the job instance. For a pod group, it is the pod that Load picked
+// to represent the group, so its UID is not a stable identity of the group.
 func (p *Pod) Object() client.Object {
 	return &p.pod
 }
@@ -883,14 +884,11 @@ func (p *Pod) Load(ctx context.Context, c client.Client, key *types.NamespacedNa
 	}
 
 	if features.Enabled(features.FinalizeTerminatingPodGroups) {
-		// All group pods are terminating: once no Workload remains, finalize directly - re-creating one would re-adopt the group from admission-mutated specs and wedge finalizer removal (issue #15148).
-		for i := range p.list.Items {
-			if p.list.Items[i].DeletionTimestamp.IsZero() {
-				// A live pod represents the group: the list order is not stable across reconciles, and a terminating pod can carry another queue-name or priority.
-				p.pod = p.list.Items[i]
-				return jobframework.NewLoadResult(false, p.isFound), nil
-			}
+		p.pod = groupRepresentative(p.list.Items)
+		if p.pod.DeletionTimestamp.IsZero() {
+			return jobframework.NewLoadResult(false, p.isFound), nil
 		}
+		// All group pods are terminating: once no Workload remains, finalize directly - re-creating one would re-adopt the group from admission-mutated specs and wedge finalizer removal (issue #15148).
 		// Any Workload still existing under the group name (even foreign-owned) blocks finalizing the group.
 		wl := &kueue.Workload{}
 		if err := c.Get(ctx, client.ObjectKey{Namespace: p.key.Namespace, Name: p.key.Name}, wl); err == nil {
@@ -903,6 +901,32 @@ func (p *Pod) Load(ctx context.Context, c client.Client, key *types.NamespacedNa
 	}
 
 	return jobframework.NewLoadResult(false, p.isFound), nil
+}
+
+// groupRepresentative returns the oldest pod, by name on a tie, so that the List
+// order does not decide it. It skips terminating pods, and then failed pods, when
+// it can, since they can carry another queue-name or priority.
+func groupRepresentative(pods []corev1.Pod) corev1.Pod {
+	return slices.MinFunc(pods, func(a, b corev1.Pod) int {
+		return cmputil.LazyOr(
+			func() int { return cmputil.CompareBool(!a.DeletionTimestamp.IsZero(), !b.DeletionTimestamp.IsZero()) },
+			func() int {
+				return cmputil.CompareBool(a.Status.Phase == corev1.PodFailed, b.Status.Phase == corev1.PodFailed)
+			},
+			func() int { return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) },
+			func() int { return cmp.Compare(a.Name, b.Name) },
+		)
+	})
+}
+
+// retainPods narrows the group to pods. With FinalizeTerminatingPodGroups, it
+// picks the representative again among them, because Kueue reads the Workload's
+// queue name from that pod and records the group's events on it.
+func (p *Pod) retainPods(pods []corev1.Pod) {
+	p.list.Items = pods
+	if features.Enabled(features.FinalizeTerminatingPodGroups) {
+		p.pod = groupRepresentative(pods)
+	}
 }
 
 // fastAdmission determines if the pod is configured for fast admission based on specific annotations.
@@ -1545,7 +1569,7 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 		if err != nil {
 			return nil, err
 		}
-		p.list.Items = activePods[:len(activePods)-excessPodsCount]
+		p.retainPods(activePods[:len(activePods)-excessPodsCount])
 	}
 
 	podSets, err := jobframework.JobPodSets(ctx, p, nil)
@@ -1783,7 +1807,7 @@ func (p *Pod) FindMatchingWorkloads(ctx context.Context, c client.Client, r even
 	}
 
 	p.absentPods = absentPods
-	p.list.Items = keptPods
+	p.retainPods(keptPods)
 	if err := p.EnsureWorkloadOwnedByAllMembers(ctx, c, r, workload); err != nil {
 		return nil, nil, err
 	}
