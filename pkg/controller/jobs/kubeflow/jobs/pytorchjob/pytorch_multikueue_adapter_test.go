@@ -282,21 +282,6 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingPyTorchJob.Finalizers = []string{"test/finalizer"}
 	deletingPyTorchJob.DeletionTimestamp = &metav1.Time{Time: now}
 
-	matchingPyTorchJob := withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
-		kftraining.PyTorchJobReplicaTypeMaster: {Active: 1},
-		kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
-	})
-	matchingPyTorchJob.UID = "uid-1"
-	matchingWantPyTorchJob := withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
-		kftraining.PyTorchJobReplicaTypeMaster: {Active: 0},
-		kftraining.PyTorchJobReplicaTypeWorker: {Active: 0, Failed: 1},
-	})
-	matchingWantPyTorchJob.UID = "uid-1"
-	recreatedPyTorchJob := withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
-		kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
-	})
-	recreatedPyTorchJob.UID = "uid-2"
-
 	cases := map[string]struct {
 		localPyTorchJob *kftraining.PyTorchJob
 		expectedUID     types.UID
@@ -304,15 +289,25 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		wantPatches     int
 	}{
 		"PyTorchJob with active replicas copied from remote": {
-			localPyTorchJob: matchingPyTorchJob.DeepCopy(),
-			expectedUID:     "uid-1",
-			wantPyTorchJob:  matchingWantPyTorchJob.DeepCopy(),
-			wantPatches:     1,
+			localPyTorchJob: withReplicas(basePyTorchJob.Clone().UID("uid-1").Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeMaster: {Active: 1},
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
+			}),
+			expectedUID: "uid-1",
+			wantPyTorchJob: withReplicas(basePyTorchJob.Clone().UID("uid-1").Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeMaster: {Active: 0},
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 0, Failed: 1},
+			}),
+			wantPatches: 1,
 		},
 		"PyTorchJob with mismatched UID": {
-			localPyTorchJob: recreatedPyTorchJob.DeepCopy(),
-			expectedUID:     "uid-1",
-			wantPyTorchJob:  recreatedPyTorchJob.DeepCopy(),
+			localPyTorchJob: withReplicas(basePyTorchJob.Clone().UID("uid-2").Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
+			}),
+			expectedUID: "uid-1",
+			wantPyTorchJob: withReplicas(basePyTorchJob.Clone().UID("uid-2").Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
+			}),
 		},
 		"nothing to reset": {
 			localPyTorchJob: withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{

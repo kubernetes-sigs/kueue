@@ -353,22 +353,6 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingJobSet.Finalizers = []string{"test/finalizer"}
 	deletingJobSet.DeletionTimestamp = &metav1.Time{Time: now}
 
-	matchingJobSet := baseJobSet.Clone().Suspend(true).
-		JobsStatus(
-			jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1},
-			jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
-		).Obj()
-	matchingJobSet.UID = "uid-1"
-	matchingWantJobSet := baseJobSet.Clone().Suspend(true).
-		JobsStatus(
-			jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 0, Ready: 1, Failed: 1},
-			jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
-		).Obj()
-	matchingWantJobSet.UID = "uid-1"
-	recreatedJobSet := baseJobSet.Clone().Suspend(true).
-		JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1}).Obj()
-	recreatedJobSet.UID = "uid-2"
-
 	cases := map[string]struct {
 		localJobSet *jobsetapi.JobSet
 		expectedUID types.UID
@@ -376,15 +360,25 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		wantPatches int
 	}{
 		"JobSet with active status copied from remote": {
-			localJobSet: matchingJobSet.DeepCopy(),
+			localJobSet: baseJobSet.Clone().UID("uid-1").Suspend(true).
+				JobsStatus(
+					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1},
+					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+				).Obj(),
 			expectedUID: "uid-1",
-			wantJobSet:  matchingWantJobSet.DeepCopy(),
+			wantJobSet: baseJobSet.Clone().UID("uid-1").Suspend(true).
+				JobsStatus(
+					jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 0, Ready: 1, Failed: 1},
+					jobsetapi.ReplicatedJobStatus{Name: "rj2", Succeeded: 1},
+				).Obj(),
 			wantPatches: 1,
 		},
 		"JobSet with mismatched UID": {
-			localJobSet: recreatedJobSet.DeepCopy(),
+			localJobSet: baseJobSet.Clone().UID("uid-2").Suspend(true).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1}).Obj(),
 			expectedUID: "uid-1",
-			wantJobSet:  recreatedJobSet.DeepCopy(),
+			wantJobSet: baseJobSet.Clone().UID("uid-2").Suspend(true).
+				JobsStatus(jobsetapi.ReplicatedJobStatus{Name: "rj1", Active: 2, Ready: 1, Failed: 1}).Obj(),
 		},
 		"nothing to reset": {
 			localJobSet: baseJobSet.Clone().Suspend(true).

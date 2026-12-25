@@ -288,21 +288,6 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingMPIJob.Finalizers = []string{"test/finalizer"}
 	deletingMPIJob.DeletionTimestamp = &metav1.Time{Time: now}
 
-	matchingMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
-		kfmpi.MPIReplicaTypeLauncher: {Active: 1, Succeeded: 0},
-		kfmpi.MPIReplicaTypeWorker:   {Active: 2, Failed: 1},
-	})
-	matchingMPIJob.UID = "uid-1"
-	matchingWantMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
-		kfmpi.MPIReplicaTypeLauncher: {Active: 0, Succeeded: 0},
-		kfmpi.MPIReplicaTypeWorker:   {Active: 0, Failed: 1},
-	})
-	matchingWantMPIJob.UID = "uid-1"
-	recreatedMPIJob := withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
-		kfmpi.MPIReplicaTypeWorker: {Active: 2, Failed: 1},
-	})
-	recreatedMPIJob.UID = "uid-2"
-
 	cases := map[string]struct {
 		localMPIJob *kfmpi.MPIJob
 		expectedUID types.UID
@@ -310,15 +295,25 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		wantPatches int
 	}{
 		"MPIJob with active replicas copied from remote": {
-			localMPIJob: matchingMPIJob.DeepCopy(),
+			localMPIJob: withReplicas(baseMPIJob.Clone().UID("uid-1").Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeLauncher: {Active: 1, Succeeded: 0},
+				kfmpi.MPIReplicaTypeWorker:   {Active: 2, Failed: 1},
+			}),
 			expectedUID: "uid-1",
-			wantMPIJob:  matchingWantMPIJob.DeepCopy(),
+			wantMPIJob: withReplicas(baseMPIJob.Clone().UID("uid-1").Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeLauncher: {Active: 0, Succeeded: 0},
+				kfmpi.MPIReplicaTypeWorker:   {Active: 0, Failed: 1},
+			}),
 			wantPatches: 1,
 		},
 		"MPIJob with mismatched UID": {
-			localMPIJob: recreatedMPIJob.DeepCopy(),
+			localMPIJob: withReplicas(baseMPIJob.Clone().UID("uid-2").Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 2, Failed: 1},
+			}),
 			expectedUID: "uid-1",
-			wantMPIJob:  recreatedMPIJob.DeepCopy(),
+			wantMPIJob: withReplicas(baseMPIJob.Clone().UID("uid-2").Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 2, Failed: 1},
+			}),
 		},
 		"nothing to reset": {
 			localMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{

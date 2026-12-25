@@ -508,63 +508,51 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"reset status when expected UID matches manager pod": {
 			managersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *basePodBuilder.Clone().
-						KueueSchedulingGate().
-						StatusPhase(corev1.PodRunning).
-						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
-						StatusPodIP("10.0.0.1").
-						StatusContainerStatuses(runningContainer).
-						Obj()
-					p.UID = "uid-1"
-					return p
-				}(),
+				*basePodBuilder.Clone().
+					UID("uid-1").
+					KueueSchedulingGate().
+					StatusPhase(corev1.PodRunning).
+					StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+					StatusPodIP("10.0.0.1").
+					StatusContainerStatuses(runningContainer).
+					Obj(),
 			},
 			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
 				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace}, "uid-1")
 			},
 			wantManagersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *basePodBuilder.Clone().
-						KueueSchedulingGate().
-						StatusPhase(corev1.PodPending).
-						StatusConditions(schedulingGatedCondition).
-						Obj()
-					p.UID = "uid-1"
-					return p
-				}(),
+				*basePodBuilder.Clone().
+					UID("uid-1").
+					KueueSchedulingGate().
+					StatusPhase(corev1.PodPending).
+					StatusConditions(schedulingGatedCondition).
+					Obj(),
 			},
 		},
 		"reset skips manager pod with mismatched UID": {
 			managersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *basePodBuilder.Clone().
-						KueueSchedulingGate().
-						StatusPhase(corev1.PodRunning).
-						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
-						StatusPodIP("10.0.0.1").
-						StatusContainerStatuses(runningContainer).
-						Obj()
-					p.UID = "uid-2"
-					return p
-				}(),
+				*basePodBuilder.Clone().
+					UID("uid-2").
+					KueueSchedulingGate().
+					StatusPhase(corev1.PodRunning).
+					StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+					StatusPodIP("10.0.0.1").
+					StatusContainerStatuses(runningContainer).
+					Obj(),
 			},
 			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
 				return adapter.ResetLocalStatus(ctx, managerClient, types.NamespacedName{Name: basePodName, Namespace: TestNamespace}, "uid-1")
 			},
 			wantNoManagerWrites: true,
 			wantManagersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *basePodBuilder.Clone().
-						KueueSchedulingGate().
-						StatusPhase(corev1.PodRunning).
-						StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
-						StatusPodIP("10.0.0.1").
-						StatusContainerStatuses(runningContainer).
-						Obj()
-					p.UID = "uid-2"
-					return p
-				}(),
+				*basePodBuilder.Clone().
+					UID("uid-2").
+					KueueSchedulingGate().
+					StatusPhase(corev1.PodRunning).
+					StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}).
+					StatusPodIP("10.0.0.1").
+					StatusContainerStatuses(runningContainer).
+					Obj(),
 			},
 		},
 		"reset writes a gated manager pod group": {
@@ -588,50 +576,40 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"reset skips recreated key pod in group when UID changes between Get and List": {
 			managersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.1").Obj()
-					p.UID = "uid-1"
-					return p
-				}(),
-				func() corev1.Pod {
-					p := *gatedPodGroup[1].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.2").Obj()
-					p.UID = "uid-member"
-					return p
-				}(),
+				*gatedPodGroup[0].Clone().UID("uid-1").StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.1").Obj(),
+				*gatedPodGroup[1].Clone().UID("uid-member").StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.2").Obj(),
 			},
 			operation: func(ctx context.Context, adapter *multiKueueAdapter, managerClient, _ client.Client) error {
-				wrapped := &listHookClient{
-					Client: managerClient,
-					beforeList: func(ctx context.Context) error {
-						var oldPod corev1.Pod
-						key := types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}
-						if err := managerClient.Get(ctx, key, &oldPod); err != nil {
-							return err
+				hooked := false
+				wrapped := interceptor.NewClient(managerClient.(client.WithWatch), interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if !hooked {
+							hooked = true
+							var oldPod corev1.Pod
+							key := types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}
+							if err := c.Get(ctx, key, &oldPod); err != nil {
+								return err
+							}
+							if err := c.Delete(ctx, &oldPod); err != nil {
+								return err
+							}
+							replacement := gatedPodGroup[0].Clone().UID("uid-2").StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj()
+							if err := c.Create(ctx, replacement); err != nil {
+								return err
+							}
 						}
-						if err := managerClient.Delete(ctx, &oldPod); err != nil {
-							return err
-						}
-						replacement := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj()
-						replacement.UID = "uid-2"
-						return managerClient.Create(ctx, &replacement)
+						return c.List(ctx, list, opts...)
 					},
-				}
+				})
 				return adapter.ResetLocalStatus(ctx, wrapped, types.NamespacedName{Name: gatedPodGroup[0].Obj().Name, Namespace: TestNamespace}, "uid-1")
 			},
 			wantManagersPods: []corev1.Pod{
-				func() corev1.Pod {
-					p := *gatedPodGroup[0].Clone().StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj()
-					p.UID = "uid-2"
-					return p
-				}(),
-				func() corev1.Pod {
-					p := *gatedPodGroup[1].Clone().
-						StatusPhase(corev1.PodPending).
-						StatusConditions(schedulingGatedCondition).
-						Obj()
-					p.UID = "uid-member"
-					return p
-				}(),
+				*gatedPodGroup[0].Clone().UID("uid-2").StatusPhase(corev1.PodRunning).StatusPodIP("10.0.0.99").Obj(),
+				*gatedPodGroup[1].Clone().
+					UID("uid-member").
+					StatusPhase(corev1.PodPending).
+					StatusConditions(schedulingGatedCondition).
+					Obj(),
 			},
 		},
 		"sync creates missing remote pod, WorkloadIdentifierAnnotations enabled": {
@@ -732,19 +710,4 @@ func TestMultiKueueAdapter(t *testing.T) {
 			}
 		})
 	}
-}
-
-type listHookClient struct {
-	client.Client
-	beforeList func(ctx context.Context) error
-}
-
-func (c *listHookClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if c.beforeList != nil {
-		if err := c.beforeList(ctx); err != nil {
-			return err
-		}
-		c.beforeList = nil
-	}
-	return c.Client.List(ctx, list, opts...)
 }

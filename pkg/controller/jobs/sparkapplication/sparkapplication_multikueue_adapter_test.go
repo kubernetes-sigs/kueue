@@ -310,13 +310,6 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingSparkApp.Finalizers = []string{"test/finalizer"}
 	deletingSparkApp.DeletionTimestamp = &metav1.Time{Time: now}
 
-	matchingSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
-	matchingSparkApp.UID = "uid-1"
-	matchingWantSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateNew).Obj()
-	matchingWantSparkApp.UID = "uid-1"
-	recreatedSparkApp := baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
-	recreatedSparkApp.UID = "uid-2"
-
 	cases := map[string]struct {
 		localSparkApp *sparkappv1beta2.SparkApplication
 		expectedUID   types.UID
@@ -324,15 +317,15 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		wantUpdates   int
 	}{
 		"SparkApplication with running state copied from remote": {
-			localSparkApp: matchingSparkApp.DeepCopy(),
+			localSparkApp: baseSparkApp.Clone().UID("uid-1").Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
 			expectedUID:   "uid-1",
-			wantSparkApp:  matchingWantSparkApp.DeepCopy(),
+			wantSparkApp:  baseSparkApp.Clone().UID("uid-1").Suspend(true).AppState(sparkappv1beta2.ApplicationStateNew).Obj(),
 			wantUpdates:   1,
 		},
 		"SparkApplication with mismatched UID": {
-			localSparkApp: recreatedSparkApp.DeepCopy(),
+			localSparkApp: baseSparkApp.Clone().UID("uid-2").Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
 			expectedUID:   "uid-1",
-			wantSparkApp:  recreatedSparkApp.DeepCopy(),
+			wantSparkApp:  baseSparkApp.Clone().UID("uid-2").Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
 		},
 		"nothing to reset": {
 			localSparkApp: baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSubmitted).Obj(),

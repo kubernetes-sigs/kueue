@@ -1071,13 +1071,6 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 	finishedCondition := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
 	baseJob := utiltestingjob.MakeJob("test", TestNamespace).ResourceVersion("1").ManagedBy(kueue.MultiKueueControllerName)
 
-	matchingJob := baseJob.Clone().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj()
-	matchingJob.UID = "uid-1"
-	matchingWantJob := baseJob.Clone().Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj()
-	matchingWantJob.UID = "uid-1"
-	recreatedJob := baseJob.Clone().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj()
-	recreatedJob.UID = "uid-2"
-
 	cases := map[string]struct {
 		localJob    *batchv1.Job
 		expectedUID types.UID
@@ -1085,15 +1078,15 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 		wantPatches int
 	}{
 		"Job with a status copied from the remote Job": {
-			localJob:    matchingJob.DeepCopy(),
+			localJob:    baseJob.Clone().UID("uid-1").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
 			expectedUID: "uid-1",
-			wantJob:     matchingWantJob.DeepCopy(),
+			wantJob:     baseJob.Clone().UID("uid-1").Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj(),
 			wantPatches: 1,
 		},
 		"Job with mismatched UID": {
-			localJob:    recreatedJob.DeepCopy(),
+			localJob:    baseJob.Clone().UID("uid-2").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
 			expectedUID: "uid-1",
-			wantJob:     recreatedJob.DeepCopy(),
+			wantJob:     baseJob.Clone().UID("uid-2").Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
 		},
 		"Job without a ready count": {
 			localJob:    baseJob.Clone().Suspend(true).Active(1).Obj(),

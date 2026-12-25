@@ -4768,6 +4768,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		worker1Disconnected        bool
 
 		wantResetKeys    []types.NamespacedName
+		wantResetUIDs    []types.UID
 		wantRequeueAfter time.Duration
 		wantError        error
 		// wantErrors lists errors that the returned error must all match.
@@ -4777,6 +4778,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		"wl without reservation resets the local status": {
 			managersWorkload: *baseWorkloadBuilder.Clone().Obj(),
 			wantResetKeys:    []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:    []types.UID{"uid1"},
 		},
 		"finished wl does not reset the local status": {
 			managersWorkload: *baseWorkloadBuilder.Clone().Finished().Obj(),
@@ -4785,11 +4787,13 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			managersWorkload: *baseWorkloadBuilder.Clone().Obj(),
 			resetErr:         resetErr,
 			wantResetKeys:    []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:    []types.UID{"uid1"},
 			wantError:        resetErr,
 		},
 		"wl with reservation not admitted by any remote resets the local status": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:       []types.UID{"uid1"},
 			wantWorker1Workload: true,
 		},
 		"wl with reservation and a remote that is not admitted resets the local status": {
@@ -4801,6 +4805,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 					Obj(),
 			},
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:       []types.UID{"uid1"},
 			wantWorker1Workload: true,
 		},
 		"wl with reservation admitted by a remote does not reset the local status": {
@@ -4822,6 +4827,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
 				Obj(),
 			wantResetKeys: []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs: []types.UID{"uid1"},
 		},
 		"evicted wl with reservation does not reset the local status while a worker is unavailable": {
 			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
@@ -4838,6 +4844,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),
 			worker1Disconnected: true,
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:       []types.UID{"uid1"},
 			wantRequeueAfter:    defaultWorkerLostTimeout,
 		},
 		"elastic wl with reservation on the cluster of the slice it replaces does not reset the local status": {
@@ -4876,6 +4883,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			resetErr:            resetErr,
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:       []types.UID{"uid1"},
 			wantError:           resetErr,
 			wantWorker1Workload: true,
 		},
@@ -4883,6 +4891,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
 			resetErr:         resetErr,
 			wantResetKeys:    []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:    []types.UID{"uid1"},
 			wantError:        resetErr,
 		},
 		"reset error for wl with reservation is returned with the error of opening the preemption gate of a remote": {
@@ -4891,6 +4900,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			worker1OnStatusUpdateError: errFake,
 			resetErr:                   resetErr,
 			wantResetKeys:              []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantResetUIDs:              []types.UID{"uid1"},
 			wantErrors:                 []error{resetErr, errFake},
 			wantWorker1Workload:        true,
 		},
@@ -4975,11 +4985,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			if diff := cmp.Diff(tc.wantResetKeys, adapter.resetKeys); diff != "" {
 				t.Errorf("unexpected reset keys (-want/+got):\n%s", diff)
 			}
-			var wantResetUIDs []types.UID
-			for range tc.wantResetKeys {
-				wantResetUIDs = append(wantResetUIDs, "uid1")
-			}
-			if diff := cmp.Diff(wantResetUIDs, adapter.resetUIDs); diff != "" {
+			if diff := cmp.Diff(tc.wantResetUIDs, adapter.resetUIDs); diff != "" {
 				t.Errorf("unexpected reset UIDs (-want/+got):\n%s", diff)
 			}
 			err := w1remoteClient.client.Get(ctx, types.NamespacedName{Name: "wl1", Namespace: TestNamespace}, &kueue.Workload{})

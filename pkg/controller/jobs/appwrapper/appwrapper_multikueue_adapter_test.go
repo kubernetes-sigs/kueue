@@ -280,26 +280,6 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 	deletingAW.Finalizers = []string{"test/finalizer"}
 	deletingAW.DeletionTimestamp = &metav1.Time{Time: now}
 
-	recreatedAW := baseAW.Clone().Suspend(true).
-		SetPhase(awv1beta2.AppWrapperRunning).
-		SetCondition(quotaReservedTrue).
-		SetCondition(resourcesDeployedTrue).
-		Obj()
-	recreatedAW.UID = "uid-2"
-
-	matchingAW := baseAW.Clone().Suspend(true).
-		SetPhase(awv1beta2.AppWrapperRunning).
-		SetCondition(quotaReservedTrue).
-		SetCondition(resourcesDeployedTrue).
-		Obj()
-	matchingAW.UID = "uid-1"
-
-	matchingWantAW := baseAW.Clone().Suspend(true).
-		SetPhase(awv1beta2.AppWrapperRunning).
-		SetCondition(resourcesDeployedTrue).
-		Obj()
-	matchingWantAW.UID = "uid-1"
-
 	cases := map[string]struct {
 		localAW     *awv1beta2.AppWrapper
 		expectedUID types.UID
@@ -307,15 +287,30 @@ func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
 		wantPatches int
 	}{
 		"AppWrapper with QuotaReserved condition copied from remote": {
-			localAW:     matchingAW.DeepCopy(),
+			localAW: baseAW.Clone().UID("uid-1").Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(quotaReservedTrue).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
 			expectedUID: "uid-1",
-			wantAW:      matchingWantAW.DeepCopy(),
+			wantAW: baseAW.Clone().UID("uid-1").Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
 			wantPatches: 1,
 		},
 		"AppWrapper with mismatched UID": {
-			localAW:     recreatedAW.DeepCopy(),
+			localAW: baseAW.Clone().UID("uid-2").Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(quotaReservedTrue).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
 			expectedUID: "uid-1",
-			wantAW:      recreatedAW.DeepCopy(),
+			wantAW: baseAW.Clone().UID("uid-2").Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(quotaReservedTrue).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
 		},
 		"nothing to reset": {
 			localAW: baseAW.Clone().Suspend(true).
