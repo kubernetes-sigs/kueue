@@ -314,8 +314,9 @@ func TestPartialPlan(t *testing.T) {
 		return true, ""
 	}
 	cases := map[string]struct {
-		partialPreemption bool
-		quota             string
+		partialPreemption     bool
+		inFlightPreemptionFit bool
+		quota                 string
 		// candidates are admitted and offered to the search in this order.
 		candidates []*kueue.Workload
 		// others are admitted but never offered.
@@ -369,6 +370,15 @@ func TestPartialPlan(t *testing.T) {
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{shrink("v", 2)},
 			wantYielded:       1,
+		},
+		"in-flight fit: the shrinking walk stops at the first fit": {
+			partialPreemption:     true,
+			inFlightPreemptionFit: true,
+			quota:                 "10",
+			candidates:            []*kueue.Workload{shrinkable("a", 6, 2).Obj(), shrinkable("b", 6, 1).Obj(), shrinkable("c", 1, 1).Obj()},
+			incomingCPU:           "4",
+			wantTargets:           []planTarget{shrink("a", 2), shrink("b", 3)},
+			wantYielded:           2,
 		},
 		"a later candidate shrinks instead of an earlier one being evicted": {
 			partialPreemption: true,
@@ -629,6 +639,7 @@ func TestPartialPlan(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			features.SetFeatureGateDuringTest(t, features.InFlightPreemptionFit, tc.inFlightPreemptionFit)
 			fixture := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)},
 				append(tc.candidates, tc.others...),
 				utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
@@ -647,6 +658,75 @@ func TestPartialPlan(t *testing.T) {
 			}
 			if yielded != tc.wantYielded {
 				t.Errorf("The search asked for %d candidates, want %d", yielded, tc.wantYielded)
+			}
+		})
+	}
+}
+
+func TestPartialPlanRecordsOnlyContributors(t *testing.T) {
+	cases := map[string]struct {
+		quota       string
+		candidates  []*kueue.Workload
+		incomingCPU string
+		wantTargets []planTarget
+		wantVictims []string
+	}{
+		"only the candidate that shrinks is a victim": {
+			quota: "9",
+			candidates: []*kueue.Workload{
+				fixed("fixed", 1).Obj(),
+				shrinkable("exhausted", 2, 2).Obj(),
+				shrinking("pending", 6, 2, 4).Obj(),
+			},
+			incomingCPU: "4",
+			wantTargets: []planTarget{shrink("pending", 2)},
+			wantVictims: []string{"pending"},
+		},
+		"no candidate is a victim when none gives the plan anything": {
+			quota: "5",
+			candidates: []*kueue.Workload{
+				fixed("fixed", 3).Obj(),
+				shrinkable("exhausted", 2, 2).Obj(),
+			},
+			incomingCPU: "4",
+		},
+		"a candidate that is being evicted is a victim": {
+			quota: "10",
+			candidates: []*kueue.Workload{
+				beingEvicted(fixed("e", 4)).Obj(),
+				shrinkable("a", 6, 2).Obj(),
+			},
+			incomingCPU: "8",
+			wantTargets: []planTarget{evict("e"), shrink("a", 2)},
+			wantVictims: []string{"e", "a"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			f := newPlanFixture(t, nil, []*kueue.ClusterQueue{partialPreemptionClusterQueue(tc.quota)}, tc.candidates,
+				utiltestingapi.MakeWorkload("in", "").Request(corev1.ResourceCPU, tc.incomingCPU).Obj())
+			yielded := 0
+			strategy := newPreemptionStrategy(scriptedCandidates(f.pCtx, tc.candidates, nil, nil, &yielded), false, f.pCtx)
+			plan := newPartialPlan(strategy)
+
+			targets := plan.shrinkPass(f.ctx)
+
+			if diff := cmp.Diff(tc.wantTargets, planTargets(t, targets), planTargetCmpOpts); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+			}
+			if yielded != len(tc.candidates) {
+				t.Errorf("The shrink pass asked for %d candidates, want %d", yielded, len(tc.candidates))
+			}
+			var gotVictims []string
+			for _, v := range plan.victims {
+				gotVictims = append(gotVictims, v.info().Obj.Name)
+			}
+			if diff := cmp.Diff(tc.wantVictims, gotVictims, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected victims (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(f.pristine, f.pCtx.snapshot, snapCmpOpts); diff != "" {
+				t.Errorf("The search changed the snapshot (-before,+after):\n%s", diff)
 			}
 		})
 	}

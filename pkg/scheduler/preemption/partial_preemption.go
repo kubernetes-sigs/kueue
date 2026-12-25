@@ -63,6 +63,10 @@ type victim struct {
 	// current is the instance of the victim that is in the snapshot right now,
 	// nil when keep is keepNone.
 	current *workload.Info
+	// walked tells that the eviction pass took the victim from the search
+	// without partial preemption, which gives the victim its place among the
+	// victims.
+	walked bool
 }
 
 // info is the victim as it was when the search started.
@@ -117,12 +121,11 @@ func (v *victim) shrunk() int32 {
 // puts each victim back with the least it keeps without a new eviction, so the
 // strategy offers the candidates that follow as if the victim had shrunk.
 //
-// The plan memorizes the victims of both walks, and takes from them in two
-// steps:
+// The plan memorizes only the candidates it takes from, and takes from them in
+// two steps:
 //
-//  1. shrink pass: every victim keeps the least it can without a new eviction: its
-//     floor if it can shrink, and otherwise what an eviction or a shrink that is
-//     already in progress leaves it;
+//  1. shrink pass: it walks the candidates once, and every candidate keeps the
+//     least it can without a new eviction;
 //  2. eviction pass: if that is not enough, the targets of the search without partial
 //     preemption are evicted on top of the shrinks, in the order in which they
 //     were offered, until the workload fits.
@@ -139,6 +142,10 @@ type partialPlan struct {
 	byKey map[workload.Reference]*victim
 	// done tells that the plan has nothing to try: no victim can shrink.
 	done bool
+	// inFlightExcluded tells that the snapshot leaves the preemptions that are
+	// in progress out of its Workloads, so no candidate gives the plan anything
+	// for free and the shrink pass stops as soon as the workload fits.
+	inFlightExcluded bool
 }
 
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
@@ -147,24 +154,52 @@ func newPartialPlan(strategy PreemptionStrategy) *partialPlan {
 	if !features.Enabled(features.PartialPreemption) {
 		return nil
 	}
-	return &partialPlan{strategy: strategy, byKey: make(map[workload.Reference]*victim)}
+	return &partialPlan{
+		strategy:         strategy,
+		byKey:            make(map[workload.Reference]*victim),
+		done:             strategy.pCtx.noShrinkableCandidates,
+		inFlightExcluded: strategy.pCtx.snapshot.InFlightPreemptionsExcluded(),
+	}
 }
 
 // shrinkPass walks the candidates and returns the targets that make the workload
 // fit without a new eviction, the first step of the plan. It returns nil if
 // there are none, and leaves the snapshot as it found it.
+//
+// It memorizes only the candidates it takes from: a candidate keeps the least
+// it can without a new eviction, its floor if it can shrink and otherwise what
+// an eviction or a shrink that is already in progress leaves it. If it leaves
+// no candidate with a count of Pods, the plan has nothing to try.
 func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
-	if p == nil {
+	if p == nil || p.done {
 		return nil
 	}
 	defer p.restore()
 	p.strategy.pCtx.shrinkingPlan = p
+	defer func() { p.strategy.pCtx.shrinkingPlan = nil }()
+
+	// The plan has something to try as soon as it leaves a victim with a count
+	// of Pods: a new shrink, or the shrink that is already in progress. A victim
+	// that is being evicted is left to the search without partial preemption.
+	shrinking := false
 	for candidate := range p.strategy.candidates {
+		keep := offered(candidate).shrunk()
+		if keep == keepAll {
+			// The plan takes nothing from the candidate, which YieldFromSnapshot
+			// removed from the snapshot.
+			p.strategy.pCtx.snapshot.AddWorkload(candidate.WorkloadInfo)
+			continue
+		}
 		v := p.observe(candidate)
-		p.setKeep(v, v.shrunk())
+		p.victims = append(p.victims, v)
+		p.setKeep(v, keep)
+		shrinking = shrinking || keep != keepNone
+		// No candidate holds a preemption in progress: stop at the first fit.
+		if p.inFlightExcluded && keep != keepNone && p.fits(ctx) {
+			return p.buildTargets(ctx)
+		}
 	}
-	p.strategy.pCtx.shrinkingPlan = nil
-	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
+	if !shrinking {
 		// The search without partial preemption finds the same targets.
 		p.done = true
 		return nil
@@ -195,11 +230,21 @@ func (p *partialPlan) evictionPass(ctx context.Context, walked []*Target) []*Tar
 	if p == nil || p.done {
 		return nil
 	}
+	previous := p.victims
+	p.victims = nil
 	var evictions []*victim
 	for _, candidate := range walked {
-		if v := p.observe(candidate); v.keep == keepNone {
+		v := p.observe(candidate)
+		v.walked = true
+		p.victims = append(p.victims, v)
+		if v.keep == keepNone {
 			v.eviction = candidate
 			evictions = append(evictions, v)
+		}
+	}
+	for _, v := range previous {
+		if !v.walked {
+			p.victims = append(p.victims, v)
 		}
 	}
 	for _, v := range p.victims {
@@ -226,16 +271,21 @@ func (p *partialPlan) evictionPass(ctx context.Context, walked []*Target) []*Tar
 	return targets
 }
 
+// offered is the candidate as a walk sees it, before the plan memorizes it.
+func offered(candidate *Target) *victim {
+	return &victim{target: candidate, podSet: shrinkablePodSet(candidate)}
+}
+
 // observe returns the victim for the candidate, and records what the search
 // left of it in the snapshot: nothing if it removed the candidate, and the
-// victim as it was when the search started otherwise.
+// victim as it was when the search started otherwise. The caller appends the
+// victim to the victims, in the order of its walk.
 func (p *partialPlan) observe(candidate *Target) *victim {
 	key := workload.Key(candidate.WorkloadInfo.Obj)
 	v, found := p.byKey[key]
 	if !found {
 		v = &victim{target: candidate, podSet: shrinkablePodSet(candidate)}
 		p.byKey[key] = v
-		p.victims = append(p.victims, v)
 	}
 	v.keep, v.current = keepNone, nil
 	cq := p.strategy.pCtx.snapshot.ClusterQueue(candidate.WorkloadInfo.ClusterQueue)

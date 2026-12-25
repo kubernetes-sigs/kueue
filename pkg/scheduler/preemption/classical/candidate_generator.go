@@ -40,6 +40,7 @@ import (
 type CandidateIterator interface {
 	NoCandidateFromOtherQueues() bool
 	NoCandidateForHierarchicalReclaim() bool
+	NoShrinkableCandidate() bool
 	Reset()
 	Next(borrow bool) (*workload.Info, string)
 }
@@ -55,6 +56,7 @@ type candidateIterator struct {
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
+	noShrinkableCandidate             bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
 }
 
@@ -64,6 +66,10 @@ func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
 
 func (c *candidateIterator) NoCandidateForHierarchicalReclaim() bool {
 	return c.noCandidateForHierarchicalReclaim
+}
+
+func (c *candidateIterator) NoShrinkableCandidate() bool {
+	return c.noShrinkableCandidate
 }
 
 type candidateElem struct {
@@ -84,6 +90,13 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
 		}
 	}
 	return false
+}
+
+// canShrink tells whether partial preemption may shrink the workload: it has
+// more Pods of a shrinkable PodSet than the retention floor.
+func canShrink(wl *workload.Info) bool {
+	_, ok := workload.PartialPreemptionPodSet(wl.Obj, wl.TotalRequests)
+	return ok
 }
 
 // assume a prefix of the elements has condition WorkloadEvicted = true
@@ -170,6 +183,7 @@ func newCandidateIterator(
 		borrowCandidates:                  borrowCandidates,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
+		noShrinkableCandidate:             !slices.ContainsFunc(candidates, func(c *candidateElem) bool { return canShrink(c.wl) }),
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
 	}
 }
