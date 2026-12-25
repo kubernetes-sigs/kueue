@@ -17,10 +17,14 @@ limitations under the License.
 package rayjob
 
 import (
+	"slices"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -28,9 +32,12 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
 	testingrayjob "sigs.k8s.io/kueue/pkg/util/testingjobs/rayjob"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 // KEP-12100: partial replica scale-up for a RayJob. The RayCluster integration is covered in its
@@ -136,5 +143,205 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 
 		ginkgo.By("the probe workload stays pending while the quota is exhausted")
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+	})
+
+	ginkgo.It("Should unsuspend the RayJob on the scale-up probe readmitted after its slice was preempted", func() {
+		testRayJob := testingrayjob.MakeJob("preempted", ns.Name).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			Queue(localQueue.Name).
+			WithSubmissionMode(rayv1.InteractiveMode).
+			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			Obj()
+		testRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(2))
+
+		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
+			clusterQueue.Spec.Preemption = &kueue.ClusterQueuePreemption{
+				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+			}
+			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("creating the rayjob with 2 workers and scaling it to 5, of which 3 are admitted")
+		behavioral.MustCreate(ctx, k8sClient, testRayJob)
+		setInitStatus(testRayJob.Name, ns.Name)
+		initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, initialSlice, workersGroupName, 2)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			testRayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusRunning
+			g.Expect(k8sClient.Status().Update(ctx, testRayJob)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		scaleFirstWorkerGroup(testRayJob, 5)
+		partialSlice := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, initialSlice)
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, workersGroupName, 3)
+		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, partialSlice)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		ginkgo.By("a higher-priority workload preempts the partially admitted slice")
+		preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			Priority(1).
+			PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, preemptor)
+		behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, partialSlice)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// KubeRay deletes the RayCluster of a suspended RayJob.
+		// The quota of the evicted slice is released once the status is Suspended, which setInitStatus sets.
+		setInitStatus(testRayJob.Name, ns.Name)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
+
+		ginkgo.By("the probe stays pending: 2 pods are free, but the head and 2 workers (minCount) need 3")
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		ginkgo.By("the preempted slice is finished while the preemptor still holds quota")
+		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice))
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), probe)).To(gomega.Succeed())
+			g.Expect(workload.HasQuotaReservation(probe)).To(gomega.BeFalse())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("the preemptor finishes, and the probe is admitted with 3 workers")
+		integration.FinishWorkloads(ctx, k8sClient, preemptor)
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, probe, workersGroupName, 3)
+
+		ginkgo.By("the readmitted slice gets its own pending scale-up probe")
+		nextProbe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, probe)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, nextProbe)
+
+		ginkgo.By("the rayjob is unsuspended on the readmitted slice")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	// The autoscaler changes the worker count on the child RayCluster, and spec.replicas of the RayJob keeps its value.
+	// KubeRay deletes that RayCluster on suspend, so the RayJob asks for spec.replicas again, while the minCount stays lowered.
+	// The slice is then admitted partially and a scale-up probe is created for the suspended RayJob.
+	ginkgo.It("Should unsuspend the autoscaled RayJob on the partially readmitted slice after a scale-down below its replicas and an eviction", func() {
+		testRayJob := testingrayjob.MakeJob("autoscaled", ns.Name).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			Queue(localQueue.Name).
+			WithSubmissionMode(rayv1.InteractiveMode).
+			WithEnableAutoscaling(new(true)).
+			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			Obj()
+		testRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(3))
+		// The default autoscaler sidecar also requests memory, which the cluster queue does not cover.
+		testRayJob.Spec.RayClusterSpec.AutoscalerOptions = &rayv1.AutoscalerOptions{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+			},
+		}
+
+		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
+			clusterQueue.Spec.Preemption = &kueue.ClusterQueuePreemption{
+				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+			}
+			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the first slice is admitted with 3 workers: 1 head + 3 workers = the whole quota")
+		behavioral.MustCreate(ctx, k8sClient, testRayJob)
+		setInitStatus(testRayJob.Name, ns.Name)
+		wl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersGroupName, 3)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("creating the child RayCluster and reporting it in the RayJob status, as KubeRay would")
+		rayCluster := testingraycluster.MakeCluster("autoscaled-raycluster", ns.Name).Obj()
+		rayCluster.OwnerReferences = []metav1.OwnerReference{
+			*metav1.NewControllerRef(testRayJob, rayv1.SchemeGroupVersion.WithKind("RayJob")),
+		}
+		rayCluster.Spec = *testRayJob.Spec.RayClusterSpec.DeepCopy()
+		behavioral.MustCreate(ctx, k8sClient, rayCluster)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			testRayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusRunning
+			testRayJob.Status.RayClusterName = rayCluster.Name
+			g.Expect(k8sClient.Status().Update(ctx, testRayJob)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the autoscaler keeps 1 of the 3 workers, so the slice is lowered to 1 worker with minCount 1")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayCluster), rayCluster)).Should(gomega.Succeed())
+			rayCluster.Spec.WorkerGroupSpecs[0].Replicas = new(int32(1))
+			g.Expect(k8sClient.Update(ctx, rayCluster)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(wl), workersGroupName, 1, new(int32(1)))
+		behavioral.ExpectClusterQueueResourceUsage(ctx, k8sClient, client.ObjectKeyFromObject(clusterQueue), corev1.ResourcePods, 2)
+
+		ginkgo.By("a higher-priority workload needing 3 of the 4 pods evicts the RayJob as a whole")
+		preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			Priority(1).
+			PodSets(*utiltestingapi.MakePodSet("main", 3).Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, preemptor)
+		behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wl)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// KubeRay deletes the RayCluster first, and then clears its name from the status and reports Suspended.
+		// The quota of the evicted slice is released once the status is Suspended.
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rayCluster, true)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			testRayJob.Status.JobDeploymentStatus = rayv1.JobDeploymentStatusSuspended
+			testRayJob.Status.RayClusterName = ""
+			g.Expect(k8sClient.Status().Update(ctx, testRayJob)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
+
+		ginkgo.By("the requeued slice asks for the 3 workers of the RayJob spec again, while its minCount stays 1")
+		behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(wl), workersGroupName, 3, new(int32(1)))
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl)
+
+		ginkgo.By("one more pod of quota leaves room for the head + 1 worker")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
+			resources := clusterQueue.Spec.ResourceGroups[0].Flavors[0].Resources
+			idx := slices.IndexFunc(resources, func(r kueue.ResourceQuota) bool { return r.Name == corev1.ResourcePods })
+			resources[idx].NominalQuota = resource.MustParse("5")
+			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the slice is admitted partially, and a scale-up probe for the 3 workers stays pending")
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersGroupName, 1)
+		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, wl)
+		gomega.Expect(probe.Spec.PodSets[workersPodSet].Count).Should(gomega.Equal(int32(3)))
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		ginkgo.By("the rayjob is unsuspended on the partially readmitted slice")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testRayJob), testRayJob)).Should(gomega.Succeed())
+			g.Expect(testRayJob.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), probe)).To(gomega.Succeed())
+			g.Expect(workload.HasQuotaReservation(probe)).To(gomega.BeFalse())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 })
