@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -94,6 +95,8 @@ type Reconciler struct {
 	managedJobsNamespaceSelector labels.Selector
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
+	clock                        clock.Clock
+	workloadRetentionPolicy      jobframework.WorkloadRetentionPolicy
 }
 
 const controllerName = "leaderworkerset"
@@ -113,6 +116,8 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		managedJobsNamespaceSelector: options.ManagedJobsNamespaceSelector,
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
+		clock:                        options.Clock,
+		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
 	}, nil
 }
 
@@ -169,8 +174,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
 	if lws != nil {
-		err = r.reconcileWorkloads(ctx, lws)
-		if err != nil {
+		ownerDeleted, err := r.reconcileWorkloads(ctx, lws)
+		if err != nil || ownerDeleted {
 			return ctrl.Result{}, err
 		}
 	}
@@ -216,7 +221,7 @@ func (r *Reconciler) getPods(ctx context.Context, req reconcile.Request) ([]core
 	return pods.Items, nil
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) error {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(4).Info("Reconcile LeaderWorkerSet Workloads")
 
@@ -224,12 +229,15 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 	if err := r.client.List(ctx, wlList, client.InNamespace(lws.GetNamespace()),
 		client.MatchingFields{indexer.OwnerReferenceUID: string(lws.GetUID())},
 	); err != nil {
-		return fmt.Errorf("listing Workloads: %w", err)
+		return false, fmt.Errorf("listing Workloads: %w", err)
 	}
 
 	toCreate, toUpdate, toDelete, err := r.filterWorkloads(lws, wlList.Items)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if jobframework.CanDeleteOwnerAfterDeactivation(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now()) {
+		return true, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, lws, r.record)
 	}
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
@@ -265,7 +273,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 		})
 	})
 
-	return eg.Wait()
+	return false, eg.Wait()
 }
 
 // filterWorkloads compares the desired state of a LeaderWorkerSet with existing workloads,

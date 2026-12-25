@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -85,6 +86,8 @@ type Reconciler struct {
 	annotationsToCopy            sets.Set[string]
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
+	clock                        clock.Clock
+	workloadRetentionPolicy      jobframework.WorkloadRetentionPolicy
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -120,6 +123,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 				return ctrl.Result{}, nil
 			}
 		}
+	}
+
+	if sts != nil && wl != nil && jobframework.CanDeleteOwnerAfterDeactivation(
+		[]kueue.Workload{*wl}, false, r.workloadRetentionPolicy, r.clock.Now(),
+	) {
+		return ctrl.Result{}, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, sts, r.record)
 	}
 
 	// Reconciling pods and reconciling the Workload touch different objects, so
@@ -583,6 +592,8 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		annotationsToCopy:            options.AnnotationsToCopy,
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
+		clock:                        options.Clock,
+		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
 	}, nil
 }
 

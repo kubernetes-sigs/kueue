@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -94,6 +95,8 @@ type Reconciler struct {
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
 	queues                       *qcache.Manager
+	clock                        clock.Clock
+	workloadRetentionPolicy      jobframework.WorkloadRetentionPolicy
 }
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
@@ -111,6 +114,8 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
 		queues:                       options.Queues,
+		clock:                        options.Clock,
+		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
 	}, nil
 }
 
@@ -165,19 +170,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Pods are reconciled after the Workloads, so that they join existing ones.
 	// A Workload that fails for one slice does not hold up the Pods of the
 	// others. A Pod of a slice without a Workload stays gated.
-	wlErr := r.reconcileWorkloads(ctx, ds, desired)
+	ownerDeleted, wlErr := r.reconcileWorkloads(ctx, ds, desired)
+	if ownerDeleted {
+		return reconcile.Result{}, wlErr
+	}
 	return reconcile.Result{}, errors.Join(wlErr, r.reconcilePods(ctx, ds, desired))
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) error {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) (bool, error) {
 	wlList := &kueue.WorkloadList{}
 	if err := r.client.List(ctx, wlList, client.InNamespace(ds.Namespace),
 		client.MatchingFields{indexer.OwnerReferenceUID: string(ds.UID)},
 	); err != nil {
-		return fmt.Errorf("listing Workloads: %w", err)
+		return false, fmt.Errorf("listing Workloads: %w", err)
 	}
 
 	toCreate, toUpdate, toRecover, toDelete := filterWorkloads(ds, wlList.Items)
+	if jobframework.CanDeleteOwnerAfterDeactivation(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now()) {
+		return true, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, ds, r.record)
+	}
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
 	// to abandon the others, as in the LeaderWorkerSet reconciler.
@@ -200,7 +211,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedse
 			return r.deleteWorkload(ctx, ds, toDelete[i])
 		})
 	})
-	return eg.Wait()
+	return false, eg.Wait()
 }
 
 // filterWorkloads compares the slices of a DisaggregatedSet with its existing

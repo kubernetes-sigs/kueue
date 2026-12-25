@@ -1093,14 +1093,13 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 }
 
 func (r *JobReconciler) shouldHandleDeletionOfDeactivatedWorkload(wl *kueue.Workload) bool {
-	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workload.IsEvictedDueToDeactivationByKueue(wl)
+	return shouldHandleDeletionOfDeactivatedWorkload(wl, r.workloadRetentionPolicy)
 }
 
 // deactivationRetentionRemaining returns the time left until the retention
 // period of a Workload deactivated by Kueue expires.
 func (r *JobReconciler) deactivationRetentionRemaining(wl *kueue.Workload) time.Duration {
-	evCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
-	return evCond.LastTransitionTime.Add(*r.workloadRetentionPolicy.AfterDeactivatedByKueue).Sub(r.clock.Now())
+	return deactivationRetentionRemaining(wl, r.workloadRetentionPolicy, r.clock.Now())
 }
 
 // objectToDeleteAfterDeactivation returns the object to delete when the
@@ -1120,12 +1119,13 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 	if owner == nil {
 		return job.Object(), nil
 	}
-	// The owner can have other Workloads, such as the other groups of a
-	// LeaderWorkerSet. Keep it until all of them were deactivated by Kueue and
-	// are past the retention period; the reconcile of the last one to expire
-	// deletes the owner. A Workload that is finished or being deleted keeps the
-	// owner even if it was deactivated before, because the owner can recreate
-	// it, as a DisaggregatedSet does for a slice that finished out of sync.
+	gvk, err := apiutil.GVKForObject(owner, r.client.Scheme())
+	if err != nil {
+		return nil, err
+	}
+	if OwnerHasDeactivationRetentionReconciler(gvk) {
+		return nil, nil
+	}
 	var workloads kueue.WorkloadList
 	if err := r.client.List(ctx, &workloads,
 		client.InNamespace(owner.GetNamespace()),
@@ -1133,12 +1133,8 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 	); err != nil {
 		return nil, fmt.Errorf("listing Workloads owned by %s: %w", klog.KObj(owner), err)
 	}
-	for i := range workloads.Items {
-		ownedWl := &workloads.Items[i]
-		if workload.IsFinished(ownedWl) || !ownedWl.DeletionTimestamp.IsZero() ||
-			!r.shouldHandleDeletionOfDeactivatedWorkload(ownedWl) || r.deactivationRetentionRemaining(ownedWl) > 0 {
-			return nil, nil
-		}
+	if !CanDeleteOwnerAfterDeactivation(workloads.Items, false, r.workloadRetentionPolicy, r.clock.Now()) {
+		return nil, nil
 	}
 	return owner, nil
 }
