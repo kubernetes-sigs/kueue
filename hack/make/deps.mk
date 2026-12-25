@@ -31,7 +31,7 @@ KIND_VERSION ?= $(call module_version,$(TOOLS_DIR),sigs.k8s.io/kind)
 KUBECTL_VERSION ?= v$(E2E_K8S_FULL_VERSION)
 KUBECTL_DOWNLOAD_TIMEOUT ?= 300
 # Linux uses the static musl builds, which run on any glibc or musl distribution.
-LYCHEE_VERSION ?= 0.24.2
+LYCHEE_VERSION ?= $(shell grep '^FROM' "$(PROJECT_DIR)/hack/testing/lychee/Dockerfile" | cut -d: -f2 | cut -d@ -f1)
 YQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/mikefarah/yq/v4)
 HELM_VERSION ?= $(call module_version,$(TOOLS_DIR),helm.sh/helm/v4)
 HELM_UNITTEST_PLUGIN_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/helm-unittest/helm-unittest)
