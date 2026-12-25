@@ -116,13 +116,11 @@ func TestCandidatesOrderingLocalQueueFSUsage(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			wlA := baseWl.Clone().Name(tc.nameA).Queue(tc.lqA).Priority(tc.prioA).Obj()
-			wlA.UID = types.UID(tc.nameA)
+			wlA := baseWl.Clone().Name(tc.nameA).UID(types.UID(tc.nameA)).Queue(tc.lqA).Priority(tc.prioA).Obj()
 			infoA := workload.NewInfo(baseLog, wlA)
 			infoA.LocalQueueFSUsage = tc.usageA
 
-			wlB := baseWl.Clone().Name(tc.nameB).Queue(tc.lqB).Priority(tc.prioB).Obj()
-			wlB.UID = types.UID(tc.nameB)
+			wlB := baseWl.Clone().Name(tc.nameB).UID(types.UID(tc.nameB)).Queue(tc.lqB).Priority(tc.prioB).Obj()
 			infoB := workload.NewInfo(baseLog, wlB)
 			infoB.LocalQueueFSUsage = tc.usageB
 
@@ -136,8 +134,8 @@ func TestCandidatesOrderingLocalQueueFSUsage(t *testing.T) {
 			}, funcr.Options{Verbosity: 5})
 
 			got := CandidatesOrdering(log, tc.afsEnabled, infoA, infoB, "cq", now)
-			if got != tc.want {
-				t.Errorf("CandidatesOrdering() = %d, want %d", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected CandidatesOrdering() result (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantLogs, gotLogs); diff != "" {
 				t.Errorf("Unexpected V(5) logs (-want,+got):\n%s", diff)
