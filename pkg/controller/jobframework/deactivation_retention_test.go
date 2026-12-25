@@ -29,12 +29,11 @@ import (
 )
 
 func TestDeleteOwnerAfterDeactivationPreconditions(t *testing.T) {
-	owner := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
-		Name:            "sts",
-		Namespace:       "ns",
-		UID:             "sts-uid",
-		ResourceVersion: "123",
-	}}
+	owner := &appsv1.StatefulSet{}
+	owner.Name = "sts"
+	owner.Namespace = "ns"
+	owner.UID = "sts-uid"
+	owner.ResourceVersion = "123"
 	var gotPreconditions *metav1.Preconditions
 	kClient := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
