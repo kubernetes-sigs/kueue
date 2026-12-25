@@ -21,7 +21,7 @@ stage: alpha
 
 # The most recent milestone for which work toward delivery of this KEP has been
 # done.
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 
 # The milestone at which this feature was, or is targeted to be, at each stage.
 milestone:
@@ -31,8 +31,10 @@ milestone:
 see-also:
   - "/keps/2724-topology-aware-scheduling"
   - "/keps/12100-partial-scaleup-for-elasticjob"
+  - "/keps/975-partial-preemption"
 
 feature-gates:
   - name: ElasticJobsViaWorkloadSlices
   - name: ElasticJobsViaWorkloadSlicesWithTAS
   - name: ElasticJobsViaWorkloadSlicesForSparkApplication
+  - name: ElasticJobsViaWorkloadSlicesWithScaleUpBatching
