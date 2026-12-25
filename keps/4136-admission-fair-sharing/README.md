@@ -260,10 +260,11 @@ Over-counting a tenant's own usage is self-correcting; under-counting is not.
 `usageSamplingInterval`, timed from that LocalQueue's previous sample. Settling an entry penalty
 decays the usage history up to the settlement but does not restart the interval. If it did, a
 LocalQueue settling penalties faster than `usageSamplingInterval` would keep postponing its next
-sample, and its published `consumedResources`, the `kueue_local_queue_admission_fair_sharing_usage`
-metric and the scheduling order derived from them would stay stale until the burst paused. The
-interval only decides when usage is sampled, not which Workloads count, so settlement and sampling
-still share one anchor.
+sample. Until the burst paused, its published `consumedResources` and the
+`kueue_local_queue_admission_fair_sharing_usage` metric would stay stale, and its pending Workloads
+would not be reordered, because the queue order is rebuilt from the usage history at each sample.
+The interval only decides when usage is sampled, not which Workloads count, so settlement and
+sampling still share one anchor.
 
 **Repeated reservations are charged repeatedly.** The anchor prices reservations rather than one
 lifetime of a Workload. A Workload that loses quota before admission and later reserves again
