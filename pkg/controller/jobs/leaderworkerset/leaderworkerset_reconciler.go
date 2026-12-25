@@ -643,11 +643,11 @@ func (r *Reconciler) setDefault(lws *leaderworkersetv1.LeaderWorkerSet, pod *cor
 	queueName := jobframework.QueueNameForObject(lws)
 
 	if _, ok := pod.Labels[constants.ManagedByKueueLabelKey]; ok {
-		// Keep this backfill: the webhook only stamps queue-name on LWS create/update,
-		// so LWS objects created before #4932 and never updated still have pod templates
-		// without it. Patching those templates from Kueue would trigger a rolling update,
-		// so recreated gated pods are backfilled here instead (ungated pods are skipped
-		// because the pod webhook rejects queue-name changes on them).
+		// LWS created before v0.18 (#4932) and not updated since have pod templates
+		// without queue-name: the webhook sets it only on LWS create/update, and
+		// patching the templates from Kueue would start a rolling update.
+		// So backfill it on the pods instead.
+		// Only gated pods qualify: the pod webhook rejects the change on others.
 		if queueName != "" && utilpod.HasGate(pod, podconstants.SchedulingGateName) &&
 			pod.Labels[controllerconstants.QueueLabel] != string(queueName) {
 			pod.Labels[controllerconstants.QueueLabel] = string(queueName)
@@ -668,8 +668,7 @@ func (r *Reconciler) setDefault(lws *leaderworkersetv1.LeaderWorkerSet, pod *cor
 	}
 
 	pod.Labels[constants.ManagedByKueueLabelKey] = constants.ManagedByKueueLabelValue
-	// Backfill queue-name during initial pod adoption for LWS objects whose templates
-	// predate #4932 (see comment above), avoiding an extra reconcile to set it.
+	// Same backfill as above, set here to save a second reconcile of the pod.
 	// Only gated pods qualify: the pod webhook rejects the change on others.
 	if queueName != "" && utilpod.HasGate(pod, podconstants.SchedulingGateName) {
 		pod.Labels[controllerconstants.QueueLabel] = string(queueName)
