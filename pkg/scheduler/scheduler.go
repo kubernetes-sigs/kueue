@@ -1500,7 +1500,7 @@ func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *e
 		return 1
 	}
 
-	// 2. Prefer workloads marked as preemptors when
+	// 2. Prefer workloads waiting for their preemptions to finish, when
 	// PrioritizePreemptorWorkloads is enabled.
 	if features.Enabled(features.PrioritizePreemptorWorkloads) {
 		if a.IsPreemptor != b.IsPreemptor {
