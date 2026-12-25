@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -32,6 +33,7 @@ import (
 
 const (
 	admissionCheckUsingConfigKey = "spec.capacityBufferConfig"
+	capacityBufferOwnerUIDKey    = "metadata.controllerOwnerUID"
 )
 
 var configGVK = kueuealpha.SchemeGroupVersion.WithKind("CapacityBufferConfig")
@@ -40,7 +42,18 @@ func SetupIndexer(ctx context.Context, indexer client.FieldIndexer) error {
 	if err := indexer.IndexField(ctx, &kueue.AdmissionCheck{}, admissionCheckUsingConfigKey, admissioncheck.IndexerByConfigFunction(kueuealpha.CapacityBufferControllerName, configGVK)); err != nil {
 		return fmt.Errorf("setting index on admission checks config: %w", err)
 	}
+	if err := indexer.IndexField(ctx, &autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID); err != nil {
+		return fmt.Errorf("setting index on CapacityBuffer controller owner UID: %w", err)
+	}
 	return nil
+}
+
+func indexCapacityBufferOwnerUID(obj client.Object) []string {
+	owner := metav1.GetControllerOfNoCopy(obj)
+	if owner == nil {
+		return nil
+	}
+	return []string{string(owner.UID)}
 }
 
 // ServerSupportsCapacityBuffer returns an error if the CapacityBuffer API, or
