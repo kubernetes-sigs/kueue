@@ -1128,6 +1128,14 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// owner: @mishradwaterlaw
+	//
+	// pr: https://github.com/kubernetes-sigs/kueue/pull/17590
+	// Retries flavor assignment within the same scheduling cycle when a ClusterQueue uses
+	// flavorFungibility.whenCanPreempt: TryNextFlavor and a flavor fits by quota but
+	// requires preemption in Topology-Aware Scheduling (TAS).
+	TASFlavorRetryOnPreemption featuregate.Feature = "TASFlavorRetryOnPreemption"
 )
 
 func init() {
@@ -1187,6 +1195,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
+	TASFlavorRetryOnPreemption:                          {TopologyAwareScheduling, FlavorFungibility},
 }
 
 // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
@@ -1738,6 +1747,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	TASFlavorRetryOnPreemption: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }

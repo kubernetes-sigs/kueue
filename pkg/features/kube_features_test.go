@@ -1109,6 +1109,45 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
+		"TASFlavorRetryOnPreemption requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(TASFlavorRetryOnPreemption):                  true,
+				string(TASPartialSlices):                            false,
+				string(TASGroupedPodSetSlicing):                     false,
+				string(TASLeaderPodSetFeasibility):                  false,
+				string(TopologyAwareScheduling):                     false,
+				string(TASResidualPodAccounting):                    false,
+				string(TASRejectFalseUnconstrainedTopology):         false,
+				string(TASNodeFeasibilityForAllLevels):              false,
+				string(TASFailedNodeReplacement):                    false,
+				string(TASFailedNodeReplacementFailFast):            false,
+				string(TASReplaceNodeOnPodTermination):              false,
+				string(TASReplaceNodeOnNodeTaints):                  false,
+				string(TASMultiLayerTopology):                       false,
+				string(TASRecomputeAssignmentWithinSchedulingCycle): false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFlavorRetryOnPreemption is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASFlavorRetryOnPreemption requires FlavorFungibility": {
+			featureGateMap: map[string]bool{
+				string(TASFlavorRetryOnPreemption):            true,
+				string(FlavorFungibility):                     false,
+				string(FlavorFungibilityPreserveScanProgress): false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFlavorRetryOnPreemption is enabled, but depends on features that are disabled: [FlavorFungibility]",
+				},
+			},
+		},
 		"TASFailedNodeReplacementFailFast requires TASFailedNodeReplacement": {
 			featureGateMap: map[string]bool{
 				string(TopologyAwareScheduling):          true,
