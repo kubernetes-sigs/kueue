@@ -321,6 +321,11 @@ metrics:
   # -- Prometheus namespace
   prometheusNamespace: monitoring
   serviceMonitor:
+    # -- Create a dedicated `<fullname>-metrics-scraper` ServiceAccount with a long-lived token Secret
+    # and a ClusterRoleBinding to the `<fullname>-metrics-reader` ClusterRole when `enablePrometheus` is true.
+    # The ServiceMonitor then authenticates with that token instead of `bearerTokenFile`.
+    # Cannot be combined with a non-empty `authorization`.
+    createServiceAccount: false
     # -- ServiceMonitor's authorization config referencing a Secret in the release namespace
     # (for example, `type: Bearer` and `credentials: {name: ..., key: ...}`).
     # When set, the ServiceMonitor renders `authorization` and omits `bearerTokenFile`.

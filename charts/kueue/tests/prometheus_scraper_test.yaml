@@ -1,0 +1,144 @@
+suite: test prometheus metrics scraper
+templates:
+  - prometheus/metrics_scraper_service_account.yaml
+  - prometheus/metrics_scraper_secret.yaml
+  - prometheus/metrics_scraper_role_binding.yaml
+tests:
+  - it: should not render the scraper resources by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not render the scraper resources when only createServiceAccount is enabled
+    set:
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not render the scraper resources when only enablePrometheus is set
+    set:
+      enablePrometheus: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should render a dedicated ServiceAccount
+    template: prometheus/metrics_scraper_service_account.yaml
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ServiceAccount
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-kueue-metrics-scraper
+      - equal:
+          path: metadata.namespace
+          value: NAMESPACE
+      - isSubset:
+          path: metadata.labels
+          content:
+            app.kubernetes.io/name: kueue
+            app.kubernetes.io/instance: RELEASE-NAME
+
+  - it: should render a same-name long-lived token Secret bound to the ServiceAccount
+    template: prometheus/metrics_scraper_secret.yaml
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Secret
+      - equal:
+          path: type
+          value: kubernetes.io/service-account-token
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-kueue-metrics-scraper
+      - equal:
+          path: metadata.namespace
+          value: NAMESPACE
+      - equal:
+          path: metadata.annotations["kubernetes.io/service-account.name"]
+          value: RELEASE-NAME-kueue-metrics-scraper
+      - isSubset:
+          path: metadata.labels
+          content:
+            app.kubernetes.io/name: kueue
+            app.kubernetes.io/instance: RELEASE-NAME
+
+  - it: should bind the ServiceAccount to the existing metrics-reader ClusterRole
+    template: prometheus/metrics_scraper_role_binding.yaml
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ClusterRoleBinding
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-kueue-metrics-scraper
+      - notExists:
+          path: metadata.namespace
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: RELEASE-NAME-kueue-metrics-reader
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: RELEASE-NAME-kueue-metrics-scraper
+              namespace: NAMESPACE
+      - isSubset:
+          path: metadata.labels
+          content:
+            app.kubernetes.io/name: kueue
+            app.kubernetes.io/instance: RELEASE-NAME
+
+  - it: should derive every scraper name from fullnameOverride
+    set:
+      enablePrometheus: true
+      fullnameOverride: custom-kueue
+      metrics:
+        serviceMonitor:
+          createServiceAccount: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: custom-kueue-metrics-scraper
+        template: prometheus/metrics_scraper_service_account.yaml
+      - equal:
+          path: metadata.name
+          value: custom-kueue-metrics-scraper
+        template: prometheus/metrics_scraper_secret.yaml
+      - equal:
+          path: metadata.annotations["kubernetes.io/service-account.name"]
+          value: custom-kueue-metrics-scraper
+        template: prometheus/metrics_scraper_secret.yaml
+      - equal:
+          path: roleRef.name
+          value: custom-kueue-metrics-reader
+        template: prometheus/metrics_scraper_role_binding.yaml
+      - equal:
+          path: subjects[0].name
+          value: custom-kueue-metrics-scraper
+        template: prometheus/metrics_scraper_role_binding.yaml

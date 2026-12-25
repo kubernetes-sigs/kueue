@@ -32,7 +32,16 @@ spec:
     - path: /metrics
       port: https
       scheme: https
+      {{- if .Values.metrics.serviceMonitor.createServiceAccount }}
       {{- if .Values.metrics.serviceMonitor.authorization }}
+      {{- fail "metrics.serviceMonitor.createServiceAccount cannot be combined with metrics.serviceMonitor.authorization" }}
+      {{- end }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: '{{ include "kueue.fullname" . }}-metrics-scraper'
+          key: token
+      {{- else if .Values.metrics.serviceMonitor.authorization }}
       authorization:
       {{- toYaml .Values.metrics.serviceMonitor.authorization | nindent 8 }}
       {{- else }}
