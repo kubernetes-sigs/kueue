@@ -57,6 +57,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
+	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -926,11 +927,11 @@ func (r *JobReconciler) finalizeWorkloads(ctx context.Context, key types.Namespa
 		if isComposable && !jobFound && wl.DeletionTimestamp.IsZero() && !workload.IsFinished(wl) {
 			// An empty composable job only means that its member Pods are gone. A
 			// live owner managed by Kueue can still recreate those Pods.
-			hasLiveOwner, err := r.hasLiveManagedOwner(ctx, wl)
+			owner, err := r.liveManagedOwner(ctx, wl)
 			if err != nil {
 				return err
 			}
-			if hasLiveOwner {
+			if owner != nil {
 				if err := r.clearAdmissionAfterEviction(ctx, job, wl); err != nil {
 					return fmt.Errorf("clearing admission for empty composable job: %w", err)
 				}
@@ -945,9 +946,11 @@ func (r *JobReconciler) finalizeWorkloads(ctx context.Context, key types.Namespa
 	return nil
 }
 
-func (r *JobReconciler) hasLiveManagedOwner(ctx context.Context, wl *kueue.Workload) (bool, error) {
+// liveManagedOwner returns the owner of the Workload that is managed by Kueue
+// and is not being deleted, or nil if there is none. Pod owners are skipped.
+func (r *JobReconciler) liveManagedOwner(ctx context.Context, wl *kueue.Workload) (client.Object, error) {
 	if !wl.DeletionTimestamp.IsZero() {
-		return false, nil
+		return nil, nil
 	}
 
 	for i := range wl.OwnerReferences {
@@ -963,14 +966,14 @@ func (r *JobReconciler) hasLiveManagedOwner(ctx context.Context, wl *kueue.Workl
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return false, err
+			return nil, err
 		}
 		if ownerObject.GetUID() == owner.UID && ownerObject.GetDeletionTimestamp() == nil {
-			return true, nil
+			return ownerObject, nil
 		}
 	}
 
-	return false, nil
+	return nil, nil
 }
 
 func (r *JobReconciler) clearAdmissionAfterEviction(ctx context.Context, job GenericJob, wl *kueue.Workload) error {
@@ -1090,7 +1093,50 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 }
 
 func (r *JobReconciler) shouldHandleDeletionOfDeactivatedWorkload(wl *kueue.Workload) bool {
-	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workload.IsEvictedDueToDeactivationByKueue(wl)
+	return shouldHandleDeletionOfDeactivatedWorkload(wl, r.workloadRetentionPolicy)
+}
+
+// deactivationRetentionRemaining returns the time left until the retention
+// period of a Workload deactivated by Kueue expires.
+func (r *JobReconciler) deactivationRetentionRemaining(wl *kueue.Workload) time.Duration {
+	return deactivationRetentionRemaining(wl, r.workloadRetentionPolicy, r.clock.Now())
+}
+
+// objectToDeleteAfterDeactivation returns the object to delete when the
+// deactivation retention period of the Workload has expired, or nil if nothing
+// can be deleted yet.
+func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job GenericJob, wl *kueue.Workload) (client.Object, error) {
+	if _, isComposable := job.(ComposableJob); !isComposable {
+		return job.Object(), nil
+	}
+	// The members of a composable job can belong to another object managed by
+	// Kueue, such as a StatefulSet or a LeaderWorkerSet, which recreates them
+	// when they are deleted. Delete that owner instead.
+	owner, err := r.liveManagedOwner(ctx, wl)
+	if err != nil {
+		return nil, err
+	}
+	if owner == nil {
+		return job.Object(), nil
+	}
+	gvk, err := apiutil.GVKForObject(owner, r.client.Scheme())
+	if err != nil {
+		return nil, err
+	}
+	if OwnerHasDeactivationRetentionReconciler(gvk) {
+		return nil, nil
+	}
+	var workloads kueue.WorkloadList
+	if err := r.client.List(ctx, &workloads,
+		client.InNamespace(owner.GetNamespace()),
+		client.MatchingFields{coreindexer.OwnerReferenceUID: string(owner.GetUID())},
+	); err != nil {
+		return nil, fmt.Errorf("listing Workloads owned by %s: %w", klog.KObj(owner), err)
+	}
+	if !CanDeleteOwnerAfterDeactivation(workloads.Items, false, r.workloadRetentionPolicy, r.clock.Now()) {
+		return nil, nil
+	}
+	return owner, nil
 }
 
 func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context, job GenericJob, wl *kueue.Workload) (time.Duration, error) {
@@ -1099,20 +1145,37 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 	}
 
 	log := ctrl.LoggerFrom(ctx)
-	evCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
-	requeueAfter := evCond.LastTransitionTime.Add(*r.workloadRetentionPolicy.AfterDeactivatedByKueue).Sub(r.clock.Now())
+	requeueAfter := r.deactivationRetentionRemaining(wl)
 
 	if requeueAfter <= 0 {
-		object := job.Object()
+		object, err := r.objectToDeleteAfterDeactivation(ctx, job, wl)
+		if err != nil {
+			return 0, err
+		}
+		if object == nil {
+			log.V(3).Info("Skipping deletion: the Workload owner has a Workload that is finished, being deleted, or not past the deactivation retention period")
+			return 0, nil
+		}
+		gvk, err := apiutil.GVKForObject(object, r.client.Scheme())
+		if err != nil {
+			return 0, err
+		}
 		log.V(4).Info(
 			"Deleting job: deactivation retention period expired",
+			"object", klog.KObj(object),
+			"objectKind", gvk.Kind,
 			"retention", *r.workloadRetentionPolicy.AfterDeactivatedByKueue,
 		)
-		if err := r.client.Delete(ctx, object, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		// The UID precondition keeps the delete from reaching an object that was
+		// recreated with the same name after it was read.
+		if err := r.client.Delete(ctx, object,
+			client.PropagationPolicy(metav1.DeletePropagationBackground),
+			client.Preconditions{UID: new(object.GetUID())},
+		); err != nil {
 			return 0, client.IgnoreNotFound(err)
 		}
 		r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonDeleted, "Deleted",
-			"Deleted job: deactivation retention period expired")
+			"Deleted: deactivation retention period expired")
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return 0, err
 		}

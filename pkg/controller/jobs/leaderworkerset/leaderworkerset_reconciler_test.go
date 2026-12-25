@@ -38,12 +38,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -57,6 +59,7 @@ import (
 	testingjobspod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
 var (
@@ -3593,6 +3596,165 @@ func TestReconciler(t *testing.T) {
 				t.Errorf("Unexpected events (-want/+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestReconcileDeletesOwnerAfterLastBlockingWorkloadIsRemoved(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+		UID(testLWS).
+		Replicas(1).
+		Queue("lq").
+		Obj()
+	deactivated := utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
+		JobUID(testLWS).
+		OwnerReference(gvk, testLWS, testLWS).
+		Active(false).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+	blocking := utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "1"), testNS).
+		JobUID(testLWS).
+		OwnerReference(gvk, testLWS, testLWS).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme)
+	kClient := clientBuilder.WithObjects(lws, deactivated, blocking).Build()
+	reconciler, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
+		jobframework.WithClock(fakeClock),
+		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Workloads: &configapi.WorkloadRetentionPolicy{
+				AfterDeactivatedByKueue: &metav1.Duration{Duration: time.Minute},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Creating the reconciler: %v", err)
+	}
+	request := reconcile.Request{Name: testLWS, Namespace: testNS}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("First Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(blocking), &kueue.Workload{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Blocking Workload still exists after the first reconcile: %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}); err != nil {
+		t.Fatalf("LeaderWorkerSet was deleted while the deactivated Workload remained: %v", err)
+	}
+
+	result, err := reconciler.Reconcile(ctx, request)
+	if err != nil {
+		t.Fatalf("Second Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != time.Minute {
+		t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, time.Minute)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}); err != nil {
+		t.Fatalf("LeaderWorkerSet was deleted before its deactivation retention period expired: %v", err)
+	}
+
+	fakeClock.Step(time.Minute)
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Third Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}); !apierrors.IsNotFound(err) {
+		t.Errorf("LeaderWorkerSet still exists after its last blocking Workload was removed and retention expired: %v", err)
+	}
+}
+
+func TestReconcileKeepsOwnerWhileExpectedWorkloadIsMissing(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+		UID(testLWS).
+		Replicas(2).
+		Queue("lq").
+		Obj()
+	expired := utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
+		JobUID(testLWS).
+		OwnerReference(gvk, testLWS, testLWS).
+		Active(false).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+	clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme)
+	kClient := clientBuilder.WithObjects(lws, expired).Build()
+	reconciler, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
+		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Workloads: &configapi.WorkloadRetentionPolicy{
+				AfterDeactivatedByKueue: &metav1.Duration{},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Creating the reconciler: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: testLWS, Namespace: testNS}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}); err != nil {
+		t.Errorf("LeaderWorkerSet was deleted while an expected Workload was missing: %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKey{Namespace: testNS, Name: GetWorkloadName(testLWS, testLWS, "1")}, &kueue.Workload{}); err != nil {
+		t.Errorf("Expected Workload was not recreated: %v", err)
+	}
+}
+
+func TestReconcileKeepsRemoteOwnerWhileExpectedWorkloadIsMissing(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+		UID("remote-uid").
+		Replicas(2).
+		Queue("lq").
+		Label(kueue.MultiKueueOriginLabel, "origin").
+		Annotation(kueue.MultiKueueOriginUIDAnnotation, "manager-uid").
+		Obj()
+	deactivated := utiltestingapi.MakeWorkload(GetWorkloadName("manager-uid", testLWS, "0"), testNS).
+		JobUID("manager-uid").
+		OwnerReference(gvk, testLWS, "remote-uid").
+		Active(false).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+	clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme)
+	kClient := clientBuilder.WithObjects(lws, deactivated).Build()
+	reconciler, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
+		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Workloads: &configapi.WorkloadRetentionPolicy{
+				AfterDeactivatedByKueue: &metav1.Duration{},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Creating the reconciler: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{Name: testLWS, Namespace: testNS}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(lws), &leaderworkersetv1.LeaderWorkerSet{}); err != nil {
+		t.Errorf("Remote LeaderWorkerSet was deleted while an expected Workload was missing: %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKey{Namespace: testNS, Name: GetWorkloadName("manager-uid", testLWS, "1")}, &kueue.Workload{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Remote Workload was created locally or an unexpected error occurred: %v", err)
 	}
 }
 

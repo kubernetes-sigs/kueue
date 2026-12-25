@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,7 +68,7 @@ const (
 	podBatchPeriod = time.Second
 )
 
-// +kubebuilder:rbac:groups="apps",resources=statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="apps",resources=statefulsets,verbs=get;list;watch;delete
 
 var (
 	_ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
@@ -85,6 +86,8 @@ type Reconciler struct {
 	annotationsToCopy            sets.Set[string]
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
+	clock                        clock.Clock
+	workloadRetentionPolicy      jobframework.WorkloadRetentionPolicy
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -122,6 +125,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 
+	var retentionRequeueAfter time.Duration
+	if sts != nil && wl != nil {
+		ownedByCurrentUID := false
+		for _, ownerReference := range wl.OwnerReferences {
+			if ownerReference.UID == sts.UID {
+				ownedByCurrentUID = true
+				break
+			}
+		}
+		if ownedByCurrentUID {
+			deleteOwner, requeueAfter := jobframework.EvaluateOwnerDeactivationRetention(
+				[]kueue.Workload{*wl}, false, r.workloadRetentionPolicy, r.clock.Now(),
+			)
+			if deleteOwner {
+				return ctrl.Result{}, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, sts, r.record)
+			}
+			retentionRequeueAfter = requeueAfter
+		}
+	}
+
 	// Reconciling pods and reconciling the Workload touch different objects, so
 	// one failing is no reason to abandon the other. A derived context would
 	// cancel it, and its own lookups would then fail as cancelled rather than
@@ -144,6 +167,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	if err := eg.Wait(); err != nil {
 		return ctrl.Result{}, err
+	}
+	if recheckAfter == 0 || (retentionRequeueAfter > 0 && retentionRequeueAfter < recheckAfter) {
+		recheckAfter = retentionRequeueAfter
 	}
 	if recheckAfter > 0 {
 		return ctrl.Result{RequeueAfter: recheckAfter}, nil
@@ -583,6 +609,8 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		annotationsToCopy:            options.AnnotationsToCopy,
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
+		clock:                        options.Clock,
+		workloadRetentionPolicy:      options.WorkloadRetentionPolicy,
 	}, nil
 }
 
