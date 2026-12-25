@@ -45,12 +45,6 @@ type priorityStats struct {
 	workloadWrites int
 }
 
-// anyError matches any non-nil error when used as the wantErr in a step.
-type anyError struct{}
-
-func (anyError) Error() string { return "any error" }
-func (anyError) Is(error) bool { return true }
-
 // TestUpdateWorkloadPriority checks batch resolution, partial-failure recovery,
 // and priority legality without changing workload queues.
 func TestUpdateWorkloadPriority(t *testing.T) {
@@ -157,7 +151,7 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 				utiltestingapi.MakeWorkload("pending", "ns").WorkloadPriorityClassRef("low").Priority(10).Obj(),
 			},
 			interceptors: countingWrites,
-			steps:        []step{{wantErr: anyError{}}},
+			steps:        []step{{wantErr: cmpopts.AnyError}},
 			want: map[string]wantWorkload{
 				"reserved": {refName: new("high"), priority: new(int32(100))},
 				"pending":  {refName: new("low"), priority: new(int32(10))},

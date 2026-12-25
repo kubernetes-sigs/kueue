@@ -1301,11 +1301,6 @@ func (e *missingPriorityClassError) Error() string { return e.err.Error() }
 
 func (e *missingPriorityClassError) Unwrap() error { return e.err }
 
-func (e *missingPriorityClassError) Is(target error) bool {
-	_, ok := target.(*missingPriorityClassError)
-	return ok
-}
-
 // deferMissingPriorityClass wraps a not found error from syncing the priority
 // as a missingPriorityClassError when one of wls reserved quota, and returns
 // any other error unchanged. A pending workload still stops the reconcile, so
@@ -1676,11 +1671,16 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
 		return err
 	}
 
-	if err := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, match), match); err != nil {
+	priorityErr := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, match), match)
+	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
+		return priorityErr
+	}
+
+	if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, match); err != nil {
 		return err
 	}
 
-	return UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, match)
+	return priorityErr
 }
 
 // UpdateAdmissionGatedBy propagates the AdmissionGatedBy annotation from the job object

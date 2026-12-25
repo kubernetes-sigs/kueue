@@ -4475,6 +4475,58 @@ func TestReconciler(t *testing.T) {
 			// the class is created.
 			wantErr: cmpopts.AnyError,
 		},
+		"a running job whose label names a missing WorkloadPriorityClass still updates WaitForPodsReady of its workload": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(200))}).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadPodsReady,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadWaitForStart,
+						Message: "Not all pods are ready or succeeded",
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    jobframework.ReasonUpdatedWorkload,
+					Message:   "Updated workload spec WaitForPodsReady to timeoutSeconds=200",
+				},
+			},
+			wantErr: cmpopts.AnyError,
+		},
 		// Once the workload is finished, the missing class no longer fails the
 		// reconcile, so the completed job stops retrying.
 		"a completed job whose label names a missing WorkloadPriorityClass does not fail once its workload is finished": {
