@@ -43,20 +43,31 @@ func deactivationRetentionRemaining(wl *kueue.Workload, retention WorkloadRetent
 	return evCond.LastTransitionTime.Add(*retention.AfterDeactivatedByKueue).Sub(now)
 }
 
+// EvaluateOwnerDeactivationRetention reports whether the owner can be deleted,
+// or how soon to recheck when all its Workloads are waiting for retention to expire.
+func EvaluateOwnerDeactivationRetention(ownerWorkloads []kueue.Workload, expectedWorkloadsMissing bool, retention WorkloadRetentionPolicy, now time.Time) (bool, time.Duration) {
+	if expectedWorkloadsMissing || len(ownerWorkloads) == 0 {
+		return false, 0
+	}
+	var requeueAfter time.Duration
+	for i := range ownerWorkloads {
+		wl := &ownerWorkloads[i]
+		if workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() || !shouldHandleDeletionOfDeactivatedWorkload(wl, retention) {
+			return false, 0
+		}
+		remaining := deactivationRetentionRemaining(wl, retention, now)
+		if remaining > 0 && (requeueAfter == 0 || remaining < requeueAfter) {
+			requeueAfter = remaining
+		}
+	}
+	return requeueAfter == 0, requeueAfter
+}
+
 // CanDeleteOwnerAfterDeactivation reports whether all owner Workloads have exceeded
 // the deactivation retention period and no expected Workload is missing.
 func CanDeleteOwnerAfterDeactivation(ownerWorkloads []kueue.Workload, expectedWorkloadsMissing bool, retention WorkloadRetentionPolicy, now time.Time) bool {
-	if expectedWorkloadsMissing || len(ownerWorkloads) == 0 {
-		return false
-	}
-	for i := range ownerWorkloads {
-		wl := &ownerWorkloads[i]
-		if workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() ||
-			!shouldHandleDeletionOfDeactivatedWorkload(wl, retention) || deactivationRetentionRemaining(wl, retention, now) > 0 {
-			return false
-		}
-	}
-	return true
+	deleteOwner, _ := EvaluateOwnerDeactivationRetention(ownerWorkloads, expectedWorkloadsMissing, retention, now)
+	return deleteOwner
 }
 
 // OwnerHasDeactivationRetentionReconciler reports whether the owner's reconciler
@@ -83,7 +94,7 @@ func DeleteOwnerAfterDeactivation(ctx context.Context, c client.Client, owner cl
 	)
 	if err := c.Delete(ctx, owner,
 		client.PropagationPolicy(metav1.DeletePropagationBackground),
-		client.Preconditions{UID: new(owner.GetUID())},
+		client.Preconditions{UID: new(owner.GetUID()), ResourceVersion: new(owner.GetResourceVersion())},
 	); err != nil {
 		return client.IgnoreNotFound(err)
 	}

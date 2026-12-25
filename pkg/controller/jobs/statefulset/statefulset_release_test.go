@@ -343,6 +343,7 @@ func TestScaleDownWaitsForActiveOwnedPods(t *testing.T) {
 
 func TestReconcileDeletesOwnerAfterDeactivationRetention(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
 	ctx := t.Context()
 	sts := statefulsettesting.MakeStatefulSet("sts", "ns").UID("sts-uid").Replicas(1).Queue("lq").Obj()
 	wl := utiltestingapi.MakeWorkload(GetWorkloadName(sts.UID, sts.Name), sts.Namespace).
@@ -357,6 +358,63 @@ func TestReconcileDeletesOwnerAfterDeactivationRetention(t *testing.T) {
 		}).
 		Obj()
 	clientBuilder := utiltesting.NewClientBuilder().WithObjects(sts, wl)
+	if err := SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+		t.Fatalf("SetupIndexes() error = %v", err)
+	}
+	kClient := clientBuilder.Build()
+	r, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
+		jobframework.WithClock(fakeClock),
+		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+			Workloads: &configapi.WorkloadRetentionPolicy{
+				AfterDeactivatedByKueue: &metav1.Duration{Duration: time.Minute},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewReconciler() error = %v", err)
+	}
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(sts)}
+
+	result, err := r.Reconcile(ctx, request)
+	if err != nil {
+		t.Fatalf("First Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != time.Minute {
+		t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, time.Minute)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}); err != nil {
+		t.Fatalf("StatefulSet was deleted before its deactivation retention period expired: %v", err)
+	}
+
+	fakeClock.Step(time.Minute)
+	if _, err := r.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Second Reconcile() error = %v", err)
+	}
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
+		t.Errorf("StatefulSet still exists after its deactivation retention period expired: %v", err)
+	}
+}
+
+func TestReconcileKeepsOwnerForWorkloadFromPreviousUID(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.DisableStatefulSetWorkloadNameFallback, false)
+	now := time.Now().Truncate(time.Second)
+	ctx := t.Context()
+	sts := statefulsettesting.MakeStatefulSet("sts", "ns").UID("new-uid").Replicas(1).Queue("lq").Obj()
+	wl := utiltestingapi.MakeWorkload(GetWorkloadName("", sts.Name), sts.Namespace).
+		Queue("lq").
+		OwnerReference(gvk, sts.Name, "old-uid").
+		Active(false).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+	clientBuilder := utiltesting.NewClientBuilder().WithObjects(sts, wl)
+	if err := SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+		t.Fatalf("SetupIndexes() error = %v", err)
+	}
 	kClient := clientBuilder.Build()
 	r, err := NewReconciler(ctx, kClient, utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
 		jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
@@ -372,8 +430,8 @@ func TestReconcileDeletesOwnerAfterDeactivationRetention(t *testing.T) {
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(sts)}); err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if err := kClient.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
-		t.Errorf("StatefulSet still exists after its deactivation retention period expired: %v", err)
+	if err := kClient.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}); err != nil {
+		t.Errorf("StatefulSet was deleted using a Workload from its previous UID: %v", err)
 	}
 }
 

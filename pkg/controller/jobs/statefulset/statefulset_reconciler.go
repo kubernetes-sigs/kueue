@@ -125,10 +125,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 
-	if sts != nil && wl != nil && jobframework.CanDeleteOwnerAfterDeactivation(
-		[]kueue.Workload{*wl}, false, r.workloadRetentionPolicy, r.clock.Now(),
-	) {
-		return ctrl.Result{}, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, sts, r.record)
+	var retentionRequeueAfter time.Duration
+	if sts != nil && wl != nil {
+		ownedByCurrentUID := false
+		for _, ownerReference := range wl.OwnerReferences {
+			if ownerReference.UID == sts.UID {
+				ownedByCurrentUID = true
+				break
+			}
+		}
+		if ownedByCurrentUID {
+			deleteOwner, requeueAfter := jobframework.EvaluateOwnerDeactivationRetention(
+				[]kueue.Workload{*wl}, false, r.workloadRetentionPolicy, r.clock.Now(),
+			)
+			if deleteOwner {
+				return ctrl.Result{}, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, sts, r.record)
+			}
+			retentionRequeueAfter = requeueAfter
+		}
 	}
 
 	// Reconciling pods and reconciling the Workload touch different objects, so
@@ -153,6 +167,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	if err := eg.Wait(); err != nil {
 		return ctrl.Result{}, err
+	}
+	if recheckAfter == 0 || (retentionRequeueAfter > 0 && retentionRequeueAfter < recheckAfter) {
+		recheckAfter = retentionRequeueAfter
 	}
 	if recheckAfter > 0 {
 		return ctrl.Result{RequeueAfter: recheckAfter}, nil

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
@@ -172,12 +173,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return ctrl.Result{}, err
 	}
 
+	var retentionRequeueAfter time.Duration
 	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
 	if lws != nil {
-		ownerDeleted, err := r.reconcileWorkloads(ctx, lws)
+		ownerDeleted, requeueAfter, err := r.reconcileWorkloads(ctx, lws)
 		if err != nil || ownerDeleted {
 			return ctrl.Result{}, err
 		}
+		retentionRequeueAfter = requeueAfter
 	}
 
 	// Reconcile Pods only after reconciling workloads to ensure all workloads are recreated if needed.
@@ -186,7 +189,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: retentionRequeueAfter}, nil
 }
 
 func (r *Reconciler) getLeaderWorkerSet(ctx context.Context, req reconcile.Request) (*leaderworkersetv1.LeaderWorkerSet, error) {
@@ -221,7 +224,7 @@ func (r *Reconciler) getPods(ctx context.Context, req reconcile.Request) ([]core
 	return pods.Items, nil
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (bool, error) {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (bool, time.Duration, error) {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(4).Info("Reconcile LeaderWorkerSet Workloads")
 
@@ -229,15 +232,16 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 	if err := r.client.List(ctx, wlList, client.InNamespace(lws.GetNamespace()),
 		client.MatchingFields{indexer.OwnerReferenceUID: string(lws.GetUID())},
 	); err != nil {
-		return false, fmt.Errorf("listing Workloads: %w", err)
+		return false, 0, fmt.Errorf("listing Workloads: %w", err)
 	}
 
-	toCreate, toUpdate, toDelete, err := r.filterWorkloads(lws, wlList.Items)
+	toCreate, toUpdate, toDelete, expectedWorkloadsMissing, err := r.filterWorkloads(lws, wlList.Items)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	if jobframework.CanDeleteOwnerAfterDeactivation(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now()) {
-		return true, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, lws, r.record)
+	deleteOwner, requeueAfter := jobframework.EvaluateOwnerDeactivationRetention(wlList.Items, expectedWorkloadsMissing, r.workloadRetentionPolicy, r.clock.Now())
+	if deleteOwner {
+		return true, 0, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, lws, r.record)
 	}
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
@@ -273,7 +277,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 		})
 	})
 
-	return false, eg.Wait()
+	return false, requeueAfter, eg.Wait()
 }
 
 // filterWorkloads compares the desired state of a LeaderWorkerSet with existing workloads,
@@ -283,10 +287,11 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 // 1. A slice of workloads to be created (with name and index)
 // 2. A slice of workloads that may require updates
 // 3. A slice of Workload pointers to be deleted
+// 4. Whether an expected Workload is missing, including on a remote owner whose Workloads are synced by MultiKueue
 //
 // During rolling updates with maxSurge, status.Replicas may temporarily exceed spec.Replicas.
 // This function ensures workloads exist for all groups including surge replicas.
-func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, existingWorkloads []kueue.Workload) ([]workloadToCreate, []*kueue.Workload, []*kueue.Workload, error) {
+func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, existingWorkloads []kueue.Workload) ([]workloadToCreate, []*kueue.Workload, []*kueue.Workload, bool, error) {
 	var (
 		toCreate []workloadToCreate
 		toUpdate []*kueue.Workload
@@ -301,7 +306,7 @@ func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, exi
 	if lws.Status.Replicas > replicas {
 		surging, err := isRollingUpdateWithSurge(lws)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		if surging {
 			replicas = lws.Status.Replicas
@@ -311,17 +316,21 @@ func (r *Reconciler) filterWorkloads(lws *leaderworkersetv1.LeaderWorkerSet, exi
 	_, isMultiKueueRemote := lws.Labels[kueue.MultiKueueOriginLabel]
 
 	ownerUID := GetOwnerUID(lws)
+	expectedWorkloadsMissing := false
 	for i := range replicas {
 		workloadName := GetWorkloadName(ownerUID, lws.Name, fmt.Sprint(i))
 		if wl, ok := toDelete[workloadName]; ok {
 			toUpdate = append(toUpdate, wl)
 			delete(toDelete, workloadName)
-		} else if !isMultiKueueRemote {
-			toCreate = append(toCreate, workloadToCreate{name: workloadName, index: int(i)})
+		} else {
+			expectedWorkloadsMissing = true
+			if !isMultiKueueRemote {
+				toCreate = append(toCreate, workloadToCreate{name: workloadName, index: int(i)})
+			}
 		}
 	}
 
-	return toCreate, toUpdate, slices.Collect(maps.Values(toDelete)), nil
+	return toCreate, toUpdate, slices.Collect(maps.Values(toDelete)), expectedWorkloadsMissing, nil
 }
 
 // isRollingUpdateWithSurge reports whether the LeaderWorkerSet is rolling out

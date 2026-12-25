@@ -23,6 +23,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
@@ -170,24 +171,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Pods are reconciled after the Workloads, so that they join existing ones.
 	// A Workload that fails for one slice does not hold up the Pods of the
 	// others. A Pod of a slice without a Workload stays gated.
-	ownerDeleted, wlErr := r.reconcileWorkloads(ctx, ds, desired)
+	ownerDeleted, retentionRequeueAfter, wlErr := r.reconcileWorkloads(ctx, ds, desired)
 	if ownerDeleted {
 		return reconcile.Result{}, wlErr
 	}
-	return reconcile.Result{}, errors.Join(wlErr, r.reconcilePods(ctx, ds, desired))
+	return reconcile.Result{RequeueAfter: retentionRequeueAfter}, errors.Join(wlErr, r.reconcilePods(ctx, ds, desired))
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) (bool, error) {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedsetv1.DisaggregatedSet, desired []kueue.PodSet) (bool, time.Duration, error) {
 	wlList := &kueue.WorkloadList{}
 	if err := r.client.List(ctx, wlList, client.InNamespace(ds.Namespace),
 		client.MatchingFields{indexer.OwnerReferenceUID: string(ds.UID)},
 	); err != nil {
-		return false, fmt.Errorf("listing Workloads: %w", err)
+		return false, 0, fmt.Errorf("listing Workloads: %w", err)
 	}
 
 	toCreate, toUpdate, toRecover, toDelete := filterWorkloads(ds, wlList.Items)
-	if jobframework.CanDeleteOwnerAfterDeactivation(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now()) {
-		return true, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, ds, r.record)
+	deleteOwner, requeueAfter := jobframework.EvaluateOwnerDeactivationRetention(wlList.Items, len(toCreate) > 0, r.workloadRetentionPolicy, r.clock.Now())
+	if deleteOwner {
+		return true, 0, jobframework.DeleteOwnerAfterDeactivation(ctx, r.client, ds, r.record)
 	}
 
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
@@ -211,7 +213,7 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, ds *disaggregatedse
 			return r.deleteWorkload(ctx, ds, toDelete[i])
 		})
 	})
-	return false, eg.Wait()
+	return false, requeueAfter, eg.Wait()
 }
 
 // filterWorkloads compares the slices of a DisaggregatedSet with its existing
