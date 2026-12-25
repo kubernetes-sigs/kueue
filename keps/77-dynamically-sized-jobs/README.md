@@ -19,7 +19,9 @@
     - [Creation](#creation)
       - [Naming](#naming)
     - [Scale-up Batching](#scale-up-batching)
+      - [Scale-up Batching Configuration](#scale-up-batching-configuration)
       - [Spark Batch Size](#spark-batch-size)
+      - [Partial Replica Scale-up](#partial-replica-scale-up)
     - [Scheduling and Preemption](#scheduling-and-preemption)
       - [Preemption Disambiguation.](#preemption-disambiguation)
       - [Resource Flavors](#resource-flavors)
@@ -179,7 +181,8 @@ SparkApplication also requires the `ElasticJobsViaWorkloadSlicesForSparkApplicat
 see [Phase 4](#phase-4--sparkapplication-workloadslice-support-with-dynamic-allocation).
 
 `ElasticJobsViaWorkloadSlicesWithScaleUpBatching` requires `ElasticJobsViaWorkloadSlices`. Administrators enable it in
-the kueue-controller-manager feature-gate configuration.
+the kueue-controller-manager feature-gate configuration and tune it in the `scaleUpBatching` section of the Kueue
+`Configuration`, see [Scale-up Batching Configuration](#scale-up-batching-configuration).
 Restarting with the batching gate disabled restores immediate slice creation on the next reconciliation, including for
 jobs whose scale-up was delayed. Existing slices continue through their normal lifecycle.
 
@@ -241,9 +244,9 @@ Whereas, changing `generation: 2`: will result in a different name similar to: `
 
 #### Scale-up Batching
 
-The job framework supports optional batching of scale-up requests. A positive batch size enables batching for a job.
-Integrations can derive the batch size from framework-specific settings or provide a default. Jobs using a prebuilt
-Workload are excluded.
+The job framework supports optional batching of scale-up requests. Batching applies to a job when the administrator
+configuration sets a timeout and a batch size resolves for the job, see
+[Scale-up Batching Configuration](#scale-up-batching-configuration). Jobs using a prebuilt Workload are excluded.
 
 Batching is evaluated when a scale-up would create a replacement slice. The active slice is the newest unfinished,
 non-evicted slice owned by the job with `QuotaReserved=True`. Its granted count for each PodSet is the admission count,
@@ -251,9 +254,9 @@ capped at the slice's current requested count to account for in-place scale-down
 
 1. Calculate each PodSet's increase as its desired count minus its granted count. Ignore zero and negative increases.
 2. If any increase reaches the batch size, create the replacement immediately with the current desired counts.
-3. Otherwise, wait for the batching timeout (60 seconds by default), measured from the active slice's latest
-   `QuotaReserved=True` transition, then create the replacement with the desired counts observed at that time. Schedule
-   a reconciliation for the deferred request at the deadline so it proceeds even if no further Job or Pod event arrives.
+3. Otherwise, wait for the batching timeout, measured from the active slice's latest `QuotaReserved=True` transition,
+   then create the replacement with the desired counts observed at that time. Schedule a reconciliation for the
+   deferred request at the deadline so it proceeds even if no further Job or Pod event arrives.
 
 The deadline is based on quota reservation, not the first small increase. Further increases do not reset it. If the
 reservation is already older than the batching timeout, even a one-replica increase proceeds immediately. The timeout
@@ -263,18 +266,84 @@ While waiting, the active slice keeps its counts and reservation, running Pods c
 An existing replacement without quota is updated in place without a batching delay. Initial Workload creation and
 scale-down are not delayed.
 
+##### Scale-up Batching Configuration
+
+Batching has two inputs: the batch size and the batching timeout. Both settings are optional and ineffective while
+unset or 0, so an administrator opts in through the `scaleUpBatching` section of the Kueue `Configuration`:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+scaleUpBatching:
+  timeout: 60s
+  sparkBatchPercent: 50
+```
+
+```golang
+// ScaleUpBatching configures batching of small scale-up requests for elastic jobs.
+// It has no effect unless the ElasticJobsViaWorkloadSlicesWithScaleUpBatching feature gate is enabled.
+type ScaleUpBatching struct {
+	// Timeout is how long a scale-up below the batch size waits before Kueue creates the
+	// replacement WorkloadSlice. It is measured from the active slice's latest
+	// QuotaReserved=True transition. It applies to every framework. Unset or "0s" leaves
+	// batching ineffective.
+	// +optional
+	Timeout metav1.Duration `json:"timeout,omitempty"`
+
+	// SparkBatchPercent is the share of a SparkApplication's pending-Pod limit that forms a
+	// batch: batchSize = pendingLimit * SparkBatchPercent / 100, rounded down, see the Spark
+	// Batch Size section. Unset or 0 leaves SparkApplication unbatched.
+	// +optional
+	SparkBatchPercent int32 `json:"sparkBatchPercent,omitempty"`
+}
+```
+
+Batching applies to a job when the feature gate is enabled, the timeout is greater than 0, and a batch size greater
+than 0 resolves for the job. Kueue rejects a negative timeout or a `sparkBatchPercent` above 100 when the
+controller-manager starts, and reads the section at startup, so a change takes effect after a restart.
+
+An integration that implements `JobWithScaleUpBatching` resolves the batch size for its jobs from framework-specific
+settings, and clamps the result to what the job can still grow by. A job whose integration does not implement the
+interface is not batched. A batch size of 0 or less, or a timeout of 0, leaves the job unbatched, so a scale-up creates
+its replacement immediately:
+
+```golang
+// JobWithScaleUpBatching is an optional interface for integrations that resolve the batch size for
+// their jobs.
+type JobWithScaleUpBatching interface {
+	// ScaleUpBatchSize returns the batch size for the job, given the administrator configuration
+	// and the granted counts of the active slice, or 0 when the job is not batched.
+	ScaleUpBatchSize(cfg *configapi.ScaleUpBatching, granted workload.PodSetsCounts) int32
+}
+```
+
 ##### Spark Batch Size
 
-Spark supplies a batch size when `ElasticJobsViaWorkloadSlicesForSparkApplication` is enabled, the job is elastic,
-dynamic allocation is enabled, the driver has started. The user must set `spec.sparkConf["spark.kubernetes.allocation.maxPendingPods"]`
-to a positive integer. Missing or unsupported values disable batching for that application; Kueue does not substitute
-Spark's default value or reject the application.
+Spark resolves the batch size when `ElasticJobsViaWorkloadSlicesForSparkApplication` is enabled, the job is elastic,
+dynamic allocation is enabled, the driver has started, and `sparkBatchPercent` is greater than 0:
 
-By default, the batch size is `max(1, floor(maxPendingPods * 0.5))`. Using half of Spark's pending-Pod limit allows a
-batch to form before the driver reaches that limit. If a scale-up request remains below the threshold, Kueue creates
-its replacement when the 60-second default timeout expires.
+```go
+batchSize = max(1, min(sparkBatchPercent * min(maxPendingPods, 1000) / 100, maxExecutors - granted))
+// maxExecutors unset: no headroom clamp
+```
 
-For example, an elastic SparkApplication with dynamic allocation enabled can set:
+`maxPendingPods` is read from `spec.sparkConf["spark.kubernetes.allocation.maxPendingPods"]`; a missing value, or one
+that is not a positive integer, is read as Spark's default of `Int.MaxValue`, which the cap turns into 1000. The cap
+keeps an unset, invalid, or very large value from producing an unreachable batch size, and neither path lets a user
+opt out of batching by leaving `maxPendingPods` unset or out of range.
+
+`maxExecutors` is the dynamic allocation limit, read from `spec.dynamicAllocation.maxExecutors` or
+`spark.dynamicAllocation.maxExecutors` in `spec.sparkConf`; when it is unset no clamp applies. `granted` is the executor
+count the active slice was admitted with, the same baseline as the increase Kueue batches, so the clamp uses it: the
+increase never exceeds `maxExecutors - granted`, which keeps the batch size reachable. The floor of 1 applies after the
+clamp, so a small `maxPendingPods` or a headroom of 0 gives a batch size of 1, which publishes every increase
+immediately.
+
+When the derivation does not apply, because `sparkBatchPercent` is unset or 0, or because the application is not an
+elastic job with dynamic allocation and a started driver, the application is not batched.
+
+For example, with `sparkBatchPercent: 50` and `timeout: 60s`, an elastic SparkApplication with dynamic allocation
+enabled can set:
 
 ```yaml
 spec:
@@ -282,13 +351,31 @@ spec:
     spark.kubernetes.allocation.maxPendingPods: "100"
 ```
 
-With default settings, the batch size is 50. Starting from an admitted driver-only slice, if 50 additional executors
-arrive before each deadline and each replacement is promptly admitted, a ramp from 0 to 100 executors creates two
-replacement slices: at 50 and 100. These are three slices in total, including the initial slice. A slower ramp can reach
-the deadline first and create more slices.
+The batch size is 50. Starting from an admitted driver-only slice, if 50 additional executors arrive before each
+deadline and each replacement is promptly admitted, a ramp from 0 to 100 executors creates two replacement slices: at
+50 and 100. These are three slices in total, including the initial slice. A slower ramp can reach the deadline first
+and create more slices.
 
-Users select the batch size indirectly through this Spark setting, which also controls how many pending Pods the driver
-allows. The default fraction and timeout are controller behavior, not additional WorkloadSlice API fields.
+With `maxExecutors: 20` and the same `maxPendingPods: "100"`, the derived batch size of 50 is clamped to the headroom:
+from an admitted driver-only slice the headroom is 20, so a ramp from 0 to 20 executors creates one replacement, at 20.
+
+An application that does not set `maxPendingPods` uses the capped default of 1000, so with `sparkBatchPercent: 50`
+its batch size is 500.
+
+An application with `maxPendingPods: "1"` and `sparkBatchPercent: 50` derives 0, which the floor turns into 1: every
+executor increase is published immediately, so the application is not batched.
+
+Users select the batch size through these Spark settings, which also control how many pending Pods the driver allows.
+The batch share and the timeout are controller behavior configured through the Kueue `Configuration`, not additional
+WorkloadSlice API fields.
+
+##### Partial Replica Scale-up
+
+Batching exists to avoid frequent re-scheduling and the pressure it puts on the Kueue controller, and it reads only the
+previous scheduling round: the granted counts of the active slice. A scale-up probe of partial replica scale-up
+(`ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`, see
+[KEP-12100](../12100-partial-scaleup-for-elasticjob/README.md)) is batched like any other scale-up: it also waits for the
+batch size or the timeout.
 
 #### Scheduling and Preemption
 Kueue’s scheduler and preemptor components will be augmented to support workload slice processing, specifically by enforcing 
@@ -830,6 +917,28 @@ SparkApplication support is gated separately via `ElasticJobsViaWorkloadSlicesFo
 * [ ] Re-evaluate taking the executor count from the executor Pods, based on the discussion with the Spark operator
   community about exposing the current number of executors in the `SparkApplication` spec or status, as KubeRay
   does with the worker group `replicas` ([kubeflow/spark-operator#3283](https://github.com/kubeflow/spark-operator/issues/3283)).
+
+### `ElasticJobsViaWorkloadSlicesWithScaleUpBatching` Graduation Criteria
+
+Scale-up batching is gated separately via `ElasticJobsViaWorkloadSlicesWithScaleUpBatching`
+(requires `ElasticJobsViaWorkloadSlices`).
+
+#### Alpha
+
+* [ ] Batching in the job framework for elastic jobs, configured through the `scaleUpBatching` section of the Kueue
+  `Configuration` and ineffective while unset or 0.
+* [ ] `SparkApplication` is the only integration that derives a batch size, from
+  `spark.kubernetes.allocation.maxPendingPods` capped at 1000 and clamped to the remaining `maxExecutors` headroom.
+* [ ] Unit and integration tests for the threshold and the deadline.
+
+#### Beta
+
+* [ ] The feature gate is enabled by default.
+* [ ] More frameworks derive a batch size, or a default batch size is added for all frameworks.
+
+#### GA (Stable)
+
+* [ ] The feature gate is removed.
 
 ## Implementation History
 
