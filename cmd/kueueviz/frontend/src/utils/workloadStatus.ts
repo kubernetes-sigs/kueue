@@ -15,11 +15,7 @@ limitations under the License.
 */
 
 import { WorkloadConditionType, type Workload } from "../types";
-
-export const hasTrueCondition = (workload: Workload, type: WorkloadConditionType): boolean =>
-  (workload?.status?.conditions || []).some(
-    (condition) => condition.type === type && condition.status === "True"
-  );
+import { hasTrueCondition } from "./conditions";
 
 export type WorkloadDisplayStatus = "Finished" | "Admitted" | "QuotaReserved" | "Pending";
 
