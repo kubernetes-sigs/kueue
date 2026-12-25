@@ -40,6 +40,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -107,11 +108,15 @@ func (r *topologyReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 
 	if !topology.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(topology, kueue.ResourceInUseFinalizerName) {
+			// List from the informer, which already reflects a ResourceFlavor
+			// deletion when its event is handled. The TAS cache can lag behind.
+			var flavorList kueue.ResourceFlavorList
+			if err := r.client.List(ctx, &flavorList, client.MatchingFields{indexer.ResourceFlavorTopologyNameKey: topology.Name}); err != nil {
+				return ctrl.Result{}, err
+			}
 			var flavors []kueue.ResourceFlavorReference
-			for flName, flCache := range r.cache.CloneTASCache() {
-				if flCache.Topology() == kueue.TopologyReference(topology.Name) {
-					flavors = append(flavors, flName)
-				}
+			for i := range flavorList.Items {
+				flavors = append(flavors, kueue.ResourceFlavorReference(flavorList.Items[i].Name))
 			}
 			if len(flavors) != 0 {
 				log.V(3).Info("Topology is still in use", "resourceFlavors", flavors)
