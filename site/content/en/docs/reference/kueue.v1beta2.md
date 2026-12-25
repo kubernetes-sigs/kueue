@@ -1665,13 +1665,13 @@ to fit in current flavor.</li>
 require either preemption, borrowing, or both. The possible values are:</p>
 <ul>
 <li><code>BorrowingOverPreemption</code> (default): prefer to use borrowing rather than preemption
-when such a choice is possible. More technically it minimizes the borrowing distance
-in the cohort tree, and solves tie-breaks by preferring better preemption mode
-(reclaim over preemption within ClusterQueue).</li>
-<li><code>PreemptionOverBorrowing</code>: prefer to use preemption rather than borrowing
-when such a choice is possible.  More technically it optimizes the preemption mode
+when such a choice is possible. More technically it optimizes the preemption mode
 (reclaim over preemption within ClusterQueue), and solves tie-breaks by minimizing
 the borrowing distance in the cohort tree.</li>
+<li><code>PreemptionOverBorrowing</code>: prefer to use preemption rather than borrowing
+when such a choice is possible.  More technically it minimizes the borrowing distance
+in the cohort tree, and solves tie-breaks by preferring better preemption mode
+(reclaim over preemption within ClusterQueue).</li>
 </ul>
 </td>
 </tr>
