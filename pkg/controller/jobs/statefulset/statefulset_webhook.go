@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -149,7 +150,7 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, stsObj *appsv1.StatefulSe
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotation(sts.Object(), wh.maxTimeoutOnWorkload)...)
 
 	if features.Enabled(features.TopologyAwareScheduling) {
-		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &sts.Spec.Template.ObjectMeta)...)
+		allErrs = append(allErrs, validateTopologyRequest(sts)...)
 	}
 
 	return nil, allErrs.ToAggregate()
@@ -208,7 +209,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldStatefulSet.Object(), newStatefulSet.Object(), wh.maxTimeoutOnWorkload)...)
 
 	if features.Enabled(features.TopologyAwareScheduling) {
-		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &newStatefulSet.Spec.Template.ObjectMeta)...)
+		allErrs = append(allErrs, validateTopologyRequest(newStatefulSet)...)
 	}
 
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
@@ -270,6 +271,22 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 
 func (wh *Webhook) ValidateDelete(_ context.Context, _ *appsv1.StatefulSet) (warnings admission.Warnings, err error) {
 	return nil, nil
+}
+
+func validateTopologyRequest(sts *StatefulSet) field.ErrorList {
+	metaPath := specTemplatePath.Child("metadata")
+	allErrs := jobframeworktas.ValidateTASPodSetRequest(metaPath, &sts.Spec.Template.ObjectMeta)
+
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	// Any slice size exceeds zero replicas, so checking it would block scaling down to zero.
+	if replicas == 0 {
+		return allErrs
+	}
+	return append(allErrs, jobframeworktas.ValidateSliceSizeAnnotationUpperBound(
+		metaPath,
+		&sts.Spec.Template.ObjectMeta,
+		&kueue.PodSet{Count: replicas},
+	)...)
 }
 
 func GetWorkloadName(uid types.UID, statefulSetName string) string {
