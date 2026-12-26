@@ -1676,7 +1676,7 @@ func TestRestorePodSetsInfo(t *testing.T) {
 				},
 			},
 		},
-		"unmatched worker group name is skipped": {
+		"renamed worker group is restored by position": {
 			rayClusterSpec: &rayv1.RayClusterSpec{
 				HeadGroupSpec: rayv1.HeadGroupSpec{
 					Template: corev1.PodTemplateSpec{
@@ -1755,7 +1755,7 @@ func TestRestorePodSetsInfo(t *testing.T) {
 						GroupName: "group-b",
 						Template: corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{
-								Annotations: map[string]string{"example.com/group": "b", "kueue.x-k8s.io/workload": "wl"},
+								Annotations: map[string]string{"example.com/group": "c"},
 							},
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{Name: "worker-b"}},
