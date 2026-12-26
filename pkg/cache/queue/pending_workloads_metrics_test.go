@@ -378,6 +378,9 @@ func TestPendingDRADevicesMetricsAfterInflightRefresh(t *testing.T) {
 			if err := m.AddOrUpdateWorkload(ctx, log, wl, draCharge, workload.WithDRADeviceRequests(tc.refreshed)); err != nil {
 				t.Fatal(err)
 			}
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, filter); len(points) != 1 || points[0].Value != 4 {
+				t.Fatalf("Expected 4 devices after refresh while inflight, got %v", points)
+			}
 			if !m.RequeueWorkload(ctx, &head.Info, RequeueReasonGeneric, "") {
 				t.Fatal("expected workload to be requeued")
 			}

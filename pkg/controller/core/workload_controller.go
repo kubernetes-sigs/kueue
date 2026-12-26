@@ -1789,6 +1789,22 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 		r.cache.AddOrUpdateWorkload(ctx, log, wl)
 	}
 
+	// A relist can skip quota release and edits to the pending Workload before
+	// observing its next reservation. Recover metrics for changed references now
+	// even if the startup retry window has expired. Restore rechecks the cached
+	// version and preserves fresh requests published during the template lookup.
+	if r.cache.ResourceMetricsEnabled() && e.ObjectOld.UID == wl.UID &&
+		workload.HasActiveQuotaReservation(e.ObjectOld) && workload.HasActiveQuotaReservation(wl) &&
+		workload.HasResourceClaimTemplates(wl) &&
+		!workload.SameResourceClaimTemplateReferences(e.ObjectOld, wl) &&
+		r.cache.DRADeviceRequestsMissing(log, wl) {
+		if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil {
+			log.V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+		} else if len(reqs) > 0 {
+			r.cache.RestoreDRADeviceRequests(log, wl, reqs)
+		}
+	}
+
 	r.reconcileAfsPenaltiesOnUpdate(log, e, wl, active, status, prevStatus, e.ObjectOld.Spec.QueueName)
 	r.queues.QueueSecondPassIfNeeded(ctx, wl, 0)
 

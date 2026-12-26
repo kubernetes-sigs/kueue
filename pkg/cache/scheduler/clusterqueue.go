@@ -597,7 +597,8 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 	}
 	if old, exist := c.Workloads[k]; exist {
 		if old.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0 &&
-			len(old.DRADeviceRequests()) > 0 && workload.HasResourceClaimTemplates(w) {
+			len(old.DRADeviceRequests()) > 0 && workload.HasResourceClaimTemplates(w) &&
+			workload.SameResourceClaimTemplateReferences(old.Obj, w) {
 			wi.SetDRADeviceRequests(old.DRADeviceRequests())
 		}
 		c.deleteWorkload(log, k)

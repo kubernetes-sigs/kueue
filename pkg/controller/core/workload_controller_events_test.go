@@ -45,8 +45,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/dra"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -546,6 +549,182 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	}
 	if len(cachedMissingWI.DRADeviceRequests()) != 0 {
 		t.Errorf("Expected no DRA device requests for workload with missing template, got %v", cachedMissingWI.DRADeviceRequests())
+	}
+}
+
+func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	const (
+		logical corev1.ResourceName = "example.com/gpu"
+		classA                      = "class-a.example.com"
+		classB                      = "class-b.example.com"
+	)
+	oldRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classA, LogicalResource: logical, CountPerPod: 2}}
+	newRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classB, LogicalResource: logical, CountPerPod: 2}}
+	cases := map[string]struct {
+		newerTemplate       bool
+		readFailure         bool
+		preloaded           bool
+		advanceDuringLookup bool
+		wantBReads          int
+		wantRequests        []workload.DRADeviceRequest
+	}{
+		"recover new reservation":                     {wantBReads: 1, wantRequests: newRequests},
+		"leave newer template unknown":                {newerTemplate: true, wantBReads: 1},
+		"leave failed lookup unknown":                 {readFailure: true, wantBReads: 1},
+		"preserve already supplied requests":          {preloaded: true, wantRequests: newRequests},
+		"another cache version arrives during lookup": {advanceDuringLookup: true, wantBReads: 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.ClearClusterQueueDRADevicesReservedMetrics("dra-reconnect-cq") })
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now().Truncate(time.Second)
+			fakeClock := testingclock.NewFakeClock(now)
+			templateA := utiltesting.MakeResourceClaimTemplate("template-a", "ns").DeviceRequest("gpu", classA, 2).Obj()
+			templateA.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+			templateB := utiltesting.MakeResourceClaimTemplate("template-b", "ns").DeviceRequest("gpu", classB, 2).Obj()
+			templateB.CreationTimestamp = templateA.CreationTimestamp
+			if tc.newerTemplate {
+				templateB.CreationTimestamp = metav1.NewTime(now.Add(-30 * time.Minute))
+			}
+			cq := utiltestingapi.MakeClusterQueue("dra-reconnect-cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "5").Obj()).Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
+			bReads := 0
+			failReads := tc.readFailure
+			var cache *schdcache.Cache
+			var lookupWorkload *kueue.Workload
+			oldLabels := map[string]string{"cluster_queue": string(cq.Name), "device_class": classA, "flavor": "default", "replica_role": roletracker.RoleFollower}
+			newLabels := map[string]string{"cluster_queue": string(cq.Name), "device_class": classB, "flavor": "default", "replica_role": roletracker.RoleFollower}
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(templateA, templateB, testingdra.MakeDeviceClass(classA).Obj(), testingdra.MakeDeviceClass(classB).Obj(), cq, lq, flavor).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, isTemplate := obj.(*resourcev1.ResourceClaimTemplate); isTemplate && key == client.ObjectKeyFromObject(templateB) {
+							bReads++
+							if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 0 {
+								t.Errorf("Stale old-class gauge must be cleared before lookup, got %v", points)
+							}
+							if tc.advanceDuringLookup {
+								if !cache.AddOrUpdateWorkload(ctx, log, lookupWorkload) {
+									t.Fatal("expected a newer version to be cached during the template lookup")
+								}
+							}
+							if failReads {
+								return apierrors.NewServiceUnavailable("template cache not ready")
+							}
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).Build()
+			role := roletracker.NewFakeRoleTracker(roletracker.RoleFollower)
+			cache = schdcache.New(cl, schdcache.WithResourceMetrics(true), schdcache.WithRoleTracker(role))
+			cache.AddOrUpdateResourceFlavor(log, flavor)
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			queues := qcache.NewManagerForUnitTests(cl, cache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			if err := queues.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := queues.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatal(err)
+			}
+			mapper := dra.NewResourceMapper()
+			if err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{Name: logical, DeviceClassNames: []corev1.ResourceName{classA, classB}}}); err != nil {
+				t.Fatal(err)
+			}
+			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{}, WithDRAMapper(mapper),
+				WithWorkloadRoleTracker(role), func(r *WorkloadReconciler) { r.clock = fakeClock })
+			h := &workloadEventHandler{r: r, ctx: ctx}
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
+			reservation := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Assignment(logical, "default", "2").Obj()).Obj()
+			old := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").UID("uid").ResourceVersion("1").Generation(1).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "template-a").Obj()).
+				ReserveQuotaAt(reservation.DeepCopy(), now).AdmittedAt(true, now)
+			old.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+			checkRequests := func(wl *kueue.Workload, want []workload.DRADeviceRequest) {
+				t.Helper()
+				snapshot, err := cache.Snapshot(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wi := snapshot.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Workloads[workload.Key(wl)]
+				if wi == nil {
+					t.Fatal("expected cached quota reservation")
+				}
+				if wi.Obj.ResourceVersion != wl.ResourceVersion {
+					t.Errorf("Cached resourceVersion = %q, want %q", wi.Obj.ResourceVersion, wl.ResourceVersion)
+				}
+				if diff := cmp.Diff(want, wi.DRADeviceRequests()); diff != "" {
+					t.Errorf("Unexpected DRA requests (-want,+got):\n%s", diff)
+				}
+				if diff := cmp.Diff(wl.Status.Admission, wi.Obj.Status.Admission); diff != "" {
+					t.Errorf("Changed quota reservation (-want,+got):\n%s", diff)
+				}
+			}
+			h.Create(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: old.Obj()}, q)
+			checkRequests(old.Obj(), oldRequests)
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 2 {
+				t.Fatalf("Expected initial old-class gauge of 2, got %v", points)
+			}
+
+			fakeClock.Step(3 * time.Minute)
+			if !fakeClock.Now().After(r.draMetricRestoreDeadline) {
+				t.Fatal("expected startup restoration window to be over")
+			}
+			next := old.Clone().ResourceVersion("4").Generation(2).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "template-b").Obj()).
+				ReserveQuotaAt(reservation.DeepCopy(), fakeClock.Now()).AdmittedAt(true, fakeClock.Now()).Obj()
+			if tc.preloaded && !cache.AddOrUpdateWorkload(ctx, log, next, workload.WithDRADeviceRequests(newRequests)) {
+				t.Fatal("expected fresh requests to be in cache before event")
+			}
+			current := next
+			if tc.advanceDuringLookup {
+				lookupWorkload = next.DeepCopy()
+				lookupWorkload.ResourceVersion = "5"
+				current = lookupWorkload
+			}
+			// A relist can skip the released quota and pending generations of this Workload.
+			h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: old.Obj(), ObjectNew: next}, q)
+			checkRequests(current, tc.wantRequests)
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 0 {
+				t.Errorf("Expected stale old-class gauge to be zero, got %v", points)
+			}
+			points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, newLabels)
+			if len(tc.wantRequests) == 0 {
+				if len(points) != 0 || !cache.DRADeviceRequestsMissing(log, current) {
+					t.Errorf("Unknown template must remain missing, got %v", points)
+				}
+			} else if len(points) != 1 || points[0].Value != 2 || cache.DRADeviceRequestsMissing(log, current) {
+				t.Errorf("Expected recovered new-class gauge of 2, got %v", points)
+			}
+			if bReads != tc.wantBReads {
+				t.Errorf("Template B lookups = %d, want %d", bReads, tc.wantBReads)
+			}
+
+			// Even if a failed template lookup becomes available, ordinary metadata
+			// updates do not restart the expired startup recovery window.
+			failReads = false
+			meta := current.DeepCopy()
+			meta.ResourceVersion = "6"
+			meta.Labels = map[string]string{"changed": "metadata"}
+			h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: current, ObjectNew: meta}, q)
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(meta)}
+			result, err := r.reconcileQuotaReserved(ctx, req, meta, true, lq, kueue.ClusterQueueReference(cq.Name))
+			if err != nil || result.RequeueAfter != 0 {
+				t.Fatalf("Unexpected post-startup quota reconciliation result: %v, %v", result, err)
+			}
+			checkRequests(meta, tc.wantRequests)
+			if bReads != tc.wantBReads {
+				t.Errorf("Unchanged references caused another lookup: got %d, want %d", bReads, tc.wantBReads)
+			}
+		})
 	}
 }
 

@@ -1523,6 +1523,29 @@ func HasResourceClaimTemplates(w *kueue.Workload) bool {
 	return false
 }
 
+// SameResourceClaimTemplateReferences compares the template references by PodSet
+// and claim name, independently of their order. A claim's name identifies its
+// generated ResourceClaim within the Pod, and multiple claims may use the same template.
+func SameResourceClaimTemplateReferences(a, b *kueue.Workload) bool {
+	type reference struct {
+		podSet       kueue.PodSetReference
+		claimName    string
+		templateName string
+	}
+	references := func(w *kueue.Workload) map[reference]int {
+		result := make(map[reference]int)
+		for _, ps := range w.Spec.PodSets {
+			for _, claim := range ps.Template.Spec.ResourceClaims {
+				if claim.ResourceClaimTemplateName != nil {
+					result[reference{podSet: ps.Name, claimName: claim.Name, templateName: *claim.ResourceClaimTemplateName}]++
+				}
+			}
+		}
+		return result
+	}
+	return maps.Equal(references(a), references(b))
+}
+
 // HasResourceClaim returns true if the workload has ResourceClaims.
 func HasResourceClaim(w *kueue.Workload) bool {
 	for _, ps := range w.Spec.PodSets {
