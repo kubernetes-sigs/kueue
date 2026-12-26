@@ -722,14 +722,25 @@ func (c *Cache) AddOrUpdateCohort(apiCohort *kueue.Cohort) error {
 	err := cohort.updateCohort(apiCohort, oldParent)
 	// The old tree loses this subtree even when the new parent closes a cycle.
 	c.reportMovedAdmittedActiveWorkloads(oldParent, cohort.Parent())
+	c.handleParentUpdate(oldParent)
 	if err != nil {
 		if errors.Is(err, ErrCohortHasCycle) {
 			c.updateClusterQueues(ctrl.Log.WithName("cache"))
 		}
 		return err
 	}
-	c.handleParentUpdate(oldParent)
-	c.updateCohortTreeAndInfoMetricsIfNoCycle(cohort)
+	// updateCohort has already updated the resources of the tree. The info metrics
+	// of the other nodes depend only on their parent and root, so they change only
+	// when the Cohort moved. That includes leaving a cycle. ClusterQueue status
+	// updates requeue the Cohort often, and recording the whole tree each time
+	// holds the cache lock for long in large trees.
+	root := cohort.getRootUnsafe()
+	if cohortNameOrEmpty(oldParent) != cohortNameOrEmpty(cohort.Parent()) {
+		c.recordTreeInfoMetrics(root, root)
+	} else {
+		c.recordCohortInfo(cohort, root)
+	}
+	c.reportTreeAdmittedActiveWorkloads(root)
 	if wasCyclic {
 		c.updateClusterQueues(ctrl.Log.WithName("cache"))
 	}
@@ -761,6 +772,8 @@ func (c *Cache) DeleteCohort(cohortName kueue.CohortReference) {
 	// We need to run update algorithm.
 	if cohort := c.hm.Cohort(cohortName); cohort != nil {
 		updateCohortResourceNode(cohort)
+		// The remaining Cohort is the new root of its children.
+		c.recordTreeInfoMetrics(cohort, cohort)
 		c.reportTreeAdmittedActiveWorkloads(cohort)
 	}
 

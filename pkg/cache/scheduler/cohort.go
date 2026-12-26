@@ -76,6 +76,14 @@ func (c *cohort) GetName() kueue.CohortReference {
 	return c.Name
 }
 
+// cohortNameOrEmpty returns the name of the Cohort, or "" if it is nil.
+func cohortNameOrEmpty(c *cohort) kueue.CohortReference {
+	if c == nil {
+		return ""
+	}
+	return c.Name
+}
+
 func (c *cohort) getRootUnsafe() *cohort {
 	if !c.HasParent() {
 		return c
