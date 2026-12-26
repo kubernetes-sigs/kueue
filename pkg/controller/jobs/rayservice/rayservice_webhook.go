@@ -128,7 +128,7 @@ var _ admission.Validator[*rayv1.RayService] = &RayServiceWebhook{}
 func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayService) (admission.Warnings, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("rayservice-webhook")
 	log.V(10).Info("Validating create")
-	validationErrs, err := w.validateCreate(ctx, obj, w.maxTimeoutOnWorkload)
+	validationErrs, err := w.validateCreate(ctx, nil, obj, w.maxTimeoutOnWorkload)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func isAnElasticJob(job *rayv1.RayService) bool {
 	return features.Enabled(features.ElasticJobsViaWorkloadSlices) && workloadslicing.Enabled(job.GetObjectMeta())
 }
 
-func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RayService, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
+func (w *RayServiceWebhook) validateCreate(ctx context.Context, oldJob, job *rayv1.RayService, maxTimeoutOnWorkload *metav1.Duration) (field.ErrorList, error) {
 	var allErrors field.ErrorList
 	kueueJob := (*RayService)(job)
 
@@ -159,7 +159,12 @@ func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RaySe
 
 		clusterSpec := &spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterConfig")
-		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
+		var rayClusterSpecErrors field.ErrorList
+		if oldJob != nil && (w.manageJobsWithoutQueueName || jobframework.QueueName((*RayService)(oldJob)) != "") {
+			rayClusterSpecErrors = raycluster.ValidateUpdate(oldJob, job, &oldJob.Spec.RayClusterSpec, clusterSpec, clusterSpecPath)
+		} else {
+			rayClusterSpecErrors = raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
+		}
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {
 			return allErrors, nil
@@ -214,7 +219,7 @@ func (w *RayServiceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 	log := ctrl.LoggerFrom(ctx).WithName("rayservice-webhook")
 	log.V(5).Info("Validating update")
 	allErrors := jobframework.ValidateJobOnUpdate(oldJob, newJob, w.queues.DefaultLocalQueueExist, w.maxTimeoutOnWorkload)
-	validationErrs, err := w.validateCreate(ctx, newObj, nil)
+	validationErrs, err := w.validateCreate(ctx, oldObj, newObj, nil)
 	if err != nil {
 		return nil, err
 	}
