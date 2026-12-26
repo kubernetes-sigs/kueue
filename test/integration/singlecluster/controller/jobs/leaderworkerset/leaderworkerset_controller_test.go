@@ -739,6 +739,24 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, childSTS)
 
+		// Wait for the controller to finish syncing all watches (including StatefulSet)
+		// and for its cache to observe both objects before deleting childSTS.
+		managedLWS := testinglws.MakeLeaderWorkerSet("managed-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, managedLWS)
+		managedWlKey := types.NamespacedName{
+			Name:      leaderworkerset.GetWorkloadName(managedLWS.UID, managedLWS.Name, "0"),
+			Namespace: ns.Name,
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, managedWlKey, &kueue.Workload{})).To(gomega.Succeed())
+			g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(unmanagedLWS), &leaderworkersetv1.LeaderWorkerSet{})).To(gomega.Succeed())
+			g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(childSTS), &appsv1.StatefulSet{})).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
 		ginkgo.By("Deleting the child StatefulSet of the unmanaged LeaderWorkerSet", func() {
 			gomega.Expect(k8sClient.Delete(ctx, childSTS)).To(gomega.Succeed())
 		})
@@ -785,6 +803,12 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			Gate(constants.SchedulingGateName, kueue.TopologySchedulingGate).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
+
+		// Wait for the controller cache to observe both objects before deleting childSTS.
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(childSTS), &appsv1.StatefulSet{})).To(gomega.Succeed())
+			g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("Deleting the child StatefulSet and verifying the DisaggregatedSet-suspended Pod remains gated", func() {
 			gomega.Expect(k8sClient.Delete(ctx, childSTS)).To(gomega.Succeed())
