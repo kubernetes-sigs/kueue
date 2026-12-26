@@ -254,11 +254,12 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 			} else {
 				// Block if workload is still being deleted (exists without OnHold).
 				// If the workload is on hold, it is intentionally kept alive during
-				// scale-to-zero and will be re-admitted on scale-up.
+				// scale-to-zero and will be re-admitted on scale-up. A deactivated
+				// workload is also kept, and stays deactivated after the scale-up.
 				_, wl, err := findWorkload(ctx, wh.client, (*appsv1.StatefulSet)(oldStatefulSet))
 				if err != nil {
 					return nil, err
-				} else if wl != nil && !workload.IsOnHold(wl) {
+				} else if wl != nil && !canScaleUpFromZero(wl) {
 					allErrs = append(allErrs, field.Forbidden(replicasPath, "workload from previous scale-down is still being deleted"))
 				}
 			}

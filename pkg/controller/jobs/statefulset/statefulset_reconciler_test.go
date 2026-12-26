@@ -133,6 +133,7 @@ func TestReconciler(t *testing.T) {
 	baseWl := utiltestingapi.MakeWorkload(GetWorkloadName("sts-uid", "sts"), "ns").UID("workload-uid").
 		Queue("lq").OwnerReference(gvk, "sts", "sts-uid")
 	onHold := metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: kueue.WorkloadOnHold}
+	deactivated := metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: kueue.WorkloadDeactivated}
 	pendingEvaluation := metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse,
 		Reason: kueue.WorkloadQuotaReservedReasonPendingEvaluation, Message: "Workload no longer on hold; waiting for quota reservation"}
 	noReservation := metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
@@ -175,6 +176,90 @@ func TestReconciler(t *testing.T) {
 			wantWorkloads: []kueue.Workload{*baseWl.Clone().
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).RequiredTopologyRequest(corev1.LabelHostname).Obj()).
 				Conditions(pendingEvaluation, noReservation).Obj()},
+		},
+		"resume refreshes the replica count of a deactivated workload and keeps it deactivated": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Active(false).
+				Condition(deactivated).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Active(false).
+				Condition(deactivated).Obj()},
+		},
+		"resume raises the replica count of a workload activated again before the reconcile": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(deactivated).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(deactivated).Obj()},
+		},
+		"resume lowers the replica count of a workload activated again before the reconcile": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(2).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(2).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(deactivated).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(deactivated).Obj()},
+		},
+		"resume keeps the replica count of a deactivated workload that still holds quota": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(3).Obj()).Obj(), now).
+				AdmittedAt(true, now).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(3).Obj()).Obj(), now).
+				AdmittedAt(true, now).Obj()},
 		},
 		"resume preserves topology when TAS is disabled": {
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
@@ -1837,13 +1922,13 @@ func TestReconciler(t *testing.T) {
 			},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").
-					PodSets(*indexedSinglePodSet.Obj()).
+					PodSets(*indexedPodSet.Obj()).
 					Queue("queue").
 					Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").
-					PodSets(*indexedSinglePodSet.Obj()).
+					PodSets(*indexedPodSet.Obj()).
 					Queue("queue").
 					OwnerReference(gvk, "sts", "sts-uid").
 					Annotation(controllerconstants.JobOwnerGVKAnnotation, gvk.String()).
