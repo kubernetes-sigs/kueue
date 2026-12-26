@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -47,6 +46,7 @@ import (
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
+	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -99,14 +99,13 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 		sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 		behavioral.MustCreate(ctx, k8sClient, sts)
 
-		before := successfulStatefulSetReconciles()
+		before := behavioral.SuccessfulReconciles("statefulset")
 		pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 			OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
 
 		ginkgo.By("Waiting for the Pod watch to complete reconciliation despite the StatefulSet event filter")
-		gomega.Eventually(successfulStatefulSetReconciles, behavioral.Timeout, behavioral.Interval).
-			Should(gomega.BeNumerically(">", before))
+		behavioral.ExpectSuccessfulReconcile("statefulset", before)
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var workloads kueue.WorkloadList
@@ -162,12 +161,11 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 			behavioral.MustCreate(ctx, k8sClient, sts)
 
-			before := successfulStatefulSetReconciles()
+			before := behavioral.SuccessfulReconciles("statefulset")
 			pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 				OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 			behavioral.MustCreate(ctx, k8sClient, pod)
-			gomega.Eventually(successfulStatefulSetReconciles, behavioral.Timeout, behavioral.Interval).
-				Should(gomega.BeNumerically(">", before))
+			behavioral.ExpectSuccessfulReconcile("statefulset", before)
 
 			gomega.Consistently(func(g gomega.Gomega) {
 				var workloads kueue.WorkloadList
@@ -262,6 +260,24 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
+	ginkgo.It("Should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+		sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue(lq.Name).Replicas(1).WorkloadPriorityClass("missing-wpc").Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+			behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, sts.Name, "missing-wpc")
+		})
+
+		ginkgo.By("checking the workload appears once the class is created", func() {
+			wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wpc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+			})
+			behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, types.NamespacedName{Name: statefulset.GetWorkloadName(sts.UID, sts.Name), Namespace: ns.Name})
+		})
+	})
+
 	// TODO(#17936): Remove this test when DisableStatefulSetWorkloadNameFallback is GAed and legacy fallback is removed.
 	ginkgo.It("Should find and use a pre-existing legacy workload instead of creating a new one when fallback is enabled", func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DisableStatefulSetWorkloadNameFallback, false)
@@ -328,6 +344,58 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: expectedWlName, Namespace: ns.Name}, wl)).Should(gomega.Succeed())
 			behavioral.MustHaveOwnerReference(g, wl.OwnerReferences, createdSTS, k8sClient.Scheme())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should update the Workload priority when the StatefulSet priority class changes", func() {
+		ginkgo.By("Creating a low priority WorkloadPriorityClass")
+		lowPriority := utiltestingapi.MakeWorkloadPriorityClass("low-" + ns.Name).PriorityValue(10).Obj()
+		behavioral.MustCreate(ctx, k8sClient, lowPriority)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lowPriority, true)
+		})
+
+		ginkgo.By("Creating a high priority WorkloadPriorityClass")
+		highPriority := utiltestingapi.MakeWorkloadPriorityClass("high-" + ns.Name).PriorityValue(100).Obj()
+		behavioral.MustCreate(ctx, k8sClient, highPriority)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, highPriority, true)
+		})
+
+		ginkgo.By("Creating a StatefulSet with the low priority class")
+		sts := testingstatefulset.MakeStatefulSet("test-sts", ns.Name).
+			Queue(lq.Name).
+			WorkloadPriorityClass(lowPriority.Name).
+			Request(corev1.ResourceCPU, "100m").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+		ginkgo.By("Checking that the Workload was created with the low priority class")
+		wlKey := types.NamespacedName{
+			Name:      statefulset.GetWorkloadName(sts.UID, sts.Name),
+			Namespace: ns.Name,
+		}
+		wl := &kueue.Workload{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Spec.PriorityClassRef).ShouldNot(gomega.BeNil())
+			g.Expect(wl.Spec.PriorityClassRef.Name).To(gomega.Equal(lowPriority.Name))
+			g.Expect(wl.Spec.Priority).To(gomega.Equal(new(int32(10))))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Updating the StatefulSet WorkloadPriorityClass label to high priority")
+		createdSTS := &appsv1.StatefulSet{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
+			createdSTS.Labels[controllerconstants.WorkloadPriorityClassLabel] = highPriority.Name
+			g.Expect(k8sClient.Update(ctx, createdSTS)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying the existing Workload uses the new priority")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Spec.PriorityClassRef).ShouldNot(gomega.BeNil())
+			g.Expect(wl.Spec.PriorityClassRef.Name).To(gomega.Equal(highPriority.Name))
+			g.Expect(wl.Spec.Priority).To(gomega.Equal(new(int32(100))))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -1198,32 +1266,6 @@ var _ = ginkgo.Describe("StatefulSet controller with annotationKeysToCopy", gink
 		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 })
-
-func successfulStatefulSetReconciles() float64 {
-	ginkgo.GinkgoHelper()
-	families, err := controllermetrics.Registry.Gather()
-	gomega.Expect(err).Should(gomega.Succeed())
-	for _, family := range families {
-		if family.GetName() != "controller_runtime_reconcile_total" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var controller, result string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "controller":
-					controller = label.GetValue()
-				case "result":
-					result = label.GetValue()
-				}
-			}
-			if controller == "statefulset" && result == "success" {
-				return metric.GetCounter().GetValue()
-			}
-		}
-	}
-	return 0
-}
 
 // createStatefulSetWithMetadataToCopyAndGetWorkload creates a StatefulSet carrying
 // both configured and unconfigured label and annotation keys, then returns the

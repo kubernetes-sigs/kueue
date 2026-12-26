@@ -22,37 +22,38 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func makeClusterQueue(name, cohort string, flavors ...string) *kueueapi.ClusterQueue {
-	var fq []kueueapi.FlavorQuotas
+func makeClusterQueue(name, cohort string, flavors ...string) *kueue.ClusterQueue {
+	var fq []kueue.FlavorQuotas
 	for _, f := range flavors {
-		fq = append(fq, kueueapi.FlavorQuotas{Name: kueueapi.ResourceFlavorReference(f)})
+		fq = append(fq, kueue.FlavorQuotas{Name: kueue.ResourceFlavorReference(f)})
 	}
-	cq := &kueueapi.ClusterQueue{
+	cq := &kueue.ClusterQueue{
 		Name: name,
-		Spec: kueueapi.ClusterQueueSpec{
-			CohortName: kueueapi.CohortReference(cohort),
+		Spec: kueue.ClusterQueueSpec{
+			CohortName: kueue.CohortReference(cohort),
 		},
 	}
 	if len(fq) > 0 {
-		cq.Spec.ResourceGroups = []kueueapi.ResourceGroup{{Flavors: fq}}
+		cq.Spec.ResourceGroups = []kueue.ResourceGroup{{Flavors: fq}}
 	}
 	return cq
 }
 
-func makeLocalQueue(namespace, name, clusterQueue string) *kueueapi.LocalQueue {
-	return &kueueapi.LocalQueue{
+func makeLocalQueue(namespace, name, clusterQueue string) *kueue.LocalQueue {
+	return &kueue.LocalQueue{
 		Namespace: namespace,
 		Name:      name,
-		Spec: kueueapi.LocalQueueSpec{
-			ClusterQueue: kueueapi.ClusterQueueReference(clusterQueue),
+		Spec: kueue.LocalQueueSpec{
+			ClusterQueue: kueue.ClusterQueueReference(clusterQueue),
 		},
 	}
 }
@@ -66,12 +67,13 @@ func listErrorFuncs(err error) *interceptor.Funcs {
 }
 
 func TestFetchClusterQueues(t *testing.T) {
+	errList := errors.New("boom")
 	tests := map[string]struct {
 		objs      []ctrlclient.Object
 		funcs     *interceptor.Funcs
 		wantNames []string
 		wantEmpty bool
-		wantErr   bool
+		wantErr   error
 	}{
 		"no cluster queues returns empty list": {
 			wantEmpty: true,
@@ -81,8 +83,8 @@ func TestFetchClusterQueues(t *testing.T) {
 			wantNames: []string{"cq-a", "cq-b"},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -91,8 +93,8 @@ func TestFetchClusterQueues(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 
 			got, err := h.fetchClusterQueues(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchClusterQueues() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchClusterQueues() error (-want,+got):\n%s", diff)
 			}
 			if tc.wantEmpty {
 				if diff := cmp.Diff([]map[string]any{}, got); diff != "" {

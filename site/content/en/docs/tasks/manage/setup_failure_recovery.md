@@ -1,7 +1,7 @@
 ---
 title: "Setup failure recovery"
 date: 2025-12-04
-weight: 12
+weight: 170
 description: >
   Configure failure recovery mechanisms to unblock workloads after a node outage.
 ---
@@ -9,7 +9,7 @@ description: >
 This describes how to configure the failure recovery mechanism that automatically transitions pods into the Failed phase when they are assigned to unreachable nodes and stuck terminating.
 This is especially relevant for `Job`-based workloads that
 specify [`podReplacementPolicy: Failed`](https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-replacement-policy),
-preventing the `Job` from making progress if such scenario occurrs.
+preventing the `Job` from making progress if such scenario occurs.
 
 Without the failure recovery controller, a node failure (e.g. network partition or a malfunction of the `kubelet`) results in the pods running on that node becoming stuck.
 The failure recovery mechanism unblocks workloads relying on pods being in a terminated state by forcefully moving them to the `Failed` phase after
@@ -42,7 +42,7 @@ spec:
   template:
     metadata:
       annotations:
-        kueue.x-k8s.io/safe-to-forcefully-delete: true
+        kueue.x-k8s.io/safe-to-forcefully-delete: "true"
     spec:
       # ...
 ```
@@ -71,7 +71,7 @@ kind create cluster --config hack/kind-cluster.yaml
 To install Kueue into the cluster and enable the `FailureRecoveryPolicy` feature gate, follow the Kueue [Installation](/docs/installation) guide.
 The guide assumes a single `ClusterQueue` and single `ResourceFlavor` setup, as described in the [Administer Cluster Quotas](/docs/tasks/manage/administer_cluster_quotas/#single-clusterqueue-and-single-resourceflavor-setup) guide.
 
-## 1. Create a Job with `podReplacementPolicy: Failed` and `kueue.x-k8s.io/safe-to-forcefully-delete: true`
+## 1. Create a Job with `podReplacementPolicy: Failed` and `kueue.x-k8s.io/safe-to-forcefully-delete: "true"`
 
 As an example, a `Job` with `podReplacementPolicy: Failed` will be used to clearly demonstrate how the mechanism benefits certain workload types.
 

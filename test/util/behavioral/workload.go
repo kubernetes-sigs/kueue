@@ -703,7 +703,7 @@ func DeleteWorkloadSliceAndAwaitDeletion(ctx context.Context, k8sClient client.C
 		if controllerutil.RemoveFinalizer(wl, kueue.ResourceInUseFinalizerName) {
 			g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, wl))).To(gomega.Succeed())
 		}
-		g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, wl))).To(gomega.BeTrue())
+		g.Expect(k8sClient.Get(ctx, key, wl)).To(utiltesting.BeNotFoundError())
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
 

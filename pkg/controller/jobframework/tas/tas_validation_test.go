@@ -141,7 +141,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeForbidden, Field: annotationsPath.Key(kueue.PodSetGroupName).String()}},
 		},
 		"valid: with podset-group-name when TASGroupedPodSetSlicing is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16}]`,
@@ -207,6 +206,30 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 				kueue.PodIndexOffsetAnnotation:          "invalid",
 			},
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: annotationsPath.Key(kueue.PodIndexOffsetAnnotation).String()}},
+		},
+		"valid: failed-node-with-succeeded-pods set to Keep": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+			},
+		},
+		"valid: failed-node-with-succeeded-pods set to Replace": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+			},
+		},
+		"invalid: unsupported failed-node-with-succeeded-pods value": {
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: "keep",
+			},
+			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeNotSupported, Field: annotationsPath.Key(kueue.PodSetFailedNodeWithSucceededPodsAnnotation).String()}},
+		},
+		"valid: unsupported failed-node-with-succeeded-pods value when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: false,
+			},
+			annotations: map[string]string{
+				kueue.PodSetFailedNodeWithSucceededPodsAnnotation: "keep",
+			},
 		},
 	}
 

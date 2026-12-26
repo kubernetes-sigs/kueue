@@ -829,10 +829,10 @@ var _ = ginkgo.Describe("LocalQueue counters across a stop", ginkgo.Label("contr
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 
 		lbls := map[string]string{"name": lq.Name, "namespace": lq.Namespace}
-		gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-			return append(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls),
-				testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)...)
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("removes the LocalQueue counters on delete when stopped under HoldAndDrain", func() {
@@ -850,10 +850,10 @@ var _ = ginkgo.Describe("LocalQueue counters across a stop", ginkgo.Label("contr
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 
 		lbls := map[string]string{"name": lq.Name, "namespace": lq.Namespace}
-		gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-			return append(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls),
-				testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)...)
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("removes the LocalQueue counters on delete when stopped under Hold and workload finishes while stopped", func() {
@@ -873,10 +873,10 @@ var _ = ginkgo.Describe("LocalQueue counters across a stop", ginkgo.Label("contr
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 
 		lbls := map[string]string{"name": lq.Name, "namespace": lq.Namespace}
-		gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-			return append(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls),
-				testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)...)
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueEvictedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueFinishedWorkloadsTotal, lbls)).To(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("keeps the LocalQueue counters while the LocalQueue is on Hold", func() {

@@ -1,7 +1,7 @@
 ---
 title: "Setup a MultiKueue environment"
 date: 2024-02-26
-weight: 9
+weight: 150
 description: >
   Additional steps needed to setup the multikueue clusters.
 ---
@@ -30,7 +30,19 @@ In other words, you should ensure that the worker cluster configuration mirrors 
 
 To create the sample queue setup in the `default` namespace, you can apply the following manifest:
 
-{{< include "examples/admin/single-clusterqueue-setup.yaml" "yaml" >}}
+{{< include "examples/multikueue/worker-setup.yaml" "yaml" >}}
+
+{{% alert title="Note" color="primary" %}}
+Consider enabling preemption with the `spec.preemption` field in the worker ClusterQueues
+that receive Workloads from the manager.
+The manager can reserve quota for a Workload that no worker can admit,
+because the free quota is fragmented across the workers.
+Preemption lets such a Workload preempt lower-priority Workloads on a worker.
+It does not help when the worker has no lower-priority Workloads to preempt,
+so the Workload can still stay pending.
+If the worker ClusterQueues share a cohort, also set `reclaimWithinCohort`
+so that they can reclaim the quota that other ClusterQueues borrow.
+{{% /alert %}}
 
 ### MultiKueue Specific Kubeconfig
 

@@ -86,6 +86,8 @@ type TASFlavorCache struct {
 
 	// wlUsage tracks the usage coming from workloads, so that we can make the
 	// usage removal indempotent - skip if it was not added.
+	// The lock of tasCache guards it: tasCache.updateWorkloadUsage changes it
+	// together with the reservations that tasCache lists for the same workloads.
 	wlUsage map[workload.Reference][]workload.TopologyDomainRequests
 
 	// nonTasUsageCache maintains the usage coming from non-TAS pods,

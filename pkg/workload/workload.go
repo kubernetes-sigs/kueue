@@ -781,7 +781,8 @@ func ReclaimableCounts(wl *kueue.Workload) PodSetsCounts {
 	})
 }
 
-func podSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
+// PodSetsCountsAfterReclaim returns the PodSet counts minus the reclaimable Pods when the ReclaimablePods gate is on.
+func PodSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
 	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	if !features.Enabled(features.ReclaimablePods) {
 		return totalCounts
@@ -830,7 +831,7 @@ func totalRequestsFromPodSets(wi *Info, info *InfoOptions) []PodSetResources {
 		return nil
 	}
 	res := make([]PodSetResources, 0, len(wl.Spec.PodSets))
-	currentCounts := podSetsCountsAfterReclaim(wl)
+	currentCounts := PodSetsCountsAfterReclaim(wl)
 	for i, ps := range wl.Spec.PodSets {
 		count := currentCounts[ps.Name]
 		setRes := PodSetResources{
@@ -871,7 +872,7 @@ func totalRequestsFromAdmission(wi *Info) []PodSetResources {
 		return nil
 	}
 	res := make([]PodSetResources, 0, len(wl.Spec.PodSets))
-	currentCounts := podSetsCountsAfterReclaim(wl)
+	currentCounts := PodSetsCountsAfterReclaim(wl)
 	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	for _, psa := range wl.Status.Admission.PodSetAssignments {
 		setRes := PodSetResources{
@@ -1057,7 +1058,7 @@ func QuotaReservedWaitTime(wl *kueue.Workload, clock clock.Clock) time.Duration 
 // in the specified ClusterQueue and updates the Workload status accordingly.
 //
 // Effects:
-//   - Sets w.Status.Admission to the provided admission.
+//   - Sets w.Status.Admission and clears the pending resource requests.
 //   - Adds or updates a Condition of type kueue.WorkloadQuotaReserved with
 //     Status=True, Reason="QuotaReserved", Message="Quota reserved in ClusterQueue <name>",
 //     and ObservedGeneration set to w.Generation. The message is truncated via
@@ -1077,6 +1078,11 @@ func SetQuotaReservation(w *kueue.Workload, admission *kueue.Admission, clock cl
 		ObservedGeneration: w.Generation,
 		LastTransitionTime: metav1.NewTime(clock.Now()),
 	})
+
+	if len(w.Status.ResourceRequests) > 0 {
+		w.Status.ResourceRequests = nil
+		changed = true
+	}
 
 	if resetActiveCondition(&w.Status.Conditions, w.Generation, kueue.WorkloadEvicted, reason, clock) {
 		changed = true
@@ -1112,7 +1118,7 @@ func resetActiveCondition(conds *[]metav1.Condition, gen int64, condType, reason
 // NeedsSecondPass checks if the second pass of scheduling is needed for the
 // workload.
 func NeedsSecondPass(w *kueue.Workload) bool {
-	if IsFinished(w) || IsEvicted(w) || !HasQuotaReservation(w) || IsOnHold(w) {
+	if !w.DeletionTimestamp.IsZero() || IsFinished(w) || IsEvicted(w) || !HasQuotaReservation(w) || IsOnHold(w) {
 		return false
 	}
 	return needsSecondPassForDelayedAssignment(w) || needsSecondPassAfterNodeFailure(w)
@@ -1388,7 +1394,7 @@ func IsActive(w *kueue.Workload) bool {
 
 // IsAdmissible returns true if the workload can be added to the queue.
 func IsAdmissible(w *kueue.Workload) bool {
-	return !HasAdmissionGate(w) && !IsFinished(w) && IsActive(w) && !HasQuotaReservation(w) && !IsOnHold(w) &&
+	return w.DeletionTimestamp.IsZero() && !HasAdmissionGate(w) && !IsFinished(w) && IsActive(w) && !HasQuotaReservation(w) && !IsOnHold(w) &&
 		!apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadWaitingForReplacementPods)
 }
 
@@ -1473,11 +1479,16 @@ func OwnedBySinglePod(w *kueue.Workload) bool {
 	if w == nil || len(w.OwnerReferences) != 1 {
 		return false
 	}
-	if w.Annotations[podconstants.IsGroupWorkloadAnnotationKey] == podconstants.IsGroupWorkloadAnnotationValue {
+	if IsGroupWorkload(w) {
 		return false
 	}
 	ref := w.OwnerReferences[0]
 	return ref.Kind == "Pod" && ref.APIVersion == "v1"
+}
+
+// IsGroupWorkload reports whether w is the Workload of a pod group.
+func IsGroupWorkload(w *kueue.Workload) bool {
+	return w.Annotations[podconstants.IsGroupWorkloadAnnotationKey] == podconstants.IsGroupWorkloadAnnotationValue
 }
 
 func HasUnhealthyNodes(w *kueue.Workload) bool {

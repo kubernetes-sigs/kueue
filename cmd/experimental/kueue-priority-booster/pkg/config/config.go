@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -25,6 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/yaml"
 )
+
+// ErrInvalidNegativeBoost is returned by Parse when timeSharing.negativeBoost is negative.
+var ErrInvalidNegativeBoost = errors.New("invalid timeSharing.negativeBoost")
 
 // TimeSharing groups the parameters that control the time-sharing mode
 // (no boost while admitted for Interval, then a negative boost of
@@ -80,6 +84,10 @@ type ParsedConfiguration struct {
 
 // Parse converts a Configuration into a ParsedConfiguration.
 func Parse(cfg Configuration) (*ParsedConfiguration, error) {
+	if cfg.TimeSharing.NegativeBoost < 0 {
+		return nil, fmt.Errorf("%w %d: must not be negative", ErrInvalidNegativeBoost, cfg.TimeSharing.NegativeBoost)
+	}
+
 	out := &ParsedConfiguration{
 		NegativeBoostValue:  cfg.TimeSharing.NegativeBoost,
 		MaxWorkloadPriority: cfg.MaxWorkloadPriority,

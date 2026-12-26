@@ -450,7 +450,7 @@ func addCPULimit(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	// Convert CPU limit to a Kubernetes-style unit
 	limitQuantity, err := resource.ParseQuantity(*cpuLimit)
 	if err != nil {
-		return fmt.Errorf("failed to parse CPU limit %s: %v", *cpuLimit, err)
+		return fmt.Errorf("failed to parse CPU limit %s: %w", *cpuLimit, err)
 	}
 
 	if pod.Spec.Containers[i].Resources.Limits == nil {
@@ -513,7 +513,7 @@ func addMemoryLimit(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	// Convert memory limit to a Kubernetes-style unit
 	limitQuantity, err := resource.ParseQuantity(sparkutil.ConvertJavaMemoryStringToK8sMemoryString(*memoryLimit))
 	if err != nil {
-		return fmt.Errorf("failed to parse memory limit %s: %v", *memoryLimit, err)
+		return fmt.Errorf("failed to parse memory limit %s: %w", *memoryLimit, err)
 	}
 
 	if pod.Spec.Containers[i].Resources.Limits == nil {

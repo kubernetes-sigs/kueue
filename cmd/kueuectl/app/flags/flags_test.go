@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/spf13/cobra"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 )
 
 func TestAddDryRunFlag(t *testing.T) {
@@ -39,5 +40,40 @@ func TestAddDryRunFlag(t *testing.T) {
 	}
 	if diff := cmp.Diff(cobra.ShellCompDirectiveNoFileComp, directive); diff != "" {
 		t.Errorf("Unexpected directive for dry-run (-want/+got):\n%s", diff)
+	}
+}
+
+func TestAddPrintFlags(t *testing.T) {
+	testCases := map[string]struct {
+		extraFormats []string
+		wantComps    []string
+	}{
+		"default formats": {
+			wantComps: genericclioptions.NewPrintFlags("").AllowedFormats(),
+		},
+		"with extra wide format": {
+			extraFormats: []string{"wide"},
+			wantComps:    append(genericclioptions.NewPrintFlags("").AllowedFormats(), "wide"),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			AddPrintFlags(cmd, genericclioptions.NewPrintFlags(""), tc.extraFormats...)
+
+			fn, found := cmd.GetFlagCompletionFunc("output")
+			if !found || fn == nil {
+				t.Fatalf("No completion function registered for output flag")
+			}
+
+			comps, directive := fn(cmd, nil, "")
+			if diff := cmp.Diff(tc.wantComps, comps); diff != "" {
+				t.Errorf("Unexpected completions for output (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(cobra.ShellCompDirectiveNoFileComp, directive); diff != "" {
+				t.Errorf("Unexpected directive for output (-want/+got):\n%s", diff)
+			}
+		})
 	}
 }

@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from 'react';
-import { render } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { vi } from 'vitest';
-import useWebSocket from '../useWebSocket';
+import { render } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { vi } from "vitest";
+import useWebSocket from "../hooks/useWebSocket";
 
 /**
  * Shared helpers for the component tests.
@@ -26,7 +25,7 @@ import useWebSocket from '../useWebSocket';
  * A test file using them must mock the hook itself, because vi.mock is hoisted
  * per file:
  *
- *   vi.mock('../useWebSocket', () => ({ default: vi.fn() }));
+ *   vi.mock('../hooks/useWebSocket', () => ({ default: vi.fn() }));
  */
 
 /**
@@ -41,7 +40,7 @@ export const mockWebSocket = (responses) => {
 };
 
 /** Renders a component without route params inside a router. */
-export const renderWithRouter = (ui, initialEntries = ['/']) =>
+export const renderWithRouter = (ui, initialEntries = ["/"]) =>
   render(<MemoryRouter initialEntries={initialEntries}>{ui}</MemoryRouter>);
 
 /** Renders a component at `path`, resolved against `url`, so useParams works. */

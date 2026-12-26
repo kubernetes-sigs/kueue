@@ -23,9 +23,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 const (
@@ -53,8 +53,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 
 				err := k8sClient.Create(ctx, pl)
 				if wantErrMessage != "" {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrMessage))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErrMessage))
 					return
 				}
 				gomega.Expect(err).To(gomega.Succeed())
@@ -76,8 +75,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 
 				err := k8sClient.Create(ctx, pl)
 				if wantErrMessage != "" {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrMessage))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErrMessage))
 					return
 				}
 				gomega.Expect(err).To(gomega.Succeed())
@@ -105,8 +103,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 			})
 
 			err := k8sClient.Create(ctx, pl)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring(windowSecondsMinErrorMessage))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(windowSecondsMinErrorMessage))
 		})
 
 		ginkgo.DescribeTable("Validate aggregation",
@@ -121,8 +118,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 
 				err := k8sClient.Create(ctx, pl)
 				if wantErrMessage != "" {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrMessage))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErrMessage))
 					return
 				}
 				gomega.Expect(err).To(gomega.Succeed())
@@ -151,8 +147,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 			})
 
 			err := k8sClient.Create(ctx, pl)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("Unsupported value"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("Unsupported value"))
 		})
 
 		ginkgo.It("Should disallow omitted aggregation", func() {
@@ -170,8 +165,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 			})
 
 			err := k8sClient.Create(ctx, pl)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.aggregation: Required value"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.aggregation: Required value"))
 		})
 	})
 
@@ -198,8 +192,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pl), &fetched)).To(gomega.Succeed())
 				fetched.Spec.Limit = -1
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(negativeValueErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(negativeValueErrorMessage))
 			})
 
 			ginkgo.By("Allowing an update that sets windowSeconds to 1 second", func() {
@@ -221,8 +214,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pl), &fetched)).To(gomega.Succeed())
 				fetched.Spec.WindowSeconds = 0
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.windowSeconds: Required value"))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.windowSeconds: Required value"))
 			})
 
 			ginkgo.By("Rejecting an update that sets negative windowSeconds", func() {
@@ -230,8 +222,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pl), &fetched)).To(gomega.Succeed())
 				fetched.Spec.WindowSeconds = -1
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(windowSecondsMinErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(windowSecondsMinErrorMessage))
 			})
 
 			ginkgo.By("Rejecting an update that sets windowSeconds larger than 7 days", func() {
@@ -239,8 +230,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pl), &fetched)).To(gomega.Succeed())
 				fetched.Spec.WindowSeconds = sevenDaysInSeconds + 1
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring(windowSecondsMaxErrorMessage))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(windowSecondsMaxErrorMessage))
 			})
 
 			ginkgo.By("Allowing an update that changes aggregation to another valid value", func() {
@@ -255,8 +245,7 @@ var _ = ginkgo.Describe("PreemptionLimit Validation", func() {
 				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pl), &fetched)).To(gomega.Succeed())
 				fetched.Spec.Aggregation = kueuealpha.PreemptionLimitAggregation("InvalidAggregation")
 				err := k8sClient.Update(ctx, &fetched)
-				gomega.Expect(err).To(utiltesting.BeInvalidError())
-				gomega.Expect(err.Error()).To(gomega.ContainSubstring("Unsupported value"))
+				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("Unsupported value"))
 			})
 		})
 	})

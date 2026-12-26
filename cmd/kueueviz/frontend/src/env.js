@@ -15,9 +15,7 @@ limitations under the License.
 */
 
 // Combine Vite's environment variables with window.env
-export const env = { 
+export const env = {
   ...import.meta.env,
-  ...(window['env'] || {})
-}
-
-
+  ...(window["env"] || {}),
+};

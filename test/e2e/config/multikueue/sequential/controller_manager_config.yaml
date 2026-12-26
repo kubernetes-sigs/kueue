@@ -19,7 +19,3 @@ integrations:
   frameworks:
   - "batch/job"
   - "pod"
-featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
-  

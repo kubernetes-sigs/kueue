@@ -1727,20 +1727,19 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 
 	active := workload.IsActive(wl)
 	wlKey := workload.Key(wl)
-	onHold := workload.IsOnHold(wl)
 
 	switch {
 	case status == workload.StatusFinished || !active:
 		r.handleFinishedOrInactiveWorkload(ctx, wl, wlKey, active, prevStatus, status)
 	case prevStatus == workload.StatusPending && status == workload.StatusPending:
-		r.handlePendingWorkload(ctx, wl, wlKey, onHold)
+		r.handlePendingWorkload(ctx, wl, wlKey)
 	case prevStatus == workload.StatusPending && (status == workload.StatusQuotaReserved || status == workload.StatusAdmitted):
 		r.queues.DeleteWorkload(log, wlKey)
 		if !r.cache.AddOrUpdateWorkload(ctx, log, wl) {
 			log.V(3).Info("Workload was not added to the scheduler cache")
 		}
 	case workload.FromQuotaReservedOrAdmittedToPending(prevStatus, status):
-		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey, onHold)
+		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey)
 	case shouldRequeueInadmissibleWorkloads(log, prevStatus, status, e.ObjectOld, wl):
 		// trigger the move of associated inadmissibleWorkloads, if there are any.
 		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
@@ -1820,7 +1819,6 @@ func (r *WorkloadReconciler) handlePendingWorkload(
 	ctx context.Context,
 	wl *kueue.Workload,
 	wlKey workload.Reference,
-	onHold bool,
 ) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1828,8 +1826,8 @@ func (r *WorkloadReconciler) handlePendingWorkload(
 	// scheduler assumption while the informer still reports pending.
 	r.cache.ObserveTASWorkloadIntent(wl)
 	switch {
-	case onHold:
-		log.V(3).Info("Removing workload from queue because it is on-hold")
+	case !workload.IsAdmissible(wl):
+		log.V(3).Info("Removing workload from queue because it is not admissible")
 		r.queues.DeleteWorkload(log, wlKey)
 	case r.needsDRAReconcile(ctx, wl):
 		log.V(3).Info("Skipping queue update for DRA workload - handled in Reconcile")
@@ -1845,7 +1843,6 @@ func (r *WorkloadReconciler) handleBackToPendingWorkload(
 	ctx context.Context,
 	objectOld, objectNew *kueue.Workload,
 	wlKey workload.Reference,
-	onHold bool,
 ) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1873,8 +1870,8 @@ func (r *WorkloadReconciler) handleBackToPendingWorkload(
 		// reconciler, we would execute it on every run, which might mess up the state.
 		if immediate {
 			switch {
-			case onHold:
-				log.V(3).Info("Skipping immediate requeue for on-hold workload")
+			case !workload.IsAdmissible(objectNew):
+				log.V(3).Info("Skipping immediate requeue for inadmissible workload")
 			case r.needsDRAReconcile(ctx, objectNew):
 				log.V(3).Info("Skipping immediate requeue for DRA workload - handled in Reconcile")
 			default:
@@ -1898,15 +1895,30 @@ func shouldRequeueInadmissibleWorkloads(
 	prevStatus, status string,
 	objectOld, objectNew *kueue.Workload,
 ) bool {
-	return (prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
-		!equality.Semantic.DeepEqual(objectOld.Status.ReclaimablePods, objectNew.Status.ReclaimablePods)) ||
-		(features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
-			workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(objectOld), workload.ExtractPodSetCountsFromWorkload(objectNew))) ||
-		(features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
-			workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) && objectNew.Status.Admission != nil &&
-			topologyAssignmentShrank(objectOld, objectNew)) ||
-		workload.PriorityChanged(log, objectOld, objectNew) ||
-		(features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew))
+	if prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
+		!equality.Semantic.DeepEqual(objectOld.Status.ReclaimablePods, objectNew.Status.ReclaimablePods) {
+		return true
+	}
+
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
+		workloadslicing.ScaledDown(
+			workload.ExtractPodSetCountsFromWorkload(objectOld),
+			workload.ExtractPodSetCountsFromWorkload(objectNew),
+		) {
+		return true
+	}
+
+	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
+		workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) &&
+		topologyAssignmentShrank(objectOld, objectNew) {
+		return true
+	}
+
+	if workload.PriorityChanged(log, objectOld, objectNew) {
+		return true
+	}
+
+	return features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew)
 }
 
 func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
@@ -1917,6 +1929,9 @@ func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
 }
 
 func topologyAssignmentShrank(oldWl, newWl *kueue.Workload) bool {
+	if oldWl.Status.Admission == nil || newWl.Status.Admission == nil {
+		return false
+	}
 	oldCounts := make(map[kueue.PodSetReference]int32, len(oldWl.Status.Admission.PodSetAssignments))
 	for _, psa := range oldWl.Status.Admission.PodSetAssignments {
 		oldCounts[psa.Name] = utiltas.CountPodsInAssignment(utiltas.InternalFrom(psa.TopologyAssignment))
@@ -2156,6 +2171,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 	wqh := &workloadQueueHandler{r: r}
 	deh := &draEventHandler{}
 	dch := &deviceClassHandler{r: r}
+	rcth := &resourceClaimTemplateHandler{r: r}
 	weh := &workloadEventHandler{r: r}
 	workloadSource := &workloadEventSource{
 		SyncingSource: r.cache.TrackInitialSync(source.TypedKind(mgr.GetCache(), &kueue.Workload{}, weh)),
@@ -2176,11 +2192,12 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 		Watches(&kueue.LocalQueue{}, wqh)
 	if features.Enabled(features.KueueDRAIntegration) {
 		if _, err := mgr.GetRESTMapper().RESTMapping(resourcev1.SchemeGroupVersion.WithKind("DeviceClass").GroupKind()); err != nil && apimeta.IsNoMatchError(err) {
-			r.logger().V(1).Info("DeviceClass API not available, skipping DeviceClass watcher")
+			r.logger().V(1).Info("DeviceClass API not available, skipping DeviceClass and ResourceClaimTemplate watchers")
 		} else if err != nil {
 			return err
 		} else {
-			bld = bld.Watches(&resourcev1.DeviceClass{}, dch)
+			bld = bld.Watches(&resourcev1.DeviceClass{}, dch).
+				Watches(&resourcev1.ResourceClaimTemplate{}, rcth)
 		}
 	}
 	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
@@ -2603,6 +2620,62 @@ func (r *WorkloadReconciler) GetDRAReconcileChannel() chan<- event.TypedGenericE
 	return r.draReconcileChannel
 }
 
+// resourceClaimTemplateHandler requeues pending Workloads when a ResourceClaimTemplate
+// they use is created, so that their DRA charge follows the new template.
+type resourceClaimTemplateHandler struct {
+	r *WorkloadReconciler
+}
+
+var _ handler.EventHandler = (*resourceClaimTemplateHandler)(nil)
+
+func (h *resourceClaimTemplateHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeuePendingWorkloadsUsing(ctx, q, e.Object)
+}
+
+// Update acts only on a new UID: the spec is immutable, and a relist can report
+// a recreated template as an update.
+func (h *resourceClaimTemplateHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetUID() != e.ObjectNew.GetUID() {
+		h.requeuePendingWorkloadsUsing(ctx, q, e.ObjectNew)
+	}
+}
+
+// Delete does nothing; a recreated template arrives as a Create or an Update.
+func (h *resourceClaimTemplateHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceClaimTemplateHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+// requeuePendingWorkloadsUsing skips Workloads whose Pods exist before admission:
+// the resource claim controller does not wait for scheduling gates, so some of
+// those Pods can already have claims from the old template.
+func (h *resourceClaimTemplateHandler) requeuePendingWorkloadsUsing(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], tmpl client.Object) {
+	log := h.r.logger().WithValues("resourceClaimTemplate", klog.KObj(tmpl))
+	lst := kueue.WorkloadList{}
+	err := h.r.client.List(ctx, &lst,
+		client.InNamespace(tmpl.GetNamespace()),
+		client.MatchingFields{
+			indexer.WorkloadResourceClaimTemplateKey: tmpl.GetName(),
+			indexer.WorkloadQuotaReservedKey:         string(metav1.ConditionFalse),
+		},
+	)
+	if err != nil {
+		log.Error(err, "Could not list workloads for ResourceClaimTemplate")
+		return
+	}
+	log.V(4).Info("Found pending workloads that use the ResourceClaimTemplate", "count", len(lst.Items))
+	for i := range lst.Items {
+		w := &lst.Items[i]
+		if workload.OwnedBySinglePod(w) || workload.IsGroupWorkload(w) || workloadslicing.ScaledUp(w) {
+			log.V(5).Info("Skipping workload whose Pods exist before admission", "workload", klog.KObj(w))
+			continue
+		}
+		log.V(3).Info("Requeuing workload after its ResourceClaimTemplate was created", "workload", klog.KObj(w))
+		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
+	}
+}
+
 type deviceClassHandler struct {
 	r *WorkloadReconciler
 }
@@ -2625,6 +2698,9 @@ func (h *deviceClassHandler) Create(ctx context.Context, e event.CreateEvent, q 
 // Update leaves the implicit extended resource name alone, since it derives from
 // the DeviceClass name, which cannot change.
 func (h *deviceClassHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+		h.requeuePendingWorkloadsWithClaimTemplates(ctx, q)
+	}
 	if !features.Enabled(features.KueueDRAIntegrationExtendedResource) {
 		return
 	}
@@ -2658,7 +2734,7 @@ func (h *deviceClassHandler) Generic(_ context.Context, _ event.GenericEvent, _ 
 }
 
 // requeuePendingWorkloadsWithClaimTemplates reconciles the pending Workloads that use ResourceClaimTemplates,
-// so that handleDRA checks again whether every DeviceClass their templates name exists.
+// so that handleDRA checks the DeviceClasses their templates name again.
 func (h *deviceClassHandler) requeuePendingWorkloadsWithClaimTemplates(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	log := h.r.logger()
 	lst := kueue.WorkloadList{}

@@ -80,6 +80,14 @@ func (j *preparedQueueChangeJob) PrepareQueueNameChange(wl *kueue.Workload) bool
 // TestReconcileGenericJobQueueAndPriority checks persisted states and write
 // boundaries, including admission interleaving and multi-slice retry ordering.
 func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
+	errWorkloadUpdateConflict := apierrors.NewConflict(kueue.Resource("workloads"), "workload", errors.New("test conflict"))
+	errMissingPriorityClass := apierrors.NewNotFound(kueue.Resource("workloadpriorityclasses"), "missing")
+	errQueueNameImmutable := apierrors.NewInvalid(
+		schema.GroupKind{Group: kueue.SchemeGroupVersion.Group, Kind: "Workload"},
+		"workload",
+		field.ErrorList{field.Forbidden(field.NewPath("spec", "queueName"), "queueName is immutable while workload quota reserved")},
+	)
+
 	cases := map[string]struct {
 		queue                  kueue.LocalQueueName
 		class                  string
@@ -93,9 +101,10 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 		retainedCurrentClass   bool
 		customHandler          string
 		conflict               bool
+		priorityClassGetErr    error
 		wantQueue              kueue.LocalQueueName
 		wantClass              string
-		wantErr                func(error) bool
+		wantErr                error
 		wantWrites             int
 	}{
 		"simultaneous queue and priority changes are written together": {
@@ -124,11 +133,11 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 		},
 		"conflict persists neither change": {
 			queue: "new-queue", class: "high", conflict: true,
-			wantQueue: "old-queue", wantClass: "low", wantErr: apierrors.IsConflict,
+			wantQueue: "old-queue", wantClass: "low", wantErr: errWorkloadUpdateConflict,
 		},
 		"missing priority class persists neither change": {
-			queue: "new-queue", class: "missing",
-			wantQueue: "old-queue", wantClass: "low", wantErr: apierrors.IsNotFound,
+			queue: "new-queue", class: "missing", priorityClassGetErr: errMissingPriorityClass,
+			wantQueue: "old-queue", wantClass: "low", wantErr: errMissingPriorityClass,
 		},
 		"running job does not move queues": {
 			queue: "new-queue", class: "high", running: true,
@@ -140,7 +149,7 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 		},
 		"illegal reserved queue change does not block legal priority change": {
 			queue: "new-queue", class: "high", reserved: true,
-			wantQueue: "old-queue", wantWrites: 1, wantErr: apierrors.IsInvalid,
+			wantQueue: "old-queue", wantWrites: 1, wantErr: errQueueNameImmutable,
 		},
 		"preempted workload without quota moves queue with priority": {
 			queue: "new-queue", class: "high", evicted: true, wantWrites: 1,
@@ -237,21 +246,23 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if _, ok := obj.(*kueue.WorkloadPriorityClass); ok {
 							classReads++
+							if tc.priorityClassGetErr != nil && key.Name == tc.class {
+								return tc.priorityClassGetErr
+							}
 						}
 						return c.Get(ctx, key, obj, opts...)
 					},
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if updated, ok := obj.(*kueue.Workload); ok {
 							if tc.conflict {
-								return apierrors.NewConflict(kueue.Resource("workloads"), updated.Name, errors.New("test conflict"))
+								return errWorkloadUpdateConflict
 							}
 							stored := &kueue.Workload{}
 							if err := c.Get(ctx, client.ObjectKeyFromObject(updated), stored); err != nil {
 								return err
 							}
 							if workload.HasQuotaReservation(stored) && stored.Spec.QueueName != updated.Spec.QueueName {
-								return apierrors.NewInvalid(schema.GroupKind{Group: kueue.SchemeGroupVersion.Group, Kind: "Workload"}, updated.Name,
-									field.ErrorList{field.Forbidden(field.NewPath("spec", "queueName"), "queueName is immutable while workload quota reserved")})
+								return errQueueNameImmutable
 							}
 						}
 						if err := c.Update(ctx, obj, opts...); err != nil {
@@ -283,12 +294,8 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 			cl := builder.Build()
 			rec := jobframework.NewReconciler(cl, &utiltesting.EventRecorder{})
 			_, err = rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}, genericJob)
-			if tc.wantErr != nil {
-				if !tc.wantErr(err) {
-					t.Fatalf("reconciling queue and priority: got %v, want the expected API error", err)
-				}
-			} else if err != nil {
-				t.Fatalf("reconciling queue and priority: %v", err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("reconciling queue and priority unexpected error (-want,+got):\n%s", diff)
 			}
 			want := wl.Spec.DeepCopy()
 			want.QueueName = tc.queue

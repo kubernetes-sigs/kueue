@@ -181,7 +181,7 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 <tr><td><code>kind</code><br/>string</td><td><code>MultiKueueCluster</code></td></tr>
     
   
-<tr><td><code>spec,omitempty,omitzero</code><br/>
+<tr><td><code>spec</code><br/>
 <a href="#kueue-x-k8s-io-v1beta2-MultiKueueClusterSpec"><code>MultiKueueClusterSpec</code></a>
 </td>
 <td>
@@ -369,7 +369,8 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 <td>
    <p>value represents the integer value of this workloadPriorityClass. This is the actual priority that workloads
 receive when jobs have the name of this class in their workloadPriorityClass label.
-Changing the value of workloadPriorityClass doesn't affect the priority of workloads that were already created.</p>
+Changing the value also updates the priority of existing workloads that reference this workloadPriorityClass,
+except MultiKueue workloads on worker clusters, which get their priority from the manager cluster.</p>
 </td>
 </tr>
 <tr><td><code>description</code><br/>
@@ -532,7 +533,7 @@ check.</p>
    <p>state of the admissionCheck, one of Pending, Ready, Retry, Rejected</p>
 </td>
 </tr>
-<tr><td><code>lastTransitionTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastTransitionTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>
@@ -1155,7 +1156,7 @@ feature gate is disabled.</p>
 <tbody>
     
   
-<tr><td><code>kubeConfig,omitempty,omitzero</code><br/>
+<tr><td><code>kubeConfig</code><br/>
 <a href="#kueue-x-k8s-io-v1beta2-KubeConfig"><code>KubeConfig</code></a>
 </td>
 <td>
@@ -1447,7 +1448,7 @@ Dynamic Quota Orchestration (DQO).</p>
 <tbody>
     
   
-<tr><td><code>orchestratorRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>orchestratorRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1beta2-EffectiveQuotaStatusOrchestratorRef"><code>EffectiveQuotaStatusOrchestratorRef</code></a>
 </td>
 <td>
@@ -2168,7 +2169,7 @@ Supported modes:</p>
 <tbody>
     
   
-<tr><td><code>clusters,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>clusters</code> <B>[Required]</B><br/>
 <code>[]string</code>
 </td>
 <td>
@@ -2902,7 +2903,7 @@ result in failure during workload admission.</p>
    <p>position of the preemption gate. One of</p>
 </td>
 </tr>
-<tr><td><code>lastTransitionTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastTransitionTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>
@@ -3050,7 +3051,9 @@ Check autoscaling.x-k8s.io ProvisioningRequestSpec.ProvisioningClassName for det
    <p>managedResources contains the list of resources managed by the autoscaling.</p>
 <p>If empty, all resources are considered managed.</p>
 <p>If not empty, the ProvisioningRequest will contain only the podsets that are
-requesting at least one of them.</p>
+requesting at least one of them. A podset that gets a device from a DRA
+ResourceClaimTemplate requests the logical resource name that
+deviceClassMappings in the Kueue Configuration maps the device class to.</p>
 <p>If none of the workloads podsets is requesting at least a managed resource,
 the workload is considered ready.</p>
 </td>

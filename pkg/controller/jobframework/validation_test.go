@@ -486,6 +486,7 @@ func TestValidateImmutablePodSpec(t *testing.T) {
 
 func TestValidateJobOnUpdate(t *testing.T) {
 	fieldString := field.NewPath("metadata").Child("labels").Key(constants.QueueLabel).String()
+	maxExecTimeField := field.NewPath("metadata").Child("labels").Key(constants.MaxExecTimeSecondsLabel).String()
 	testCases := map[string]struct {
 		oldJob               *batchv1.Job
 		newJob               *batchv1.Job
@@ -534,6 +535,82 @@ func TestValidateJobOnUpdate(t *testing.T) {
 		"unchanged invalid local queue name is allowed": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
+		},
+		"max exec time cannot be changed to zero on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "0").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time cannot be added with a non-numeric value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "NaN").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time cannot be changed beyond int32 on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "2147483648").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time can be changed to a valid value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "20").Suspend(true).Obj(),
+		},
+		"unchanged invalid max exec time is allowed on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "0").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "0").Suspend(true).Obj(),
+		},
+		"max exec time can be removed from a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+		},
+		"max exec time cannot be added with an empty value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time can be added with a valid value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+		},
+		"max exec time cannot be changed on a non-suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(false).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "20").Suspend(false).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time cannot be added with an empty value on a non-suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(false).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "").Suspend(false).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
 		},
 		"local queue label can be deleted if default queue does not exist": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("lq1").Suspend(true).Obj(),
@@ -627,14 +704,12 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
 		},
 		"prebuilt workload annotation valid on update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
 		},
 		"prebuilt workload label fallback valid on update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
 		},
 		"prebuilt workload same label and annotation on update, WorkloadIdentifierAnnotations enabled": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").
@@ -643,12 +718,10 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").
 				PrebuiltWorkloadLabel("workload-name").
 				PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload invalid label format with fallback on update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload name").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload name").Suspend(true).Obj(),
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
@@ -657,9 +730,8 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			},
 		},
 		"prebuilt workload invalid annotation format, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload name").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload name").Suspend(true).Obj(),
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
@@ -668,9 +740,8 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			},
 		},
 		"prebuilt workload annotation update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(true).Obj(),
 		},
 		"prebuilt workload annotation valid for long names > 63 chars when WorkloadIdentifierAnnotations disabled": {
 			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-that-is-very-long-and-exceeds-the-63-character-label-limit-value").Suspend(true).Obj(),
@@ -678,9 +749,8 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 		},
 		"prebuilt workload annotation update not suspended, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(false).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(false).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(false).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(false).Obj(),
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
@@ -689,14 +759,12 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			},
 		},
 		"prebuilt workload label to annotation update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name-new").Suspend(true).Obj(),
 		},
 		"prebuilt workload annotation to label update, WorkloadIdentifierAnnotations enabled": {
-			oldJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
-			newJob:       utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name-new").Suspend(true).Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadAnnotation("workload-name").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").PrebuiltWorkloadLabel("workload-name-new").Suspend(true).Obj(),
 		},
 		"do not treat JSON blocks with same content but different formatting as a change in WaitForPodsReady annotation": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").

@@ -25,8 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
-	"sigs.k8s.io/kueue/pkg/features"
-	testingutil "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
 var (
@@ -48,13 +47,13 @@ func TestSummarize(t *testing.T) {
 		},
 		"podDefaults": {
 			ranges: []corev1.LimitRange{
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Default", corev1.ResourceCPU, ar2.String()).
 					WithValue("DefaultRequest", corev1.ResourceCPU, ar500m.String()).
 					WithValue("DefaultRequest", corev1.ResourceMemory, ar1Gi.String()).
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Default", corev1.ResourceMemory, ar2Gi.String()).
 					WithValue("DefaultRequest", corev1.ResourceCPU, ar1.String()).
@@ -75,14 +74,14 @@ func TestSummarize(t *testing.T) {
 		},
 		"limits": {
 			ranges: []corev1.LimitRange{
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Max", corev1.ResourceCPU, ar2.String()).
 					WithValue("Min", corev1.ResourceCPU, ar500m.String()).
 					WithValue("Min", corev1.ResourceMemory, ar1Gi.String()).
 					WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, ar2.String()).
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Max", corev1.ResourceMemory, ar2Gi.String()).
 					WithValue("Min", corev1.ResourceCPU, ar1.String()).
@@ -121,22 +120,22 @@ func TestValidatePodSpec(t *testing.T) {
 	podSpecPath := field.NewPath("spec").Child("podSets").Index(0).Child("template").Child("spec")
 	podSpec := &corev1.PodSpec{
 		Containers: []corev1.Container{
-			*testingutil.MakeContainer().
+			*utiltesting.MakeContainer().
 				WithResourceReq(corev1.ResourceCPU, "1").
 				WithResourceReq(corev1.ResourceMemory, "2Gi").
 				WithResourceReq("example.com/mainContainerGpu", "2").
 				Obj(),
-			*testingutil.MakeContainer().
+			*utiltesting.MakeContainer().
 				WithResourceReq(corev1.ResourceCPU, "1.5").
 				WithResourceReq("example.com/gpu", "2").
 				Obj(),
 		},
 		InitContainers: []corev1.Container{
-			*testingutil.MakeContainer().
+			*utiltesting.MakeContainer().
 				WithResourceReq(corev1.ResourceCPU, "4").
 				WithResourceReq(corev1.ResourceMemory, "2Gi").
 				Obj(),
-			*testingutil.MakeContainer().
+			*utiltesting.MakeContainer().
 				WithResourceReq(corev1.ResourceCPU, "1.5").
 				WithResourceReq("example.com/gpu", "2").
 				WithResourceReq("example.com/initContainerGpu", "2").
@@ -157,7 +156,7 @@ func TestValidatePodSpec(t *testing.T) {
 			summary: Summary{},
 		},
 		"init container over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("Max", "example.com/initContainerGpu", "1").
 				Obj()),
@@ -170,7 +169,7 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"init container under": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("Min", "example.com/initContainerGpu", "3").
 				Obj()),
@@ -183,7 +182,7 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("Max", "example.com/mainContainerGpu", "1").
 				Obj()),
@@ -196,7 +195,7 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container under": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("Min", "example.com/mainContainerGpu", "3").
 				Obj()),
@@ -209,7 +208,7 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Max", corev1.ResourceCPU, "4").
 				Obj()),
@@ -218,7 +217,7 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod under": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Min", corev1.ResourceCPU, "6").
 				Obj()),
@@ -228,15 +227,15 @@ func TestValidatePodSpec(t *testing.T) {
 		},
 		"multiple": {
 			summary: Summarize(
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Max", corev1.ResourceCPU, "4").
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypeContainer).
 					WithValue("Min", "example.com/mainContainerGpu", "3").
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypeContainer).
 					WithValue("Max", "example.com/initContainerGpu", "1").
 					Obj(),
@@ -257,28 +256,28 @@ func TestValidatePodSpec(t *testing.T) {
 		},
 		"multiple valid": {
 			summary: Summarize(
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypePod).
 					WithValue("Max", corev1.ResourceCPU, "5").
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypeContainer).
 					WithValue("Min", "example.com/mainContainerGpu", "1").
 					Obj(),
-				*testingutil.MakeLimitRange("", "").
+				*utiltesting.MakeLimitRange("", "").
 					WithType(corev1.LimitTypeContainer).
 					WithValue("Max", "example.com/initContainerGpu", "2").
 					Obj(),
 			),
 		},
 		"container under with explicit zero": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("Min", "example.com/mainContainerGpu", "3").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq("example.com/mainContainerGpu", "0").
 						Obj(),
 				},
@@ -292,17 +291,17 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limits over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Max", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
@@ -313,20 +312,20 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limits over with sidecar": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Max", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				InitContainers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						AsSidecar().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1").
 						Obj(),
 				},
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
@@ -337,17 +336,17 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limits within max": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Max", corev1.ResourceCPU, "3").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
@@ -355,13 +354,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limits within max exclude overhead": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Max", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
@@ -372,13 +371,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod under with explicit zero": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("Min", corev1.ResourceCPU, "6").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "0").
 						Obj(),
 				},
@@ -392,14 +391,14 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceMemory, "2").
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "4").
 						WithResourceReq(corev1.ResourceMemory, "1Gi").
@@ -416,19 +415,19 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"init container limit to request ratio over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				InitContainers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "3").
 						Obj(),
 				},
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "2").
 						Obj(),
@@ -443,13 +442,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio over fractional max": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "1500m").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "2").
 						Obj(),
@@ -464,13 +463,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio equal to max": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1").
 						Obj(),
@@ -478,13 +477,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio equal to fractional max": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2.007").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "2007m").
 						Obj(),
@@ -492,13 +491,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio within max rounded up to milli": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2.0001").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "2001m").
 						Obj(),
@@ -506,13 +505,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio over max rounded up to milli": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2.0001").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "2002m").
 						Obj(),
@@ -527,13 +526,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio within max in whole units": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceMemory, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceMemory, "10Pi").
 						WithResourceLimit(corev1.ResourceMemory, "20Pi").
 						Obj(),
@@ -541,13 +540,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio over max in whole units": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceMemory, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceMemory, "10Pi").
 						WithResourceLimit(corev1.ResourceMemory, "30Pi").
 						Obj(),
@@ -562,23 +561,23 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"container limit to request ratio without limit": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypeContainer).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2").
 				Obj()),
 		},
 		"pod limit to request ratio over": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "1500m").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1").
 						Obj(),
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1").
 						Obj(),
@@ -589,13 +588,13 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limit to request ratio over exclude overhead": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "2").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "1").
 						WithResourceLimit(corev1.ResourceCPU, "4").
 						Obj(),
@@ -609,17 +608,17 @@ func TestValidatePodSpec(t *testing.T) {
 			},
 		},
 		"pod limit to request ratio within max": {
-			summary: Summarize(*testingutil.MakeLimitRange("", "").
+			summary: Summarize(*utiltesting.MakeLimitRange("", "").
 				WithType(corev1.LimitTypePod).
 				WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, "3").
 				Obj()),
 			podSpec: &corev1.PodSpec{
 				Containers: []corev1.Container{
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1500m").
 						Obj(),
-					*testingutil.MakeContainer().
+					*utiltesting.MakeContainer().
 						WithResourceReq(corev1.ResourceCPU, "500m").
 						WithResourceLimit(corev1.ResourceCPU, "1").
 						Obj(),
@@ -629,7 +628,6 @@ func TestValidatePodSpec(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, true)
 			ps := tc.podSpec
 			if ps == nil {
 				ps = podSpec

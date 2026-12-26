@@ -131,7 +131,7 @@ func TestWorkloadReconcilerPreservesDRAResourceSnapshotWhenQueueing(t *testing.T
 				t.Fatalf("queued Infos = %d, want 1", len(infos))
 			}
 			qty := infos[0].PodSpec(0).Containers[0].Resources.Requests[gpu]
-			if qty.Cmp(resource.MustParse("1")) != 0 {
+			if !qty.Equal(resource.MustParse("1")) {
 				t.Errorf("queued view uses %s GPU, but DRA processed 1", qty.String())
 			}
 			if got := infos[0].TotalRequests[0].Requests.ResourceValue("logical-gpu"); got.CmpInt64(1) != 0 {

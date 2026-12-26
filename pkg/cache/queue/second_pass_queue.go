@@ -50,6 +50,13 @@ func newSecondPassQueue() *secondPassQueue {
 	}
 }
 
+// hasReady checks for ready workloads without consuming them or including backoff timers.
+func (q *secondPassQueue) hasReady() bool {
+	q.RLock()
+	defer q.RUnlock()
+	return len(q.queued) != 0
+}
+
 // takeAllReady removes and returns all workloads currently queued for the second pass.
 func (q *secondPassQueue) takeAllReady() []workload.Info {
 	q.Lock()

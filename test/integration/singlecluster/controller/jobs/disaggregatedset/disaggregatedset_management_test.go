@@ -216,7 +216,6 @@ var _ = ginkgo.Describe("DisaggregatedSet management", ginkgo.Label("job:disaggr
 		})
 
 		ginkgo.It("should add the default WorkloadPriorityClass to a running DisaggregatedSet only after its roles are scaled to zero", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadPriorityClassDefaulting, true)
 			lq := utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
 			behavioral.MustCreate(ctx, k8sClient, lq)
 

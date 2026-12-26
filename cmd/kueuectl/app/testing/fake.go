@@ -17,7 +17,7 @@ limitations under the License.
 package testing
 
 import (
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
@@ -64,7 +64,7 @@ func (cg *TestClientGetter) WithNamespace(ns string) *TestClientGetter {
 	return cg
 }
 
-func (cg *TestClientGetter) WithRESTMapper(mapper meta.RESTMapper) *TestClientGetter {
+func (cg *TestClientGetter) WithRESTMapper(mapper apimeta.RESTMapper) *TestClientGetter {
 	cg.configFlags.WithRESTMapper(mapper)
 	return cg
 }

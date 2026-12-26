@@ -467,6 +467,82 @@ func TestPodSetsInfo(t *testing.T) {
 				},
 			},
 		},
+		"sets Keep for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsKeep).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when completions exceed parallelism": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Completions(2).Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Completions(2).SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when partial admission lowers parallelism below completions": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 2, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(2).Completions(4).
+				SetAnnotation(JobMinParallelismAnnotation, "2").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
+		"does not set Keep for an elastic Job": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices: true,
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 4, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Parallelism(4).Completions(4).
+				SetAnnotation(constants.ElasticJobAnnotation, "true").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 4}},
+		},
+		"preserves the user value for a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:     (*Job)(utiltestingjob.MakeJob("job", "ns").PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).Obj()),
+			runInfo: []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").
+				PodAnnotation(kueue.PodSetFailedNodeWithSucceededPodsAnnotation, kueue.PodSetFailedNodeWithSucceededPodsReplace).
+				SchedulingGate(kueue.TopologySchedulingGate).
+				Suspend(false).
+				Obj(),
+			restoreInfo: []podset.PodSetInfo{{Count: 1, Annotations: map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace}}},
+		},
+		"does not set Keep when TASKeepNodeWithSucceededPods is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: false,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1, SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").SchedulingGate(kueue.TopologySchedulingGate).Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
+		"does not set Keep when the PodSet does not use TAS": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job:             (*Job)(utiltestingjob.MakeJob("job", "ns").Obj()),
+			runInfo:         []podset.PodSetInfo{{Count: 1}},
+			wantUnsuspended: utiltestingjob.MakeJob("job", "ns").Suspend(false).Obj(),
+			restoreInfo:     []podset.PodSetInfo{{Count: 1}},
+		},
 		"noInfoOnRun": {
 			job: (*Job)(utiltestingjob.MakeJob("job", "ns").
 				Parallelism(5).
@@ -3803,7 +3879,7 @@ func TestReconciler(t *testing.T) {
 						controllerconsts.JobUIDLabel: "test-uid",
 					}).
 					Obj(),
-				*utiltestingapi.MakeWorkload("job-job-2e122", "ns").
+				*utiltestingapi.MakeWorkload("job-job-2e122ceb64", "ns").
 					Finalizers(kueue.ResourceInUseFinalizerName).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
 					Queue(localQueueName).
@@ -3830,7 +3906,7 @@ func TestReconciler(t *testing.T) {
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "CreatedWorkload",
-					Message:   "Created Workload: ns/job-job-2e122",
+					Message:   "Created Workload: ns/job-job-2e122ceb64",
 				},
 			},
 		},
@@ -4777,9 +4853,56 @@ func TestReconciler(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    "PrebuiltWorkloadHasAnotherController",
+					Message:   "Prebuilt workload \"ns/prebuilt-workload\" is controlled by Job \"other-job\" and cannot be used by this job. Select a different prebuilt workload",
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "Stopped",
 					Message:   "missing workload",
+				},
+			},
+			wantErr: jobframework.ErrPrebuiltWorkloadNotFound,
+		},
+		"when the prebuilt workload is owned by another object and the job is already suspended, a warning event is recorded": {
+			job: baseJobWrapper.
+				Clone().
+				PrebuiltWorkloadLabel("prebuilt-workload").
+				UID("test-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.
+				Clone().
+				PrebuiltWorkloadLabel("prebuilt-workload").
+				UID("test-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PriorityClass("test-pc").Obj()).
+					Queue("test-queue").
+					WorkloadPriorityClassRef("test-wpc").
+					Priority(100).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "other-job", "other-uid").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PriorityClass("test-pc").Obj()).
+					Queue("test-queue").
+					WorkloadPriorityClassRef("test-wpc").
+					Priority(100).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "other-job", "other-uid").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    "PrebuiltWorkloadHasAnotherController",
+					Message:   "Prebuilt workload \"ns/prebuilt-workload\" is controlled by Job \"other-job\" and cannot be used by this job. Select a different prebuilt workload",
 				},
 			},
 			wantErr: jobframework.ErrPrebuiltWorkloadNotFound,
@@ -4827,6 +4950,12 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    "PrebuiltWorkloadFinished",
+					Message:   "Prebuilt workload \"ns/prebuilt-workload\" is already finished and cannot be used by this job. Select a different prebuilt workload",
+				},
 				{
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
@@ -4946,9 +5075,66 @@ func TestReconciler(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				{
 					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    "PrebuiltWorkloadFinished",
+					Message:   "Prebuilt workload \"ns/slice-a\" is already finished and cannot be used by this job. Select a different prebuilt workload",
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
 					EventType: "Normal",
 					Reason:    "Stopped",
 					Message:   "missing workload",
+				},
+			},
+			wantErr: jobframework.ErrPrebuiltWorkloadNotFound,
+		},
+		"when the prebuilt workload is already finished and the job is already suspended, a warning event is recorded": {
+			job: baseJobWrapper.
+				Clone().
+				PrebuiltWorkloadLabel("prebuilt-workload").
+				UID("new-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.
+				Clone().
+				PrebuiltWorkloadLabel("prebuilt-workload").
+				UID("new-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PriorityClass("test-pc").Obj()).
+					Queue("test-queue").
+					WorkloadPriorityClassRef("test-wpc").
+					Priority(100).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadFinished,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadFinishedReasonSucceeded,
+						Message: "The workload is declared finished",
+					}).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").PriorityClass("test-pc").Obj()).
+					Queue("test-queue").
+					WorkloadPriorityClassRef("test-wpc").
+					Priority(100).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadFinished,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadFinishedReasonSucceeded,
+						Message: "The workload is declared finished",
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    "PrebuiltWorkloadFinished",
+					Message:   "Prebuilt workload \"ns/prebuilt-workload\" is already finished and cannot be used by this job. Select a different prebuilt workload",
 				},
 			},
 			wantErr: jobframework.ErrPrebuiltWorkloadNotFound,

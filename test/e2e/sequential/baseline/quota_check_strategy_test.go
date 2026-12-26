@@ -44,9 +44,6 @@ var _ = ginkgo.Describe("QuotaCheckStrategy", ginkgo.Label("feature:quotacheckst
 
 	ginkgo.BeforeAll(func() {
 		e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *configapi.Configuration) {
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.Resources = &configapi.Resources{
 				QuotaCheckStrategy: new(configapi.QuotaCheckIgnoreUndeclared),
 			}
@@ -108,6 +105,7 @@ var _ = ginkgo.Describe("QuotaCheckStrategy", ginkgo.Label("feature:quotacheckst
 			curlPod = testingjobspod.MakePod("curl-metrics-"+ns.Name, kueueNS).
 				ServiceAccountName(serviceAccountName).
 				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				RestrictedSecurityContext().
 				TerminationGracePeriod(1).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, curlPod)

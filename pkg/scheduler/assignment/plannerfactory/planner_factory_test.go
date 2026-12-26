@@ -46,7 +46,9 @@ func TestNewPlanner(t *testing.T) {
 	nativeType := reflect.TypeOf(native.NewPlanner(nil, nil, nil, nil, nil))
 	wasType := reflect.TypeOf(was.NewPlanner(nil, nil, nil))
 	nativeEval := &stubNodeFeasibilityEvaluator{}
-	schedulerSim := &stubSchedulerSimulator{}
+	shallowSim := &stubSchedulerSimulator{}
+	// Not used directly - it's here to fail the wantEvaluator check in case of a bug on the shallow or native path.
+	deepSim := &stubSchedulerSimulator{}
 	draChecker := schddra.NewChecker(nil, nil, false, schddra.SnapshotState{})
 	nonDRAWL := &workload.Info{Obj: utiltestingapi.MakeWorkload("wl", "default").Obj()}
 	draWL := &workload.Info{
@@ -73,29 +75,31 @@ func TestNewPlanner(t *testing.T) {
 			wantType:      nativeType,
 			wantEvaluator: nativeEval,
 		},
-		"KueueNative returns native planner with NativeNodeEvaluator even when SchedulerSimulator is set": {
+		"KueueNative returns native planner with NativeNodeEvaluator even when the simulators are set": {
 			cqPlanner: kueue.KueueNative,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    shallowSim,
+				DeepSimulator:       deepSim,
 			},
 			wantType:      nativeType,
 			wantEvaluator: nativeEval,
 		},
-		"KubeSchedulerShallowIntegration returns native planner with SchedulerSimulator": {
+		"KubeSchedulerShallowIntegration returns native planner with ShallowSimulator": {
 			cqPlanner: kueue.KubeSchedulerShallowIntegration,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    shallowSim,
+				DeepSimulator:       deepSim,
 			},
 			wantType:      nativeType,
-			wantEvaluator: schedulerSim,
+			wantEvaluator: shallowSim,
 		},
 		"KubeSchedulerDeepIntegration returns was planner": {
 			cqPlanner: kueue.KubeSchedulerDeepIntegration,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				DeepSimulator:       deepSim,
 			},
 			wantType: wasType,
 		},
@@ -104,7 +108,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				DeepSimulator:       deepSim,
 				DRAChecker:          draChecker,
 			},
 			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " + kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
@@ -114,7 +118,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        nonDRAWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				DeepSimulator:       deepSim,
 				DRAChecker:          draChecker,
 			},
 			wantType: wasType,
@@ -124,7 +128,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    shallowSim,
 				DRAChecker:          draChecker,
 			},
 			wantType:      nativeType,
@@ -135,11 +139,11 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    shallowSim,
 				DRAChecker:          draChecker,
 			},
 			wantType:      nativeType,
-			wantEvaluator: schedulerSim,
+			wantEvaluator: shallowSim,
 		},
 		"unknown planner returns error": {
 			cqPlanner:     kueue.AssignmentPlannerName("UnknownPlanner"),

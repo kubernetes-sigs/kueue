@@ -17,8 +17,9 @@ limitations under the License.
 package csv
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestParse(t *testing.T) {
@@ -55,8 +56,8 @@ func TestParse(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := Parse(tc.input)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("Unexpected result: want: %v, got: %v", tc.want, got)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
 			}
 		})
 	}

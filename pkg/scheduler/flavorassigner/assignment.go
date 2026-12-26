@@ -81,6 +81,9 @@ type Assignment struct {
 
 	// NoFitReason contains the reason why the overall assignment failed with NoFit.
 	NoFitReason string
+	// preemptionReason records why the selected plan needed preemption.
+	// It is used only if there are no eligible preemption targets.
+	preemptionReason string
 
 	// ZeroCountFlavorFallback records why zero-count PodSets needed a flavor
 	// assignment without the capacity probe, for a warning after quota reservation.
@@ -121,6 +124,33 @@ func (a *Assignment) UpdateForTASResult(log logr.Logger, cq *schdcache.ClusterQu
 // the RepresentativeMode of the PodSet and the Assignment at large.
 func (a *Assignment) ResolvePodSetFailure(psRef kueue.PodSetReference, targetMode FlavorAssignmentMode, failStatus *Status) {
 	psAssignment := a.PodSetAssignmentByName(psRef)
+	a.resolvePodSetFailure(psAssignment, targetMode, failStatus)
+}
+
+// ResolvePodSetFailures updates failed PodSets and their assigned flavor attempts
+// in linear time in the number of PodSets, assigned resources, and attempts.
+// Attempts are updated only when UnadmittedWorkloadsObservability is enabled.
+func (a *Assignment) ResolvePodSetFailures(failures map[kueue.PodSetReference]*Status, targetMode FlavorAssignmentMode) {
+	recordAttempts := features.Enabled(features.UnadmittedWorkloadsObservability)
+	remaining := len(failures)
+	for i := range a.PodSets {
+		if remaining == 0 {
+			break
+		}
+		psAssignment := &a.PodSets[i]
+		status, failed := failures[psAssignment.Name]
+		if !failed {
+			continue
+		}
+		a.resolvePodSetFailure(psAssignment, targetMode, status)
+		if recordAttempts {
+			psAssignment.markAssignedFlavorAttempts(targetMode, status.noFitReason)
+		}
+		remaining--
+	}
+}
+
+func (a *Assignment) resolvePodSetFailure(psAssignment *PodSetAssignment, targetMode FlavorAssignmentMode, failStatus *Status) {
 	psAssignment.Status = *failStatus
 	// update the mode for all flavors and the representative mode
 	a.demoteRepresentativeMode(targetMode)
@@ -413,6 +443,25 @@ func (a *Assignment) findOldPodSetRequest(psName kueue.PodSetReference, resource
 	return resources.Amount{}
 }
 
+// RecordPreemptionReason retains the highest-priority cause reported by the planner.
+func (a *Assignment) RecordPreemptionReason(reason string) {
+	a.preemptionReason = mostSevereReason(a.preemptionReason, reason)
+}
+
+// BlockedPreemptionReason reports why a plan waits when it has no eligible targets.
+func (a *Assignment) BlockedPreemptionReason(cq *schdcache.ClusterQueueSnapshot, wl *kueue.Workload) string {
+	if a.preemptionReason == "" {
+		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
+	// Quota may have been taken by earlier entries. Victims still hold their
+	// quota, and an existing reservation is already in the snapshot.
+	if !workload.HasQuotaReservation(wl) &&
+		cq.Fits(workload.Usage{Quota: a.Usage.Quota}) == schdcache.FitsCheckNoQuota {
+		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
+	return a.preemptionReason
+}
+
 func (a *Assignment) ResolveNoFitReason(cq *schdcache.ClusterQueueSnapshot) {
 	if a.RepresentativeMode() != NoFit {
 		return
@@ -568,6 +617,22 @@ func (psa *PodSetAssignment) MarkFlavorAttempt(flavor kueue.ResourceFlavorRefere
 			psa.FlavorAssignmentAttempts[i].Mode = mode
 			psa.FlavorAssignmentAttempts[i].NoFitReason = reason
 			break
+		}
+	}
+}
+
+func (psa *PodSetAssignment) markAssignedFlavorAttempts(mode FlavorAssignmentMode, reason string) {
+	assignedFlavors := sets.New[kueue.ResourceFlavorReference]()
+	for _, flavor := range psa.Flavors {
+		assignedFlavors.Insert(flavor.Name)
+	}
+	for i := range psa.FlavorAssignmentAttempts {
+		attempt := &psa.FlavorAssignmentAttempts[i]
+		if assignedFlavors.Has(attempt.Flavor) {
+			attempt.Mode = mode
+			attempt.NoFitReason = reason
+			// Preserve MarkFlavorAttempt's behavior of updating only the first match.
+			assignedFlavors.Delete(attempt.Flavor)
 		}
 	}
 }

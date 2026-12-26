@@ -301,7 +301,7 @@ var _ = ginkgo.Describe("DRA Consumable Capacity", func() {
 			ginkgo.By("Creating ResourceClaimTemplate with unmatchable CEL selector")
 			rct := utiltesting.MakeResourceClaimTemplate("cc-nomatch-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"999Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("999Gi")) == 0`).
 				WithCapacityRequests(map[string]string{"memory": "10Gi"}).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)

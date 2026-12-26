@@ -490,7 +490,7 @@ func TestPruneDomainsBelowThreshold(t *testing.T) {
 			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "dummy"}, newTopologyTree([]string{}, nil, 0))
 			domains, domainsByName := tc.domains(s)
 
-			s.pruneDomainsBelowThreshold(domains, tc.threshold, tc.sliceSize, tc.sliceLevelIdx, tc.level, tc.leaderRequired)
+			s.pruneDomainsBelowThreshold(domains, tc.threshold, tc.sliceSize, tc.sliceLevelIdx, tc.level, nil, tc.leaderRequired)
 
 			got := make(map[string][5]int32, len(tc.want))
 			for name := range tc.want {
@@ -522,7 +522,7 @@ func TestPruneDomainsBelowThresholdPreservesAffinityScore(t *testing.T) {
 	prunedLeaf.parent = parent
 	keptLeaf.parent = parent
 
-	s.pruneDomainsBelowThreshold([]*domain{parent}, 2, 1, 1, 0, false)
+	s.pruneDomainsBelowThreshold([]*domain{parent}, 2, 1, 1, 0, nil, false)
 
 	if got, want := s.domainStateOf(prunedLeaf).affinityScore, int64(100); got != want {
 		t.Errorf("Unexpected pruned leaf affinity score: got %d, want %d", got, want)

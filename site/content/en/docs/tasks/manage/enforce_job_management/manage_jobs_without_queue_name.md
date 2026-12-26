@@ -1,7 +1,7 @@
 ---
 title: "Setup manageJobsWithoutQueueName"
 date: 2024-06-28
-weight: 10
+weight: 30
 description: >
   Using manageJobsWithoutQueueName and mangedJobsNamespaceSelector to prevent admission of Workloads without assigned LocalQueues.
 ---
@@ -28,7 +28,7 @@ matchExpressions:
   operator: NotIn
   values: [ kube-system, kueue-system ]
 ```
-This dafault value exempts the `kube-system` and `kueue-system` namespaces from management; all other
+This default value exempts the `kube-system` and `kueue-system` namespaces from management; all other
 namespaces will be managed by Kueue when `manageJobsWithoutQueueName` is true.
 
 Alternatively, the _batch administrator_ can label namespaces that are intended for _batch users_

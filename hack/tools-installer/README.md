@@ -11,6 +11,15 @@ unsupported platforms also use this source path. Source builds retain their
 existing retry and cache behavior; checksum failures and other HTTP errors
 still fail the installation.
 
+Optional `data.json` field:
+
+- `targets` maps `<goos>/<goarch>` to a release platform name that the `tag`,
+  `asset`, and `checksum` templates use as `{target}`. Hosts missing from the
+  map are unsupported platforms.
+
+A tool without `module` has no source fallback, so the installer fails, and its
+Make target retries the whole install with `NETWORK_RETRY`.
+
 Source installation requires the Go module and its dependencies to be available
 through the configured Go module proxy or cache. A failed source installation
 does not mark the requested release as installed.

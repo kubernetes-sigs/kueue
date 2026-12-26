@@ -85,9 +85,9 @@ type nodesCache struct {
 	// after sync.
 	nodes map[string]*corev1.Node
 
-	// generation counts changes to scheduling-relevant node data. It increments
-	// when a node is added or removed, or when its labels, taints, or allocatable
-	// resources change - not on every Node update event.
+	// generation increments when a node is added or removed, when its labels,
+	// taints, allocatable resources, or unschedulable flag change, or when it
+	// turns Ready or not Ready - not on every Node update event.
 	generation int64
 
 	// unschedulableOrNotReadyNodes tracks names of cached nodes that are

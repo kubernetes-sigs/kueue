@@ -135,7 +135,7 @@ func (s stubAuthorizer) Authorize(_ context.Context, _ middleware.Identity, _ au
 	return s.allowed, s.err
 }
 
-func callGetResource(authorizer middleware.Authorizer, dynClient dynamic.Interface, resourceType, name, namespace, username string) *httptest.ResponseRecorder {
+func callGetResource(authorizer middleware.Authorizer, dynClient dynamic.Interface, resourceType, name, namespace, username string, headers map[string]string) *httptest.ResponseRecorder {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 
@@ -155,6 +155,9 @@ func callGetResource(authorizer middleware.Authorizer, dynClient dynamic.Interfa
 		fmt.Sprintf("/api/%s/%s?namespace=%s&output=yaml", resourceType, name, namespace),
 		nil,
 	)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
 	router.ServeHTTP(w, req)
 
 	return w
@@ -207,6 +210,7 @@ func TestGetResourceDeniesUnauthorizedCaller(t *testing.T) {
 		namespace    string
 		name         string
 		secret       string
+		headers      map[string]string
 	}{
 		"namespaced Workload in another tenant's namespace": {
 			resourceType: "workload", gvr: WorkloadsGVR(), listKind: "WorkloadList",
@@ -220,6 +224,11 @@ func TestGetResourceDeniesUnauthorizedCaller(t *testing.T) {
 			resourceType: "node", gvr: NodesGVR(), listKind: "NodeList",
 			namespace: "", name: "victim-node", secret: "secret-node-annotation",
 		},
+		"caller that sends the WebSocket upgrade header": {
+			resourceType: "pod", gvr: PodsGVR(), listKind: "PodList",
+			namespace: "tenant-b", name: "victim-pod", secret: "secret-pod-env-value",
+			headers: map[string]string{"Upgrade": "websocket"},
+		},
 	}
 
 	for name, tc := range tests {
@@ -230,7 +239,7 @@ func TestGetResourceDeniesUnauthorizedCaller(t *testing.T) {
 				fixtureFor(tc.resourceType, tc.namespace, tc.name, tc.secret),
 			)
 
-			w := callGetResource(stubAuthorizer{allowed: false}, dynClient, tc.resourceType, tc.name, tc.namespace, lowPrivUser)
+			w := callGetResource(stubAuthorizer{allowed: false}, dynClient, tc.resourceType, tc.name, tc.namespace, lowPrivUser, tc.headers)
 
 			if w.Code != http.StatusForbidden {
 				t.Errorf("status = %d, want %d: an unauthorized caller must be denied", w.Code, http.StatusForbidden)
@@ -265,7 +274,7 @@ func TestGetResourceServesAuthorizedCaller(t *testing.T) {
 				fixtureFor("workload", "tenant-b", "wl", secretValue),
 			)
 
-			w := callGetResource(tc.authorizer, dynClient, "workload", "wl", "tenant-b", "user")
+			w := callGetResource(tc.authorizer, dynClient, "workload", "wl", "tenant-b", "user", nil)
 
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, want %d; body=%s", w.Code, http.StatusOK, w.Body.String())

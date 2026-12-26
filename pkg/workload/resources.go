@@ -183,7 +183,7 @@ func EffectiveRequestsChanges(newPodSpec, oldPodSpec *corev1.PodSpec, in Adjustm
 	var changes []string
 	for _, resName := range sets.List(sets.KeySet(oldRequests).Union(sets.KeySet(newRequests))) {
 		oldQuantity, newQuantity := oldRequests[resName], newRequests[resName]
-		if oldQuantity.Cmp(newQuantity) != 0 {
+		if !oldQuantity.Equal(newQuantity) {
 			changes = append(changes, fmt.Sprintf("%s: %s -> %s", resName, oldQuantity.String(), newQuantity.String()))
 		}
 	}

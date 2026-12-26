@@ -50,13 +50,14 @@ var _ = ginkgo.Describe("Metrics access control", ginkgo.Serial, ginkgo.SpecPrio
 		curlPod := testingjobspod.MakePod("curl-loopback-metrics", kueueNS).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).Obj()
 		curlPod.Spec.Volumes = []corev1.Volume{{Name: "metrics-certs", Secret: &corev1.SecretVolumeSource{SecretName: certSecretName}}}
 		curlPod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "metrics-certs", MountPath: certMountPath, ReadOnly: true}}
 		// Copy the sidecar before Pod admission adds a token volume mount.
 		sidecar := *curlPod.Spec.Containers[0].DeepCopy()
 		sidecar.Name = "metrics-scraper"
-		sidecar.SecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(65532))}
+		sidecar.SecurityContext.RunAsUser = new(int64(65532))
 		ginkgo.DeferCleanup(func() {
 			behavioral.ExpectObjectToBeDeletedWithTimeout(ctx, k8sClient, curlPod, true, behavioral.LongTimeout)
 		})
@@ -89,9 +90,6 @@ var _ = ginkgo.Describe("Metrics access control", ginkgo.Serial, ginkgo.SpecPrio
 
 		ginkgo.By("enabling loopback metrics with external serving certificates")
 		e2e.UpdateKueueConfiguration(ctx, k8sClient, originalConfig, func(configuration *configapi.Configuration) {
-			if configuration.FeatureGates == nil {
-				configuration.FeatureGates = make(map[string]bool)
-			}
 			configuration.FeatureGates["MetricsAccessControl"] = true
 			configuration.Metrics.AccessControlMode = new(configapi.MetricsAccessControlModeNone)
 			configuration.Metrics.BindAddress = "127.0.0.1:8443"

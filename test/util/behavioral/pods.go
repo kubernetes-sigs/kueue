@@ -19,6 +19,7 @@ package behavioral
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -29,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 )
 
 func DeleteAllPodsInNamespace(ctx context.Context, c client.Client, ns *corev1.Namespace) error {
@@ -93,4 +95,24 @@ func ExpectPodsFinalizedOrGone(ctx context.Context, k8sClient client.Client, key
 			g.Expect(createdPod.Finalizers).To(gomega.BeEmpty())
 		}, Timeout, Interval).Should(gomega.Succeed(), AssertMsg("Expected pod to be finalized", createdPod))
 	}
+}
+
+// ActivePodGateAndTopologyStates lists non-terminated Pods in namespace and returns
+// a map from Pod name to "<comma-separated-gates>/<topology-label-value>".
+func ActivePodGateAndTopologyStates(ctx context.Context, g gomega.Gomega, k8sClient client.Client, namespace, topologyLabel string) map[string]string {
+	ginkgo.GinkgoHelper()
+	var list corev1.PodList
+	g.Expect(k8sClient.List(ctx, &list, client.InNamespace(namespace))).To(gomega.Succeed())
+	states := make(map[string]string, len(list.Items))
+	for _, pod := range list.Items {
+		if utilpod.IsTerminated(&pod) {
+			continue
+		}
+		gates := make([]string, 0, len(pod.Spec.SchedulingGates))
+		for _, gate := range pod.Spec.SchedulingGates {
+			gates = append(gates, gate.Name)
+		}
+		states[pod.Name] = strings.Join(gates, ",") + "/" + pod.Spec.NodeSelector[topologyLabel]
+	}
+	return states
 }

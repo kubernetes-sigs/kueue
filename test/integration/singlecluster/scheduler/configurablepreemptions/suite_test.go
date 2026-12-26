@@ -23,9 +23,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
-	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
@@ -84,7 +82,7 @@ var _ = ginkgo.AfterSuite(func() {
 	fwk.Teardown()
 })
 
-func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework.ManagerSetup {
+func managerAndSchedulerSetup() framework.ManagerSetup {
 	ginkgo.GinkgoHelper()
 	return func(ctx context.Context, mgr manager.Manager) {
 		err := indexer.Setup(ctx, mgr.GetFieldIndexer())
@@ -96,19 +94,8 @@ func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework
 		if features.Enabled(features.ConfigurablePreemptionLimits) {
 			preemptionLimitTracker = limits.NewPreemptionLimitTracker()
 		}
-		requeuerOptions := []qcache.RequeuerOption{
-			qcache.WithInadmissibleWorkloadRequeuerConfig(&config.InadmissibleWorkloadRequeuer{
-				// Use a 0 batchPeriod so immediate requeues do not stall on a fakeClock
-				// and delayed requeues fire at the exact scheduled time which is necessary for
-				// tests with fakeClock manipulations.
-				BatchPeriod: &metav1.Duration{Duration: 0},
-			}),
-			qcache.WithRequeuerClock(clk),
-		}
-		queues := integration.NewManagerWithRequeuerOptions(ctx, mgr.GetClient(), cCache,
-			requeuerOptions,
-			qcache.WithPreemptionExpectations(preemptionExpectations),
-			qcache.WithClock(clk))
+		queues := integration.NewManager(ctx, mgr.GetClient(), cCache,
+			qcache.WithPreemptionExpectations(preemptionExpectations))
 		qManager = queues
 
 		configuration := &config.Configuration{
@@ -124,7 +111,6 @@ func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework
 			core.SetupControllersOpts{
 				PreemptionExpectations:       preemptionExpectations,
 				PreemptionLimitTracker:       preemptionLimitTracker,
-				Clock:                        clk,
 				PreemptionLimitPruneInterval: 100 * time.Millisecond,
 			},
 		)
@@ -151,7 +137,6 @@ func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework
 			mgr.GetEventRecorder(constants.AdmissionName),
 			scheduler.WithPreemptionExpectations(preemptionExpectations),
 			scheduler.WithPreemptionLimitTracker(preemptionLimitTracker),
-			scheduler.WithClock(ginkgo.GinkgoTB(), clk),
 		)
 		err = mgr.Add(sched)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())

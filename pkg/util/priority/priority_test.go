@@ -54,8 +54,8 @@ func TestPriority(t *testing.T) {
 	for desc, tt := range tests {
 		t.Run(desc, func(t *testing.T) {
 			got := Priority(tt.workload)
-			if got != tt.want {
-				t.Errorf("Priority does not match: got: %d, expected: %d", got, tt.want)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("unexpected priority (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -150,8 +150,8 @@ func TestGetPriorityFromPriorityClass(t *testing.T) {
 				t.Errorf("unexpected priortyClassRef (-want,+got):\n%s", diff)
 			}
 
-			if value != tt.wantPriorityClassValue {
-				t.Errorf("unexpected value: got: %d, expected: %d", value, tt.wantPriorityClassValue)
+			if diff := cmp.Diff(tt.wantPriorityClassValue, value); diff != "" {
+				t.Errorf("unexpected value (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -208,8 +208,8 @@ func TestGetPriorityFromWorkloadPriorityClass(t *testing.T) {
 				t.Errorf("unexpected priortyClassRef (-want,+got):\n%s", diff)
 			}
 
-			if value != tt.wantPriorityClassValue {
-				t.Errorf("unexpected value: got: %d, expected: %d", value, tt.wantPriorityClassValue)
+			if diff := cmp.Diff(tt.wantPriorityClassValue, value); diff != "" {
+				t.Errorf("unexpected value (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -308,8 +308,8 @@ func TestPriorityBoost(t *testing.T) {
 		t.Run(desc, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			got := PriorityBoost(tt.workload)
-			if got != tt.wantBoost {
-				t.Errorf("PriorityBoost() = %d, want %d", got, tt.wantBoost)
+			if diff := cmp.Diff(tt.wantBoost, got); diff != "" {
+				t.Errorf("unexpected PriorityBoost() (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -363,8 +363,8 @@ func TestEffectivePriority(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			_, log := utiltesting.ContextWithLog(t)
 			got := EffectivePriority(log, tt.workload)
-			if got != tt.wantPriority {
-				t.Errorf("EffectivePriority() = %d, want %d", got, tt.wantPriority)
+			if diff := cmp.Diff(tt.wantPriority, got); diff != "" {
+				t.Errorf("unexpected EffectivePriority() (-want,+got):\n%s", diff)
 			}
 		})
 	}

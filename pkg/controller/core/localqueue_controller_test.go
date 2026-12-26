@@ -25,7 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -98,6 +98,155 @@ func TestLocalQueueReconcile(t *testing.T) {
 				).
 				Obj(),
 			wantError: nil,
+		},
+		"held local queue still updates AFS consumed usage": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-hold-afs").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-hold-afs", "default").
+				ClusterQueue("cq-hold-afs").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      now.Add(-5 * time.Minute),
+				StatusAccounted: true,
+			},
+			runningWls: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-hold-afs", "default").
+					Queue("lq-hold-afs").
+					Request(corev1.ResourceCPU, "4").
+					SimpleReserveQuota("cq-hold-afs", "rf", clock.Now()).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-hold-afs", "default").
+				ClusterQueue("cq-hold-afs").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				ReservingWorkloads(1).
+				AdmittedWorkloads(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					StoppedReason,
+					localQueueIsInactiveMsg,
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				FairSharingStatus(
+					&kueue.LocalQueueFairSharingStatus{
+						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
+							ConsumedResources: map[corev1.ResourceName]resource.Quantity{
+								corev1.ResourceCPU: resource.MustParse("6"),
+							},
+						},
+					}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("6"),
+				}),
+				LastUpdate:      clock.Now(),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
+		"held local queue with a pending entry penalty waits for the sampling interval": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-hold-penalty").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: true,
+			},
+			pendingEntryPenalty: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1"),
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					StoppedReason,
+					localQueueIsInactiveMsg,
+					1,
+				).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantRequeueAfter: new(4 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
+		"held local queue skips the AFS sample while its ClusterQueue is missing": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-other").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-hold-missing-cq", "default").
+				ClusterQueue("cq-missing").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      now.Add(-5 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-hold-missing-cq", "default").
+				ClusterQueue("cq-missing").
+				StopPolicy(kueue.Hold).
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					StoppedReason,
+					localQueueIsInactiveMsg,
+					1,
+				).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      now.Add(-5 * time.Minute),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			wantRequeueAfter: new(5 * time.Minute),
 		},
 		"local queue with HoldAndDrain StopPolicy": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("test-cluster-queue").
@@ -330,13 +479,14 @@ func TestLocalQueueReconcile(t *testing.T) {
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
 			},
 		},
-		"clamps a future LastUpdate stamped by a concurrent settlement": {
-			clusterQueue: utiltestingapi.MakeClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is held": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-hold-penalty").
+				StopPolicy(kueue.Hold).
+				Active(metav1.ConditionFalse).
 				Obj(),
-			localQueue: utiltestingapi.MakeLocalQueue("test-queue", "default").
-				ClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+			localQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				Generation(1).
 				FairSharing(&kueue.FairSharing{
 					Weight: new(resource.MustParse("1")),
 				}).
@@ -345,47 +495,132 @@ func TestLocalQueueReconcile(t *testing.T) {
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
-				// A concurrent settlement stamped a LastUpdate later than now.
-				LastUpdate:      now.Add(5 * time.Minute),
+				LastUpdate:      clock.Now().Add(-time.Minute),
 				StatusAccounted: true,
 			},
-			// A pending penalty lets the tick run despite the not-yet-stale
-			// (future) LastUpdate, exercising the clamp instead of an early requeue.
 			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
-			wantLocalQueue: utiltestingapi.MakeLocalQueue("test-queue", "default").
-				ClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
 				FairSharing(&kueue.FairSharing{
 					Weight: new(resource.MustParse("1")),
 				}).
-				FairSharingStatus(
-					&kueue.LocalQueueFairSharingStatus{
-						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
-							ConsumedResources: map[corev1.ResourceName]resource.Quantity{
-								// elapsed clamps to 0, so the persisted status keeps
-								// the usage verbatim instead of inflating it via the
-								// negative-elapsed path.
-								corev1.ResourceCPU: resource.MustParse("8"),
-							},
-						},
-					}).
+				Obj(),
+			// No sample is taken, so the ledger entry stays as it was.
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			// 5m interval - 1m elapsed = 4m remaining.
+			wantRequeueAfter: new(4 * time.Minute),
+		},
+		// A ClusterQueue can be inactive without a StopPolicy, for example while
+		// a ResourceFlavor is missing.
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is inactive without a stop policy": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-inactive-penalty").
+				Active(metav1.ConditionFalse).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-inactive-penalty", "default").
+				ClusterQueue("cq-inactive-penalty").
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-inactive-penalty", "default").
+				ClusterQueue("cq-inactive-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
 				Obj(),
 			wantLedgerEntry: &queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
-				// Monotonic: the stored timestamp keeps the later value.
-				LastUpdate:      now.Add(5 * time.Minute),
+				LastUpdate:      clock.Now().Add(-time.Minute),
 				StatusAccounted: true,
 			},
 			afsConfig: &config.AdmissionFairSharing{
-				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
 			},
-			// The full interval pins that the tick ran; the sampling-interval
-			// guard short-circuit would return interval minus the (negative)
-			// sinceLastUpdate instead.
-			wantRequeueAfter: new(5 * time.Minute),
+			wantRequeueAfter: new(4 * time.Minute),
+		},
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is active": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-active-penalty").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-active-penalty", "default").
+				ClusterQueue("cq-active-penalty").
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-active-penalty", "default").
+				ClusterQueue("cq-active-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionTrue,
+					"Ready",
+					"Can submit new workloads to localQueue",
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			wantRequeueAfter: new(4 * time.Minute),
 		},
 		"local queue decaying usage sums the previous state and running workloads": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("cq").
@@ -1066,8 +1301,6 @@ func TestLocalQueueReconcile(t *testing.T) {
 				})
 			}
 			if tc.pendingEntryPenalty != nil {
-				// A pending entry penalty bypasses the sampling-interval guard so
-				// the tick runs even when the cached LastUpdate is not yet stale.
 				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, queueafs.UsageFromResourceList(tc.pendingEntryPenalty), clock.Now())
 			}
 			reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
@@ -1093,7 +1326,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 
 			gotLocalQueue := &kueue.LocalQueue{}
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(tc.localQueue), gotLocalQueue); err != nil {
-				if tc.wantLocalQueue != nil && !errors.IsNotFound(err) {
+				if tc.wantLocalQueue != nil && !apierrors.IsNotFound(err) {
 					t.Fatalf("Could not get LocalQueue after reconcile: %v", err)
 				}
 				gotLocalQueue = nil
@@ -1137,84 +1370,144 @@ func TestLocalQueueReconcile(t *testing.T) {
 	}
 }
 
-func TestLocalQueueReconcileReportsAdmissionFairSharingUsageMetric(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clock := testingclock.NewFakeClock(now)
-	afsConfig := &config.AdmissionFairSharing{
-		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
-		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
-		ResourceWeights: map[corev1.ResourceName]float64{
-			corev1.ResourceCPU: 2,
-			resourceGPU:        10,
+// TestLocalQueueReconcileAdmissionFairSharingUsageMetric checks the AFS usage
+// series of an active LocalQueue, of a stopped LocalQueue, whose sample must not
+// recreate the series that stopping it cleared, and of a LocalQueue that
+// resumes after a sample taken while it was stopped.
+func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
+	cases := map[string]struct {
+		localQueue *kueue.LocalQueue
+		resume     bool
+		// wantUsage is nil when no series is expected.
+		wantUsage *float64
+	}{
+		"active LocalQueue": {
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				Active(metav1.ConditionTrue).
+				Obj(),
+			// One half-life decays cached usage to CPU=4 and GPU=2.
+			// Pending penalties add CPU=1 and GPU=1: ((4+1)*2 + (2+1)*10) / 2 = 20.
+			wantUsage: new(float64(20)),
+		},
+		"stopped LocalQueue": {
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				StopPolicy(kueue.Hold).
+				Obj(),
+		},
+		"LocalQueue resumed after a sample while stopped": {
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				StopPolicy(kueue.Hold).
+				Obj(),
+			resume:    true,
+			wantUsage: new(float64(20)),
 		},
 	}
-	clusterQueue := utiltestingapi.MakeClusterQueue("cq-afs-metric").
-		Active(metav1.ConditionTrue).
-		Obj()
-	localQueue := utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-		ClusterQueue("cq-afs-metric").
-		Active(metav1.ConditionTrue).
-		FairSharing(&kueue.FairSharing{
-			Weight: new(resource.MustParse("2")),
-		}).
-		Obj()
-	lqKey := utilqueue.Key(localQueue)
-	defer kueuemetrics.ClearLocalQueueMetrics(kueuemetrics.LocalQueueReference{
-		Name:      kueue.LocalQueueName(localQueue.Name),
-		Namespace: localQueue.Namespace,
-	})
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			clock := testingclock.NewFakeClock(now)
+			afsConfig := &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+				ResourceWeights: map[corev1.ResourceName]float64{
+					corev1.ResourceCPU: 2,
+					resourceGPU:        10,
+				},
+			}
+			clusterQueue := utiltestingapi.MakeClusterQueue("cq-afs-metric").
+				Active(metav1.ConditionTrue).
+				Obj()
+			localQueue := tc.localQueue.DeepCopy()
+			lqKey := utilqueue.Key(localQueue)
+			defer kueuemetrics.ClearLocalQueueMetrics(kueuemetrics.LocalQueueReference{
+				Name:      kueue.LocalQueueName(localQueue.Name),
+				Namespace: localQueue.Namespace,
+			})
 
-	objs := []client.Object{clusterQueue, localQueue}
-	cl := utiltesting.NewClientBuilder().
-		WithObjects(objs...).
-		WithStatusSubresource(objs...).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
-		}).
-		Build()
+			objs := []client.Object{clusterQueue, localQueue}
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(objs...).
+				WithStatusSubresource(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+				}).
+				Build()
 
-	ctx, _ := utiltesting.ContextWithLog(t)
-	cqCache := schdcache.New(cl)
-	if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	_ = cqCache.AddLocalQueue(localQueue)
-	qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithAdmissionFairSharing(afsConfig))
-	if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	qManager.AfsUsageLedger.SetForTest(lqKey, corev1.ResourceList{
-		corev1.ResourceCPU: resource.MustParse("8"),
-		resourceGPU:        resource.MustParse("4"),
-	}, now.Add(-5*time.Minute))
-	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, queueafs.UsageFromResourceList(corev1.ResourceList{
-		corev1.ResourceCPU: resource.MustParse("1"),
-		resourceGPU:        resource.MustParse("1"),
-	}), now)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cqCache := schdcache.New(cl)
+			if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			_ = cqCache.AddLocalQueue(localQueue)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithAdmissionFairSharing(afsConfig))
+			if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			// Like the Create handler, only a LocalQueue that isn't stopped joins the queue manager.
+			if localQueue.Spec.StopPolicy == nil {
+				if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+			qManager.AfsUsageLedger.SetForTest(lqKey, corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("8"),
+				resourceGPU:        resource.MustParse("4"),
+			}, now.Add(-5*time.Minute))
+			qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, queueafs.UsageFromResourceList(corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1"),
+				resourceGPU:        resource.MustParse("1"),
+			}), now)
 
-	reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
-		WithClock(clock),
-		WithAdmissionFairSharingConfig(afsConfig))
+			reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
+				WithClock(clock),
+				WithAdmissionFairSharingConfig(afsConfig))
 
-	if _, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(localQueue)}); err != nil {
-		t.Fatalf("Reconcile failed: %v", err)
-	}
-	got := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueAdmissionFairSharingUsage, map[string]string{
-		"name":          localQueue.Name,
-		"namespace":     localQueue.Namespace,
-		"cluster_queue": string(localQueue.Spec.ClusterQueue),
-	})
-	if len(got) != 1 {
-		t.Fatalf("Expected one LocalQueue AFS usage metric, got %d", len(got))
-	}
-	// One half-life decays cached usage to CPU=4 and GPU=2.
-	// Pending penalties add CPU=1 and GPU=1: ((4+1)*2 + (2+1)*10) / 2 = 20.
-	const wantUsage = 20
-	if got[0].Value != wantUsage {
-		t.Fatalf("Expected LocalQueue AFS usage metric value %v, got %v", wantUsage, got[0].Value)
+			if _, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(localQueue)}); err != nil {
+				t.Fatalf("Reconcile failed: %v", err)
+			}
+			gotLq := &kueue.LocalQueue{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(localQueue), gotLq); err != nil {
+				t.Fatalf("Getting the LocalQueue: %v", err)
+			}
+			if gotLq.Status.FairSharing == nil || gotLq.Status.FairSharing.AdmissionFairSharingStatus == nil {
+				t.Fatal("Expected the LocalQueue to be sampled")
+			}
+			if tc.resume {
+				resumed := gotLq.DeepCopy()
+				resumed.Spec.StopPolicy = new(kueue.None)
+				reconciler.Update(event.TypedUpdateEvent[*kueue.LocalQueue]{ObjectOld: gotLq, ObjectNew: resumed})
+			}
+
+			got := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueAdmissionFairSharingUsage, map[string]string{
+				"name":          localQueue.Name,
+				"namespace":     localQueue.Namespace,
+				"cluster_queue": string(localQueue.Spec.ClusterQueue),
+			})
+			if tc.wantUsage == nil {
+				if len(got) != 0 {
+					t.Fatalf("Expected no LocalQueue AFS usage metric, got %d", len(got))
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("Expected one LocalQueue AFS usage metric, got %d", len(got))
+			}
+			if got[0].Value != *tc.wantUsage {
+				t.Fatalf("Expected LocalQueue AFS usage metric value %v, got %v", *tc.wantUsage, got[0].Value)
+			}
+		})
 	}
 }
 
@@ -1321,6 +1614,79 @@ func TestLocalQueueUpdateStatusIfChanged(t *testing.T) {
 				t.Errorf("unexpected number of status updates: want %d, got %d", tc.wantStatusUpdates, statusUpdates)
 			}
 		})
+	}
+}
+
+// A concurrent settlement can stamp a LastUpdate later than now between the
+// sampling-interval guard and the sample, so the sample is called directly.
+func TestLocalQueueReconcileConsumedUsageClampsFutureLastUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	clock := testingclock.NewFakeClock(now)
+	afsConfig := &config.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+	clusterQueue := utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj()
+	localQueue := utiltestingapi.MakeLocalQueue("test-queue", "default").
+		ClusterQueue("cq").
+		Active(metav1.ConditionTrue).
+		FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+		Obj()
+	lqKey := utilqueue.Key(localQueue)
+
+	objs := []client.Object{clusterQueue, localQueue}
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(objs...).
+		WithStatusSubresource(objs...).
+		Build()
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+	if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	// AddClusterQueue already cached the LocalQueue from the client.
+	if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	futureLastUpdate := now.Add(5 * time.Minute)
+	qManager.AfsUsageLedger.Update(lqKey, func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry {
+		return queueafs.UsageLedgerEntry{
+			Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+			LastUpdate:      futureLastUpdate,
+			StatusAccounted: true,
+		}
+	})
+	reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
+		WithClock(clock),
+		WithAdmissionFairSharingConfig(afsConfig))
+
+	lq := localQueue.DeepCopy()
+	reconciler.initializeAfsIfNeeded(lq)
+	if err := reconciler.reconcileConsumedUsage(ctx, lq); err != nil {
+		t.Fatalf("reconcileConsumedUsage() error: %v", err)
+	}
+
+	// elapsed clamps to 0, so the usage is kept verbatim instead of inflating
+	// via the negative-elapsed path.
+	wantResources := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+	gotLq := &kueue.LocalQueue{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(localQueue), gotLq); err != nil {
+		t.Fatalf("Could not get LocalQueue: %v", err)
+	}
+	if diff := cmp.Diff(wantResources, gotLq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected consumed resources in status (-want,+got):\n%s", diff)
+	}
+	gotEntry, _ := qManager.AfsUsageLedger.Get(lqKey)
+	if diff := cmp.Diff(queueafs.UsageFromResourceList(wantResources), gotEntry.Usage, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected consumed resources in cache entry (-want,+got):\n%s", diff)
+	}
+	// Monotonic: the stored timestamp keeps the later value.
+	if !gotEntry.LastUpdate.Equal(futureLastUpdate) {
+		t.Errorf("unexpected cache entry LastUpdate: want %v, got %v", futureLastUpdate, gotEntry.LastUpdate)
 	}
 }
 

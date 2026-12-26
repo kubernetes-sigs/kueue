@@ -201,7 +201,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync creates missing remote paddlejob, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersPaddleJobs: []kftraining.PaddleJob{
 				*paddleJobBuilder.DeepCopy(),
 			},

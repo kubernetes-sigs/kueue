@@ -18,6 +18,7 @@ package externalframeworks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -47,6 +48,8 @@ var (
 	_ jobframework.MultiKueueAdapter = (*Adapter)(nil)
 	_ jobframework.MultiKueueWatcher = (*Adapter)(nil)
 )
+
+var errNoPrebuiltWorkload = errors.New("no prebuilt workload found")
 
 // SyncJob synchronizes a job resource between the local and remote clusters.
 // It ensures that the remote cluster has a corresponding object for the local job,
@@ -247,7 +250,7 @@ func (a *Adapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedName, err
 
 	prebuiltWorkload := jobframework.PrebuiltWorkloadNameFor(unstructuredObj)
 	if prebuiltWorkload == "" {
-		return nil, fmt.Errorf("no prebuilt workload found for %s: %s", a.gvk.Kind, klog.KObj(unstructuredObj))
+		return nil, fmt.Errorf("%w for %s: %s", errNoPrebuiltWorkload, a.gvk.Kind, klog.KObj(unstructuredObj))
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: unstructuredObj.GetNamespace()}}, nil

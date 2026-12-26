@@ -298,3 +298,13 @@
   stage: Deprecated
   from: "0.19"
   to: "0.20"
+- feature: DeferRayServiceFinalizationForRedisCleanup
+  default: true
+  stage: Beta
+  from: "0.19"
+  to: "0.19"
+- feature: DeferRayServiceFinalizationForRedisCleanup
+  default: false
+  stage: Deprecated
+  from: "0.20"
+  to: "0.21"

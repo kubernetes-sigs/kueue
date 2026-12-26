@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 )
 
 var (
@@ -42,189 +43,131 @@ var (
 		"test",
 		errors.New("object was modified"),
 	)
+	errTestUpdateConflict = apierrors.NewConflict(
+		schema.GroupResource{Group: "batch", Resource: "jobs"},
+		"test",
+		errors.New("update conflict"),
+	)
 )
 
-// newObject creates and returns a new *batchv1.Job initialized with the given
-// resourceVersion and default metadata (Namespace="default", Name="test").
-//
-// The returned Job can be further customized by applying the provided option
-// functions. Each option is a function that mutates the Job before it is
-// returned, allowing flexible and reusable configuration in tests or setup code.
-//
-// Used in TestPatch and TestPatchStatus.
-func newObject(resourceVersion string, opts ...func(*batchv1.Job)) *batchv1.Job {
-	job := &batchv1.Job{
-		Namespace:       "default",
-		Name:            "test",
-		ResourceVersion: resourceVersion,
-	}
-	for _, opt := range opts {
-		opt(job)
-	}
-	return job
-}
-
 func TestPatch(t *testing.T) {
-	type args struct {
+	// clientObject is used to initialize test Client in t.Run().
+	baseJob := testingjob.MakeJob("test", "default").Suspend(false)
+	// The fake client drops empty maps. The expected Job matches that stored object.
+	baseJob.Annotations = nil
+	baseJob.Spec.Template.Spec.NodeSelector = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Requests = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Limits = nil
+	clientObject := baseJob.Clone().ResourceVersion("2").Obj()
+
+	tests := map[string]struct {
 		obj     *batchv1.Job
 		update  func(job *batchv1.Job) UpdateFunc
 		options []PatchOption
-	}
-	type want struct {
-		fetched bool
-		err     error
-		obj     client.Object // To assert patched object.
-	}
-	// clientObject is used to initialize test Client in t.Run().
-	clientObject := newObject("2")
 
-	tests := map[string]struct {
-		args args
-		want want
+		wantFetched bool
+		wantErr     error
+		wantObj     client.Object // To assert patched object.
 	}{
 		"Strict_OutdatedLocalObject": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Spec.Suspend = new(true)
-						return true, nil
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					job.Spec.Suspend = new(true)
+					return true, nil
+				}
 			},
-			want: want{
-				fetched: false,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			wantFetched: false,
+			wantErr:     errTestConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Strict_OutdatedLocalObject_RetryOnConflict": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Spec.Suspend = new(true)
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithRetryOnConflict()},
-			},
-			want: want{
-				fetched: true,
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Spec.Suspend = new(true)
-				}),
+					return true, nil
+				}
 			},
+			options:     []PatchOption{WithRetryOnConflict()},
+			wantFetched: true,
+			wantObj:     baseJob.Clone().ResourceVersion("3").Suspend(true).Obj(),
 		},
 		"Strict_CurrentLocalObject": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Spec.Suspend = new(true)
-						job.Status.Active = 1
-						return true, nil
-					}
-				},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
-					// Change to Spec is applied; Status change is ignored because Patch updates meta and spec only.
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Spec.Suspend = new(true)
-				}),
+					job.Status.Active = 1
+					return true, nil
+				}
 			},
+			// Change to Spec is applied; Status change is ignored because Patch updates meta and spec only.
+			wantObj: baseJob.Clone().ResourceVersion("3").Suspend(true).Obj(),
 		},
 		"Strict_ConflictError": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, errTestConflict
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, errTestUpdateConflict
+				}
 			},
-			want: want{
-				fetched: false,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			wantFetched: false,
+			wantErr:     errTestUpdateConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Strict_ConflictError_RetryOnConflict": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, errTestConflict
-					}
-				},
-				options: []PatchOption{WithRetryOnConflict()},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, errTestUpdateConflict
+				}
 			},
-			want: want{
-				fetched: true,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			options:     []PatchOption{WithRetryOnConflict()},
+			wantFetched: true,
+			wantErr:     errTestUpdateConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"NotStrict_OutdatedLocalObject": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Spec.Suspend = new(true)
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithLoose()},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Spec.Suspend = new(true)
-				}),
+					return true, nil
+				}
 			},
+			options: []PatchOption{WithLoose()},
+			wantObj: baseJob.Clone().ResourceVersion("3").Suspend(true).Obj(),
 		},
 		"NotStrict_CurrentLocalObject": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Spec.Suspend = new(true)
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithLoose()},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Spec.Suspend = new(true)
-				}),
+					return true, nil
+				}
 			},
+			options: []PatchOption{WithLoose()},
+			wantObj: baseJob.Clone().ResourceVersion("3").Suspend(true).Obj(),
 		},
 		"NoChanges": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, nil
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, nil
+				}
 			},
-			want: want{
-				obj: newObject("2"),
-			},
+			wantObj: baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Error": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, errTestNotFound
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, errTestNotFound
+				}
 			},
-			want: want{
-				err: errTestNotFound,
-				obj: newObject("2"),
-			},
+			wantErr: errTestNotFound,
+			wantObj: baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 	}
 	for name, tt := range tests {
@@ -240,23 +183,26 @@ func TestPatch(t *testing.T) {
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						return c.Update(ctx, obj, opts...)
 					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						err := c.Patch(ctx, obj, patch, opts...)
+						if apierrors.IsConflict(err) {
+							return errTestConflict
+						}
+						return err
+					},
 				}).
 				Build()
-			err := Patch(ctx, clnt, tt.args.obj, tt.args.update(tt.args.obj), tt.args.options...)
-			var errOpts cmp.Options
-			if !apierrors.IsConflict(err) {
-				errOpts = append(errOpts, cmpopts.EquateErrors())
-			}
-			if diff := cmp.Diff(tt.want.err, err, errOpts...); diff != "" {
+			err := Patch(ctx, clnt, tt.obj, tt.update(tt.obj), tt.options...)
+			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tt.want.fetched, fetched); diff != "" {
+			if diff := cmp.Diff(tt.wantFetched, fetched); diff != "" {
 				t.Errorf("unexpected fetched (-want/+got):\n%s", diff)
 			}
-			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.args.obj), tt.args.obj); err != nil {
+			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.obj), tt.obj); err != nil {
 				t.Fatalf("Patch() unexpected error getting object: %v", err)
 			}
-			if diff := cmp.Diff(tt.want.obj, tt.args.obj); diff != "" {
+			if diff := cmp.Diff(tt.wantObj, tt.obj); diff != "" {
 				t.Errorf("Patch() object (-want +got):\n%s", diff)
 			}
 		})
@@ -264,167 +210,124 @@ func TestPatch(t *testing.T) {
 }
 
 func TestPatchStatus(t *testing.T) {
-	type args struct {
+	// clientObject is used to initialize test Client in t.Run().
+	baseJob := testingjob.MakeJob("test", "default").Suspend(false)
+	// The fake client drops empty maps. The expected Job matches that stored object.
+	baseJob.Annotations = nil
+	baseJob.Spec.Template.Spec.NodeSelector = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Requests = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Limits = nil
+	clientObject := baseJob.Clone().ResourceVersion("2").Obj()
+
+	tests := map[string]struct {
 		obj     *batchv1.Job
 		update  func(job *batchv1.Job) UpdateFunc
 		options []PatchOption
-	}
-	type want struct {
-		fetched bool
-		err     error
-		obj     client.Object // To assert patched object.
-	}
-	// clientObject is used to initialize test Client in t.Run().
-	clientObject := newObject("2")
 
-	tests := map[string]struct {
-		args args
-		want want
+		wantFetched bool
+		wantErr     error
+		wantObj     client.Object // To assert patched object.
 	}{
 		"Strict_OutdatedLocalObject": {
-			args: args{
-				obj: newObject("1"), // outdated local object results in patch error.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						return true, nil
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object results in patch error.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					job.Status.Active = 1
+					return true, nil
+				}
 			},
-			want: want{
-				fetched: false,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			wantFetched: false,
+			wantErr:     errTestConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Strict_OutdatedLocalObject_RetryOnConflict": {
-			args: args{
-				obj: newObject("1"), // outdated local object results in patch error.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithRetryOnConflict()},
-			},
-			want: want{
-				fetched: true,
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object results in patch error.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Status.Active = 1
-				}),
+					return true, nil
+				}
 			},
+			options:     []PatchOption{WithRetryOnConflict()},
+			wantFetched: true,
+			wantObj:     baseJob.Clone().ResourceVersion("3").Active(1).Obj(),
 		},
 		"Strict_CurrentLocalObject": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						job.Spec.Suspend = new(true)
-						return true, nil
-					}
-				},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
-					// Change to Status is applied; Spec change is ignored because Patch updates status only.
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Status.Active = 1
-				}),
+					job.Spec.Suspend = new(true)
+					return true, nil
+				}
 			},
+			// Change to Status is applied; Spec change is ignored because Patch updates status only.
+			wantObj: baseJob.Clone().ResourceVersion("3").Active(1).Obj(),
 		},
 		"Strict_ConflictError": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, errTestConflict
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, errTestUpdateConflict
+				}
 			},
-			want: want{
-				fetched: false,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			wantFetched: false,
+			wantErr:     errTestUpdateConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Strict_ConflictError_RetryOnConflict": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, errTestConflict
-					}
-				},
-				options: []PatchOption{WithRetryOnConflict()},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, errTestUpdateConflict
+				}
 			},
-			want: want{
-				fetched: true,
-				err:     errTestConflict,
-				obj:     newObject("2"),
-			},
+			options:     []PatchOption{WithRetryOnConflict()},
+			wantFetched: true,
+			wantErr:     errTestUpdateConflict,
+			wantObj:     baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"NotStrict_OutdatedLocalObject": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithLoose()},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Status.Active = 1
-				}),
+					return true, nil
+				}
 			},
+			options: []PatchOption{WithLoose()},
+			wantObj: baseJob.Clone().ResourceVersion("3").Active(1).Obj(),
 		},
 		"NotStrict_CurrentLocalObject": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						return true, nil
-					}
-				},
-				options: []PatchOption{WithLoose()},
-			},
-			want: want{
-				obj: newObject("3", func(job *batchv1.Job) {
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
 					job.Status.Active = 1
-				}),
+					return true, nil
+				}
 			},
+			options: []PatchOption{WithLoose()},
+			wantObj: baseJob.Clone().ResourceVersion("3").Active(1).Obj(),
 		},
 		"NoChanges": {
-			args: args{
-				obj: newObject("1"), // outdated local object.
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						return false, nil
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("1").Obj(), // outdated local object.
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					return false, nil
+				}
 			},
-			want: want{
-				obj: newObject("2"),
-			},
+			wantObj: baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 		"Error": {
-			args: args{
-				obj: newObject("2"),
-				update: func(job *batchv1.Job) UpdateFunc {
-					return func() (bool, error) {
-						job.Status.Active = 1
-						return true, errTestNotFound
-					}
-				},
+			obj: baseJob.Clone().ResourceVersion("2").Obj(),
+			update: func(job *batchv1.Job) UpdateFunc {
+				return func() (bool, error) {
+					job.Status.Active = 1
+					return true, errTestNotFound
+				}
 			},
-			want: want{
-				err: errTestNotFound,
-				obj: newObject("2"),
-			},
+			wantErr: errTestNotFound,
+			wantObj: baseJob.Clone().ResourceVersion("2").Obj(),
 		},
 	}
 	for name, tt := range tests {
@@ -438,25 +341,25 @@ func TestPatchStatus(t *testing.T) {
 						return c.Get(ctx, key, obj, opts...)
 					},
 					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-						return c.Status().Patch(ctx, obj, patch, opts...)
+						err := c.Status().Patch(ctx, obj, patch, opts...)
+						if apierrors.IsConflict(err) {
+							return errTestConflict
+						}
+						return err
 					},
 				}).
 				Build()
-			err := PatchStatus(ctx, clnt, tt.args.obj, tt.args.update(tt.args.obj), tt.args.options...)
-			var errOpts cmp.Options
-			if !apierrors.IsConflict(err) {
-				errOpts = append(errOpts, cmpopts.EquateErrors())
-			}
-			if diff := cmp.Diff(tt.want.err, err, errOpts...); diff != "" {
+			err := PatchStatus(ctx, clnt, tt.obj, tt.update(tt.obj), tt.options...)
+			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tt.want.fetched, fetched); diff != "" {
+			if diff := cmp.Diff(tt.wantFetched, fetched); diff != "" {
 				t.Errorf("unexpected fetched (-want/+got):\n%s", diff)
 			}
-			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.args.obj), tt.args.obj); err != nil {
+			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.obj), tt.obj); err != nil {
 				t.Fatalf("Patch() unexpected error getting object: %v", err)
 			}
-			if diff := cmp.Diff(tt.want.obj, tt.args.obj); diff != "" {
+			if diff := cmp.Diff(tt.wantObj, tt.obj); diff != "" {
 				t.Errorf("Patch() object (-want +got):\n%s", diff)
 			}
 		})

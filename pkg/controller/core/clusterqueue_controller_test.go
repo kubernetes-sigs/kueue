@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -1146,85 +1147,122 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 	}
 }
 
-func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
+func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 	const (
 		cqName = kueue.ClusterQueueReference("cq")
 		lqName = kueue.LocalQueueName("lq")
 	)
 
-	makeCQ := func(val string) *kueue.ClusterQueue {
-		cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
-		if val != "" {
-			cq.Annotations = map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: val,
-			}
-		}
-		return cq
-	}
-
 	testCases := map[string]struct {
-		deepIntegration bool
-		oldValue        string
-		newValue        string
-		wantRequeued    bool
+		deepIntegration         bool
+		configurablePreemptions bool
+		oldPreemptionConfig     string
+		newPreemptionConfig     string
+		oldAssignmentPlanner    string
+		newAssignmentPlanner    string
+		wantRequeued            bool
 	}{
 		"deepIntegration enabled: reschedule when adding annotation value": {
-			deepIntegration: true,
-			oldValue:        "",
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: "",
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: reschedule when removing annotation value": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        "",
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: "",
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: reschedule when changing annotation value": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerDeepIntegration),
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: don't reschedule when annotation value stays the same": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when adding annotation value": {
-			deepIntegration: false,
-			oldValue:        "",
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: "",
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when removing annotation value": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        "",
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: "",
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when changing annotation value": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerDeepIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when annotation value stays the same": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
+		},
+		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
+			configurablePreemptions: true,
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-b",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
+			configurablePreemptions: true,
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions enabled: no PreemptionConfig reference before or after update": {
+			configurablePreemptions: true,
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
+			configurablePreemptions: false,
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			oldCQ := makeCQ(tc.oldValue)
-			newCQ := makeCQ(tc.newValue)
+			oldCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			newCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			if tc.oldAssignmentPlanner != "" {
+				oldCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.oldAssignmentPlanner)
+			}
+			if tc.newAssignmentPlanner != "" {
+				newCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.newAssignmentPlanner)
+			}
+			if tc.oldPreemptionConfig != "" {
+				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldPreemptionConfig)
+			}
+			if tc.newPreemptionConfig != "" {
+				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newPreemptionConfig)
+			}
 			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
 			wlKey := workload.Key(wl)
 
@@ -1238,7 +1276,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			)
 			r := NewClusterQueueReconciler(cl, qManager, cqCache)
 
-			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ})
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ.Obj()})
 			// Drain any requeue notifications generated during initial setup.
 			requeuer.ProcessRequeues(ctx)
 			lq := utiltestingapi.MakeLocalQueue(string(lqName), "default").ClusterQueue(string(cqName)).Obj()
@@ -1263,7 +1301,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 				t.Fatalf("Precondition: expected workload in inadmissible queue (-want,+got):\n%s", diff)
 			}
 
-			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ, ObjectNew: newCQ})
+			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ.Obj(), ObjectNew: newCQ.Obj()})
 			requeuer.ProcessRequeues(ctx)
 
 			var wantActive, wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference

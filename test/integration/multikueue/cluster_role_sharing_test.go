@@ -274,6 +274,10 @@ var _ = ginkgo.Describe("MultiKueue Cluster Role Sharing", ginkgo.Label("area:mu
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("waiting for the multikueue Job on the manager to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(jobMk))
+		})
+
 		ginkgo.By("updating the multikueue worker job status", func() {
 			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -291,6 +295,10 @@ var _ = ginkgo.Describe("MultiKueue Cluster Role Sharing", ginkgo.Label("area:mu
 				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(startTime))
 				g.Expect(ptr.Deref(createdJob.Status.Ready, 0)).To(gomega.Equal(int32(1)))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("waiting for the regular Job on worker1 to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(worker1TestCluster.ctx, worker1TestCluster.client, client.ObjectKeyFromObject(jobNonMk))
 		})
 
 		ginkgo.By("updating the regular worker job status", func() {
@@ -457,6 +465,10 @@ var _ = ginkgo.Describe("MultiKueue Cluster Role Sharing", ginkgo.Label("area:mu
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("waiting for the multikueue Job on the manager to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(jobMk))
+		})
+
 		ginkgo.By("updating the multikueue manager job status", func() {
 			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -474,6 +486,10 @@ var _ = ginkgo.Describe("MultiKueue Cluster Role Sharing", ginkgo.Label("area:mu
 				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(startTime))
 				g.Expect(ptr.Deref(createdJob.Status.Ready, 0)).To(gomega.Equal(int32(1)))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("waiting for the regular Job on the manager to be unsuspended", func() {
+			behavioral.ExpectJobUnsuspended(managerTestCluster.ctx, managerTestCluster.client, client.ObjectKeyFromObject(jobNonMk))
 		})
 
 		ginkgo.By("updating the regular worker job status", func() {

@@ -23,6 +23,7 @@ import (
 
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/options"
 )
 
@@ -57,7 +58,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	return cmd
 }

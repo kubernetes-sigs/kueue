@@ -99,7 +99,7 @@ We introduce a feature gate `ManagedJobsNamespaceSelectorAlwaysRespected`.
 This gate controls whether the `managedJobsNamespaceSelector` restricts the 
 reconciliation of Jobs that do not have the `kueue.x-k8s.io/queue-name` label.
 
-1. When the feature gate is disbaled: This reflects existing behavior prior to Kueue v0.13
+1. When the feature gate is disabled: This reflects existing behavior prior to Kueue v0.13
   - If `manageJobsWithoutQueueName` is false, `managedJobsNamespaceSelector` has no effect: Kueue will manage
     exactly those instances of supported Kinds that have a `queue-name` label.
   - If `manageJobsWithoutQueueName` is true, then Kueue will (a) manage all instances of supported Kinds

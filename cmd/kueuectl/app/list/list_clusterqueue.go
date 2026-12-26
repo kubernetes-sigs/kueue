@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -34,6 +34,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 )
 
@@ -104,7 +105,7 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
 	addLabelSelectorFlagVar(cmd, &o.LabelSelector)
@@ -229,5 +230,5 @@ func (o *ClusterQueueOptions) filterList(cql *kueue.ClusterQueueList) {
 }
 
 func isActiveStatus(cq *kueue.ClusterQueue) bool {
-	return meta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive)
+	return apimeta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive)
 }

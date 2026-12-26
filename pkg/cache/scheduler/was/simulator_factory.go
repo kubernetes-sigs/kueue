@@ -133,8 +133,12 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 
 // NewWASSimulatorFactory creates the scheduler-library backed simulator factory.
 // A nil restConfig means there is no API server to talk to, e.g. in unit tests.
-func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (*wasSimulatorFactory, error) {
-	return newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig())
+func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (simulator.Factory, error) {
+	factory, err := newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig())
+	if err != nil {
+		return nil, err
+	}
+	return factory, nil
 }
 
 func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {

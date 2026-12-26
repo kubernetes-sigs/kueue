@@ -34,9 +34,8 @@ integrations:
   - "deployment"
   - "statefulset"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   ConcurrentAdmission: true
+  RayJobRetainQuotaUntilClusterShutdown: true
 tls:
   minVersion: "VersionTLS12"
   # this is the default ciphersuite for golang 1.26

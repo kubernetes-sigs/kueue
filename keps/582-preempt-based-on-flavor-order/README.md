@@ -246,7 +246,7 @@ If `flavorFungibility` is nil in configuration, we will set `WhenCanBorrow` to `
 
 We will not change the behavior to judge whether a podset can get enough resource in certain resource flavor. Preemption and admission will not be influenced also. We don't change the order these flavors are considered, but `WhenCanBorrow` and `WhenCanPreempt` control how many flavors are considered.
 
-We try to schedule a podset in succesive resource flavors in a loop and we decide whether to traverse to the next flavor or break from the loop based on the `flavorFungibility`. The behavior depending on the simulated scheduling result and the configuration is as follows:
+We try to schedule a podset in successive resource flavors in a loop and we decide whether to traverse to the next flavor or break from the loop based on the `flavorFungibility`. The behavior depending on the simulated scheduling result and the configuration is as follows:
 
 | Simulation result  |Configuration  | Behavior |
 |------ | -------- | ------- |

@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -118,7 +119,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	flags.AddAllNamespacesFlagVar(cmd, &o.AllNamespaces)
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
@@ -232,8 +233,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 
 		job, ok := infos[0].Object.(*unstructured.Unstructured)
 		if !ok {
-			fmt.Fprintf(o.ErrOut, "Invalid object %+v. Unexpected type %T", job, infos[0].Object)
-			return nil
+			return fmt.Errorf("unexpected type %T", infos[0].Object)
 		}
 		o.forObject = job
 	}
@@ -276,11 +276,11 @@ func (o *WorkloadOptions) Run(ctx context.Context) error {
 	jobUID := o.forObject.GetUID()
 	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID))
 
-	firstPage, err := o.listWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
+	firstPage, err := o.nextWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
 	if err != nil {
 		return err
 	}
-	if len(firstPage.Items) == 0 && firstPage.Continue == "" {
+	if len(firstPage.Items) == 0 {
 		return o.listAndPrint(ctx, namespace, o.LabelSelector, &jobUID, nil)
 	}
 	return o.listAndPrint(ctx, namespace, jobUIDLabelSelector, nil, firstPage)
@@ -326,7 +326,7 @@ func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, la
 	page := firstPage
 	if page == nil {
 		var err error
-		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, ""); err != nil {
+		if page, err = o.nextWorkloadPage(ctx, namespace, labelSelector, ""); err != nil {
 			return err
 		}
 	}
@@ -340,20 +340,28 @@ func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, la
 			return nil
 		}
 		var err error
-		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, continueToken); err != nil {
+		if page, err = o.nextWorkloadPage(ctx, namespace, labelSelector, continueToken); err != nil {
 			return err
 		}
 	}
 }
 
-// listWorkloadPage lists one page of Workloads.
-func (o *WorkloadOptions) listWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
-	return o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, metav1.ListOptions{
+// nextWorkloadPage lists Workloads from continueToken, skipping empty pages
+// until a page has items or there are no more pages.
+func (o *WorkloadOptions) nextWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
+	opts := metav1.ListOptions{
 		LabelSelector: labelSelector,
 		FieldSelector: o.FieldSelector,
 		Limit:         o.Limit,
 		Continue:      continueToken,
-	})
+	}
+	for {
+		page, err := o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, opts)
+		if err != nil || len(page.Items) > 0 || page.Continue == "" {
+			return page, err
+		}
+		opts.Continue = page.Continue
+	}
 }
 
 // printWorkloadPage prints one page of Workloads and returns how many it
@@ -389,7 +397,7 @@ func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.U
 	if len(list.Items) == 0 {
 		return
 	}
-	filteredItems := make([]kueue.Workload, 0, len(o.LocalQueueFilter))
+	filteredItems := make([]kueue.Workload, 0, len(list.Items))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
 			o.filterByOwnerReference(&wl, ownerUID) {
@@ -499,10 +507,16 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 			var err error
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
-			if client.IgnoreNotFound(err) != nil {
-				return err
-			}
+			// Users without ClusterQueue visibility access still get the list, just with empty positions.
 			if err != nil {
+				if apierrors.IsForbidden(err) {
+					if !resources.warnedForbiddenVisibility {
+						fmt.Fprintln(o.ErrOut, "Warning: no access to clusterqueues/pendingworkloads; POSITION IN QUEUE is empty")
+						resources.warnedForbiddenVisibility = true
+					}
+				} else if !apierrors.IsNotFound(err) {
+					return err
+				}
 				pendingWorkloadsSummary = nil
 			}
 			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary

@@ -22,27 +22,18 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	testingclock "k8s.io/utils/clock/testing"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
-
-// makeVariantInfo returns a Variant of the Parent named parentName, or a
-// regular Workload when parentName is empty.
-func makeVariantInfo(log logr.Logger, now time.Time, name, parentName string) *workload.Info {
-	wl := utiltestingapi.MakeWorkload(name, defaultNamespace).
-		Queue("lq").
-		Creation(now)
-	if parentName != "" {
-		wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parentName, "uid-"+parentName)
-	}
-	return workload.NewInfo(log, wl.Obj())
-}
 
 func TestVariantParentCountsExcess(t *testing.T) {
 	now := time.Now()
@@ -101,15 +92,28 @@ func TestVariantParentCountsExcess(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
 			_, log := utiltesting.ContextWithLog(t)
 			counts := newVariantParentCounts()
+			pending := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq").Creation(now)
 			for i, parent := range tc.active {
-				counts.addActive(makeVariantInfo(log, now, fmt.Sprintf("active-%d", i), parent))
+				wl := pending.Clone().Name(fmt.Sprintf("active-%d", i))
+				if parent != "" {
+					wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				counts.addActive(workload.NewInfo(log, wl.Obj()))
 			}
 			for i, parent := range tc.inadmissible {
-				counts.addInadmissible(makeVariantInfo(log, now, fmt.Sprintf("inadmissible-%d", i), parent))
+				wl := pending.Clone().Name(fmt.Sprintf("inadmissible-%d", i))
+				if parent != "" {
+					wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				counts.addInadmissible(workload.NewInfo(log, wl.Obj()))
 			}
 			for i, parent := range tc.inflight {
 				// Mirror the Pop flow: the workload leaves the active bucket.
-				info := makeVariantInfo(log, now, fmt.Sprintf("inflight-%d", i), parent)
+				wl := pending.Clone().Name(fmt.Sprintf("inflight-%d", i))
+				if parent != "" {
+					wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				info := workload.NewInfo(log, wl.Obj())
 				counts.addActive(info)
 				counts.moveActiveToInflight(info)
 			}
@@ -117,6 +121,115 @@ func TestVariantParentCountsExcess(t *testing.T) {
 			gotActive, gotInadmissible := counts.excess()
 			if gotActive != tc.wantActive || gotInadmissible != tc.wantInadmissible {
 				t.Errorf("excess() = (%d, %d), want (%d, %d)", gotActive, gotInadmissible, tc.wantActive, tc.wantInadmissible)
+			}
+		})
+	}
+}
+
+func TestPendingResourcesCountEachParentOnce(t *testing.T) {
+	now := time.Now()
+	variant := utiltestingapi.MakeWorkload("", defaultNamespace).
+		Queue("lq").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent")
+	updated := variant.Clone().
+		Name("variant-2").
+		Creation(now.Add(2*time.Second)).
+		Request(corev1.ResourceCPU, "2")
+	// Each case starts with three Variants of one Parent requesting 1 CPU each
+	// and one regular Workload requesting 2 CPU, all pending.
+	tests := map[string]struct {
+		do func(logr.Logger, *ClusterQueue)
+		// wantCPU and wantCPUGateOff are the pending CPU with the
+		// ConcurrentAdmission gate enabled and disabled.
+		wantCPU        string
+		wantCPUGateOff string
+	}{
+		"three Variants of one Parent and one regular Workload pending": {
+			do:             func(logr.Logger, *ClusterQueue) {},
+			wantCPU:        "3",
+			wantCPUGateOff: "5",
+		},
+		"one Variant checked out": {
+			do: func(_ logr.Logger, cq *ClusterQueue) {
+				cq.Pop()
+			},
+			wantCPU:        "3",
+			wantCPUGateOff: "5",
+		},
+		"the checked-out Variant requeued as inadmissible": {
+			do: func(log logr.Logger, cq *ClusterQueue) {
+				cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+			},
+			wantCPU:        "3",
+			wantCPUGateOff: "5",
+		},
+		// The Parent's requests are taken from the Variant updated last.
+		"one Variant inadmissible and one Variant in the heap updated to request 2 CPU": {
+			do: func(log logr.Logger, cq *ClusterQueue) {
+				cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(workload.NewInfo(log, updated.Clone().Obj()))
+			},
+			wantCPU:        "4",
+			wantCPUGateOff: "6",
+		},
+		// The inflight Variants are the only Variants of the Parent left, and
+		// request different CPU.
+		"only two checked-out Variants requesting different CPU left": {
+			do: func(log logr.Logger, cq *ClusterQueue) {
+				popped := cq.Pop()
+				cq.requeueIfNotPresent(log, popped, false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(workload.NewInfo(log, updated.Clone().Obj()))
+				cq.Delete(log, workload.Key(popped.Obj))
+				cq.Pop()
+				cq.Pop()
+			},
+			wantCPU:        "4",
+			wantCPUGateOff: "5",
+		},
+		"all Variants deleted": {
+			do: func(log logr.Logger, cq *ClusterQueue) {
+				popped := cq.Pop()
+				cq.requeueIfNotPresent(log, popped, false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(workload.NewInfo(log, updated.Clone().Obj()))
+				cq.Delete(log, workload.Key(popped.Obj))
+				cq.Pop()
+				cq.Pop()
+				cq.Delete(log, workload.NewReference(defaultNamespace, "variant-1"))
+				cq.Delete(log, workload.NewReference(defaultNamespace, "variant-2"))
+			},
+			wantCPU:        "2",
+			wantCPUGateOff: "2",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			for _, gateOn := range []bool{true, false} {
+				t.Run(fmt.Sprintf("ConcurrentAdmission=%t", gateOn), func(t *testing.T) {
+					features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, gateOn)
+					ctx, log := utiltesting.ContextWithLog(t)
+					cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+					for i := range 3 {
+						cq.PushOrUpdate(workload.NewInfo(log, variant.Clone().
+							Name(fmt.Sprintf("variant-%d", i)).
+							Creation(now.Add(time.Duration(i)*time.Second)).
+							Request(corev1.ResourceCPU, "1").
+							Obj()))
+					}
+					cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("regular", defaultNamespace).
+						Queue("lq").
+						Creation(now.Add(3*time.Second)).
+						Request(corev1.ResourceCPU, "2").
+						Obj()))
+					tc.do(log, cq)
+					want := tc.wantCPU
+					if !gateOn {
+						want = tc.wantCPUGateOff
+					}
+					wantAmount := resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse(want))
+					if got := cq.pendingResources()[corev1.ResourceCPU]; !got.Equal(wantAmount) {
+						t.Errorf("pending CPU = %sm, want %sm (%s CPU)", got, wantAmount, want)
+					}
+				})
 			}
 		})
 	}
@@ -143,13 +256,21 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
 			ctx, log := utiltesting.ContextWithLog(t)
 			now := time.Now()
+			pending := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq").Creation(now)
 			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
 
 			// Three Variants of one Parent and one regular Workload.
 			for i := range 3 {
-				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
+				cq.PushOrUpdate(workload.NewInfo(log, pending.Clone().
+					Name(fmt.Sprintf("variant-%d", i)).
+					Creation(now.Add(time.Duration(i)*time.Second)).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
+					Obj()))
 			}
-			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
+			cq.PushOrUpdate(workload.NewInfo(log, pending.Clone().
+				Name("regular").
+				Creation(now.Add(3*time.Second)).
+				Obj()))
 
 			// Check one Variant out and requeue another one as inadmissible.
 			if inflight := cq.Pop(); inflight == nil {

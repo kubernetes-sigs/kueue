@@ -41,6 +41,11 @@ func IsE2EModeDev() bool {
 	return os.Getenv("E2E_MODE") == "dev"
 }
 
+// IsE2EModeCI returns true when E2E_MODE is set to "ci".
+func IsE2EModeCI() bool {
+	return os.Getenv("E2E_MODE") == "ci"
+}
+
 func GetKueueNamespace() string {
 	if ns := os.Getenv("KUEUE_NAMESPACE"); ns != "" {
 		return ns
@@ -79,6 +84,9 @@ func UpdateKueueConfiguration(ctx context.Context, k8sClient client.Client, conf
 	ginkgo.GinkgoHelper()
 	startTime := time.Now()
 	config = config.DeepCopy()
+	if config.FeatureGates == nil {
+		config.FeatureGates = make(map[string]bool)
+	}
 	for _, applyChange := range applyChanges {
 		applyChange(config)
 	}

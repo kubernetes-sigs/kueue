@@ -76,10 +76,10 @@ var _ = ginkgo.Describe("LocalQueue pending metrics", ginkgo.Label("controller:l
 			})
 
 			ginkgo.By("checking pending metrics after deleting LocalQueue "+lq.Name, func() {
-				gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-					return testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
-						map[string]string{"name": lq.Name, "namespace": lq.Namespace})
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
+						map[string]string{"name": lq.Name, "namespace": lq.Namespace})).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				behavioral.ExpectPendingWorkloadsMetric(cq, len(queues)-i-1, 0)
 				if i == 0 {
 					behavioral.ExpectLQPendingWorkloadsMetric(queues[1], 1, 0)
@@ -95,10 +95,10 @@ var _ = ginkgo.Describe("LocalQueue pending metrics", ginkgo.Label("controller:l
 			})
 
 			ginkgo.By("checking pending metrics after stopping LocalQueue "+lq.Name+" with Hold", func() {
-				gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-					return testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
-						map[string]string{"name": lq.Name, "namespace": lq.Namespace})
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
+						map[string]string{"name": lq.Name, "namespace": lq.Namespace})).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				behavioral.ExpectPendingWorkloadsMetric(cq, len(queues)-i-1, 0)
 				if i == 0 {
 					behavioral.ExpectLQPendingWorkloadsMetric(queues[1], 1, 0)
@@ -114,10 +114,10 @@ var _ = ginkgo.Describe("LocalQueue pending metrics", ginkgo.Label("controller:l
 			})
 
 			ginkgo.By("checking pending metrics after stopping LocalQueue "+lq.Name+" with HoldAndDrain", func() {
-				gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-					return testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
-						map[string]string{"name": lq.Name, "namespace": lq.Namespace})
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePendingWorkloads,
+						map[string]string{"name": lq.Name, "namespace": lq.Namespace})).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				behavioral.ExpectPendingWorkloadsMetric(cq, len(queues)-i-1, 0)
 				if i == 0 {
 					behavioral.ExpectLQPendingWorkloadsMetric(queues[1], 1, 0)

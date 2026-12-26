@@ -240,7 +240,7 @@ func computeCapacityCharge(
 
 	chargeValue := safeChargeValue(log, maxRounded, capCfg.driver, string(capCfg.resourceName), count)
 	result := resource.NewQuantity(chargeValue, maxRounded.Format)
-	if explicitRequest != nil && maxRounded.Cmp(*explicitRequest) != 0 {
+	if explicitRequest != nil && !maxRounded.Equal(*explicitRequest) {
 		if logV := log.V(4); logV.Enabled() {
 			logV.Info("Capacity request rounded up to the device RequestPolicy",
 				"resource", capCfg.quotaResource, "dimension", capCfg.resourceName,

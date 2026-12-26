@@ -29,7 +29,6 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
-	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	deploymentcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
@@ -55,7 +54,6 @@ var _ = ginkgo.Describe("Deployment Webhook", func() {
 		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
 			func(mgr ctrl.Manager, opts ...jobframework.Option) error {
 				options := jobframework.ProcessOptions(opts...)
-				gomega.Expect(indexer.Setup(ctx, mgr.GetFieldIndexer())).To(gomega.Succeed())
 				configuration := &configapi.Configuration{}
 				mgr.GetScheme().Default(configuration)
 				failedCtrl, err := core.SetupControllers(mgr, options.Queues, options.Cache, configuration,

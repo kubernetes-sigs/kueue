@@ -95,14 +95,16 @@ type PreemptionLimitSpec struct {
 	ConfigSelector metav1.LabelSelector `json:"configSelector"`
 
 	// preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
-	// If not set, this limit applies to preempting workloads from all ClusterQueues.
+	// Defaults to an empty selector, which accepts all ClusterQueues.
 	//
+	// +kubebuilder:default={}
 	// +optional
 	PreemptorClusterQueueSelector *metav1.LabelSelector `json:"preemptorClusterQueueSelector,omitempty"`
 
 	// preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
-	// If not set, this limit applies to preemptee workloads from all ClusterQueues.
+	// Defaults to an empty selector, which accepts all ClusterQueues.
 	//
+	// +kubebuilder:default={}
 	// +optional
 	PreempteeClusterQueueSelector *metav1.LabelSelector `json:"preempteeClusterQueueSelector,omitempty"`
 

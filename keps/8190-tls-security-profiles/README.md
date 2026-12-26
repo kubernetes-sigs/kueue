@@ -269,7 +269,7 @@ We will cover validation in the unit tests.
 
 #### E2E tests
 
-Kueue has the ability to test custom configurations so there will be a e2e test verifying TLS 1.3 and running some simple smoke tests (visbility, job controller).
+Kueue has the ability to test custom configurations so there will be a e2e test verifying TLS 1.3 and running some simple smoke tests (visibility, job controller).
 
 ### Graduation Criteria
 

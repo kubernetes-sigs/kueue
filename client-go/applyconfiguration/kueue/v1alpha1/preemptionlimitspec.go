@@ -34,10 +34,10 @@ type PreemptionLimitSpecApplyConfiguration struct {
 	// An empty selector ({}) matches all PreemptionConfigs.
 	ConfigSelector *v1.LabelSelectorApplyConfiguration `json:"configSelector,omitempty"`
 	// preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
-	// If not set, this limit applies to preempting workloads from all ClusterQueues.
+	// Defaults to an empty selector, which accepts all ClusterQueues.
 	PreemptorClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"preemptorClusterQueueSelector,omitempty"`
 	// preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
-	// If not set, this limit applies to preemptee workloads from all ClusterQueues.
+	// Defaults to an empty selector, which accepts all ClusterQueues.
 	PreempteeClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"preempteeClusterQueueSelector,omitempty"`
 	// limit defines how many preemption events can occur within the given time window.
 	// An event is defined as a confirmed (preemptor, preemptee) eviction pair.

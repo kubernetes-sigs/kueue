@@ -54,6 +54,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
+	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -475,7 +476,7 @@ func requiredPodSets(wl *kueue.Workload, cbc *kueuealpha.CapacityBufferConfig) [
 		if !found || ptr.Deref(psa.Count, ps.Count) <= 0 {
 			continue
 		}
-		if managed.Len() == 0 || admissioncheck.PodUsesResources(&ps.Template.Spec, managed) {
+		if managed.Len() == 0 || admissioncheck.PodUsesResources(&ps.Template.Spec, psa.ResourceUsage, managed) {
 			required = append(required, ps.Name)
 		}
 	}
@@ -640,6 +641,7 @@ func (c *Controller) buildPodTemplate(
 		// Deep-copy: podset.Merge mutates in place and ps.Template aliases wl.Spec.PodSets.
 		Template: *ps.Template.DeepCopy(),
 	}
+	admissioncheck.PreparePodSpecForPodTemplate(&pt.Template.Spec)
 	if err := ctrl.SetControllerReference(wl, pt, c.client.Scheme()); err != nil {
 		return nil, err
 	}
@@ -738,7 +740,7 @@ func CapacityBufferName(workloadName string, check kueue.AdmissionCheckReference
 	}
 	h := sha1.New()
 	h.Write([]byte(fullName))
-	return fmt.Sprintf("%s-%s", fullName[:objNameMaxPrefixLength], hex.EncodeToString(h.Sum(nil))[:objNameHashLength])
+	return fmt.Sprintf("%s-%s", utilstrings.TruncateNamePrefix(fullName, objNameMaxPrefixLength), hex.EncodeToString(h.Sum(nil))[:objNameHashLength])
 }
 
 func (c *Controller) SetupWithManager(mgr ctrl.Manager) error {

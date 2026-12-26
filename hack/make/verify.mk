@@ -143,6 +143,8 @@ verify-checks: \
 	verify-generation-order \
 	verify-ci-tools \
 	verify-retry-test \
+	verify-commit-subjects \
+	verify-commit-subjects-test \
 	verify-kustomization-set-image-test \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
@@ -150,14 +152,17 @@ verify-checks: \
 	verify-fetch-prow-merged-coverage \
 	verify-image-build-test \
 	verify-issue-assignee-cap-test \
+	verify-markdown-links \
 	verify-shell-lint \
 	verify-helm-verify \
 	verify-helm-unit-test \
 	verify-npm-depcheck \
+	verify-npm-lint \
+	verify-npm-format-check \
+	verify-npm-typecheck \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
-	verify-rbac \
 	verify-skills-lint \
 	verify-ray-version
 
@@ -178,6 +183,43 @@ verify-checks: \
 # Giving the wrapper its own recipe body is the only way to enforce ordering
 # without recursive $(MAKE).
 
+# Check Markdown links and the published inbound links offline with lychee.
+# The inbound list must have the strict form "<kueue URL on main> | <source note>" on every non-comment line.
+# Links to github.com/kubernetes-sigs/kueue (blob/tree/main) are remapped to the checked-out tree,
+# so links to files and headings added by the same change pass.
+# Files come from git ls-files so ignored directories (bin/, _output/) and nested clones are not scanned.
+# Pass 1 checks every Markdown file outside site/ and the inbound links list.
+# Pass 2 checks site/ pages, where links such as /docs/... and ../page are Hugo paths rather than
+# repository paths, so only the repository URLs are checked: they are remapped through a symlink to the
+# tree, and --include accepts only that symlink prefix.
+define _markdown_links_recipe
+@cd "$(PROJECT_DIR)" && \
+inbound=hack/testing/markdown-links/inbound-links.txt; \
+bad=$$(grep -nvE '^[[:space:]]*(#.*)?$$|^https://github\.com/kubernetes-sigs/kueue(/?([#?][^[:space:]]*)?|/(blob|tree)/main([/#?][^[:space:]]*)?) \| .*[^[:space:]].*$$' "$$inbound"; [ $$? -le 1 ]) || exit 1; \
+if [ -n "$$bad" ]; then \
+	printf '%s\n' "$$bad" | sed "s|^|$$inbound:|" >&2; \
+	echo "$$inbound: each line must be a kubernetes-sigs/kueue URL on main, ' | ' and a source note" >&2; exit 1; \
+fi; \
+$(call _ls_repo_files,md_files,'*.md' ':!:site/' ':!:vendor/' ':!:**/node_modules/**'); \
+$(call _ls_repo_files,site_files,'site/*.md' ':!:**/node_modules/**'); \
+tmp_dir=$$(mktemp -d); \
+trap 'rm -r "$$tmp_dir"' EXIT; \
+ln -s "$(PROJECT_DIR)" "$$tmp_dir/repo"; \
+printf '%s\n' "$$md_files" hack/testing/markdown-links/inbound-links.txt > "$$tmp_dir/pass1.txt"; \
+printf '%s\n' "$$site_files" > "$$tmp_dir/pass2.txt"; \
+check() { \
+	self="$$1"; shift; \
+	"$(LYCHEE)" --offline --include-fragments --no-progress --root-dir "$(PROJECT_DIR)" --index-files 'README.md,.' \
+		--remap '^https://github\.com/kubernetes-sigs/kueue(?:/(?:blob|tree)/main)?/?(?:\?[^#]*)?(#.*)?$$ file://'"$$self"'/README.md$$1' \
+		--remap '^https://github\.com/kubernetes-sigs/kueue/(?:blob|tree)/main/([^?#]+)(?:\?[^#]*)?(#.*)?$$ file://'"$$self"'/$$1$$2' \
+		"$$@"; \
+}; \
+status=0; \
+check "$(PROJECT_DIR)" --files-from "$$tmp_dir/pass1.txt" || status=1; \
+check "$$tmp_dir/repo" --include "^file://$$tmp_dir/repo/" --files-from "$$tmp_dir/pass2.txt" || status=1; \
+exit $$status
+endef
+
 # Store in shell variable $(1) the tracked and untracked, non-ignored files
 # matching pathspecs $(2), one per line.
 # Unlike find, git ls-files does not descend into nested Git worktrees or clones
@@ -189,7 +231,7 @@ _ls_repo_files = $(1)=$$(git -c core.quotePath=false ls-files --cached --others 
 	$(1)=$$(printf '%s\n' "$$$(1)" | while IFS= read -r f; do if [ -e "$$f" ]; then printf '%s\n' "$$f"; fi; done); \
 	if [ -z "$$$(1)" ]; then echo "No files match: $(2)" >&2; exit 1; fi
 
-# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/)
+# Lint each module in parallel; drop generated packages (client-go/, internal/mocks/) and vendored npm packages (node_modules/)
 # from the target list — golangci-lint's path/generated exclusions only filter reported
 # issues, not the analysis work, so they must be excluded before the linter runs.
 # Label module totals and command timings so parallel workers remain distinguishable.
@@ -206,7 +248,7 @@ define _ci_lint_recipe
 			exec "$(PROJECT_DIR)/hack/make-timed-shell.sh" -c "$$1" sh "$$2"' sh ' \
 		cd "$$1" || exit 1; \
 		dirs=$$($(GO_CMD) list -f "{{.Dir}}" ./... \
-			| grep -vE "/(client-go|internal/mocks)(/|$$)" \
+			| grep -vE "/(client-go|internal/mocks|node_modules)(/|$$)" \
 			| sed "s|^$$(pwd)/|./|"); \
 		[ -n "$$dirs" ] || exit 0; \
 		$(GOLANGCI_LINT) run -v $(GOLANGCI_LINT_FIX) \
@@ -287,8 +329,22 @@ cd $(PROJECT_DIR)/test/helm && $(GO_CMD) test -count=1 ./...
 endef
 
 define _npm_depcheck_recipe
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_lint_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_format_check_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh format:check $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_typecheck_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh typecheck $(PROJECT_DIR)/cmd/kueueviz/frontend
 endef
 
 define _kustomize_build_verify_recipe
@@ -302,10 +358,6 @@ endef
 
 define _kustomization_resources_verify_recipe
 YQ=$(YQ) $(PROJECT_DIR)/hack/testing/kustomization/verify.sh
-endef
-
-define _rbac_verify_recipe
-$(PROJECT_DIR)/hack/testing/rbac/verify_manifests.sh
 endef
 
 # Validates skills against https://agentskills.io/specification
@@ -398,6 +450,14 @@ verify-make-failure-summary: ## Validate the verify failure summary.
 verify-retry-test: ## Validate retry.sh defaults and overrides without network or waiting.
 	bash $(PROJECT_DIR)/hack/testing/retry_test.sh
 
+.PHONY: verify-commit-subjects
+verify-commit-subjects: ## Fail when a commit of the pull request under test has "(#<number>)" in its subject.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects.sh
+
+.PHONY: verify-commit-subjects-test
+verify-commit-subjects-test: ## Validate verify-commit-subjects.sh without network.
+	bash $(PROJECT_DIR)/hack/testing/verify-commit-subjects_test.sh
+
 .PHONY: verify-kustomization-set-image-test
 verify-kustomization-set-image-test: verify-tree-prereqs yq ## kustomization-set-image.sh tests after generation
 	$(_kustomization_set_image_test_recipe)
@@ -430,6 +490,10 @@ verify-ci-tools: ## Validate tool installation without network or containers.
 verify-image-build-test: ## Validate image builder lifetime and platform coverage without Docker.
 	python3 $(PROJECT_DIR)/hack/testing/image-build_test.py
 
+.PHONY: verify-markdown-links
+verify-markdown-links: lychee verify-docs-prereqs verify-helm-prereqs ## Check repository Markdown links and inbound anchors after generation.
+	$(_markdown_links_recipe)
+
 .PHONY: verify-issue-assignee-cap-test
 verify-issue-assignee-cap-test: ## Validate issue assignee cap logic without network.
 	python3 $(PROJECT_DIR)/hack/testing/issue_assignee_cap_test.py
@@ -446,6 +510,18 @@ verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm 
 verify-npm-depcheck: verify-tree-prereqs prepare-release-branch ## Depcheck after generation
 	$(_npm_depcheck_recipe)
 
+.PHONY: verify-npm-lint
+verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks after generation
+	$(_npm_lint_recipe)
+
+.PHONY: verify-npm-format-check
+verify-npm-format-check: verify-tree-prereqs prepare-release-branch ## Prettier checks after generation
+	$(_npm_format_check_recipe)
+
+.PHONY: verify-npm-typecheck
+verify-npm-typecheck: verify-tree-prereqs prepare-release-branch ## TypeScript type checks after generation
+	$(_npm_typecheck_recipe)
+
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
 	$(_kustomize_build_verify_recipe)
@@ -458,10 +534,6 @@ verify-rbac-role-coverage: verify-tree-prereqs yq ## Verify every resource grant
 verify-kustomization-resources: verify-tree-prereqs yq ## Verify manifests shipped by the Helm chart are listed in kustomizations after generation
 	$(_kustomization_resources_verify_recipe)
 
-.PHONY: verify-rbac
-verify-rbac: verify-tree-prereqs ## Verify RBAC subject and roleRef relationships after generation
-	$(_rbac_verify_recipe)
-
 .PHONY: verify-skills-lint
 verify-skills-lint: ## Lint agent skills with skillsaw
 	$(_skills_lint_recipe)
@@ -472,6 +544,10 @@ verify-ray-version: ## Verify the rayproject/ray tag is a plain X.Y.Z release
 	$(_ray_version_verify_recipe)
 
 # ---- Standalone targets (lightweight, for local use) ----------------------
+
+.PHONY: markdown-links
+markdown-links: lychee ## Check repository Markdown links and inbound anchors.
+	$(_markdown_links_recipe)
 
 .PHONY: gomod-verify
 gomod-verify: ## Verify go.mod / go.sum are tidy and unchanged.
@@ -488,6 +564,18 @@ ci-lint: golangci-lint
 lint-fix: ## Fix issues found by golangci-lint where possible.
 lint-fix: GOLANGCI_LINT_FIX=--fix
 lint-fix: ci-lint
+
+# The npm fix targets run the local npm, not the container: the container
+# checks cannot write their changes back to the source tree.
+.PHONY: npm-lint-fix
+npm-lint-fix: ## Fix ESLint findings in the KueueViz frontend and e2e tests where possible. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run lint:fix
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run lint:fix
+
+.PHONY: npm-format
+npm-format: ## Format the KueueViz frontend and e2e tests with Prettier. Requires Node.js and installed npm dependencies.
+	npm --prefix $(PROJECT_DIR)/cmd/kueueviz/frontend run format
+	npm --prefix $(PROJECT_DIR)/test/e2e/kueueviz run format
 
 .PHONY: lint-api
 lint-api: golangci-lint-kal ## Run API-specific linting with custom config.
@@ -537,6 +625,18 @@ helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueu
 npm-depcheck: ## Verify frontend and e2e npm dependencies.
 	$(_npm_depcheck_recipe)
 
+.PHONY: npm-lint
+npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
+	$(_npm_lint_recipe)
+
+.PHONY: npm-format-check
+npm-format-check: ## Run Prettier checks for the KueueViz frontend and e2e tests.
+	$(_npm_format_check_recipe)
+
+.PHONY: npm-typecheck
+npm-typecheck: ## Run TypeScript type checks for the KueueViz frontend.
+	$(_npm_typecheck_recipe)
+
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.
 	$(_kustomize_build_verify_recipe)
@@ -549,9 +649,11 @@ rbac-role-coverage-verify: yq ## Validate every resource granted to the manager 
 kustomization-resources-verify: yq ## Validate manifests shipped by the Helm chart are listed in kustomizations.
 	$(_kustomization_resources_verify_recipe)
 
-.PHONY: rbac-verify
-rbac-verify: ## Verify RBAC subject and roleRef relationships (standalone).
-	$(_rbac_verify_recipe)
+.PHONY: trivy-scan
+trivy-scan: PLATFORMS=$(HOST_IMAGE_PLATFORM)
+trivy-scan: PUSH=--load
+trivy-scan: image-build ## Build the manager image and scan it for fixed vulnerabilities with Trivy.
+	$(PROJECT_DIR)/hack/testing/trivy/scan.sh $(IMAGE_TAG)
 
 .PHONY: verify-website-links
 verify-website-links: ## Check for broken internal links on the public website.

@@ -146,12 +146,12 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			ginkgo.By("verifying metric with custom_team=alpha")
 			behavioral.ExpectPendingWorkloadsMetric(cq, 1, 0, "alpha")
 			behavioral.ExpectClusterQueueStatusMetric(cq, metrics.CQStatusActive, "alpha")
-			gomega.Eventually(func() int {
-				return len(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceNominalQuota, map[string]string{
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceNominalQuota, map[string]string{
 					"cluster_queue":  cq.Name,
 					"custom_team_cq": "alpha",
-				}))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Equal(1))
+				})).To(gomega.HaveLen(1))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("updating CQ label to team=beta")
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -2280,9 +2280,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			expectNoRemainingSeries(clusterQueueScopedMetrics(), map[string]string{"cluster_queue": cq.Name})
 
 			ginkgo.By("verifying the stored ClusterQueue label values are dropped")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindClusterQueue)
-			}, behavioral.Timeout, behavioral.Interval).ShouldNot(gomega.ContainElement(cq.Name))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindClusterQueue)).NotTo(gomega.ContainElement(cq.Name))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should move ClusterQueue series to the new label value when a terminating ClusterQueue is relabeled", func() {
@@ -2379,9 +2379,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			expectNoRemainingSeries(localQueueScopedMetrics(), map[string]string{"name": lq.Name, "namespace": lq.Namespace})
 
 			ginkgo.By("verifying the stored LocalQueue label values are dropped")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindLocalQueue)
-			}, behavioral.Timeout, behavioral.Interval).ShouldNot(gomega.ContainElement(string(utilqueue.Key(lq))))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindLocalQueue)).NotTo(gomega.ContainElement(string(utilqueue.Key(lq))))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should clear Cohort series and stored label values when the Cohort is deleted", func() {
@@ -2427,9 +2427,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			expectNoRemainingSeries(cohortScopedMetrics(), map[string]string{"cohort": cohort.Name})
 
 			ginkgo.By("verifying the stored Cohort label values are dropped")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindCohort)
-			}, behavioral.Timeout, behavioral.Interval).ShouldNot(gomega.ContainElement(cohort.Name))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindCohort)).NotTo(gomega.ContainElement(cohort.Name))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should drop the stored Workload label values when admitted workloads are deleted", func() {
@@ -2462,27 +2462,27 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, kept, removed)
 
 			ginkgo.By("verifying both workloads are recorded in the custom label store")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(
-				string(workload.Key(kept)), string(workload.Key(removed)),
-			))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)).To(gomega.ConsistOf(
+					string(workload.Key(kept)), string(workload.Key(removed)),
+				))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("deleting one of the workloads")
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, removed, true)
 
 			ginkgo.By("verifying only the deleted workload is dropped from the custom label store")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(string(workload.Key(kept))))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)).To(gomega.ConsistOf(string(workload.Key(kept))))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("deleting the remaining workload")
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, kept, true)
 
 			ginkgo.By("verifying no workload label values are left in the custom label store")
-			gomega.Eventually(func() []string {
-				return customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(customMetricLabels.StoredRefsForTest(config.SourceKindWorkload)).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })

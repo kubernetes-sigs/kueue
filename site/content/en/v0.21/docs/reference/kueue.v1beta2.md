@@ -369,7 +369,8 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 <td>
    <p>value represents the integer value of this workloadPriorityClass. This is the actual priority that workloads
 receive when jobs have the name of this class in their workloadPriorityClass label.
-Changing the value of workloadPriorityClass doesn't affect the priority of workloads that were already created.</p>
+Changing the value also updates the priority of existing workloads that reference this workloadPriorityClass,
+except MultiKueue workloads on worker clusters, which get their priority from the manager cluster.</p>
 </td>
 </tr>
 <tr><td><code>description</code><br/>

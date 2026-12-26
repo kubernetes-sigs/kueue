@@ -451,6 +451,41 @@ exit 1
         with self.assertRaisesRegex(ValueError, "No upstream binary"):
             installer.release("unknown", "v1", "linux", "amd64")
 
+    def test_lychee_release_assets(self):
+        targets = {
+            ("linux", "amd64"): "x86_64-unknown-linux-musl",
+            ("linux", "arm64"): "aarch64-unknown-linux-musl",
+            ("darwin", "amd64"): "x86_64-apple-darwin",
+            ("darwin", "arm64"): "aarch64-apple-darwin",
+        }
+        self.assertNotIn("module", installer.TOOLS["lychee"])
+        for (goos, goarch), target in targets.items():
+            with self.subTest(goos=goos, goarch=goarch):
+                asset = f"lychee-{target}.tar.gz"
+                self.assertEqual(installer.release("lychee", "0.24.2", goos, goarch), ("lycheeverse/lychee", "lychee-v0.24.2", asset))
+                with patch.object(installer, "download", side_effect=HTTPError("url", 404, "missing", {}, None)) as download:
+                    with self.assertRaises(installer.NoReleaseBinary):
+                        installer.release_binary("lychee", "0.24.2", goos, goarch)
+                    download.assert_called_once_with(f"https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/{asset}.sha256")
+
+    def test_unsupported_target_has_no_release_binary(self):
+        tool = {"repository": "example/tool", "asset": "tool-{target}", "checksum": "tool-{target}.sha256", "targets": {"linux/amd64": "x86_64"}}
+        with patch.object(installer, "TOOLS", {"tool": tool, "built": {**tool, "module": "example.test/built"}}), patch.object(installer, "download") as download:
+            with self.assertRaisesRegex(installer.NoReleaseBinary, "No release target for linux/s390x"):
+                installer.release_binary("tool", "v1", "linux", "s390x")
+            download.assert_not_called()
+            with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\ns390x\n"), patch.object(installer, "install_source") as source:
+                binary = Path(temp) / "built"
+                installer.install("built", "v1", binary)
+                source.assert_called_once_with("built", "v1", binary)
+                download.assert_not_called()
+
+    def test_binary_only_tool_does_not_fall_back_to_source(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"), patch.object(installer, "download", side_effect=URLError("offline")), patch.object(installer, "install_source") as source:
+            with self.assertRaisesRegex(installer.NoReleaseBinary, "offline.*lychee has no Go module"):
+                installer.install("lychee", "0.24.2", Path(temp) / "lychee")
+            source.assert_not_called()
+
     def test_tool_registry_drives_release_and_source_installation(self):
         tool = {
             "module": "example.test/tools",

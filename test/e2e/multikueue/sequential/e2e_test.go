@@ -231,9 +231,6 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 
 			ginkgo.By("Enabling worker Job TTL clearing", func() {
 				e2e.UpdateKueueConfigurationAndRestart(ctx, k8sManagerClient, defaultManagerKueueCfg, managerClusterName, func(cfg *kueueconfig.Configuration) {
-					if cfg.FeatureGates == nil {
-						cfg.FeatureGates = make(map[string]bool)
-					}
 					cfg.FeatureGates[string(features.MultiKueueBatchJobClearingTTLSecondsAfterFinishedOnWorkerCluster)] = true
 				})
 			})
@@ -511,7 +508,7 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 							Type:    kueue.MultiKueueClusterActive,
 							Status:  metav1.ConditionFalse,
 							Reason:  "BadClusterProfile",
-							Message: "load client config failed: ClusterProfile.multicluster.x-k8s.io \"clusterprofile3-missing\" not found",
+							Message: `load client config failed: ClusterProfile.multicluster.x-k8s.io "clusterprofile3-missing" not found`,
 						},
 						behavioral.IgnoreConditionTimestampsAndObservedGeneration)))
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())

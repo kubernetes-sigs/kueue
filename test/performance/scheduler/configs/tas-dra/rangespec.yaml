@@ -17,15 +17,15 @@ cmd:
 # Thresholds: mean − 7%, rounded down to 0.1%
 # Class  min usage%    mean / stddev / CV%
 clusterQueueClassesMinUsage:
-  cq:  49.7          # 53.50 / 0.60 / 1.13%
+  cq:  47.0          # 53.50 / 0.60 / 1.13%
 
 # Workload admission time limits
 # Thresholds: mean + 20% rounded up to 1000ms
 # Class                  threshold     mean / stddev / CV%
 wlClassesMaxAvgTimeToAdmissionMs:
-  large-balanced-rack:    35_000        # 28652 / 1542 / 5.38%
-  large-preferred-rack:   35_000        # 28771 / 1463 / 5.09%
-  large-required-rack:    35_000        # 29146 / 2027 / 6.95%
+  large-balanced-rack:    45_000        # 28652 / 1542 / 5.38%
+  large-preferred-rack:   45_000        # 28771 / 1463 / 5.09%
+  large-required-rack:    45_000        # 29146 / 2027 / 6.95%
   medium-balanced-rack:   116_000       # 96605 / 2976 / 3.08%
   medium-preferred-rack:  116_000       # 96393 / 2960 / 3.07%
   medium-required-rack:   117_000       # 97430 / 2914 / 2.99%

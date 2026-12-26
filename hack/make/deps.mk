@@ -30,6 +30,8 @@ GOJQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/itchyny/gojq)
 KIND_VERSION ?= $(call module_version,$(TOOLS_DIR),sigs.k8s.io/kind)
 KUBECTL_VERSION ?= v$(E2E_K8S_FULL_VERSION)
 KUBECTL_DOWNLOAD_TIMEOUT ?= 300
+# Linux uses the static musl builds, which run on any glibc or musl distribution.
+LYCHEE_VERSION ?= 0.24.2
 YQ_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/mikefarah/yq/v4)
 HELM_VERSION ?= $(call module_version,$(TOOLS_DIR),helm.sh/helm/v4)
 HELM_UNITTEST_PLUGIN_VERSION ?= $(call module_version,$(TOOLS_DIR),github.com/helm-unittest/helm-unittest)
@@ -51,7 +53,7 @@ CLUSTERPROFILE_VERSION = $(call module_version,$(PROJECT_DIR),sigs.k8s.io/cluste
 # go.mod may pin spark-operator to a commit on its main branch, which has no Helm chart or
 # controller image. Dropping the pre-release suffix gives the release that e2e installs.
 SPARKOPERATOR_VERSION = $(firstword $(subst -, ,$(call module_version,$(PROJECT_DIR),github.com/kubeflow/spark-operator/v2)))
-CERTMANAGER_VERSION = $(call module_version,$(PROJECT_DIR),github.com/cert-manager/cert-manager)
+CERTMANAGER_VERSION = $(call module_version,$(TOOLS_DIR),github.com/cert-manager/cert-manager)
 DRA_EXAMPLE_DRIVER_VERSION = $(call module_version,$(TOOLS_DIR),sigs.k8s.io/dra-example-driver)
 
 GOLANGCI_LINT = $(BIN_DIR)/golangci-lint
@@ -63,6 +65,7 @@ GOPHERAGE = $(BIN_DIR)/gopherage
 GOJQ = $(BIN_DIR)/gojq
 KIND = $(BIN_DIR)/kind
 KUBECTL = $(BIN_DIR)/kubectl
+LYCHEE = $(BIN_DIR)/lychee
 ENVTEST = $(BIN_DIR)/setup-envtest
 YQ = $(BIN_DIR)/yq
 HELM = $(BIN_DIR)/helm
@@ -159,6 +162,10 @@ kubectl: ## Download kubectl locally if necessary.
 	fi; \
 	mkdir -p "$(BIN_DIR)"; \
 	install -m 0755 "$$tmp_dir/kubectl" "$(KUBECTL)"
+
+.PHONY: lychee
+lychee: ## Download the pinned upstream lychee link checker if necessary.
+	$(NETWORK_INSTALL_RETRY) GO_CMD="$(GO_CMD)" python3 $(PROJECT_DIR)/hack/tools-installer/install.py lychee "$(LYCHEE_VERSION)" "$(LYCHEE)"
 
 .PHONY: yq
 yq: ## Download the pinned upstream yq binary if necessary.
@@ -260,7 +267,7 @@ kf-trainer-runtimes: gomod-download
 	mkdir -p $(EXTERNAL_CRDS_DIR)/kf-trainer-runtimes/
 	cp -rf $(KF_TRAINER_ROOT)/manifests/base/runtimes/*_distributed.yaml $(EXTERNAL_CRDS_DIR)/kf-trainer-runtimes/
 
-.PHONY: kf-trainer-crd 
+.PHONY: kf-trainer-crd
 kf-trainer-crd: ## Copy the CRDs of the kubeflow trainer to the dep-crds directory.
 kf-trainer-crd: gomod-download
 	@echo "→ Copying the CRDs of the kubeflow trainer to the dep-crds directory..."

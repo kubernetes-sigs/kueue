@@ -29,6 +29,7 @@ import (
 	"github.com/gorilla/websocket"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"kueueviz/middleware"
 )
 
@@ -269,6 +270,38 @@ func TestSecondaryWebSocketInformersRegisterOnlyAllowedWatches(t *testing.T) {
 	}
 }
 
+func TestWebSocketRoutesRejectUnauthenticatedRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := map[string]struct {
+		path string
+	}{
+		"route without authorization middleware": {path: "/ws/namespaces"},
+		"route without secondary watches":        {path: "/ws/workloads"},
+		"list route with secondary watches":      {path: "/ws/workloads/dashboard"},
+		"details route with secondary watches":   {path: "/ws/cluster-queue/cq-a"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var got []authorizationv1.ResourceAttributes
+			authorizer := authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+				got = append(got, attrs)
+				return true, nil
+			})
+			handlers := New(newMockClient(nil), nil, authorizer)
+			authenticator := middleware.NewAuthenticator(k8sfake.NewSimpleClientset(), middleware.AuthConfig{})
+
+			conn := dialWebSocketRoute(t, handlers, tc.path, authenticator.Middleware())
+
+			assertWebSocketClose(t, conn, middleware.WSCloseUnauthorized, "missing bearer token")
+			if len(got) != 0 {
+				t.Errorf("authorization checks = %v, want none for an unauthenticated request", got)
+			}
+		})
+	}
+}
+
 type secondaryWatchEndpoint struct {
 	path           string
 	primary        schema.GroupVersionKind
@@ -434,10 +467,11 @@ func readTextMessage(t *testing.T, conn *websocket.Conn) {
 	}
 }
 
-func dialWebSocketRoute(t *testing.T, handlers *Handlers, path string) *websocket.Conn {
+func dialWebSocketRoute(t *testing.T, handlers *Handlers, path string, middlewares ...gin.HandlerFunc) *websocket.Conn {
 	t.Helper()
 
 	router := gin.New()
+	router.Use(middlewares...)
 	handlers.InitializeWebSocketRoutes(router)
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)

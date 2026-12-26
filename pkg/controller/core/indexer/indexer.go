@@ -47,6 +47,7 @@ const (
 	WorkloadPriorityClassKey                    = "spec.priorityClassRef"
 	DeviceClassExtendedResourceNameIndex        = "spec.extendedResourceName"
 	WorkloadExtendedResourceKey                 = "spec.extendedResources"
+	WorkloadResourceClaimTemplateKey            = "spec.resourceClaimTemplates"
 	DynamicQuotaOrchestratorCapacityProviderKey = "spec.capacityDiscovery.providers.name"
 	DynamicQuotaOrchestratorIsDistributingKey   = "spec.capacityDistribution.isDistributing"
 	ClusterQueueCohortKey                       = "spec.cohortName"
@@ -269,6 +270,29 @@ func IndexWorkloadExtendedResources(obj client.Object) []string {
 	return nil
 }
 
+// IndexWorkloadResourceClaimTemplates indexes Workloads by the ResourceClaimTemplates
+// their PodSets reference.
+func IndexWorkloadResourceClaimTemplates(obj client.Object) []string {
+	wl, ok := obj.(*kueue.Workload)
+	if !ok {
+		return nil
+	}
+
+	names := sets.New[string]()
+	for _, ps := range wl.Spec.PodSets {
+		for _, prc := range ps.Template.Spec.ResourceClaims {
+			if prc.ResourceClaimTemplateName != nil {
+				names.Insert(*prc.ResourceClaimTemplateName)
+			}
+		}
+	}
+
+	if names.Len() > 0 {
+		return names.UnsortedList()
+	}
+	return nil
+}
+
 // IndexDeviceClassExtendedResourceName indexes DeviceClasses by spec.extendedResourceName.
 func IndexDeviceClassExtendedResourceName(obj client.Object) []string {
 	dc, ok := obj.(*resourceapi.DeviceClass)
@@ -387,6 +411,11 @@ func Setup(ctx context.Context, indexer client.FieldIndexer, opts ...Option) err
 	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
 		if err := indexer.IndexField(ctx, &kueue.Workload{}, WorkloadSliceNameKey, IndexWorkloadSliceName); err != nil {
 			return fmt.Errorf("setting index on workloadSliceName for Workload: %w", err)
+		}
+	}
+	if features.Enabled(features.KueueDRAIntegration) {
+		if err := indexer.IndexField(ctx, &kueue.Workload{}, WorkloadResourceClaimTemplateKey, IndexWorkloadResourceClaimTemplates); err != nil {
+			return fmt.Errorf("setting index on resource claim templates for Workload: %w", err)
 		}
 	}
 	// Index DeviceClasses by extendedResourceName for fast lookup during extended resource translation.

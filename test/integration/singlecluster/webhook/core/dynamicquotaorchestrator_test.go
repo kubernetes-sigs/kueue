@@ -30,6 +30,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
@@ -51,9 +52,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqo, true)
 					}()
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring("effectiveCapacityMultiplier must be non-negative"))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("effectiveCapacityMultiplier must be non-negative"))
 				}
 			},
 			ginkgo.Entry("Allow nil multiplier (defaults to 1)", nil, true),
@@ -140,9 +139,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 				if isValid {
 					gomega.Expect(err).To(gomega.Succeed())
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring("resource capacity must have at most 64 entries"))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("resource capacity must have at most 64 entries"))
 				}
 			},
 			ginkgo.Entry("Allow empty resources (count 0)", 0, true),
@@ -180,8 +177,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 				EffectiveQuotasTTL(59 * time.Second).
 				Obj()
 			err := k8sClient.Create(ctx, dqo)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.capacityDistribution.effectiveQuotasTTLSeconds"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.capacityDistribution.effectiveQuotasTTLSeconds"))
 		})
 
 		ginkgo.It("Should reject effectiveQuotasTTLSeconds of 604801", func() {
@@ -191,8 +187,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 				EffectiveQuotasTTL(7*24*time.Hour + time.Second).
 				Obj()
 			err := k8sClient.Create(ctx, dqo)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.capacityDistribution.effectiveQuotasTTLSeconds"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.capacityDistribution.effectiveQuotasTTLSeconds"))
 		})
 
 		ginkgo.It("Should leave effectiveQuotasTTLSeconds unset by default", func() {

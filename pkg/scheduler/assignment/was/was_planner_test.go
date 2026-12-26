@@ -45,6 +45,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	wascache "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -310,7 +311,7 @@ func newTestSnapshot(ctx context.Context, t *testing.T, log logr.Logger, flavorQ
 	if err != nil {
 		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 	}
-	cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+	cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 	for _, fq := range flavorQuotas {
 		cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(fq.Name)).
 			NodeLabel("tas", string(fq.Name)).TopologyName("topology").Obj())
@@ -329,6 +330,7 @@ func newTestSnapshot(ctx context.Context, t *testing.T, log logr.Logger, flavorQ
 			Obj())
 	}
 	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(testCQ).
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 		ResourceGroup(flavorQuotas...).
 		Obj()); err != nil {
@@ -1048,7 +1050,7 @@ func TestPlan(t *testing.T) {
 			ctx := ctrllog.IntoContext(t.Context(), log)
 			snapshot := newTestSnapshot(ctx, t, log, tc.flavorQuotas...)
 			testSim := &testSimulator{
-				SchedulerSimulator: snapshot.SchedulerSimulator,
+				SchedulerSimulator: snapshot.DeepSimulator,
 				failAddCPGAt:       tc.failAddCPGAt,
 				failAddPGAt:        tc.failAddPGAt,
 				removeErr:          tc.removeErr,
@@ -1070,7 +1072,7 @@ func TestPlan(t *testing.T) {
 					testSim.steps = append(testSim.steps, firstStep, firstStep)
 				}
 			}
-			snapshot.SchedulerSimulator = testSim
+			snapshot.DeepSimulator = testSim
 
 			var podSets []kueue.PodSet
 			for _, ps := range tc.podSets {
@@ -1198,8 +1200,8 @@ func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 	log := testr.New(t)
 	ctx := ctrllog.IntoContext(t.Context(), log)
 	snapshot := newTestSnapshot(ctx, t, log, cpuQuota(testFlavor, "20"))
-	testSim := &testSimulator{SchedulerSimulator: snapshot.SchedulerSimulator}
-	snapshot.SchedulerSimulator = testSim
+	testSim := &testSimulator{SchedulerSimulator: snapshot.DeepSimulator}
+	snapshot.DeepSimulator = testSim
 
 	podSetGroup := "group1"
 	wlObj := utiltestingapi.MakeWorkload(incomingName, testNamespace).
@@ -1308,6 +1310,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: false,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
@@ -1322,12 +1325,14 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("lender-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "2").
@@ -1378,6 +1383,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
@@ -1387,6 +1393,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
@@ -1424,6 +1431,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
@@ -1433,6 +1441,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
@@ -1476,6 +1485,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					FairWeight(resource.MustParse("2")).
 					Preemption(kueue.ClusterQueuePreemption{
@@ -1487,6 +1497,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("cq-b").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					FairWeight(resource.MustParse("1")).
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
@@ -1539,7 +1550,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 			}
-			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).
 				NodeLabel("tas", testFlavor).TopologyName("topology").Obj())
 			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
@@ -1572,10 +1583,10 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 
 			testSim := &testSimulator{
-				SchedulerSimulator: snapshot.SchedulerSimulator,
+				SchedulerSimulator: snapshot.DeepSimulator,
 				steps:              tc.simulationSteps,
 			}
-			snapshot.SchedulerSimulator = testSim
+			snapshot.DeepSimulator = testSim
 
 			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
 				Priority(incomingPriority).

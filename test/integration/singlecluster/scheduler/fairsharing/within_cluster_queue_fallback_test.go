@@ -134,7 +134,6 @@ var _ = ginkgo.Describe("Scheduler with fair sharing within-ClusterQueue fallbac
 	}
 
 	ginkgo.It("preempts an own workload of the same size when the fair target is rejected", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingPreemptWithinClusterQueueFallback, true)
 		queueTree("24", "0")
 
 		pLow := workload("p-low", preemptorLQ, "4", 1)
@@ -167,7 +166,6 @@ var _ = ginkgo.Describe("Scheduler with fair sharing within-ClusterQueue fallbac
 	})
 
 	ginkgo.It("preempts a larger own workload when the fair target is rejected", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingPreemptWithinClusterQueueFallback, true)
 		queueTree("20", "0")
 
 		pLow := workload("p-low", preemptorLQ, "6", 1)

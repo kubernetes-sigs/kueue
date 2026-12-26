@@ -127,9 +127,10 @@ spec:
                   minimum: 0
                   type: integer
                 preempteeClusterQueueSelector:
+                  default: {}
                   description: |-
                     preempteeClusterQueueSelector selects ClusterQueues of preemptee workloads to which this limit applies.
-                    If not set, this limit applies to preemptee workloads from all ClusterQueues.
+                    Defaults to an empty selector, which accepts all ClusterQueues.
                   properties:
                     matchExpressions:
                       description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
@@ -173,9 +174,10 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 preemptorClusterQueueSelector:
+                  default: {}
                   description: |-
                     preemptorClusterQueueSelector selects ClusterQueues of preempting workloads to which this limit applies.
-                    If not set, this limit applies to preempting workloads from all ClusterQueues.
+                    Defaults to an empty selector, which accepts all ClusterQueues.
                   properties:
                     matchExpressions:
                       description: matchExpressions is a list of label selector requirements. The requirements are ANDed.

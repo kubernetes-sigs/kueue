@@ -661,6 +661,30 @@ function run_with_timeout_and_log {
 }
 export -f run_with_timeout_and_log
 
+# wait_for_cluster_ready waits until all nodes are Ready and the cluster
+# networking DaemonSets (kindnet and kube-proxy) are available on every node.
+# Waiting only for Node Ready is not enough: kindnet can mark a worker node
+# Ready while kube-proxy is still ContainerCreating, leaving in-cluster
+# ClusterIP routing (e.g. 10.96.0.1:443) unavailable for newly deployed
+# operators.
+#
+# $1: kubeconfig path
+function wait_for_cluster_ready {
+    local kubeconfig="$1"
+
+    kubectl wait --kubeconfig="${kubeconfig}" --for=condition=Ready node --all --timeout=5m || return 1
+
+    local node_count ds
+    node_count=$(kubectl --kubeconfig="${kubeconfig}" get nodes -o name | grep -c .) || return 1
+
+    for ds in kindnet kube-proxy; do
+        kubectl --kubeconfig="${kubeconfig}" -n kube-system wait \
+            --for=jsonpath='{.status.numberAvailable}'="${node_count}" \
+            "daemonset/${ds}" --timeout=5m || return 1
+    done
+}
+export -f wait_for_cluster_ready
+
 # $1 cluster name
 # $2 cluster kind config
 # $3 kubeconfig
@@ -688,13 +712,13 @@ function cluster_create {
     fi
 
     local log_file="$ARTIFACTS/$cluster-create.log"
-    # Include node readiness in each cluster bring-up attempt so transient
-    # readiness delays can reuse the existing cleanup and recreation path.
-    local create_cmd="run_with_timeout_and_log 10m \"$log_file\" $KIND create cluster --name \"$cluster\" --image \"$E2E_KIND_VERSION\" --config \"$kind_config\" --kubeconfig=\"$kubeconfig\" --wait 5m -v 5 && kubectl wait --kubeconfig=\"$kubeconfig\" --for=condition=Ready node --all --timeout=5m >> \"$log_file\" 2>&1"
+    # Include node and networking DaemonSet readiness in each cluster bring-up
+    # attempt so transient readiness delays can reuse the existing cleanup and recreation path.
+    local create_cmd="run_with_timeout_and_log 10m \"$log_file\" $KIND create cluster --name \"$cluster\" --image \"$E2E_KIND_VERSION\" --config \"$kind_config\" --kubeconfig=\"$kubeconfig\" --wait 5m -v 5 && wait_for_cluster_ready \"$kubeconfig\" >> \"$log_file\" 2>&1"
     # Retry recognized bring-up failures (#11586, #12307, #12984, #13437). Persistent
     # failures producing a matching error will exhaust the configured retries
     # before failing.
-    local retriable_errors="port is already allocated|error execution phase wait-control-plane|could not find a log line that matches|timed out waiting for the condition on nodes/|command timed out after"
+    local retriable_errors="port is already allocated|error execution phase wait-control-plane|could not find a log line that matches|timed out waiting for the condition|command timed out after"
     local continue_if="grep -qE '${retriable_errors}' \"$log_file\""
     local cleanup_cmd="if [ -f \"$log_file\" ]; then mv \"$log_file\" \"${log_file}.failed-\$(date +%s)\"; fi; $KIND delete cluster --name \"$cluster\" 2>/dev/null || true"
 
@@ -1280,7 +1304,7 @@ function install_kubeflow_trainer {
         # So in case the jobset controller was already installed, we need to remove the resource from the kustomization file to avoid controller duplications
         # We do it always since is cheap and more readable than dealing with conditionals
         manifests_temp_dir=$(mktemp -d) && trap 'rm -rf "$manifests_temp_dir"' EXIT
-        cp -r "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
+        cp -R "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
         if [[ -n ${JOBSET_VERSION:-} ]]; then
             $YQ eval 'del(.resources[] | select(. == "../../third-party/jobset"))' -i "$manifests_temp_dir/overlays/manager/kustomization.yaml"
         fi
@@ -1329,8 +1353,7 @@ function install_mpi {
     fi
 
     cluster_kind_load_image "${name}" "${KUBEFLOW_MPI_IMAGE/#v}"
-    curl -sSL "${KUBEFLOW_MPI_MANIFEST}" \
-        | kubectl apply --kubeconfig="${kubeconfig}" --server-side -f -
+    e2e_kubectl_apply_url "${KUBEFLOW_MPI_MANIFEST}" --kubeconfig="${kubeconfig}"
 
     e2e_wait_for_operator_in_install "${kubeconfig}" "${ns}" "${deployment_name}"
 }
@@ -1423,7 +1446,12 @@ function install_lws {
     fi
 
     cluster_kind_load_image "${name}" "${LEADERWORKERSET_IMAGE/#v}"
-    e2e_kubectl_apply_url "${LEADERWORKERSET_MANIFEST}" --kubeconfig="${kubeconfig}"
+    local manifest
+    manifest=$(e2e_download_url "${LEADERWORKERSET_MANIFEST}") || return 1
+    printf '%s\n' "${manifest}" |
+        DEPLOYMENT_NAME="${deployment_name}" "${YQ}" \
+            '(select(.kind == "Deployment" and .metadata.name == strenv(DEPLOYMENT_NAME)) | .spec.replicas) = 1' |
+        kubectl apply --server-side -f - --kubeconfig="${kubeconfig}"
     e2e_wait_for_operator_in_install "${kubeconfig}" "${ns}" "${deployment_name}"
 }
 
@@ -1442,9 +1470,9 @@ function install_sparkoperator {
     cluster_kind_load_image "${cluster_name}" "${E2E_TEST_SPARK_IMAGE}"
 
     if [[ "${E2E_MODE}" == "dev" ]] && ! e2e_is_truthy "${E2E_ENFORCE_OPERATOR_UPDATE}"; then
-        if helm list --namespace "${ns}" | grep -q "${helm_release_name}"; then
+        if "${HELM}" --kubeconfig="${kubeconfig}" list --namespace "${ns}" | grep -q "${helm_release_name}"; then
             local installed_version=""
-            installed_version=$(helm get values --namespace="${ns}" "${helm_release_name}" -o json | jq -r '.image.tag')
+            installed_version=$("${HELM}" --kubeconfig="${kubeconfig}" get values --namespace="${ns}" "${helm_release_name}" -o json | jq -r '.image.tag')
             if [[ -n "${installed_version}" ]] && { [[ -z "${expected_version}" ]] || e2e_versions_match "${installed_version}" "${expected_version}"; }; then
                 echo "Spark operator already installed (${installed_version}); skipping install (E2E_MODE=dev)."
                 return 0

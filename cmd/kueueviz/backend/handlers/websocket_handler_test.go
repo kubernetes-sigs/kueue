@@ -104,10 +104,11 @@ func (m *mockResourceEventHandlerRegistration) HasSyncedChecker() toolscache.Don
 type mockInformer struct {
 	mu sync.Mutex
 
-	handlers       []toolscache.ResourceEventHandler
-	registrations  map[toolscache.ResourceEventHandlerRegistration]struct{}
-	addHandlerCall int
-	removeCall     int
+	handlers           []toolscache.ResourceEventHandler
+	registrations      map[toolscache.ResourceEventHandlerRegistration]struct{}
+	addHandlerCall     int
+	removeCall         int
+	handlersRegistered chan struct{}
 }
 
 func newMockInformer() *mockInformer {
@@ -124,6 +125,9 @@ func (m *mockInformer) AddEventHandler(handler toolscache.ResourceEventHandler) 
 	m.handlers = append(m.handlers, handler)
 	registration := &mockResourceEventHandlerRegistration{}
 	m.registrations[registration] = struct{}{}
+	if m.handlersRegistered != nil {
+		m.handlersRegistered <- struct{}{}
+	}
 
 	return registration, nil
 }

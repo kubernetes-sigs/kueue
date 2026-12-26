@@ -58,6 +58,9 @@ const (
 	ContextKeyWSError  = "ws_error"
 	ContextKeyWSStatus = "ws_status"
 
+	// webSocketRoutePrefix is the path prefix of the routes that serve WebSockets.
+	webSocketRoutePrefix = "/ws/"
+
 	// Custom WebSocket close codes for granular error reporting
 	WSCloseBadRequest         = 4000
 	WSCloseUnauthorized       = 4001
@@ -272,8 +275,17 @@ func (a *Authenticator) reviewToken(ctx context.Context, token string) (bool, Id
 	return result.Status.Authenticated, identity, nil
 }
 
+// AbortWithWebSocketAwareStatus rejects the request with the given error.
+//
+// On a WebSocket route, a request that asks for an upgrade is not aborted here.
+// The error is recorded, and the route handler upgrades the connection and sends
+// the error in a close frame, because browsers hide the HTTP status of a failed
+// WebSocket handshake. Every other request is aborted with the HTTP status.
+//
+// The Upgrade header alone must not select the first behavior. The client controls
+// the header, and the handlers of the other routes do not read the recorded error.
 func AbortWithWebSocketAwareStatus(c *gin.Context, httpStatus int, message string, wsStatus int) {
-	if c.GetHeader("Upgrade") == "websocket" {
+	if isWebSocketUpgrade(c) {
 		c.Set(ContextKeyWSError, message)
 		c.Set(ContextKeyWSStatus, wsStatus)
 		return
@@ -282,6 +294,12 @@ func AbortWithWebSocketAwareStatus(c *gin.Context, httpStatus int, message strin
 		c.Header("WWW-Authenticate", "Bearer")
 	}
 	c.AbortWithStatusJSON(httpStatus, gin.H{"error": message})
+}
+
+// isWebSocketUpgrade reports whether the request asks for a WebSocket upgrade on a
+// route that serves WebSockets.
+func isWebSocketUpgrade(c *gin.Context) bool {
+	return strings.HasPrefix(c.FullPath(), webSocketRoutePrefix) && c.GetHeader("Upgrade") == "websocket"
 }
 
 func extractToken(r *http.Request) string {

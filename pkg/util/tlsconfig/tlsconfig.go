@@ -102,7 +102,7 @@ func convertTLSMinVersion(tlsMinVersion string) (uint16, error) {
 	}
 	version, err := cliflag.TLSVersion(tlsMinVersion)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v. Please use VersionTLS12 or VersionTLS13", ErrInvalidMinVersion, err)
+		return 0, fmt.Errorf("%w: %w. Please use VersionTLS12 or VersionTLS13", ErrInvalidMinVersion, err)
 	}
 	return version, nil
 }
@@ -112,7 +112,7 @@ func convertTLSMinVersion(tlsMinVersion string) (uint16, error) {
 func convertCipherSuites(cipherSuites []string) ([]uint16, error) {
 	suites, err := cliflag.TLSCipherSuites(cipherSuites)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v. Please use the secure cipher names: %v", ErrInvalidCipherSuites, err, cliflag.PreferredTLSCipherNames())
+		return nil, fmt.Errorf("%w: %w. Please use the secure cipher names: %v", ErrInvalidCipherSuites, err, cliflag.PreferredTLSCipherNames())
 	}
 	return suites, nil
 }
@@ -120,7 +120,7 @@ func convertCipherSuites(cipherSuites []string) ([]uint16, error) {
 func convertCurvePreferences(curveIDs []int32) ([]tls.CurveID, error) {
 	curves, err := cliflag.TLSCurvePreferences(curveIDs)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidCurvePreferences, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidCurvePreferences, err)
 	}
 	return curves, nil
 }

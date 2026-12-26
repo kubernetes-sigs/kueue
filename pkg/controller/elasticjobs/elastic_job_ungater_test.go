@@ -1798,7 +1798,6 @@ func TestRecordPodSchedulingGateRemovalSeconds(t *testing.T) {
 }
 
 func TestUngaterReleasesReclaimedQuota(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 	now := time.Now().Truncate(time.Second)
 

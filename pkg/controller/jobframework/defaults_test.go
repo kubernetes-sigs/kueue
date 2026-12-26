@@ -255,7 +255,6 @@ func TestApplyDefaultWorkloadPriorityClass(t *testing.T) {
 		"feature gate enabled, no label, default WPC exists": {
 			job:                    utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: constants.DefaultWorkloadPriorityClassName,
 		},
@@ -269,14 +268,12 @@ func TestApplyDefaultWorkloadPriorityClass(t *testing.T) {
 		"feature gate enabled, label already set": {
 			job:                    utiltestingjob.MakeJob("test-job", managedNamespace.Name).WorkloadPriorityClass("high").Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "high",
 		},
 		"feature gate enabled, no label, default WPC does not exist": {
 			job:                    utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
 			wpcObjects:             nil,
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "",
 		},
@@ -285,27 +282,23 @@ func TestApplyDefaultWorkloadPriorityClass(t *testing.T) {
 				OwnerReference(parent.Name, batchv1.SchemeGroupVersion.WithKind("Job")).
 				Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "",
 		},
 		"feature gate enabled, job in unmanaged namespace": {
 			job:                    utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "",
 		},
 		"feature gate enabled, no namespace selector configured": {
 			job:                    utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			wantPriorityClassLabel: constants.DefaultWorkloadPriorityClassName,
 		},
 		"feature gate enabled, default WorkloadPriorityClass lookup fails": {
 			job:                    utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "",
 			wantErr:                wpcBoomErr,
@@ -313,7 +306,6 @@ func TestApplyDefaultWorkloadPriorityClass(t *testing.T) {
 		"feature gate enabled, namespace lookup fails": {
 			job:                    utiltestingjob.MakeJob("test-job", managedNamespace.Name).Obj(),
 			wpcObjects:             []client.Object{defaultWPC},
-			featureGates:           map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			namespaceSelector:      unmanagedNsSelector,
 			wantPriorityClassLabel: "",
 			wantErr:                nsBoomErr,

@@ -104,6 +104,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with tiny Timeout and no RecoveryTimeo
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -246,9 +247,6 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a tiny Recove
 		behavioral.MustCreate(ctx, k8sClient, metricsReaderClusterRoleBinding)
 
 		e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *configapi.Configuration) {
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.FeatureGates[string(features.WaitForPodsReadyMaxNotReady)] = true
 			cfg.WaitForPodsReady = &configapi.WaitForPodsReady{
 				Timeout:         metav1.Duration{Duration: 5 * time.Minute},
@@ -267,6 +265,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a tiny Recove
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -504,6 +503,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a long Recove
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -663,15 +663,13 @@ var _ = ginkgo.Describe("WaitForPodsReady with a short UnscheduledTimeout", gink
 					BackoffLimitCount:  new(int32(1)),
 				},
 			}
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.FeatureGates[string(features.WaitForPodsReadyUnscheduledTimeout)] = true
 		})
 
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)

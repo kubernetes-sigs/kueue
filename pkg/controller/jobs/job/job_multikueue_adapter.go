@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
@@ -128,7 +129,21 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// This is safe as the local Job has already reached its final spec.
 		// We expect no validation errors from further spec changes.
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
-		return mergeJobStatus(&localJob.Status, &remoteJob.Status), false
+		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
+		// The API server rejects startTime changes on an unsuspended Job, so keep
+		// the manager's startTime once set. If the worker's completionTime is earlier
+		// (clock skew), raise it to startTime so the update stays valid.
+		// See https://github.com/kubernetes-sigs/kueue/issues/20446
+		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
+			status.StartTime = localStartTime.DeepCopy()
+			if status.CompletionTime != nil && status.CompletionTime.Before(localStartTime) {
+				workerCompletionTime := status.CompletionTime
+				status.CompletionTime = localStartTime.DeepCopy()
+				log.V(3).Info("Clamping the worker completionTime up to the manager startTime",
+					"startTime", localStartTime, "completionTime", workerCompletionTime.Time)
+			}
+		}
+		return status, false
 	}
 	remoteJobInfo := fromObject(remoteJob)
 	if remoteJobInfo.IsSuspended() {
@@ -217,6 +232,37 @@ func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
 	return merged
 }
 
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
+
+// ResetLocalStatus clears the active and ready Pod counts copied from the
+// remote Job. No job controller updates a Job managed by MultiKueue, so if the
+// remote Job is removed before its final status is copied back, nothing else
+// sets status.active to zero and the evicted Workload keeps its quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := batchv1.Job{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if _, _, finished := fromObject(&localJob).Finished(ctx); finished {
+		return nil
+	}
+	if localJob.Status.Active == 0 && ptr.Deref(localJob.Status.Ready, 0) == 0 {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		// Change only the fields needed for IsActive to return false.
+		localJob.Status.Active = 0
+		// The API server rejects more ready Pods than active ones.
+		if localJob.Status.Ready != nil {
+			localJob.Status.Ready = new(int32(0))
+		}
+		return true, nil
+	})
+}
+
 func (b *multiKueueAdapter) DeleteRemoteObject(ctx context.Context, _ client.Client, remoteClient client.Client, key types.NamespacedName) error {
 	job := batchv1.Job{}
 	job.SetName(key.Name)
@@ -271,7 +317,7 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	}
 	oldParallelism := ptr.Deref(remoteJob.Spec.Parallelism, 0)
 	newParallelism := ptr.Deref(localJob.Spec.Parallelism, 0)
-	newWorkloadName := jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration(localJob.GetName(), localJob.GetUID(), gvk, localJob.GetGeneration())
+	extra := strconv.FormatInt(localJob.GetGeneration(), 10)
 
 	// Detect and skip stale local Workload updates caused by a Job scale-up event.
 	//
@@ -283,7 +329,8 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	// If the current reconciliation observes the old Workload slice while the Job’s
 	// parallelism has already increased, the slice is considered stale. In this case,
 	// we return as if the sync is not needed to avoid propagating outdated state to the remote clusters.
-	if oldParallelism < newParallelism && workloadName != newWorkloadName {
+	if oldParallelism < newParallelism && !jobframework.MatchesWorkloadSliceName(workloadName, localJob, gvk, extra) {
+		newWorkloadName := jobframework.GenerateWorkloadNameWithExtra(localJob.GetName(), localJob.GetUID(), gvk, extra)
 		log.V(3).Info("Skipping stale ElasticWorkload sync",
 			"previousParallelism", oldParallelism,
 			"parallelism", newParallelism,

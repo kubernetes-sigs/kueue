@@ -19,7 +19,7 @@ package workload
 import (
 	"time"
 
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -80,7 +80,7 @@ func isMultiKueueWorker(wl *kueue.Workload) bool {
 }
 
 func hasReachedPodsReady(wl *kueue.Workload) bool {
-	cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
 	return cond == nil ||
 		cond.Status == metav1.ConditionTrue ||
 		cond.Reason == kueue.WorkloadWaitForRecovery
@@ -92,7 +92,7 @@ func HasPendingPreemptionRetainedCount(wl *kueue.Workload) bool {
 	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
 		return false
 	}
-	effectiveCounts := podSetsCountsAfterReclaim(wl)
+	effectiveCounts := PodSetsCountsAfterReclaim(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
 		psa := &wl.Status.Admission.PodSetAssignments[i]
 		if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
@@ -144,11 +144,11 @@ func SetPartiallyPreemptedCondition(w *kueue.Workload, now time.Time, active boo
 		Message:            api.TruncateConditionMessage(message),
 		ObservedGeneration: w.Generation,
 	}
-	return meta.SetStatusCondition(&w.Status.Conditions, condition)
+	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
 }
 
 func MarkPartialPreemptionSatisfied(wl *kueue.Workload, now time.Time) bool {
-	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil || !meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted) {
+	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil || !apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted) {
 		return false
 	}
 	if HasPendingPreemptionRetainedCount(wl) {

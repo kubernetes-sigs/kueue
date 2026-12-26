@@ -417,7 +417,7 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 			for _, gates := range []effectiveRequestsGates{bothGatesEnabled, allowMutatingDisabled, validateDisabled, bothGatesDisabled} {
 				t.Run(gates.String(), func(t *testing.T) {
 					if len(tc.wantErr) != 4 {
-						t.Fatalf("wantErr must list all 4 gate combinations (use an explicit nil for \"no error\"), got %d", len(tc.wantErr))
+						t.Fatalf(`wantErr must list all 4 gate combinations (use an explicit nil for "no error"), got %d`, len(tc.wantErr))
 					}
 
 					features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{

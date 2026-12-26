@@ -36,6 +36,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	kueuedra "sigs.k8s.io/kueue/pkg/dra"
@@ -1240,7 +1241,7 @@ func TestCheckerSharedAcrossEvaluatorAndSimulator(t *testing.T) {
 			AssumedWorkloads: assumed,
 		})
 		eval := checker.WrapNodeFeasibilityEvaluator(&passthroughChecker{})
-		sim := checker.WrapSchedulerSimulator(&passthroughSimulator{})
+		sim, _ := simulatortesting.WrapForTest(t, checker.WrapSchedulerSimulator(&passthroughSimulator{}))
 		return checker, eval, sim
 	}
 

@@ -463,7 +463,7 @@ func TestScheduleForPreserveFlavorScanProgress(t *testing.T) {
 			}
 
 			if got := admittedFlavorForPodSet(ctx, t, cl, "pending"); got != tc.wantPendingFlavor {
-				t.Errorf("workload \"pending\" admitted on flavor %q, want %q", got, tc.wantPendingFlavor)
+				t.Errorf(`workload "pending" admitted on flavor %q, want %q`, got, tc.wantPendingFlavor)
 			}
 			// Each blocker must keep its place on its assigned flavor in every case.
 			for _, tf := range tc.flavors {

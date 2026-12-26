@@ -20,6 +20,8 @@ SOURCE_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT_DIR="$SOURCE_DIR/../.."
 # shellcheck source=hack/testing/e2e-common.sh
 source "${SOURCE_DIR}/e2e-common.sh"
+# shellcheck source=hack/testing/e2e-kueueviz-common.sh
+source "${SOURCE_DIR}/e2e-kueueviz-common.sh"
 
 mkdir -p "${ARTIFACTS}"
 
@@ -164,6 +166,8 @@ e2e_timed "kueueviz/prepare_images" prepare_kueue_image
 e2e_timed "kueueviz/load_images" cluster_kind_load_kueue_image "${KIND_CLUSTER_NAME}"
 e2e_timed "kueueviz/deploy" kueue_deploy
 kubectl create -f "${ROOT_DIR}/cmd/kueueviz/examples/"
+
+kueueviz_create_pagination_fixtures
 
 if [[ -n "${BACKEND_TEST_PID:-}" ]]; then
   # Reuse the race-test compilation cache only after every test has passed.

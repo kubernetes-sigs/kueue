@@ -657,8 +657,9 @@ type PreemptionConfigPreemptionRule struct {
   Name string `json:"name"`
 
   // PreemptorSelector is a label selector indicating which workloads can trigger preemptions
-  // using this rule. Accepts all workloads if not set.
+  // using this rule. Defaults to an empty selector, which accepts all workloads.
   //
+  // +kubebuilder:default={}
   // +optional
   PreemptorSelector *metav1.LabelSelector `json:"preemptorSelector,omitempty"`
 
@@ -780,14 +781,16 @@ type PreemptionConfigPreemptionCandidateSelector struct {
   NumericLabels []PreemptionConfigNumericLabelConstraint `json:"numericLabels,omitempty"`
 
   // ClusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-  // Accepts all if not set.
+  // Defaults to an empty selector, which accepts all ClusterQueues.
   //
+  // +kubebuilder:default={}
   // +optional
   ClusterQueueSelector *metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
 
   // labelSelector defines label selector constraints on candidate Workloads.
-  // Accepts all if not set.
+  // Defaults to an empty selector, which accepts all Workloads.
   //
+  // +kubebuilder:default={}
   // +optional
   LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
 

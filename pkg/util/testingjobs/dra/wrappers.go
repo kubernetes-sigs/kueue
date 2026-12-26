@@ -54,6 +54,21 @@ func (d *DeviceClassWrapper) CreationTimestamp(timestamp metav1.Time) *DeviceCla
 	return d
 }
 
+// Generation sets the generation.
+func (d *DeviceClassWrapper) Generation(generation int64) *DeviceClassWrapper {
+	d.ObjectMeta.Generation = generation
+	return d
+}
+
+// Label sets a label.
+func (d *DeviceClassWrapper) Label(key, value string) *DeviceClassWrapper {
+	if d.Labels == nil {
+		d.Labels = map[string]string{}
+	}
+	d.Labels[key] = value
+	return d
+}
+
 // ExtendedResourceName sets the extended resource name.
 func (d *DeviceClassWrapper) ExtendedResourceName(name string) *DeviceClassWrapper {
 	d.Spec.ExtendedResourceName = new(name)
@@ -241,9 +256,14 @@ func (w *ResourceSliceWrapper) Device(name string) *ResourceSliceWrapper {
 }
 
 func (w *ResourceSliceWrapper) Attribute(name, value string) *ResourceSliceWrapper {
+	return w.DeviceAttribute(name, resourcev1.DeviceAttribute{StringValue: new(value)})
+}
+
+// DeviceAttribute sets an attribute of any type on the last device.
+func (w *ResourceSliceWrapper) DeviceAttribute(name string, attr resourcev1.DeviceAttribute) *ResourceSliceWrapper {
 	if len(w.Spec.Devices) > 0 {
 		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.Attributes[resourcev1.QualifiedName(name)] = resourcev1.DeviceAttribute{StringValue: new(value)}
+		last.Attributes[resourcev1.QualifiedName(name)] = *attr.DeepCopy()
 	}
 	return w
 }

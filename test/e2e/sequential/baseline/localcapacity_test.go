@@ -90,9 +90,6 @@ var _ = ginkgo.Describe("DQO local-capacity CapacityProvider", ginkgo.Label("fea
 
 	ginkgo.BeforeAll(func() {
 		e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *configapi.Configuration) {
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.FeatureGates[string(features.DynamicQuotaOrchestration)] = true
 			cfg.FeatureGates[string(features.DQOLocalCapacityProvider)] = true
 		})

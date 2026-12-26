@@ -184,7 +184,7 @@ func (r *Reconciler) checkManagedConflict(
 		return "", nil
 	}
 	ref := quotas.OrchestratorRef
-	if ref.Kind != dynamicQuotaOrchestratorKind || (ref.APIGroup != "" && ref.APIGroup != kueuealpha.SchemeGroupVersion.Group) {
+	if !isDynamicQuotaOrchestratorRef(ref) {
 		return fmt.Sprintf("%s %q already managed by %s/%s", kind, name, ref.Kind, ref.Name), nil
 	}
 	if ref.Name == orchestrator.Name {
@@ -227,6 +227,16 @@ func (r *Reconciler) checkManagedConflict(
 		return "", nil
 	}
 	return fmt.Sprintf("%s %q already managed by %s/%s", kind, name, ref.Kind, ref.Name), nil
+}
+
+func isDynamicQuotaOrchestratorRef(ref kueue.EffectiveQuotaStatusOrchestratorRef) bool {
+	return ref.Kind == dynamicQuotaOrchestratorKind &&
+		(ref.APIGroup == "" || ref.APIGroup == kueuealpha.SchemeGroupVersion.Group)
+}
+
+// ownsEffectiveQuotas reports whether the DynamicQuotaOrchestrator with the given name wrote the effective quotas.
+func ownsEffectiveQuotas(orchestratorName string, quotas *kueue.EffectiveQuotaStatus) bool {
+	return quotas != nil && isDynamicQuotaOrchestratorRef(quotas.OrchestratorRef) && quotas.OrchestratorRef.Name == orchestratorName
 }
 
 // subtreeCovers conservatively treats a missing root or target, or a cyclic
@@ -296,6 +306,20 @@ func calculateAllocations(
 // applyEffectiveQuotas updates status.effectiveQuotas on all target ClusterQueues and Cohorts in the subtree,
 // and returns when the earliest expirationTime among them needs renewal. With a ttl of 0 it writes no expirationTime
 // and returns the zero time.
+//
+// The scheduler may preempt more workloads than necessary if it observes
+// a quota decrease before the corresponding increase. To reduce this risk,
+// DQO updates each object at most once per reconcile, in the following order.
+//
+//  1. Increases only.
+//  2. Mixed increases and decreases.
+//  3. Decreases only and renewals.
+//
+// If an update containing an increase fails, DQO defers all remaining
+// quota changes until the next reconcile, but continues eligible renewals.
+//
+// This ordering can temporarily allow overcommit and does not guarantee
+// atomic redistribution. See KEP-12382 for details.
 func (r *Reconciler) applyEffectiveQuotas(
 	ctx context.Context,
 	orchestratorName string,
@@ -304,55 +328,56 @@ func (r *Reconciler) applyEffectiveQuotas(
 	targetCohorts []kueue.Cohort,
 	allocatedQuantities map[quotaKey]map[string]resource.Quantity,
 ) (time.Time, error) {
+	updates := planEffectiveQuotasUpdates(orchestratorName, targetClusterQueues, targetCohorts, allocatedQuantities)
+
 	var errs []error
 	var earliest time.Time
-	// The clock is read per target, so a long pass does not write an
+	// The clock is read per update, so a long pass does not write an
 	// expirationTime that has already passed.
-	setExpirationTime := func(oldEffectiveQuotas, newEffectiveQuotas *kueue.EffectiveQuotaStatus) {
-		if ttl == 0 {
-			return
+	update := func(target *updatePlan, effectiveQuotas *kueue.EffectiveQuotaStatus) bool {
+		old := target.effectiveQuotas()
+		if ttl > 0 {
+			effectiveQuotas.ExpirationTime = nextExpirationTime(old, effectiveQuotas, ttl, r.clock.Now())
+			if earliest.IsZero() || effectiveQuotas.ExpirationTime.Time.Before(earliest) {
+				earliest = effectiveQuotas.ExpirationTime.Time
+			}
 		}
-		newEffectiveQuotas.ExpirationTime = nextExpirationTime(oldEffectiveQuotas, newEffectiveQuotas, ttl, r.clock.Now())
-		if earliest.IsZero() || newEffectiveQuotas.ExpirationTime.Time.Before(earliest) {
-			earliest = newEffectiveQuotas.ExpirationTime.Time
+		if equality.Semantic.DeepEqual(old, effectiveQuotas) {
+			return true
+		}
+		target.setEffectiveQuotas(effectiveQuotas)
+		if err := r.client.Status().Update(ctx, target.obj); err != nil {
+			errs = append(errs, fmt.Errorf("updating %s %q effectiveQuotas: %w", target.kind, target.obj.GetName(), err))
+			return false
+		}
+		return true
+	}
+
+	var increases, mixed, rest []*updatePlan
+	for i := range updates {
+		p := &updates[i]
+		switch {
+		case !p.hasIncrease:
+			rest = append(rest, p)
+		case p.hasDecrease:
+			mixed = append(mixed, p)
+		default:
+			increases = append(increases, p)
 		}
 	}
 
-	// Step 1: Apply calculated effective quotas to all target ClusterQueues in the subtree.
-	for i := range targetClusterQueues {
-		clusterQueue := &targetClusterQueues[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.ClusterQueueSubtreeRootRefKind,
-			clusterQueue.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.ClusterQueueSubtreeRootRefKind, clusterQueue.Name),
-		)
-		setExpirationTime(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas)
-		if !equality.Semantic.DeepEqual(clusterQueue.Status.EffectiveQuotas, newEffectiveQuotas) {
-			clusterQueue.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, clusterQueue); err != nil {
-				errs = append(errs, fmt.Errorf("updating ClusterQueue %q effectiveQuotas: %w", clusterQueue.Name, err))
+	renewOnly := false
+	for _, p := range slices.Concat(increases, mixed, rest) {
+		if renewOnly {
+			if current := p.renewableQuotas(); current != nil {
+				update(p, current)
 			}
+			continue
 		}
-	}
 
-	// Step 2: Apply calculated effective quotas to all target Cohorts in the subtree.
-	for i := range targetCohorts {
-		cohort := &targetCohorts[i]
-		newEffectiveQuotas := buildEffectiveQuotas(
-			orchestratorName,
-			kueuealpha.CohortSubtreeRootRefKind,
-			cohort.Spec.ResourceGroups,
-			allocatedQuantities,
-			getParticipantID(kueuealpha.CohortSubtreeRootRefKind, cohort.Name),
-		)
-		setExpirationTime(cohort.Status.EffectiveQuotas, newEffectiveQuotas)
-		if !equality.Semantic.DeepEqual(cohort.Status.EffectiveQuotas, newEffectiveQuotas) {
-			cohort.Status.EffectiveQuotas = newEffectiveQuotas
-			if err := r.client.Status().Update(ctx, cohort); err != nil {
-				errs = append(errs, fmt.Errorf("updating Cohort %q effectiveQuotas: %w", cohort.Name, err))
-			}
+		if !update(p, p.final) && p.hasIncrease {
+			// Defer all remaining quota changes until the next reconcile.
+			renewOnly = true
 		}
 	}
 
@@ -666,28 +691,49 @@ func (r *Reconciler) ancestry(
 		return ancestorUnknown, nil
 	}
 
+	found := false
+	missing, err := r.walkCohortAncestors(ctx, currentName, func(name string) bool {
+		found = name == candidate.Name
+		return !found
+	})
+	if found {
+		return ancestorPresent, nil
+	}
+	if errors.Is(err, errCohortCycle) ||
+		(target.Kind == kueuealpha.CohortSubtreeRootRefKind && missing != "" && missing == target.Name) {
+		return ancestorUnknown, nil
+	}
+	if err != nil {
+		return ancestorUnknown, err
+	}
+	return ancestorAbsent, nil
+}
+
+var errCohortCycle = errors.New("cycle in Cohort ancestry")
+
+// walkCohortAncestors visits each Cohort name starting at currentName, stopping
+// if yield returns false. A missing Cohort ends the walk as an implicit root,
+// and its name is returned so callers can distinguish a missing target.
+func (r *Reconciler) walkCohortAncestors(ctx context.Context, currentName string, yield func(string) bool) (string, error) {
 	visited := sets.New[string]()
 	for currentName != "" {
-		if currentName == candidate.Name {
-			return ancestorPresent, nil
-		}
 		if visited.Has(currentName) {
-			return ancestorUnknown, nil
+			return "", errCohortCycle
 		}
 		visited.Insert(currentName)
+		if !yield(currentName) {
+			return "", nil
+		}
 		var cohort kueue.Cohort
 		if err := r.client.Get(ctx, types.NamespacedName{Name: currentName}, &cohort); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return ancestorUnknown, err
+			if apierrors.IsNotFound(err) {
+				return currentName, nil
 			}
-			if target.Kind == kueuealpha.CohortSubtreeRootRefKind && currentName == target.Name {
-				return ancestorUnknown, nil
-			}
-			return ancestorAbsent, nil
+			return "", err
 		}
 		currentName = string(cohort.Spec.ParentName)
 	}
-	return ancestorAbsent, nil
+	return "", nil
 }
 
 // hasPrecedence returns true if a has precedence over b (i.e. created earlier, breaking ties with UID).

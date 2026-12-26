@@ -29,6 +29,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -702,6 +703,23 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonReady,
 			wantMessage: "Can admit new workloads",
 		},
+		"TAS flavor without topology with MultiKueue AdmissionCheck": {
+			skipTopology: true,
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
+						ResourceQuotaWrapper("example.com/gpu").NominalQuota("5").Append().
+						Obj(),
+				).Obj(),
+			updatedCq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
+						ResourceQuotaWrapper("example.com/gpu").NominalQuota("5").Append().
+						Obj(),
+				).AdmissionChecks("mk-check").Obj(),
+			wantReason:  kueue.ClusterQueueActiveReasonTopologyNotFound,
+			wantMessage: `Can't admit new workloads: there is no Topology "example-topology" for TAS flavor "tas-flavor".`,
+		},
 		"Referenced TAS flavor without topology": {
 			skipTopology: true,
 			cq: utiltestingapi.MakeClusterQueue("cq").
@@ -1148,7 +1166,7 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 				}
-				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
+				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 
 				cqBuilder := utiltestingapi.MakeClusterQueue(string(cqName))
 				if tc.annotation != nil {
@@ -1294,7 +1312,7 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 				}
-				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
+				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 
 				cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {

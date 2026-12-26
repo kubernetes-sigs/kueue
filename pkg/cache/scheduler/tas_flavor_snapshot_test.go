@@ -2245,6 +2245,73 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 	}
 }
 
+func TestFindAssignmentsForPodSetGroup(t *testing.T) {
+	const groupName = "training"
+	const oversizedGroupReason = "PodSet group has 3 PodSets, exceeding the TAS limit of 2"
+	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
+	leader := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("leader", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	workers := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("workers", 2).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             2,
+		SinglePodRequests: oneCPU,
+	}
+	evaluator := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("evaluator", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             1,
+		SinglePodRequests: oneCPU,
+	}
+	nodes := []*corev1.Node{node.MakeNode("n1").Label(corev1.LabelHostname, "n1").StatusAllocatable(corev1.ResourceList{
+		corev1.ResourceCPU:  resource.MustParse("8"),
+		corev1.ResourcePods: resource.MustParse("10"),
+	}).Ready().Obj()}
+
+	cases := map[string]struct {
+		requests FlavorTASRequests
+		want     TASAssignmentsResult
+	}{
+		"two PodSets are placed together": {
+			requests: FlavorTASRequests{leader, workers},
+			want: TASAssignmentsResult{
+				"leader": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+				"workers": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 2}},
+				}},
+			},
+		},
+		"three PodSets receive a placement failure": {
+			requests: FlavorTASRequests{leader, workers, evaluator},
+			want: TASAssignmentsResult{
+				"leader":    {FailureReason: oversizedGroupReason},
+				"workers":   {FailureReason: oversizedGroupReason},
+				"evaluator": {FailureReason: oversizedGroupReason},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			tree := newTopologyTree([]string{corev1.LabelHostname}, nodes, 0)
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
+			for _, simulateEmpty := range []bool{false, true} {
+				got := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests,
+					WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))),
+					WithSimulateEmpty(simulateEmpty))
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("FindTopologyAssignmentsForFlavor(simulateEmpty=%t) mismatch (-want,+got):\n%s", simulateEmpty, diff)
+				}
+			}
+		})
+	}
+}
+
 // Usage domain IDs name the explicit-lowest level while the hostname level is
 // virtual, so a node whose name equals a domain ID must not capture that
 // domain's usage.
@@ -2264,11 +2331,11 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	leaves := slices.Collect(snapshot.leavesOf(snapshot.usageDomain("r1")))
 	if len(leaves) != 2 {
-		t.Fatalf("usageDomain(\"r1\") holds %d leaves, want rack r1's 2 leaves", len(leaves))
+		t.Fatalf(`usageDomain("r1") holds %d leaves, want rack r1's 2 leaves`, len(leaves))
 	}
 	for _, leaf := range leaves {
 		if leaf.node.Name == "r1" {
-			t.Error("usageDomain(\"r1\") resolved to the node named \"r1\" instead of the rack")
+			t.Error(`usageDomain("r1") resolved to the node named "r1" instead of the rack`)
 		}
 	}
 
@@ -2278,7 +2345,7 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	declaredSnapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, declaredTree)
 	declaredLeaves := slices.Collect(declaredSnapshot.leavesOf(declaredSnapshot.usageDomain("node-a")))
 	if len(declaredLeaves) != 1 || declaredLeaves[0].node.Name != "node-a" {
-		t.Errorf("usageDomain(\"node-a\") holds %d leaves, want the node-a leaf", len(declaredLeaves))
+		t.Errorf(`usageDomain("node-a") holds %d leaves, want the node-a leaf`, len(declaredLeaves))
 	}
 }
 
@@ -2862,7 +2929,6 @@ func (s *nodeDerefFeasibilityEvaluator) FindFeasibleNodes(
 // reach the simulator. The WAS simulator reads the node without a nil check.
 func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, false)
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
 	ctx, log := utiltesting.ContextWithLog(t)
@@ -3377,7 +3443,6 @@ func TestValidateSpreadingLevels(t *testing.T) {
 // PodSet name, so an entry serving the leader the workers' leaves shows up here as the
 // leader on a node its own nodeSelector forbids.
 func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const (
 		blockLabel = "cloud.provider.com/topology-block"

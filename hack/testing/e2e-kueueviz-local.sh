@@ -20,6 +20,8 @@ SOURCE_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT_DIR="$SOURCE_DIR/../.."
 # shellcheck source=hack/testing/e2e-common.sh
 source "${SOURCE_DIR}/e2e-common.sh"
+# shellcheck source=hack/testing/e2e-kueueviz-common.sh
+source "${SOURCE_DIR}/e2e-kueueviz-common.sh"
 
 mkdir -p "${ARTIFACTS}"
 
@@ -49,6 +51,7 @@ prepare_kueue_image
 cluster_kind_load_kueue_image "${KIND_CLUSTER_NAME}"
 kueue_deploy
 kubectl create -f "${ROOT_DIR}/cmd/kueueviz/examples/"
+kueueviz_create_pagination_fixtures
 
 # Start kueueviz backend
 cd "${ROOT_DIR}/cmd/kueueviz/backend"

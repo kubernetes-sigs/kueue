@@ -1,4 +1,4 @@
-# This workflow enforces a maximum cap on open assigned issues per user.
+# This workflow enforces a cap on open assigned issues per user (higher for top-level approvers).
 name: Issue Assignee Cap
 
 on:
@@ -25,10 +25,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check if assignee is a top-level approver
+        id: approver
+        uses: ./.github/actions/authorize-release-actor
+        continue-on-error: true
+        with:
+          actor: ${{ github.event.assignee.login }}
+          aliases: kueue-approvers
+
       - name: Enforce issue cap
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           ASSIGNEE: ${{ github.event.assignee.login }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          MAX_CAP: ${{ steps.approver.outcome == 'success' && 16 || 8 }}
         run: python3 hack/issue_assignee_cap.py

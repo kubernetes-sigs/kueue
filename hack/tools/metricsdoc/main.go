@@ -361,11 +361,11 @@ func formatLabels(labels []string, docs map[string]string) string {
 	for _, l := range labels {
 		if docs != nil {
 			if desc, ok := docs[l]; ok && desc != "" {
-				parts = append(parts, fmt.Sprintf("`%s`: %s", l, desc))
+				parts = append(parts, fmt.Sprintf("%#q: %s", l, desc))
 				continue
 			}
 		}
-		parts = append(parts, fmt.Sprintf("`%s`", l))
+		parts = append(parts, fmt.Sprintf("%#q", l))
 	}
 	return strings.Join(parts, "<br> ")
 }

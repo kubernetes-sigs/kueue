@@ -318,11 +318,9 @@ func TestClassicalPreemptionStrategy(t *testing.T) {
 				}},
 			},
 		},
-		// C4: BorrowWithinCohort is forbidden and the preemptor is already at
-		// its nominal quota, so only the borrowing attempt is planned. The
-		// cohort candidates are ReclaimWithoutBorrowing and are therefore
-		// filtered out of that attempt, leaving the same-queue candidate.
-		"borrowing forbidden and preemptor at nominal plans only the borrowing attempt": {
+		// C4: at nominal quota the borrowing attempt is still first. The
+		// fallback can combine cohort reclaim with same-queue preemption.
+		"preemptor at nominal tries reclaim without borrowing second": {
 			clusterQueues: []*kueue.ClusterQueue{
 				makeCQ("a", "all", "3").Obj(),
 				makeCQ("c", "all", "0").Obj(),
@@ -336,6 +334,11 @@ func TestClassicalPreemptionStrategy(t *testing.T) {
 			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
+				}},
+				{Borrowing: false, Targets: []wantTarget{
+					{Workload: "/c1", Reason: kueue.InCohortReclamationReason, CQ: "c"},
+					{Workload: "/c2", Reason: kueue.InCohortReclamationReason, CQ: "c"},
 					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
 				}},
 			},
@@ -924,9 +927,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b1", "b", "1", 0),
 				admittedWl("b2", "b", "1", 0),
 			},
-			incoming:     incomingWl("3", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("3", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
@@ -952,9 +954,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b2", "b", "1", 0),
 				admittedWl("b3", "b", "1", 0),
 			},
-			incoming:     incomingWl("4", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("4", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
@@ -975,9 +976,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b1", "b", "1", 0),
 				admittedWl("b2", "b", "1", 0),
 			},
-			incoming:     incomingWl("3", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("3", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/b1", Reason: kueue.InCohortReclamationReason, CQ: "b"},

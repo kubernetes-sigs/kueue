@@ -460,14 +460,14 @@ func TestSparkPodResources(t *testing.T) {
 				return
 			}
 			res := tc.pod.Spec.Containers[0].Resources
-			if got := res.Requests[corev1.ResourceCPU]; got.Cmp(resource.MustParse(tc.wantCPU)) != 0 {
+			if got := res.Requests[corev1.ResourceCPU]; !got.Equal(resource.MustParse(tc.wantCPU)) {
 				t.Errorf("unexpected CPU request: got %s, want %s", got.String(), tc.wantCPU)
 			}
 			wantMemory := resource.MustParse(tc.wantMemory)
-			if got := res.Requests[corev1.ResourceMemory]; got.Cmp(wantMemory) != 0 {
+			if got := res.Requests[corev1.ResourceMemory]; !got.Equal(wantMemory) {
 				t.Errorf("unexpected memory request: got %s, want %s", got.String(), tc.wantMemory)
 			}
-			if got := res.Limits[corev1.ResourceMemory]; got.Cmp(wantMemory) != 0 {
+			if got := res.Limits[corev1.ResourceMemory]; !got.Equal(wantMemory) {
 				t.Errorf("unexpected memory limit: got %s, want %s", got.String(), tc.wantMemory)
 			}
 		})

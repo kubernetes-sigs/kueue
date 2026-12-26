@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -43,6 +42,11 @@ import (
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/workload"
+)
+
+var (
+	errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
+	errInitializeLimiter         = errors.New("cannot initialize preemption limiter")
 )
 
 // PreemptionEvaluator selects the preemption candidates according to the configuration.
@@ -68,9 +72,9 @@ type PreemptionEvaluator struct {
 	// blockingLimit holds information about the preemption limit blocking the
 	// selection of some candidates. If multiple PreemptionLimits are blocking
 	// selection, it contains the limit expected to unlock candidates at the
-	// earliest possible time. If selection is blocked and the limit is not
-	// expected to elapse at any point, RetryAt is nil; otherwise
-	// retryAt <= blockingLimit.RetryAt.
+	// earliest possible time (breaking ties by lexicographically smallest limit
+	// name). If selection is blocked and the limit is not expected to elapse at
+	// any point, RetryAt is nil; otherwise retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
 }
 
@@ -98,39 +102,31 @@ func NewPreemptionEvaluator(
 }
 
 // NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator of the given preemptor for
-// the PreemptionConfig with the given name, within the given limitsSnapshot. It returns nil if
-// the PreemptionConfig cannot be read, or if ConfigurablePreemptionLimits is enabled and
-// limitsSnapshot is nil or a PreemptionLimit in it is invalid.
+// the given PreemptionConfig, within the given limitsSnapshot. It returns an error if
+// ConfigurablePreemptionLimits is enabled and the snapshot is missing or contains an invalid limit.
 func NewEvaluatorForPreemptionConfig(
 	ctx context.Context,
 	log logr.Logger,
 	clock clock.Clock,
-	cl client.Client,
+	preemptionConfig *kueuealpha.PreemptionConfig,
 	limitsSnapshot *limits.PreemptionLimitsSnapshot,
 	preemptionExpectations *expectations.Store,
-	preemptionConfigName string,
 	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
-) *PreemptionEvaluator {
-	preemptionConfig := &kueuealpha.PreemptionConfig{}
-	if err := cl.Get(ctx, client.ObjectKey{Name: preemptionConfigName}, preemptionConfig); err != nil {
-		log.Error(err, "Failed to get PreemptionConfig", "preemptionConfigName", preemptionConfigName)
-		return nil
-	}
+) (*PreemptionEvaluator, error) {
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil
+			return nil, errLimitsSnapshotUnavailable
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfigName)
-			return nil
+			return nil, fmt.Errorf("%w: %w", errInitializeLimiter, err)
 		}
 	}
-	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering)
+	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering), nil
 }
 
 // HasRules returns whether the PreemptionConfig holds any rule at all. It only

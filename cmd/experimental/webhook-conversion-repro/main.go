@@ -91,7 +91,7 @@ func getKubeClient(kubeconfig string, qps float64) (dynamic.Interface, error) {
 		config, inClusterErr = rest.InClusterConfig()
 		if inClusterErr != nil {
 			if configErr != nil {
-				return nil, fmt.Errorf("failed to load kubeconfig (out-of-cluster: %v, in-cluster: %v)", configErr, inClusterErr)
+				return nil, fmt.Errorf("failed to load kubeconfig (out-of-cluster: %w, in-cluster: %w)", configErr, inClusterErr)
 			}
 			return nil, fmt.Errorf("failed to load in-cluster config: %w", inClusterErr)
 		}

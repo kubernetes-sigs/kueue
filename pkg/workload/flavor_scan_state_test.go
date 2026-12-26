@@ -88,149 +88,126 @@ func TestAssignmentClusterQueueState(t *testing.T) {
 }
 
 func TestFlavorScanStateOutdated(t *testing.T) {
-	type args struct {
+	tests := map[string]struct {
+		// preserveProgress enables features.FlavorFungibilityPreserveScanProgress.
+		preserveProgress       bool
 		currentSchedulingCycle int64
 		last                   *FlavorScanState
 		currentCQGeneration    int64
 		currentSchedulingHash  EquivalenceHash
-	}
-	tests := map[string]struct {
-		// preserveProgress enables features.FlavorFungibilityPreserveScanProgress.
-		preserveProgress bool
-		args             args
-		want             bool
+		want                   bool
 	}{
 		"Cluster queue allocatableResourceIncreasedGen increased": {
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               1,
-				},
-				currentCQGeneration: 1,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               1,
 			},
-			want: true,
+			currentCQGeneration: 1,
+			want:                true,
 		},
 		"AllocatableResourceGeneration not increased": {
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               1,
-				},
-				currentCQGeneration: 0,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               1,
 			},
-			want: false,
+			currentCQGeneration: 0,
+			want:                false,
 		},
 		"assignment from the immediately preceding cycle survives a generation bump": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-				},
-				currentCQGeneration: 1,
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
 			},
-			want: false,
+			currentCQGeneration: 1,
+			want:                false,
 		},
 		"assignment from the current cycle survives a generation bump": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               5,
-				},
-				currentCQGeneration: 1,
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               5,
 			},
-			want: false,
+			currentCQGeneration: 1,
+			want:                false,
 		},
 		"assignment older than one cycle falls back to the generation check": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               3,
-				},
-				currentCQGeneration: 1,
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               3,
 			},
-			want: true,
+			currentCQGeneration: 1,
+			want:                true,
 		},
 		"a changed scheduling shape starts the scan over even in the preceding cycle": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-					SchedulingHash:                "shape-a",
-				},
-				currentCQGeneration:   0,
-				currentSchedulingHash: "shape-b",
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
+				SchedulingHash:                "shape-a",
 			},
-			want: true,
+			currentCQGeneration:   0,
+			currentSchedulingHash: "shape-b",
+			want:                  true,
 		},
 		"an unchanged scheduling shape keeps the preceding cycle's assignment": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-					SchedulingHash:                "shape-a",
-				},
-				currentCQGeneration:   1,
-				currentSchedulingHash: "shape-a",
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
+				SchedulingHash:                "shape-a",
 			},
-			want: false,
+			currentCQGeneration:   1,
+			currentSchedulingHash: "shape-a",
+			want:                  false,
 		},
 		"an unknown hash is not treated as a shape change": {
-			preserveProgress: true,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-					SchedulingHash:                SchedulingHashUnknown,
-				},
-				currentCQGeneration:   1,
-				currentSchedulingHash: "shape-b",
+			preserveProgress:       true,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
+				SchedulingHash:                SchedulingHashUnknown,
 			},
-			want: false,
+			currentCQGeneration:   1,
+			currentSchedulingHash: "shape-b",
+			want:                  false,
 		},
 		"without the gate a changed scheduling shape is ignored": {
-			preserveProgress: false,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-					SchedulingHash:                "shape-a",
-				},
-				currentCQGeneration:   0,
-				currentSchedulingHash: "shape-b",
+			preserveProgress:       false,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
+				SchedulingHash:                "shape-a",
 			},
-			want: false,
+			currentCQGeneration:   0,
+			currentSchedulingHash: "shape-b",
+			want:                  false,
 		},
 		"without the gate the preceding cycle gets no special treatment": {
-			preserveProgress: false,
-			args: args{
-				currentSchedulingCycle: 5,
-				last: &FlavorScanState{
-					AllocatableResourceGeneration: 0,
-					SchedulingCycle:               4,
-				},
-				currentCQGeneration: 1,
+			preserveProgress:       false,
+			currentSchedulingCycle: 5,
+			last: &FlavorScanState{
+				AllocatableResourceGeneration: 0,
+				SchedulingCycle:               4,
 			},
-			want: true,
+			currentCQGeneration: 1,
+			want:                true,
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.FlavorFungibilityPreserveScanProgress, tt.preserveProgress)
-			if got := tt.args.last.IsOutdated(tt.args.currentCQGeneration, tt.args.currentSchedulingCycle, tt.args.currentSchedulingHash); got != tt.want {
+			if got := tt.last.IsOutdated(tt.currentCQGeneration, tt.currentSchedulingCycle, tt.currentSchedulingHash); got != tt.want {
 				t.Errorf("IsOutdated() = %v, want %v", got, tt.want)
 			}
 		})

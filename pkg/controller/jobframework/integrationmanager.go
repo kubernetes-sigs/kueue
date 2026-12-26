@@ -240,15 +240,15 @@ func (m *IntegrationManager) register(name string, cb IntegrationCallbacks) erro
 	}
 
 	if cb.NewReconciler == nil {
-		return fmt.Errorf("%w \"NewReconciler\" for %q", errMissingMandatoryField, name)
+		return fmt.Errorf(`%w "NewReconciler" for %q`, errMissingMandatoryField, name)
 	}
 
 	if cb.SetupWebhook == nil {
-		return fmt.Errorf("%w \"SetupWebhook\" for %q", errMissingMandatoryField, name)
+		return fmt.Errorf(`%w "SetupWebhook" for %q`, errMissingMandatoryField, name)
 	}
 
 	if cb.JobType == nil {
-		return fmt.Errorf("%w \"WebhookType\" for %q", errMissingMandatoryField, name)
+		return fmt.Errorf(`%w "WebhookType" for %q`, errMissingMandatoryField, name)
 	}
 
 	m.integrations[name] = cb

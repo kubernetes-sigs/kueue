@@ -126,6 +126,24 @@ func TotalDomainCount(ta *kueue.TopologyAssignment) int {
 	return res
 }
 
+// TotalPodCount returns total pod count across all slices without materializing the internal form.
+func TotalPodCount(ta *kueue.TopologyAssignment) int32 {
+	if ta == nil {
+		return 0
+	}
+	var total int32
+	for _, slice := range ta.Slices {
+		if slice.PodCounts.Universal != nil {
+			total += slice.DomainCount * *slice.PodCounts.Universal
+		} else {
+			for i := range int(slice.DomainCount) {
+				total += slice.PodCounts.Individual[i]
+			}
+		}
+	}
+	return total
+}
+
 func InternalSeqFrom(ta *kueue.TopologyAssignment) iter.Seq[TopologyDomainAssignment] {
 	if ta == nil {
 		return nil
@@ -598,15 +616,21 @@ func HasTASAssignmentOnNode(admission *kueue.Admission, nodeName string) bool {
 
 // HasNodeInPodSetAssignment reports whether the PodSetAssignment has pods assigned to nodeName.
 func HasNodeInPodSetAssignment(psa *kueue.PodSetAssignment, nodeName string) bool {
+	return PodCountOnNodeInPodSetAssignment(psa, nodeName) > 0
+}
+
+// PodCountOnNodeInPodSetAssignment returns the number of pods that the PodSetAssignment assigns to nodeName.
+func PodCountOnNodeInPodSetAssignment(psa *kueue.PodSetAssignment, nodeName string) int32 {
 	if psa == nil || psa.TopologyAssignment == nil || !IsLowestLevelHostname(psa.TopologyAssignment.Levels) {
-		return false
+		return 0
 	}
+	var count int32
 	for domain := range InternalSeqFrom(psa.TopologyAssignment) {
-		if len(domain.Values) > 0 && domain.Values[len(domain.Values)-1] == nodeName && domain.Count > 0 {
-			return true
+		if len(domain.Values) > 0 && domain.Values[len(domain.Values)-1] == nodeName {
+			count += domain.Count
 		}
 	}
-	return false
+	return count
 }
 
 // NodePodCounts returns how many Pods ta places on each node, or nil when the lowest level

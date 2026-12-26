@@ -286,6 +286,8 @@ func podUsageChanged(oldPod, newPod *corev1.Pod) bool {
 	}
 	if utiltas.IsTAS(newPod) && (oldPod.Annotations[kueue.WorkloadAnnotation] != newPod.Annotations[kueue.WorkloadAnnotation] ||
 		oldPod.Annotations[kueue.WorkloadSliceNameAnnotation] != newPod.Annotations[kueue.WorkloadSliceNameAnnotation] ||
+		utilpod.PodSetName(oldPod) != utilpod.PodSetName(newPod) ||
+		utiltas.PodNodeSelectorHostname(oldPod) != utiltas.PodNodeSelectorHostname(newPod) ||
 		!reflect.DeepEqual(oldPod.DeletionTimestamp, newPod.DeletionTimestamp) ||
 		!reflect.DeepEqual(oldPod.OwnerReferences, newPod.OwnerReferences)) {
 		return true

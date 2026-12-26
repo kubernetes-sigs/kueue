@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/onsi/gomega"
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -78,6 +80,9 @@ var (
 	enableTAS            = flag.Bool("enableTAS", false, "enable TAS controllers and indexers in minimalkueue")
 	enableDRA            = flag.Bool("enableDRA", false, "enable the DRA device feasibility check in minimalkueue")
 	enableAFS            = flag.Bool("enableAdmissionFairSharing", false, "set the admissionFairSharing config in minimalkueue")
+	enableFS             = flag.Bool("enableFairSharing", false, "set the fairSharing config in minimalkueue")
+	enableFSRefill       = flag.Bool("enableFairSharingRefill", false, "enable the FairSharingRefill feature gate in minimalkueue, requires --enableFairSharing")
+	refillBudget         = flag.Int("refillBudget", -1, "per-cycle refill budget in minimalkueue (-1 uses the default; non-negative values require --enableFairSharingRefill)")
 	workloadConcurrency  = flag.Int("workloadConcurrency", 5, "maximum number of concurrent Workload reconciles in minimalkueue")
 	cpuProfileStartDelay = flag.Duration("cpuProfileStartDelay", 0, "delay before the first scheduled CPU profile")
 	cpuProfileCount      = flag.Int("cpuProfileCount", 0, "number of scheduled CPU profiles")
@@ -109,16 +114,37 @@ func main() {
 
 	ctrl.SetLogger(log)
 
+	if *enableFSRefill && !*enableFS {
+		log.Error(nil, "--enableFairSharingRefill requires --enableFairSharing")
+		os.Exit(1)
+	}
+	if *refillBudget < -1 || (*refillBudget >= 0 && !*enableFSRefill) {
+		log.Error(nil, "--refillBudget must be -1, or non-negative with --enableFairSharingRefill")
+		os.Exit(1)
+	}
+
 	// Register Gomega fail handler to allow test utilities to work in standalone binary
 	gomega.RegisterFailHandler(func(message string, callerSkip ...int) {
 		log.Error(nil, message)
 		os.Exit(1)
 	})
 
+	os.Exit(run(log))
+}
+
+func run(log logr.Logger) int {
 	log.Info("Start runner", "outputDir", outputDir, "crdsPath", crdsPath)
-	errCh := make(chan error, 3)
+	// One slot per sender, so that no sender blocks once run stops reading.
+	errCh := make(chan error, 5)
 	wg := &sync.WaitGroup{}
 	ctx, ctxCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	defer ctxCancel()
+	// minimalkueue has its own context so that it outlives the final scrape.
+	cmdCtx, cmdCancel := context.WithCancel(ctrl.LoggerInto(context.Background(), log))
+	defer cmdCancel()
+	cmdWG := &sync.WaitGroup{}
+	// cmdErr is set when minimalkueue fails, and read after cmdWG.Wait.
+	var cmdErr error
 	var cfg *rest.Config
 
 	if *minimalKueuePath != "" {
@@ -139,29 +165,30 @@ func main() {
 
 		var err error
 		cfg, err = testEnv.Start()
-		if err != nil {
-			log.Error(err, "Starting test env")
-			os.Exit(1)
-		}
+		// Start does not stop the control plane when it fails after starting it.
 		defer func() {
 			err := testEnv.Stop()
 			if err != nil {
 				log.Error(err, "Stopping test env")
 			}
 		}()
+		if err != nil {
+			log.Error(err, "Starting test env")
+			return 1
+		}
 
 		// prepare the kubeconfig
 		kubeconfig, err := utiltesting.RestConfigToKubeConfig(cfg)
 		if err != nil {
 			log.Error(err, "Generate kubeconfig")
-			os.Exit(1)
+			return 1
 		}
 
 		kubeconfigPath := filepath.Join(*outputDir, "kubeconfig")
 		err = os.WriteFile(kubeconfigPath, kubeconfig, 00660)
 		if err != nil {
 			log.Error(err, "Write kubeconfig")
-			os.Exit(1)
+			return 1
 		}
 
 		metricsPort := 0
@@ -190,22 +217,25 @@ func main() {
 			enableTAS:            *enableTAS,
 			enableDRA:            *enableDRA,
 			enableAFS:            *enableAFS,
+			enableFS:             *enableFS,
+			enableFSRefill:       *enableFSRefill,
+			refillBudget:         *refillBudget,
 			qps:                  *qps,
 			burst:                *burst,
 			workloadConcurrency:  *workloadConcurrency,
 			metricsPort:          metricsPort,
 		}
-		err = runCommand(ctx, cfg, errCh, wg)
+		err = runCommand(cmdCtx, cfg, errCh, cmdWG, &cmdErr)
 		if err != nil {
 			log.Error(err, "MinimalKueue start")
-			os.Exit(1)
+			return 1
 		}
 	} else {
 		var err error
 		cfg, err = ctrl.GetConfig()
 		if err != nil {
 			log.Error(err, "Get config")
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -217,17 +247,27 @@ func main() {
 		cfg.Burst = *burst
 	}
 
+	// A failed final scrape is only logged.
+	stopWorkersAndCommand := func() {
+		ctxCancel()
+		wg.Wait()
+		cmdCancel()
+		cmdWG.Wait()
+	}
+	// Deferred after testEnv.Stop, so that envtest stops last.
+	defer stopWorkersAndCommand()
+
 	generationDoneCh := make(chan struct{})
 	err := runGenerator(ctx, cfg, *generatorConfig, errCh, wg, generationDoneCh)
 	if err != nil {
 		log.Error(err, "Generator start")
-		os.Exit(1)
+		return 1
 	}
 
 	recorder, err := startRecorder(ctx, errCh, wg, generationDoneCh, *timeout)
 	if err != nil {
 		log.Error(err, "Recorder start")
-		os.Exit(1)
+		return 1
 	}
 
 	if *metricsScrapeInterval != 0 && *metricsScrapeURL != "" {
@@ -235,14 +275,14 @@ func main() {
 		err := runScraper(ctx, *metricsScrapeInterval, dumpTar, *metricsScrapeURL, errCh, wg)
 		if err != nil {
 			log.Error(err, "Scraper start")
-			os.Exit(1)
+			return 1
 		}
 	}
 
 	err = runManager(ctx, cfg, errCh, wg, recorder)
 	if err != nil {
 		log.Error(err, "Failed to start manager")
-		os.Exit(1)
+		return 1
 	}
 
 	done := make(chan os.Signal, 1)
@@ -257,27 +297,31 @@ func main() {
 			endWithError = true
 		}
 	}
-	ctxCancel()
-	wg.Wait()
+	stopWorkersAndCommand()
+	// run stops reading errCh before minimalkueue is stopped.
+	if cmdErr != nil && !endWithError {
+		log.Error(cmdErr, "Error")
+		endWithError = true
+	}
 
 	if endWithError {
-		os.Exit(1)
+		return 1
 	}
 
 	err = recorder.WriteSummary(filepath.Join(*outputDir, "summary.yaml"))
 	if err != nil {
 		log.Error(err, "Writing summary")
-		os.Exit(1)
+		return 1
 	}
 	err = recorder.WriteCQCsv(filepath.Join(*outputDir, "cqStates.csv"))
 	if err != nil {
 		log.Error(err, "Writing cq csv")
-		os.Exit(1)
+		return 1
 	}
 	err = recorder.WriteWLCsv(filepath.Join(*outputDir, "wlStates.csv"))
 	if err != nil {
 		log.Error(err, "Writing wl csv")
-		os.Exit(1)
+		return 1
 	}
 
 	if *minimalKueuePath == "" {
@@ -288,6 +332,7 @@ func main() {
 			generator.Cleanup(context.Background(), c)
 		}
 	}
+	return 0
 }
 
 type minimalKueueConfig struct {
@@ -295,12 +340,12 @@ type minimalKueueConfig struct {
 	withCPUProf, withMemProfile, withLogs, logToFile             bool
 	cpuProfileStartDelay, cpuProfileDuration, cpuProfileInterval time.Duration
 	cpuProfileCount, logLevel                                    int
-	enableTAS, enableDRA, enableAFS                              bool
+	enableTAS, enableDRA, enableAFS, enableFS, enableFSRefill    bool
 	qps                                                          float64
-	burst, workloadConcurrency, metricsPort                      int
+	burst, workloadConcurrency, metricsPort, refillBudget        int
 }
 
-func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error, wg *sync.WaitGroup) error {
+func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error, wg *sync.WaitGroup, exitErr *error) error {
 	log := ctrl.LoggerFrom(ctx).WithName("Run command")
 
 	cmd := exec.CommandContext(ctx, cfg.cmdPath, "--kubeconfig", filepath.Join(cfg.workDir, cfg.kubeconfig))
@@ -359,6 +404,15 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 	if cfg.enableAFS {
 		cmd.Args = append(cmd.Args, "--enableAdmissionFairSharing")
 	}
+	if cfg.enableFS {
+		cmd.Args = append(cmd.Args, "--enableFairSharing")
+	}
+	if cfg.enableFSRefill {
+		cmd.Args = append(cmd.Args, "--enableFairSharingRefill")
+	}
+	if cfg.refillBudget >= 0 {
+		cmd.Args = append(cmd.Args, "--refillBudget", strconv.Itoa(cfg.refillBudget))
+	}
 	if cfg.qps > 0 {
 		cmd.Args = append(cmd.Args, "--qps", strconv.FormatFloat(cfg.qps, 'f', -1, 64))
 	}
@@ -382,13 +436,10 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 			defer errWriter.Close()
 		}
 		err := cmd.Wait()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				// nothing to do here
-			default:
-				errCh <- fmt.Errorf("command: %s", err)
-			}
+		// minimalkueue exits 0 on SIGINT, so a failed exit counts even once ctx is done.
+		if _, failed := errors.AsType[*exec.ExitError](err); failed || (err != nil && ctx.Err() == nil) {
+			*exitErr = fmt.Errorf("command: %w", err)
+			errCh <- *exitErr
 		}
 
 		cs := stats.CmdStats{

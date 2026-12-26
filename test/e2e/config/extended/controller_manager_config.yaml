@@ -45,14 +45,13 @@ integrations:
   # workloadLabelSelectors can group Workloads by it.
   - "spread-group"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true
   PartialPreemption: true
   ConcurrentAdmission: true
   TASTopologySpreading: true
   DisaggregatedSetIntegration: true
   CapacityBufferACC: true
+  RayJobRetainQuotaUntilClusterShutdown: true
 tls:
   minVersion: "VersionTLS12"
   # this is the default ciphersuite for golang 1.26

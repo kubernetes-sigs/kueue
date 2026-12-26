@@ -40,6 +40,7 @@ import (
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -1270,7 +1271,6 @@ func TestReconciler(t *testing.T) {
 			wantEvents: nil,
 		},
 		"should update tolerations on workload without quota reservation": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -1325,7 +1325,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"should update tolerations on workload with quota reservation": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -1411,7 +1410,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"should not update tolerations on workload of a MultiKueue remote leaderworkerset": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -2115,6 +2113,63 @@ func TestReconciler(t *testing.T) {
 							Obj()).
 					Priority(0).
 					Obj(),
+			},
+		},
+		"should warn about an invalid WaitForPodsReadyAnnotation annotation when nothing else changes on an existing workload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: true,
+			},
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+				UID(testLWS).
+				Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				Obj(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							Obj()).
+					Priority(0).
+					Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+					UID(testLWS).
+					Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							Obj()).
+					Priority(0).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonInvalidWaitForPodsReady,
+					Message:   "Ignored invalid WaitForPodsReady annotation: timeoutSeconds must be greater than 0",
+				},
 			},
 		},
 		"should not propagate WaitForPodsReadyAnnotation annotation when feature gate is disabled": {
@@ -3626,6 +3681,51 @@ func TestReconcileWorkloadsDoesNotCancelTheOtherBranches(t *testing.T) {
 	}
 }
 
+func TestWorkloadPriorityClassHandlerCreate(t *testing.T) {
+	cases := map[string]struct {
+		leaderWorkerSet            *leaderworkersetv1.LeaderWorkerSet
+		manageJobsWithoutQueueName bool
+		wantRequests               []reconcile.Request
+	}{
+		"a LeaderWorkerSet with a queue name is enqueued": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("lq").WorkloadPriorityClass("high").Obj(),
+			wantRequests:    []reconcile.Request{{Namespace: testNS, Name: testLWS}},
+		},
+		"a LeaderWorkerSet without a queue name is skipped": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).WorkloadPriorityClass("high").Obj(),
+		},
+		"a LeaderWorkerSet without a queue name is enqueued when Kueue manages those": {
+			leaderWorkerSet:            leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).WorkloadPriorityClass("high").Obj(),
+			manageJobsWithoutQueueName: true,
+			wantRequests:               []reconcile.Request{{Namespace: testNS, Name: testLWS}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme).WithObjects(tc.leaderWorkerSet)
+			indexer := utiltesting.AsIndexer(clientBuilder)
+			cl := clientBuilder.Build()
+			reconciler, err := NewReconciler(ctx, cl, indexer, &utiltesting.EventRecorder{},
+				jobframework.WithIntegrationManager(newTestIntegrationManager(t)),
+				jobframework.WithManageJobsWithoutQueueName(tc.manageJobsWithoutQueueName),
+			)
+			if err != nil {
+				t.Fatalf("Creating the reconciler: %v", err)
+			}
+			lwsReconciler := reconciler.(*Reconciler)
+			h := jobframework.NewWorkloadPriorityClassHandler(cl, gvk, lwsReconciler.managedRequests)
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Create(ctx, event.CreateEvent{Object: utiltestingapi.MakeWorkloadPriorityClass("high").Obj()}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected reconcile requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestIsRollingUpdateWithSurge(t *testing.T) {
 	cases := map[string]struct {
 		maxSurge intstr.IntOrString
@@ -3682,9 +3782,6 @@ func TestSyncWorkload(t *testing.T) {
 			wantWl:     baseWl.Clone().Queue("new-queue").Obj(),
 		},
 		"tolerations added when feature gate is enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			lws:        leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").WorkerTemplateSpecToleration(toleration).Obj(),
 			wl:         baseWl.Clone().Obj(),
 			wantResult: workloadSyncResult{updated: true, tolerationsUpdated: true},
@@ -3701,9 +3798,6 @@ func TestSyncWorkload(t *testing.T) {
 			wantWl: baseWl.Clone().Obj(),
 		},
 		"tolerations not synced on MultiKueue worker": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			lws:    leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Label(kueue.MultiKueueOriginLabel, "origin").WorkerTemplateSpecToleration(toleration).Obj(),
 			wl:     baseWl.Clone().Obj(),
 			wantWl: baseWl.Clone().Obj(),

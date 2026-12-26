@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -91,6 +92,29 @@ func WrapForTest(t TestReporter, impl simulator.SchedulerSimulator) (simulator.S
 		tb = noopReporter{}
 	}
 	return &contractEnforcer{recorder: recorder, tb: tb, impl: impl}, recorder
+}
+
+// WrapFactoryForTest decorates factory so every simulator it creates is
+// wrapped with WrapForTest against t. Use it where a test hands a factory to
+// the cache instead of calling NewSimulator itself.
+func WrapFactoryForTest(t TestReporter, factory simulator.Factory) simulator.Factory {
+	return &contractCheckingFactory{t: t, impl: factory}
+}
+
+type contractCheckingFactory struct {
+	t    TestReporter
+	impl simulator.Factory
+}
+
+var _ simulator.Factory = (*contractCheckingFactory)(nil)
+
+func (f *contractCheckingFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
+	schedulerSimulator, err := f.impl.NewSimulator(ctx, nodes, pods, options...)
+	if err != nil {
+		return nil, err
+	}
+	wrapped, _ := WrapForTest(f.t, schedulerSimulator)
+	return wrapped, nil
 }
 
 type contractEnforcer struct {

@@ -162,10 +162,10 @@ func TestWorkloadEventPreservesResidualTASReleaseIntent(t *testing.T) {
 					wantCPU, wantPods = "6", "32"
 				}
 				capacity := domains["node"].FreeCapacity
-				if capacity.Cpu().Cmp(resource.MustParse(wantCPU)) != 0 || capacity.Pods().Cmp(resource.MustParse(wantPods)) != 0 {
+				if !capacity.Cpu().Equal(resource.MustParse(wantCPU)) || !capacity.Pods().Equal(resource.MustParse(wantPods)) {
 					t.Fatalf("released=%t: physical capacity=%s, want %s CPU and %s Pod slots", released, capacityBefore, wantCPU, wantPods)
 				}
-				if usage := domains["node"].TASUsage; usage.Cpu().Cmp(resource.MustParse("2")) != 0 || usage.Pods().Cmp(resource.MustParse("1")) != 0 {
+				if usage := domains["node"].TASUsage; !usage.Cpu().Equal(resource.MustParse("2")) || !usage.Pods().Equal(resource.MustParse("1")) {
 					t.Fatalf("healthy reservation changed: %s", capacityBefore)
 				}
 				usageBefore := cqSnapshot.ResourceNode.Usage.Clone()
