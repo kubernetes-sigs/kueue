@@ -223,6 +223,12 @@ func (c *ClusterQueue) GetName() kueue.ClusterQueueReference {
 	return c.name
 }
 
+func (c *ClusterQueue) QueueingStrategy() kueue.QueueingStrategy {
+	c.rwm.RLock()
+	defer c.rwm.RUnlock()
+	return c.queueingStrategy
+}
+
 func (c *ClusterQueue) IsPreemptor(wInfo *workload.Info) bool {
 	return c.pw.matches(workloadKey(wInfo), true, wInfo.Obj.Generation)
 }
