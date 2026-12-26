@@ -94,6 +94,23 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - disaggregatedset.x-k8s.io
+  resources:
+  - disaggregatedsets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - disaggregatedset.x-k8s.io
+  resources:
+  - disaggregatedsets/status
+  verbs:
+  - get
+- apiGroups:
   - jobset.x-k8s.io
   resources:
   - jobsets

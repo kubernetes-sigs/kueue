@@ -256,6 +256,15 @@ var _ = ginkgo.Describe("MultiKueue", func() {
 			}
 		})
 
+		registerDisaggregatedSetTests(func() disaggregatedSetTestContext {
+			return disaggregatedSetTestContext{
+				managerNs:         managerNs,
+				managerLq:         managerLq,
+				multiKueueAc:      multiKueueAc,
+				kubernetesClients: kubernetesClients,
+			}
+		})
+
 		registerJobSetTests(func() jobSetTestContext {
 			return jobSetTestContext{
 				managerNs:         managerNs,

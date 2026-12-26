@@ -22,9 +22,11 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 )
@@ -49,11 +51,41 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 		CanSupportIntegration:           CanSupportIntegration,
 		ImplicitlyEnabledFrameworkNames: []string{"pod"},
 		GVK:                             gvk,
+		MultiKueueAdapter:               &multiKueueAdapter{},
 	})
 }
 
-func SetupIndexes(context.Context, client.FieldIndexer) error {
-	return nil
+// SetupIndexes lets the MultiKueue controller find the Workloads of a
+// DisaggregatedSet when it watches the local one.
+func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+	return jobframework.SetupWorkloadOwnerIndex(ctx, indexer, gvk)
+}
+
+// isMultiKueueRemote reports whether the DisaggregatedSet is the copy that
+// MultiKueue created on a worker cluster.
+func isMultiKueueRemote(ds *disaggregatedsetv1.DisaggregatedSet) bool {
+	_, found := ds.Labels[kueue.MultiKueueOriginLabel]
+	return found
+}
+
+// ownerUID returns the UID that the names of the slice Workloads are built
+// from. On a MultiKueue worker it is the UID of the DisaggregatedSet on the
+// manager cluster, because MultiKueue copies the Workloads under their names.
+func ownerUID(ds *disaggregatedsetv1.DisaggregatedSet) types.UID {
+	if isMultiKueueRemote(ds) {
+		if originUID, found := ds.Annotations[kueue.MultiKueueOriginUIDAnnotation]; found {
+			return types.UID(originUID)
+		}
+	}
+	return ds.UID
+}
+
+// sliceCount returns the number of slices that need a Workload.
+func sliceCount(ds *disaggregatedsetv1.DisaggregatedSet) int32 {
+	if allRolesScaledToZero(ds) {
+		return 0
+	}
+	return ptr.Deref(ds.Spec.Slices, defaultSlices)
 }
 
 // GetWorkloadName returns the name of the Workload of one slice.
