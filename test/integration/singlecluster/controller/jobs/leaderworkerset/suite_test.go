@@ -55,6 +55,8 @@ var (
 	serverVersionFetcher *kubeversion.ServerVersionFetcher
 	ctx                  context.Context
 	fwk                  *framework.Framework
+	// managerClient reads the manager's cache, which is what the reconciler reads.
+	managerClient client.Client
 )
 
 func TestAPIs(t *testing.T) {
@@ -77,6 +79,7 @@ var _ = ginkgo.AfterSuite(func() {
 func managerSetup(opts ...jobframework.Option) framework.ManagerSetup {
 	ginkgo.GinkgoHelper()
 	return func(ctx context.Context, mgr manager.Manager) {
+		managerClient = mgr.GetClient()
 		integrationManager := jobcontrollers.NewIntegrationManager()
 
 		err := indexer.Setup(ctx, mgr.GetFieldIndexer())
