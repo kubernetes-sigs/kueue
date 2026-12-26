@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -150,6 +151,7 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, stsObj *appsv1.StatefulSe
 
 	if features.Enabled(features.TopologyAwareScheduling) {
 		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &sts.Spec.Template.ObjectMeta)...)
+		allErrs = append(allErrs, validateSliceSize(sts)...)
 	}
 
 	return nil, allErrs.ToAggregate()
@@ -209,6 +211,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 
 	if features.Enabled(features.TopologyAwareScheduling) {
 		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &newStatefulSet.Spec.Template.ObjectMeta)...)
+		allErrs = append(allErrs, validateSliceSizeOnUpdate(oldStatefulSet, newStatefulSet)...)
 	}
 
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
@@ -270,6 +273,41 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 
 func (wh *Webhook) ValidateDelete(_ context.Context, _ *appsv1.StatefulSet) (warnings admission.Warnings, err error) {
 	return nil, nil
+}
+
+func validateSliceSize(sts *StatefulSet) field.ErrorList {
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	// Any slice size exceeds zero replicas, so checking it would block scaling down to zero.
+	if replicas == 0 {
+		return nil
+	}
+	return jobframeworktas.ValidateSliceSizeAnnotationUpperBound(
+		specTemplatePath.Child("metadata"),
+		&sts.Spec.Template.ObjectMeta,
+		&kueue.PodSet{Count: replicas},
+	)
+}
+
+// Check only relevant changes so that existing StatefulSets stay updatable.
+// Skip terminating ones; note removing a finalizer can also default the queue name.
+func validateSliceSizeOnUpdate(oldSts, newSts *StatefulSet) field.ErrorList {
+	if newSts.DeletionTimestamp != nil {
+		return nil
+	}
+
+	oldAnnotations, newAnnotations := oldSts.Spec.Template.Annotations, newSts.Spec.Template.Annotations
+
+	replicasChanged := ptr.Deref(oldSts.Spec.Replicas, 1) != ptr.Deref(newSts.Spec.Replicas, 1)
+	sliceSizeChanged := oldAnnotations[kueue.PodSetSliceSizeAnnotation] != newAnnotations[kueue.PodSetSliceSizeAnnotation]
+	constraintsChanged := oldAnnotations[kueue.PodSetSliceRequiredTopologyConstraintsAnnotation] !=
+		newAnnotations[kueue.PodSetSliceRequiredTopologyConstraintsAnnotation]
+	becameManaged := jobframework.QueueNameForObject(oldSts.Object()) == "" &&
+		jobframework.QueueNameForObject(newSts.Object()) != ""
+
+	if replicasChanged || sliceSizeChanged || constraintsChanged || becameManaged {
+		return validateSliceSize(newSts)
+	}
+	return nil
 }
 
 func GetWorkloadName(uid types.UID, statefulSetName string) string {
