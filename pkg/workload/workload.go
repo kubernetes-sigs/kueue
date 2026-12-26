@@ -224,6 +224,12 @@ type Info struct {
 	// NominationMapping is the mapping of PodSets resources and their flavors
 	// based on the nomination phase.
 	NominationMapping PodSetResourcesToFlavors
+
+	// PlacementRejected holds, per PodSet, the flavors whose topology placement failed during
+	// the current scheduling cycle. The scheduler sets it for the duration of the retry that
+	// moves the flavor scan past those flavors and clears it when the retry returns, so it never
+	// outlives the cycle.
+	PlacementRejected map[kueue.PodSetReference]sets.Set[kueue.ResourceFlavorReference]
 }
 
 type PodSetResources struct {

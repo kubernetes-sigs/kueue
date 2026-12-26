@@ -509,6 +509,66 @@ func (s *Scheduler) finishEntry(ctx context.Context, log logr.Logger, e *entry) 
 	return false
 }
 
+// retryPastRejectedFlavors moves the flavor scan past the flavors whose topology placement
+// failed, recomputing the assignment within the same scheduling cycle. A flavor the topology pass
+// rejected is a flavor the scan stopped on (FlavorFungibility.MayStopSearch), so resuming from
+// the scan progress alone would retry it first and never reach the flavors behind it.
+//
+// The retry records each rejected (PodSet, flavor) pair on the entry, where the flavor scan reads
+// it, and stops as soon as a pair repeats: that is the case where the scan has no flavor left to
+// reach, so the Workload keeps the assignment and the message the cycle started with rather than
+// reporting the last alternative's reason.
+//
+// The scan state has the lifetime of the retry, not of the Workload. Each recompute starts from the
+// state the cycle started with, so a rejection recorded for one PodSet cannot advance the scan for
+// a PodSet that already fit the flavor, and a give-up leaves no progress behind: a state that
+// still reports pending flavors keeps the Workload out of the inadmissible set
+// (see RequeueWorkload), which for a BestEffortFIFO ClusterQueue means it is pushed back to the
+// active heap every cycle and starves the Workloads behind it, and for a StrictFIFO one means the
+// next cycle skips the flavor it started with.
+func (s *Scheduler) retryPastRejectedFlavors(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot) {
+	if e.assignment.RepresentativeMode() != flavorassigner.NoFit || e.assignment.PlacementFailure == nil {
+		return
+	}
+	original, originalMessage := e.assignment, e.inadmissibleMsg
+	// The scan state the cycle started with. Every recompute below starts from a copy of it.
+	cycleScanState := original.FlavorScanState.Clone()
+	e.PlacementRejected = make(map[kueue.PodSetReference]sets.Set[kueue.ResourceFlavorReference])
+	defer func() { e.PlacementRejected = nil }()
+	for failure := e.assignment.PlacementFailure; failure != nil; failure = e.assignment.PlacementFailure {
+		if e.PlacementRejected[failure.PodSet].Has(failure.Flavor) {
+			break
+		}
+		if e.PlacementRejected[failure.PodSet] == nil {
+			e.PlacementRejected[failure.PodSet] = sets.New[kueue.ResourceFlavorReference]()
+		}
+		e.PlacementRejected[failure.PodSet].Insert(failure.Flavor)
+		log.V(3).Info("Re-computing the assignment as topology placement failed on a flavor",
+			"podSet", failure.PodSet, "flavor", failure.Flavor)
+		// Start the scan where the cycle did, with the rejections recorded so far on top of
+		// it, so this recompute cannot consume the scan progress of the one before it.
+		e.assignment.FlavorScanState = *cycleScanState.Clone()
+		e.FlavorScanState = &e.assignment.FlavorScanState
+		result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
+		if err != nil {
+			log.Error(err, "Failed to re-compute the assignment after a placement failure")
+			break
+		}
+		e.recordAssignment(result)
+		if e.assignment.RepresentativeMode() != flavorassigner.NoFit {
+			return
+		}
+	}
+	// Report the failure this cycle began with, and keep no scan progress: the rejections were
+	// recorded for this retry, and the flavor that failed placement is still recorded as tried
+	// from the scan before it, so carrying either into the next cycle would skip that flavor.
+	// The next cycle starts the scan over instead.
+	e.assignment = original
+	e.assignment.FlavorScanState = workload.FlavorScanState{}
+	e.FlavorScanState = nil
+	e.inadmissibleMsg = originalMessage
+}
+
 // processEntry runs the admission pipeline for a single entry: TAS replacement,
 // preempt-mode pre-checks, fits/overlap checks, preemption issuance, pods-ready
 // gating, workload-slice replacement, and admission. State (entry status,
@@ -1102,6 +1162,12 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
 		e.recordAssignment(result)
+		// A flavor the topology pass rejected has to be recorded and retried here, before the
+		// assignment is used for ordering: entries are ranked by the flavors they borrow on,
+		// so an entry the retry moves onto a borrowing flavor would otherwise be ordered as if
+		// it had stayed on its nominal one, and would take the lendable quota ahead of a
+		// higher-priority Workload that borrows.
+		s.retryPastRejectedFlavors(ctx, log, &e, snap)
 		return e, true
 	}
 	return e, false
