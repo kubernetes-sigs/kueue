@@ -2436,7 +2436,10 @@ func Test_GetResourceRequests(t *testing.T) {
 					Obj()).
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"), nil, ""),
+				field.Invalid(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
+					nil, "",
+				),
 			},
 		},
 		"CEL evaluation error: firstAvailable: preferred alternative skips a device without the attribute and matches another": {
