@@ -64,9 +64,8 @@ import (
 //     pushed back to the active heap instead of the inadmissible set, which starves the
 //     Workloads behind it only under BestEffortFIFO.
 //
-// Every case compares the admission the Workloads end up with, not the flavor the scan
-// preferred: the PodSet assignment and its topology assignment are what prove the Workload was
-// placed on a real topology domain.
+// Every case compares the flavor each PodSet was admitted on, not the flavor the scan preferred,
+// and the QuotaReserved reason and message of a Workload that was not admitted.
 func TestScheduleFlavorScanAfterFailedPlacement(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
@@ -350,6 +349,59 @@ func TestScheduleFlavorScanAfterFailedPlacement(t *testing.T) {
 					"pending": {Admitted: map[string]map[corev1.ResourceName]kueue.ResourceFlavorReference{
 						"one": {corev1.ResourceCPU: "tas-flavor-b"},
 						"two": {corev1.ResourceMemory: "tas-flavor-d"},
+					}},
+				},
+			},
+		},
+		// The same split with the fungibility gate off, where the scan has no tried-flavor
+		// bookkeeping of its own and the rejections are the only thing moving it past a flavor.
+		"splits across separate resource groups without fungibility": {
+			featureGates: map[featuregate.Feature]bool{features.FlavorFungibility: false},
+			clusterQueues: []kueue.ClusterQueue{
+				tasClusterQueue("tas-cq", kueue.StrictFIFO,
+					[]kueue.FlavorQuotas{
+						tasFlavorQuotas("a", "1020m"), tasFlavorQuotas("b", "1020m"),
+					},
+					[]kueue.FlavorQuotas{
+						tasMemoryFlavorQuotas("c", "1Gi"), tasMemoryFlavorQuotas("d", "1Gi"),
+					}),
+			},
+			nodes: []corev1.Node{
+				tasNodeWith("a", "1", "2Gi"), tasNodeWith("b", "2", "2Gi"),
+				tasNodeWith("c", "2", "512Mi"), tasNodeWith("d", "2", "2Gi"),
+			},
+			workloads: []kueue.Workload{tasWorkload("pending", "tas-lq", now, equalTestPriority,
+				tasPodSet("one", "1020m"), tasMemoryPodSet("two", "1Gi"))},
+			steps: []flavorScanStep{{cycles: 1}},
+			want: wantFlavorScanState{
+				workloads: map[string]wantWorkloadState{
+					"pending": {Admitted: map[string]map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						"one": {corev1.ResourceCPU: "tas-flavor-b"},
+						"two": {corev1.ResourceMemory: "tas-flavor-d"},
+					}},
+				},
+			},
+		},
+		// Two PodSets of the same resource group, so one flavor has to host both. The first
+		// PodSet is rejected on the flavor the group starts with, and the second fits that
+		// flavor: a rejection recorded for the first PodSet must not advance the scan for the
+		// second, and the group still has to reach the flavor that hosts both.
+		"two PodSets of one group past the flavor the first one was rejected on": {
+			featureGates: map[featuregate.Feature]bool{features.FlavorFungibility: true},
+			clusterQueues: []kueue.ClusterQueue{
+				tasClusterQueue("tas-cq", kueue.StrictFIFO,
+					[]kueue.FlavorQuotas{tasFlavorQuotas("a", "2040m"), tasFlavorQuotas("b", "2040m")}),
+			},
+			// Node a hosts the second PodSet on its own but not both; node b hosts both.
+			nodes: []corev1.Node{tasNode("a", "1"), tasNode("b", "3")},
+			workloads: []kueue.Workload{tasWorkload("pending", "tas-lq", now, equalTestPriority,
+				tasPodSet("one", "1020m"), tasPodSet("two", "1020m"))},
+			steps: []flavorScanStep{{cycles: 1}},
+			want: wantFlavorScanState{
+				workloads: map[string]wantWorkloadState{
+					"pending": {Admitted: map[string]map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						"one": {corev1.ResourceCPU: "tas-flavor-b"},
+						"two": {corev1.ResourceCPU: "tas-flavor-b"},
 					}},
 				},
 			},
