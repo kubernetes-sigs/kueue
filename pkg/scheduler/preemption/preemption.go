@@ -64,15 +64,22 @@ import (
 
 const parallelPreemptions = 8
 
+// PendingWorkloadsProvider returns the pending workloads currently queued in cqName
+// (sorted in queue head order) along with the ClusterQueue's queueing strategy.
+type PendingWorkloadsProvider func(cqName kueue.ClusterQueueReference) ([]*workload.Info, kueue.QueueingStrategy)
+
 type Preemptor struct {
 	clock clock.Clock
 
 	client   client.Client
 	recorder events.EventRecorder
 
-	workloadOrdering  workload.Ordering
-	enableFairSharing bool
-	fsStrategies      []fairsharing.Strategy
+	workloadOrdering   workload.Ordering
+	enableFairSharing  bool
+	fsStrategies       []fairsharing.Strategy
+	pendingWorkloads   PendingWorkloadsProvider
+	quotaCheckStrategy config.QuotaCheckStrategy
+	resourceFormatter  *resources.ResourceFormatter
 
 	enabledAfs             bool
 	roleTracker            *roletracker.RoleTracker
@@ -227,18 +234,25 @@ func (ps *PreemptionStrategy) GetTargets(preemptedWorkloads []workload.Reference
 }
 
 type preemptionCtx struct {
-	log                      logr.Logger
-	clock                    clock.Clock
-	preemptor                workload.Info
-	preemptorCQ              *schdcache.ClusterQueueSnapshot
-	snapshot                 *schdcache.Snapshot
-	workloadUsage            workload.Usage
-	requestedQuota           resources.FlavorResourceQuantities
-	tasRequests              schdcache.WorkloadTASRequests
-	assignment               flavorassigner.Assignment
-	frsNeedPreemption        sets.Set[resources.FlavorResource]
-	configurableEvaluator    *configurable.PreemptionEvaluator
-	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
+	log                        logr.Logger
+	clock                      clock.Clock
+	client                     client.Client
+	workloadOrdering           workload.Ordering
+	pendingWorkloads           PendingWorkloadsProvider
+	quotaCheckStrategy         config.QuotaCheckStrategy
+	resourceFormatter          *resources.ResourceFormatter
+	skipAncestorInflationCheck bool
+	preemptor                  workload.Info
+	replacedWorkload           *workload.Info
+	preemptorCQ                *schdcache.ClusterQueueSnapshot
+	snapshot                   *schdcache.Snapshot
+	workloadUsage              workload.Usage
+	requestedQuota             resources.FlavorResourceQuantities
+	tasRequests                schdcache.WorkloadTASRequests
+	assignment                 flavorassigner.Assignment
+	frsNeedPreemption          sets.Set[resources.FlavorResource]
+	configurableEvaluator      *configurable.PreemptionEvaluator
+	nodeFeasibilityEvaluator   simulator.NodeFeasibilityEvaluator
 	// shrinkingPlan is the plan whose shrink pass is walking the candidates of
 	// a strategy right now, nil otherwise. A candidate that the strategy offers
 	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
@@ -287,6 +301,164 @@ func New(
 		preemptionLimitTracker: preemptionLimitTracker,
 	}
 	return p
+}
+
+// WithPendingWorkloads configures the lookup and quota-check settings used during
+// fair-sharing preemption verification to inspect waiting workloads in sibling queues.
+func (p *Preemptor) WithPendingWorkloads(
+	provider PendingWorkloadsProvider,
+	quotaCheckStrategy config.QuotaCheckStrategy,
+	resourceFormatter *resources.ResourceFormatter,
+) *Preemptor {
+	p.pendingWorkloads = provider
+	p.quotaCheckStrategy = quotaCheckStrategy
+	p.resourceFormatter = resourceFormatter
+	return p
+}
+
+// VulnerableAncestors returns the set of ancestor Cohorts along cq's path to root
+// (excluding root itself) at or above which admitting wl with usage would leave an
+// enclosing Cohort vulnerable to immediate fair-sharing counter-preemption by a
+// runnable waiting workload in a sibling subtree. Evaluates each ancestor at most
+// once in a single top-down pass.
+func (p *Preemptor) VulnerableAncestors(
+	ctx context.Context,
+	log logr.Logger,
+	wl workload.Info,
+	cq *schdcache.ClusterQueueSnapshot,
+	assignment flavorassigner.Assignment,
+	usage workload.Usage,
+	snapshot *schdcache.Snapshot,
+	replacedWorkload *workload.Info,
+) sets.Set[kueue.CohortReference] {
+	if !features.Enabled(features.FairSharingVerifyFinalTargets) {
+		return nil
+	}
+	if !p.enableFairSharing || p.pendingWorkloads == nil || !cq.HasParent() {
+		return nil
+	}
+	var ancestors []*schdcache.CohortSnapshot
+	for cohort := range cq.PathParentToRoot() {
+		if !cohort.HasParent() {
+			break
+		}
+		ancestors = append(ancestors, cohort)
+	}
+	if len(ancestors) == 0 {
+		return nil
+	}
+
+	pCtx := &preemptionCtx{
+		log:                log,
+		clock:              p.clock,
+		client:             p.client,
+		workloadOrdering:   p.workloadOrdering,
+		pendingWorkloads:   p.pendingWorkloads,
+		quotaCheckStrategy: p.quotaCheckStrategy,
+		resourceFormatter:  p.resourceFormatter,
+		preemptor:          wl,
+		replacedWorkload:   replacedWorkload,
+		preemptorCQ:        cq,
+		snapshot:           snapshot,
+		assignment:         assignment,
+		workloadUsage:      usage,
+	}
+	revert := cq.SimulateUsageAddition(usage)
+	defer revert()
+
+	// Walk top-down (closest to root first): if an ancestor at index i is
+	// vulnerable, every lower ancestor 0..i is also vulnerable at or above.
+	for i, cohort := range slices.Backward(ancestors) {
+		afterDRS := cohort.DominantResourceShare()
+		if !afterDRS.IsBorrowing() {
+			continue
+		}
+		anc := ancestorSubtree{
+			name:      string(cohort.GetName()),
+			almostLCA: cohort,
+			parentLCA: cohort.Parent(),
+			cohort:    cohort,
+		}
+		if counterWl, _ := findCounterPreemptingSiblingWorkload(ctx, p, pCtx, anc, afterDRS, p.fsStrategies); counterWl != nil {
+			vulnerable := sets.New[kueue.CohortReference]()
+			for j := 0; j <= i; j++ {
+				vulnerable.Insert(ancestors[j].GetName())
+			}
+			return vulnerable
+		}
+	}
+	return nil
+}
+
+// HasStrongerWaitingSibling reports whether admitting wl with usage into cq
+// would leave cq or any of its ancestor Cohorts immediately beaten by a runnable
+// waiting workload in a sibling subtree (either via counter-preemption or via
+// equal-DRS admission tie-breaking). Used to reduce partial-admission counts to a
+// share that will not immediately lose admission or be counter-preempted.
+func (p *Preemptor) HasStrongerWaitingSibling(
+	ctx context.Context,
+	log logr.Logger,
+	wl workload.Info,
+	cq *schdcache.ClusterQueueSnapshot,
+	assignment flavorassigner.Assignment,
+	usage workload.Usage,
+	snapshot *schdcache.Snapshot,
+	replacedWorkload *workload.Info,
+) bool {
+	if !features.Enabled(features.FairSharingVerifyFinalTargets) {
+		return false
+	}
+	if !p.enableFairSharing || p.pendingWorkloads == nil || !cq.HasParent() {
+		return false
+	}
+
+	pCtx := &preemptionCtx{
+		log:                log,
+		clock:              p.clock,
+		client:             p.client,
+		workloadOrdering:   p.workloadOrdering,
+		pendingWorkloads:   p.pendingWorkloads,
+		quotaCheckStrategy: p.quotaCheckStrategy,
+		resourceFormatter:  p.resourceFormatter,
+		preemptor:          wl,
+		replacedWorkload:   replacedWorkload,
+		preemptorCQ:        cq,
+		snapshot:           snapshot,
+		assignment:         assignment,
+		workloadUsage:      usage,
+	}
+	revert := cq.SimulateUsageAddition(usage)
+	defer revert()
+
+	var ancestors []ancestorSubtree
+	ancestors = append(ancestors, ancestorSubtree{
+		name:      string(cq.Name),
+		almostLCA: cq,
+		parentLCA: cq.Parent(),
+		cq:        cq,
+	})
+	for cohort := range cq.PathParentToRoot() {
+		if !cohort.HasParent() {
+			break
+		}
+		ancestors = append(ancestors, ancestorSubtree{
+			name:      string(cohort.GetName()),
+			almostLCA: cohort,
+			parentLCA: cohort.Parent(),
+			cohort:    cohort,
+		})
+	}
+
+	for _, anc := range slices.Backward(ancestors) {
+		afterDRS := anc.almostLCA.DominantResourceShare()
+		if !afterDRS.IsBorrowing() {
+			continue
+		}
+		if wl, _ := findStrongerWaitingSiblingForFit(ctx, p, pCtx, anc, afterDRS, p.fsStrategies); wl != nil {
+			return true
+		}
+	}
+	return false
 }
 
 type Target = policy.Target
@@ -364,14 +536,19 @@ func (p *Preemptor) buildContext(
 	requestedQuota := assignment.TotalRequestsFor(log, &wl)
 
 	return &preemptionCtx{
-		log:               log,
-		clock:             p.clock,
-		preemptor:         wl,
-		preemptorCQ:       cq,
-		snapshot:          snapshot,
-		tasRequests:       tasRequests,
-		assignment:        assignment,
-		frsNeedPreemption: flavorResourcesNeedPreemption(assignment),
+		log:                log,
+		clock:              p.clock,
+		client:             p.client,
+		workloadOrdering:   p.workloadOrdering,
+		pendingWorkloads:   p.pendingWorkloads,
+		quotaCheckStrategy: p.quotaCheckStrategy,
+		resourceFormatter:  p.resourceFormatter,
+		preemptor:          wl,
+		preemptorCQ:        cq,
+		snapshot:           snapshot,
+		tasRequests:        tasRequests,
+		assignment:         assignment,
+		frsNeedPreemption:  flavorResourcesNeedPreemption(assignment),
 		workloadUsage: workload.Usage{
 			Quota: workload.ResourceUsage{
 				Assigned: quotaToAdd(&wl, requestedQuota),
