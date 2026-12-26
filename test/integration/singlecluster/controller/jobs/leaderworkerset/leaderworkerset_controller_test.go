@@ -30,8 +30,10 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/disaggregatedset"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/leaderworkerset"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -267,6 +269,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			OwnerReference(createdSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
 			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
 			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
 			Gate(constants.SchedulingGateName).
 			KueueFinalizer().
 			Obj()
@@ -318,6 +321,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			OwnerReference(createdSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
 			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
 			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
 			Gate(constants.SchedulingGateName).
 			KueueFinalizer().
 			Obj()
@@ -590,6 +594,204 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 				g.Expect(k8sClient.Update(ctx, createdLWS)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Expect(createdLWS.Labels).NotTo(gomega.HaveKey(controllerconstants.QueueLabel))
+		})
+	})
+
+	ginkgo.When("an adopted Pod stays gated", func() {
+		var (
+			lws       *leaderworkersetv1.LeaderWorkerSet
+			leaderSTS *appsv1.StatefulSet
+			workerSTS *appsv1.StatefulSet
+			leaderPod *corev1.Pod
+			workerPod *corev1.Pod
+		)
+
+		expectedGates := []corev1.PodSchedulingGate{
+			{Name: constants.SchedulingGateName},
+			{Name: kueue.TopologySchedulingGate},
+		}
+
+		ginkgo.JustBeforeEach(func() {
+			lws = testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+				Queue(lq.Name).
+				Size(2).
+				Request(corev1.ResourceCPU, "100m").
+				RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+				Obj()
+			lws.Spec.LeaderWorkerTemplate.LeaderTemplate = lws.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()
+			behavioral.MustCreate(ctx, k8sClient, lws)
+
+			wlKey := types.NamespacedName{
+				Name:      leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"),
+				Namespace: ns.Name,
+			}
+			behavioral.ExpectWorkloadsToHaveQuotaReservationByKey(ctx, k8sClient, cq.Name, wlKey)
+
+			leaderSTS = testingstatefulset.MakeStatefulSet(lws.Name, ns.Name).
+				Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, leaderSTS)
+
+			workerSTS = testingstatefulset.MakeStatefulSet(lws.Name+"-0", ns.Name).
+				Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, workerSTS)
+
+			// Request more CPU than the template so PodIntegrationVerifyRoleRequests
+			// keeps the adopted Pods gated even while the Workload is admitted.
+			stsGVK := appsv1.SchemeGroupVersion.WithKind("StatefulSet")
+			leaderPod = testingjobspod.MakePod(lws.Name+"-0", ns.Name).
+				OwnerReferenceWithUID(leaderSTS.Name, stsGVK, string(leaderSTS.UID)).
+				Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+				Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+				Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
+				Gate(constants.SchedulingGateName, kueue.TopologySchedulingGate).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, leaderPod)
+
+			workerPod = testingjobspod.MakePod(lws.Name+"-0-1", ns.Name).
+				OwnerReferenceWithUID(workerSTS.Name, stsGVK, string(workerSTS.UID)).
+				Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+				Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+				Annotation(leaderworkersetv1.LeaderPodNameAnnotationKey, leaderPod.Name).
+				Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
+				Gate(constants.SchedulingGateName, kueue.TopologySchedulingGate).
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, workerPod)
+
+			for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+					g.Expect(pod.Labels).To(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+					g.Expect(pod.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}
+
+			// Wait longer than UpdatesBatchPeriod so the batched Pod-adoption update
+			// settles before each spec deletes the LeaderWorkerSet or child StatefulSet.
+			gomega.Consistently(func(g gomega.Gomega) {
+				for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
+					got := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
+					g.Expect(got.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+				}
+			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should ungate adopted leader and worker Pods including TAS gate when their LeaderWorkerSet is deleted", func() {
+			ginkgo.By("Deleting the LeaderWorkerSet without modifying Pods or Workloads", func() {
+				gomega.Expect(k8sClient.Delete(ctx, lws)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Verifying both leader and worker Pods have all Kueue scheduling gates removed", func() {
+				for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
+					gomega.Eventually(func(g gomega.Gomega) {
+						got := &corev1.Pod{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
+						g.Expect(got.Spec.SchedulingGates).To(gomega.BeEmpty())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				}
+			})
+		})
+
+		ginkgo.It("Should ungate only Pods of a deleted child StatefulSet without Pod or Workload events", func() {
+			ginkgo.By("Deleting only the worker StatefulSet without modifying Pods or Workloads", func() {
+				gomega.Expect(k8sClient.Delete(ctx, workerSTS)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Verifying the worker Pod is ungated while the surviving leader Pod stays gated", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					got := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workerPod), got)).To(gomega.Succeed())
+					g.Expect(got.Spec.SchedulingGates).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				gomega.Consistently(func(g gomega.Gomega) {
+					got := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leaderPod), got)).To(gomega.Succeed())
+					g.Expect(got.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+				}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+		})
+	})
+
+	ginkgo.It("Should not create a Workload when a child StatefulSet of an unmanaged LeaderWorkerSet is deleted", func() {
+		unmanagedLWS := testinglws.MakeLeaderWorkerSet("unmanaged-lws", ns.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, unmanagedLWS)
+
+		childSTS := testingstatefulset.MakeStatefulSet(unmanagedLWS.Name, ns.Name).
+			Label(leaderworkersetv1.SetNameLabelKey, unmanagedLWS.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, childSTS)
+
+		ginkgo.By("Deleting the child StatefulSet of the unmanaged LeaderWorkerSet", func() {
+			gomega.Expect(k8sClient.Delete(ctx, childSTS)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("Verifying no Workload is created for the unmanaged LeaderWorkerSet", func() {
+			wlKey := types.NamespacedName{
+				Name:      leaderworkerset.GetWorkloadName(unmanagedLWS.UID, unmanagedLWS.Name, "0"),
+				Namespace: ns.Name,
+			}
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("Should not ungate a Pod suspended by DisaggregatedSet when a LeaderWorkerSet or child StatefulSet is deleted", func() {
+		lws := testinglws.MakeLeaderWorkerSet("ds-child-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		wlKey := types.NamespacedName{
+			Name:      leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"),
+			Namespace: ns.Name,
+		}
+		behavioral.ExpectWorkloadsToHaveQuotaReservationByKey(ctx, k8sClient, cq.Name, wlKey)
+
+		childSTS := testingstatefulset.MakeStatefulSet(lws.Name, ns.Name).
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, childSTS)
+
+		expectedGates := []corev1.PodSchedulingGate{
+			{Name: constants.SchedulingGateName},
+			{Name: kueue.TopologySchedulingGate},
+		}
+		pod := testingjobspod.MakePod(lws.Name+"-0", ns.Name).
+			OwnerReferenceWithUID(childSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(childSTS.UID)).
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Annotation(constants.SuspendedByParentAnnotation, disaggregatedset.FrameworkName).
+			Gate(constants.SchedulingGateName, kueue.TopologySchedulingGate).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, pod)
+
+		ginkgo.By("Deleting the child StatefulSet and verifying the DisaggregatedSet-suspended Pod remains gated", func() {
+			gomega.Expect(k8sClient.Delete(ctx, childSTS)).To(gomega.Succeed())
+			gomega.Consistently(func(g gomega.Gomega) {
+				got := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
+				g.Expect(got.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Deleting the LeaderWorkerSet and verifying the DisaggregatedSet-suspended Pod remains gated", func() {
+			gomega.Expect(k8sClient.Delete(ctx, lws)).To(gomega.Succeed())
+			gomega.Consistently(func(g gomega.Gomega) {
+				got := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
+				g.Expect(got.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 })
