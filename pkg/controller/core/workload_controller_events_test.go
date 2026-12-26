@@ -554,10 +554,10 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 
 func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	const logical corev1.ResourceName = "example.com/gpu"
 	const (
-		logical corev1.ResourceName = "example.com/gpu"
-		classA                      = "class-a.example.com"
-		classB                      = "class-b.example.com"
+		classA = "class-a.example.com"
+		classB = "class-b.example.com"
 	)
 	oldRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classA, LogicalResource: logical, CountPerPod: 2}}
 	newRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classB, LogicalResource: logical, CountPerPod: 2}}
@@ -596,8 +596,8 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 			failReads := tc.readFailure
 			var cache *schdcache.Cache
 			var lookupWorkload *kueue.Workload
-			oldLabels := map[string]string{"cluster_queue": string(cq.Name), "device_class": classA, "flavor": "default", "replica_role": roletracker.RoleFollower}
-			newLabels := map[string]string{"cluster_queue": string(cq.Name), "device_class": classB, "flavor": "default", "replica_role": roletracker.RoleFollower}
+			oldLabels := map[string]string{"cluster_queue": cq.Name, "device_class": classA, "flavor": "default", "replica_role": roletracker.RoleFollower}
+			newLabels := map[string]string{"cluster_queue": cq.Name, "device_class": classB, "flavor": "default", "replica_role": roletracker.RoleFollower}
 			cl := utiltesting.NewClientBuilder().
 				WithObjects(templateA, templateB, testingdra.MakeDeviceClass(classA).Obj(), testingdra.MakeDeviceClass(classB).Obj(), cq, lq, flavor).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
