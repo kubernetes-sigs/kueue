@@ -92,9 +92,21 @@ func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client
 	remoteDS.Labels[kueue.MultiKueueOriginLabel] = origin
 	remoteDS.Annotations[kueue.MultiKueueOriginUIDAnnotation] = string(localDS.UID)
 
+	createErr := remoteClient.Create(ctx, remoteDS)
+	if !apierrors.IsAlreadyExists(createErr) {
+		return false, createErr
+	}
 	// The Workloads of several slices may try to create the shared
-	// DisaggregatedSet concurrently.
-	return false, client.IgnoreAlreadyExists(remoteClient.Create(ctx, remoteDS))
+	// DisaggregatedSet concurrently. Any other object is left to the retry, which
+	// checks its owner first.
+	existingDS := &disaggregatedsetv1.DisaggregatedSet{}
+	if err := remoteClient.Get(ctx, key, existingDS); err != nil {
+		return false, err
+	}
+	if existingDS.Annotations[kueue.MultiKueueOriginUIDAnnotation] != string(localDS.UID) {
+		return false, createErr
+	}
+	return false, nil
 }
 
 // deleteStaleRemote deletes a remote DisaggregatedSet that was created for an

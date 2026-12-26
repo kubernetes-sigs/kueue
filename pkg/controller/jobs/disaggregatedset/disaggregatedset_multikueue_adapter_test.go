@@ -46,6 +46,8 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 	dsKey := types.NamespacedName{Name: testDS, Namespace: testNS}
 	errRejected := apierrors.NewForbidden(
 		disaggregatedsetv1.GroupVersion.WithResource("disaggregatedsets").GroupResource(), testDS, errors.New("rejected"))
+	errAlreadyExists := apierrors.NewAlreadyExists(
+		disaggregatedsetv1.GroupVersion.WithResource("disaggregatedsets").GroupResource(), testDS)
 	errUnavailable := apierrors.NewServiceUnavailable("worker unavailable")
 
 	baseDS := testingds.MakeDisaggregatedSet(testDS, testNS).Queue("lq").Slices(2)
@@ -79,6 +81,9 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 		featureGates map[featuregate.Feature]bool
 		managerDS    *disaggregatedsetv1.DisaggregatedSet
 		workerDS     *disaggregatedsetv1.DisaggregatedSet
+		// concurrentWorkerDS is created on the worker just before the adapter
+		// creates the remote DisaggregatedSet.
+		concurrentWorkerDS *disaggregatedsetv1.DisaggregatedSet
 		// createErr is returned by every create on the worker.
 		createErr error
 		// rolesPatchErr is returned by every patch of the roles on the worker.
@@ -104,8 +109,17 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 				Obj(),
 		},
 		"tolerates a remote DisaggregatedSet created for another slice": {
-			managerDS: managerDS.Clone().Obj(),
-			createErr: apierrors.NewAlreadyExists(disaggregatedsetv1.GroupVersion.WithResource("disaggregatedsets").GroupResource(), testDS),
+			managerDS:          managerDS.Clone().Obj(),
+			concurrentWorkerDS: unchangedWorkerDS.Clone().Obj(),
+			createErr:          errAlreadyExists,
+			wantWorkerDS:       unchangedWorkerDS.Clone().Obj(),
+		},
+		"retries when another DisaggregatedSet with the same name is created concurrently": {
+			managerDS:          managerDS.Clone().UID("new-manager-uid").Obj(),
+			concurrentWorkerDS: unchangedWorkerDS.Clone().Obj(),
+			createErr:          errAlreadyExists,
+			wantErr:            errAlreadyExists,
+			wantWorkerDS:       unchangedWorkerDS.Clone().Obj(),
 		},
 		"fails when the worker rejects the create": {
 			managerDS: managerDS.Clone().Obj(),
@@ -201,6 +215,11 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 			workerBuilder := utiltesting.NewClientBuilder(disaggregatedsetv1.AddToScheme).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if tc.concurrentWorkerDS != nil {
+							if err := c.Create(ctx, tc.concurrentWorkerDS.DeepCopy()); err != nil {
+								return err
+							}
+						}
 						if tc.createErr != nil {
 							return tc.createErr
 						}

@@ -77,47 +77,25 @@ func registerDisaggregatedSetTests(contextProvider func() disaggregatedSetTestCo
 		admittedWorkerName := e2e.ExpectWorkloadsToBeAdmittedAndGetWorkerName(ctx, k8sManagerClient, wlKeys[0], tc.multiKueueAc.Name)
 		workerClient := tc.kubernetesClients[admittedWorkerName].client
 
-		expectSlicesAdmitted := func(count int) {
-			ginkgo.GinkgoHelper()
+		remoteDS := &disaggregatedsetv1.DisaggregatedSet{}
+		ginkgo.By("Verifying both slices run on the same worker", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				for _, key := range wlKeys[:count] {
+				for _, key := range wlKeys[:2] {
 					managerWl := &kueue.Workload{}
 					g.Expect(k8sManagerClient.Get(ctx, key, managerWl)).To(gomega.Succeed())
 					g.Expect(workload.ClusterName(managerWl)).To(gomega.Equal(admittedWorkerName))
-					workerWl := &kueue.Workload{}
-					g.Expect(workerClient.Get(ctx, key, workerWl)).To(gomega.Succeed())
-					g.Expect(workload.IsAdmitted(workerWl)).To(gomega.BeTrue())
 				}
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
-		}
-		expectWorkerPodsRunning := func(count int, env ...corev1.EnvVar) {
-			ginkgo.GinkgoHelper()
+			behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, workerClient, behavioral.LongTimeout, wlKeys[:2]...)
 			gomega.Eventually(func(g gomega.Gomega) {
 				pods := &corev1.PodList{}
 				g.Expect(workerClient.List(ctx, pods, client.InNamespace(ds.Namespace),
 					client.MatchingLabels{disaggregatedsetv1.SetNameLabelKey: ds.Name})).To(gomega.Succeed())
-				g.Expect(pods.Items).To(gomega.HaveLen(count))
+				g.Expect(pods.Items).To(gomega.HaveLen(2 * podsPerSlice))
 				for _, pod := range pods.Items {
 					g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
-					for _, e := range env {
-						g.Expect(pod.Spec.Containers[0].Env).To(gomega.ContainElement(e))
-					}
 				}
 			}, behavioral.VeryLongTimeout, behavioral.Interval).Should(gomega.Succeed())
-		}
-		update := func(mutate func(*disaggregatedsetv1.DisaggregatedSet)) {
-			ginkgo.GinkgoHelper()
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sManagerClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
-				mutate(ds)
-				g.Expect(k8sManagerClient.Update(ctx, ds)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		}
-
-		remoteDS := &disaggregatedsetv1.DisaggregatedSet{}
-		ginkgo.By("Verifying both slices run on the same worker", func() {
-			expectSlicesAdmitted(2)
-			expectWorkerPodsRunning(2 * podsPerSlice)
 			gomega.Expect(workerClient.Get(ctx, client.ObjectKeyFromObject(ds), remoteDS)).To(gomega.Succeed())
 		})
 
@@ -134,22 +112,54 @@ func registerDisaggregatedSetTests(contextProvider func() disaggregatedSetTestCo
 		})
 
 		ginkgo.By("Scaling down to one slice, the other slice keeps running", func() {
-			update(func(ds *disaggregatedsetv1.DisaggregatedSet) { ds.Spec.Slices = new(int32(1)) })
-			expectWorkerPodsRunning(podsPerSlice)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sManagerClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
+				ds.Spec.Slices = new(int32(1))
+				g.Expect(k8sManagerClient.Update(ctx, ds)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(workerClient.List(ctx, pods, client.InNamespace(ds.Namespace),
+					client.MatchingLabels{disaggregatedsetv1.SetNameLabelKey: ds.Name})).To(gomega.Succeed())
+				g.Expect(pods.Items).To(gomega.HaveLen(podsPerSlice))
+				for _, pod := range pods.Items {
+					g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				}
+			}, behavioral.VeryLongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(workerClient.Get(ctx, wlKeys[1], &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("Scaling up to three slices, the new slices run on the same worker", func() {
-			update(func(ds *disaggregatedsetv1.DisaggregatedSet) { ds.Spec.Slices = new(int32(3)) })
-			expectSlicesAdmitted(3)
-			expectWorkerPodsRunning(3 * podsPerSlice)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sManagerClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
+				ds.Spec.Slices = new(int32(3))
+				g.Expect(k8sManagerClient.Update(ctx, ds)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				for _, key := range wlKeys {
+					managerWl := &kueue.Workload{}
+					g.Expect(k8sManagerClient.Get(ctx, key, managerWl)).To(gomega.Succeed())
+					g.Expect(workload.ClusterName(managerWl)).To(gomega.Equal(admittedWorkerName))
+				}
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, workerClient, behavioral.LongTimeout, wlKeys...)
+			gomega.Eventually(func(g gomega.Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(workerClient.List(ctx, pods, client.InNamespace(ds.Namespace),
+					client.MatchingLabels{disaggregatedsetv1.SetNameLabelKey: ds.Name})).To(gomega.Succeed())
+				g.Expect(pods.Items).To(gomega.HaveLen(3 * podsPerSlice))
+				for _, pod := range pods.Items {
+					g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				}
+			}, behavioral.VeryLongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("Rolling out a changed template on the worker", func() {
 			revision := corev1.EnvVar{Name: "REVISION", Value: "2"}
-			update(func(ds *disaggregatedsetv1.DisaggregatedSet) {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sManagerClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
 				for i := range ds.Spec.Roles {
 					lwt := &ds.Spec.Roles[i].Spec.LeaderWorkerTemplate
 					lwt.WorkerTemplate.Spec.Containers[0].Env = []corev1.EnvVar{revision}
@@ -157,9 +167,26 @@ func registerDisaggregatedSetTests(contextProvider func() disaggregatedSetTestCo
 						lwt.LeaderTemplate.Spec.Containers[0].Env = []corev1.EnvVar{revision}
 					}
 				}
-			})
-			expectWorkerPodsRunning(3*podsPerSlice, revision)
-			expectSlicesAdmitted(3)
+				g.Expect(k8sManagerClient.Update(ctx, ds)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(workerClient.List(ctx, pods, client.InNamespace(ds.Namespace),
+					client.MatchingLabels{disaggregatedsetv1.SetNameLabelKey: ds.Name})).To(gomega.Succeed())
+				g.Expect(pods.Items).To(gomega.HaveLen(3 * podsPerSlice))
+				for _, pod := range pods.Items {
+					g.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+					g.Expect(pod.Spec.Containers[0].Env).To(gomega.ContainElement(revision))
+				}
+			}, behavioral.VeryLongTimeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				for _, key := range wlKeys {
+					managerWl := &kueue.Workload{}
+					g.Expect(k8sManagerClient.Get(ctx, key, managerWl)).To(gomega.Succeed())
+					g.Expect(workload.ClusterName(managerWl)).To(gomega.Equal(admittedWorkerName))
+				}
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, workerClient, behavioral.LongTimeout, wlKeys...)
 			gotDS := &disaggregatedsetv1.DisaggregatedSet{}
 			gomega.Expect(workerClient.Get(ctx, client.ObjectKeyFromObject(ds), gotDS)).To(gomega.Succeed())
 			gomega.Expect(gotDS.UID).To(gomega.Equal(remoteDS.UID))

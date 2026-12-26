@@ -47,6 +47,17 @@ Update the DisaggregatedSet only on the manager cluster:
   cluster and roll out there. This requires the `MultiKueueRemoteSpecSync`
   [feature gate](/docs/getting-started/installation/#feature-gates-for-alpha-and-beta-features),
   which is enabled by default.
+- Role `replicas` can change only through zero. When you scale every role to zero, the
+  DisaggregatedSet is deleted from the worker cluster. When you scale the roles up
+  again, it is dispatched as a new one, possibly to another worker cluster. This does
+  not depend on the feature gate.
+
+The worker cluster can reject a change that the manager cluster accepted, for example
+when it runs another Kueue version. Kueue then copies only `spec.slices`, and the
+DisaggregatedSet on the worker cluster keeps the rest of its previous spec. If the
+worker cluster rejects `spec.slices` too, nothing changes there. Kueue reports these
+rejections only in the logs of the controller manager on the manager cluster, as
+`Worker rejected the spec change of the remote DisaggregatedSet`.
 
 ## Limitations
 
