@@ -616,20 +616,17 @@ func TestPodSetUpdates(t *testing.T) {
 }
 
 var (
-	wlCmpOptions = cmp.Options{
-		cmpopts.EquateEmpty(),
-		cmpopts.IgnoreTypes(metav1.ObjectMeta{}, metav1.TypeMeta{}),
-		cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-		cmpopts.IgnoreFields(kueue.RequeueState{}, "RequeueAt"),
-		cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
-	}
-
 	// wlCmpOptions without ignoring the transition times of the admission checks.
 	wlCmpOptionsWithCheckTransitionTimes = cmp.Options{
 		cmpopts.EquateEmpty(),
 		cmpopts.IgnoreTypes(metav1.ObjectMeta{}, metav1.TypeMeta{}),
 		cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
 		cmpopts.IgnoreFields(kueue.RequeueState{}, "RequeueAt"),
+	}
+
+	wlCmpOptions = cmp.Options{
+		wlCmpOptionsWithCheckTransitionTimes,
+		cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 	}
 
 	reqCmpOptions = cmp.Options{
@@ -2932,7 +2929,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"when request fails after a long time in Pending, the retry backoff counts from the failure": {
-			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+			workload: baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check1",
 					State:              kueue.CheckStatePending,
@@ -2947,7 +2944,7 @@ func TestReconcile(t *testing.T) {
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
-				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+				baseWorkload.GetName(): baseWorkload.Clone().
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:                "check1",
 						State:               kueue.CheckStateRetry,
@@ -2968,7 +2965,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"when booking expires after a long time in Pending, the retry backoff counts from the expiration": {
-			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+			workload: baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check1",
 					State:              kueue.CheckStatePending,
@@ -2983,7 +2980,7 @@ func TestReconcile(t *testing.T) {
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
-				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+				baseWorkload.GetName(): baseWorkload.Clone().
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:                "check1",
 						State:               kueue.CheckStateRetry,
@@ -3004,7 +3001,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"when only the check message changes, the check transition time is kept": {
-			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+			workload: baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check1",
 					State:              kueue.CheckStatePending,
@@ -3029,7 +3026,7 @@ func TestReconcile(t *testing.T) {
 			},
 			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
 			wantWorkloads: map[string]*kueue.Workload{
-				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+				baseWorkload.GetName(): baseWorkload.Clone().
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:               "check1",
 						State:              kueue.CheckStatePending,

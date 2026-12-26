@@ -1692,6 +1692,13 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					prc.Spec.RetryStrategy.BackoffBaseSeconds = new(int32(backoffSeconds))
 					g.Expect(k8sClient.Update(ctx, prc)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				// The controller reads the manager cache, so wait for it to see the new backoff.
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cachedPRC kueue.ProvisioningRequestConfig
+					g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(prc), &cachedPRC)).To(gomega.Succeed())
+					g.Expect(cachedPRC.Spec.RetryStrategy).NotTo(gomega.BeNil())
+					g.Expect(cachedPRC.Spec.RetryStrategy.BackoffBaseSeconds).To(gomega.HaveValue(gomega.Equal(int32(backoffSeconds))))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Setting the quota reservation to the workload", func() {
