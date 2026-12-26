@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -269,6 +270,12 @@ func TestValidateCreate(t *testing.T) {
 }
 
 func TestValidateUpdate(t *testing.T) {
+	withInvalidFloor := func(service *rayv1.RayService) *rayv1.RayService {
+		service.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template.Annotations = map[string]string{
+			kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation: "-1",
+		}
+		return service
+	}
 	testCases := map[string]struct {
 		oldService           *rayv1.RayService
 		newService           *rayv1.RayService
@@ -277,6 +284,20 @@ func TestValidateUpdate(t *testing.T) {
 		wantErr              error
 		maxTimeoutOnWorkload *metav1.Duration
 	}{
+		"unchanged invalid partial preemption floor is accepted on a suspend update": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			oldService:   withInvalidFloor(testingrayservice.MakeService("rayservice", "ns").Queue("queue").Suspend(false).Obj()),
+			newService:   withInvalidFloor(testingrayservice.MakeService("rayservice", "ns").Queue("queue").Suspend(true).Obj()),
+		},
+		"invalid partial preemption floor is rejected when the service gains a queue": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			oldService:   withInvalidFloor(testingrayservice.MakeService("rayservice", "ns").Obj()),
+			newService:   withInvalidFloor(testingrayservice.MakeService("rayservice", "ns").Queue("queue").Obj()),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "workerGroupSpecs").Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
 		"valid update": {
 			oldService: testingrayservice.MakeService("rayservice", "ns").
 				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
