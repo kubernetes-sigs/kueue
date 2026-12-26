@@ -20,14 +20,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/resources"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -233,6 +237,165 @@ func TestPendingWorkloadsMetricsOnClusterQueueStopResume(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkMetrics(string(policy)+" status update", wantActive, wantInadmissible)
+			}
+		})
+	}
+}
+func TestPendingDRADevicesMetrics(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	t.Cleanup(func() { metrics.ClearClusterQueueDRADevicesPendingMetrics("cq") })
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+
+	wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).Obj()
+	cl := utiltesting.NewFakeClient(utiltesting.MakeNamespace("ns"), wl)
+	checker := &pendingWorkloadsStatusChecker{active: true}
+	m := NewManagerForUnitTests(cl, checker, WithPreemptionExpectations(preemptexpectations.New()), WithResourceMetrics(true))
+
+	if err := m.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding ClusterQueue: %v", err)
+	}
+	if err := m.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("Adding LocalQueue: %v", err)
+	}
+
+	reqs := []workload.DRADeviceRequest{
+		{
+			PodSet:          "main",
+			DeviceClass:     "gpu.example.com",
+			LogicalResource: "example.com/gpu",
+			CountPerPod:     2,
+		},
+	}
+	if err := m.AddOrUpdateWorkload(ctx, log, wl, workload.WithDRADeviceRequests(reqs)); err != nil {
+		t.Fatalf("Adding Workload: %v", err)
+	}
+
+	reportPendingWorkloads(m, "cq")
+
+	got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, map[string]string{
+		"cluster_queue": "cq",
+		"device_class":  "gpu.example.com",
+		"replica_role":  roletracker.RoleStandalone,
+	})
+	if len(got) != 1 {
+		t.Fatalf("Expected one pending DRA device metric, got %v", got)
+	}
+	if got[0].Value != 4 {
+		t.Errorf("Pending DRA device metric = %g, want 4", got[0].Value)
+	}
+
+	// Pop workload and verify pending count still reports 4 while checked out
+	if popped := m.Heads(ctx); len(popped) != 1 {
+		t.Fatalf("Expected one workload head, got %d", len(popped))
+	}
+	reportPendingWorkloads(m, "cq")
+
+	got = testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, map[string]string{
+		"cluster_queue": "cq",
+		"device_class":  "gpu.example.com",
+		"replica_role":  roletracker.RoleStandalone,
+	})
+	if len(got) != 1 {
+		t.Fatalf("Expected one pending DRA device metric while checked out, got %v", got)
+	}
+	if got[0].Value != 4 {
+		t.Errorf("Pending DRA device metric while checked out = %g, want 4", got[0].Value)
+	}
+
+	// Delete workload and verify pending count clears to 0
+	m.DeleteWorkload(log, workload.Key(wl))
+	reportPendingWorkloads(m, "cq")
+
+	got = testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, map[string]string{
+		"cluster_queue": "cq",
+		"device_class":  "gpu.example.com",
+		"replica_role":  roletracker.RoleStandalone,
+	})
+	if len(got) != 1 {
+		t.Fatalf("Expected one pending DRA device metric, got %v", got)
+	}
+	if got[0].Value != 0 {
+		t.Errorf("Pending DRA device metric after deletion = %g, want 0", got[0].Value)
+	}
+}
+
+func TestPendingDRADevicesMetricsAfterInflightRefresh(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	draCharge := workload.WithPreprocessedDRAResources(
+		map[kueue.PodSetReference]corev1.ResourceList{"main": {"example.com/gpu": resource.MustParse("2")}}, nil)
+	wantUsage := workload.ResourceUsage{
+		Assigned:   resources.FlavorResourceQuantities{},
+		Unassigned: resources.MapRequests{"example.com/gpu": resources.NewAmount(4)},
+	}
+	initialRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: "gpu.example.com", LogicalResource: "example.com/gpu", CountPerPod: 2}}
+	cases := map[string]struct {
+		refreshed []workload.DRADeviceRequest
+		wantCount float64
+	}{
+		"refresh request count": {
+			refreshed: []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: "gpu.example.com", LogicalResource: "example.com/gpu", CountPerPod: 3}},
+			wantCount: 6,
+		},
+		"clear requests": {wantCount: 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.ClearClusterQueueDRADevicesPendingMetrics("cq") })
+			ctx, log := utiltesting.ContextWithLog(t)
+			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Generation(1).
+				PodSets(*utiltestingapi.MakePodSet("main", 2).ResourceClaimTemplate("device", "template").Obj()).Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(wl, utiltesting.MakeNamespace("ns")).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
+			m := NewManagerForUnitTests(cl, &pendingWorkloadsStatusChecker{active: true}, WithPreemptionExpectations(preemptexpectations.New()), WithResourceMetrics(true))
+			m.SetDRAReconcileChannel(make(chan event.TypedGenericEvent[*kueue.Workload], 1))
+			if err := m.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.AddOrUpdateWorkload(ctx, log, wl, draCharge, workload.WithDRADeviceRequests(initialRequests)); err != nil {
+				t.Fatal(err)
+			}
+			head := m.PopFrom(kueue.ClusterQueueReference(cq.Name))
+			if head == nil {
+				t.Fatal("expected to pop workload")
+			}
+			if diff := cmp.Diff(wantUsage, head.ResourceUsage()); diff != "" {
+				t.Fatalf("Unexpected initial quota usage (-want,+got):\n%s", diff)
+			}
+			filter := map[string]string{"cluster_queue": "cq", "device_class": "gpu.example.com", "replica_role": roletracker.RoleStandalone}
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, filter); len(points) != 1 || points[0].Value != 4 {
+				t.Fatalf("Expected 4 devices before refresh, got %v", points)
+			}
+			// Only device request accounting changes; quota TotalRequests and generation stay the same.
+			if err := m.AddOrUpdateWorkload(ctx, log, wl, draCharge, workload.WithDRADeviceRequests(tc.refreshed)); err != nil {
+				t.Fatal(err)
+			}
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, filter); len(points) != 1 || points[0].Value != 4 {
+				t.Fatalf("Expected 4 devices after refresh while inflight, got %v", points)
+			}
+			if !m.RequeueWorkload(ctx, &head.Info, RequeueReasonGeneric, "") {
+				t.Fatal("expected workload to be requeued")
+			}
+			got := m.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).trackedInfo(workload.Key(wl))
+			if got == nil {
+				t.Fatal("expected requeued workload in ClusterQueue")
+			}
+			if diff := cmp.Diff(wantUsage, got.ResourceUsage()); diff != "" {
+				t.Errorf("Unexpected quota usage after requeue (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.refreshed, got.DRADeviceRequests()); diff != "" {
+				t.Errorf("Unexpected requeued device requests (-want,+got):\n%s", diff)
+			}
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesPending, filter); len(points) != 1 || points[0].Value != tc.wantCount {
+				t.Errorf("Pending DRA metric after requeue = %v, want %g", points, tc.wantCount)
 			}
 		})
 	}

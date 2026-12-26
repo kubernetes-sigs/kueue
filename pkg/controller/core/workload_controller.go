@@ -180,7 +180,7 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 	skipDeviceCheck := r.hasMultiKueueAdmissionCheck(wl)
 
 	// Process ResourceClaimTemplates (existing DRA path)
-	draResources, fieldErrs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
+	draResources, draRequests, fieldErrs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
 	if len(fieldErrs) > 0 {
 		return true, ctrl.Result{}, nil, r.markDRAInadmissible(ctx, wl, fieldErrs, "Failed to process DRA resources for workload")
 	}
@@ -238,6 +238,9 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 	queueOptions = []workload.InfoOption{workload.WithEffectivePodSpecs(wi.EffectivePodSpecs)}
 	if len(draResources) > 0 || len(replacedExtendedResources) > 0 {
 		queueOptions = append(queueOptions, workload.WithPreprocessedDRAResources(draResources, replacedExtendedResources))
+	}
+	if len(draRequests) > 0 {
+		queueOptions = append(queueOptions, workload.WithDRADeviceRequests(draRequests))
 	}
 	log.V(3).Info("Successfully pre-processed DRA workload")
 	return false, ctrl.Result{}, queueOptions, nil
@@ -422,6 +425,7 @@ type WorkloadReconciler struct {
 	workloadRetention         *workloadRetentionConfig
 	draReconcileChannel       chan event.TypedGenericEvent[*kueue.Workload]
 	draMapper                 *dra.ResourceMapper
+	draMetricRestoreDeadline  time.Time
 	draBackedResources        *dra.ExtendedResourceCache
 	resourceSliceAPIAvailable bool
 	admissionFSConfig         *config.AdmissionFairSharing
@@ -448,6 +452,7 @@ func NewWorkloadReconciler(client client.Client, queues *qcache.Manager, cache *
 	for _, option := range options {
 		option(r)
 	}
+	r.draMetricRestoreDeadline = r.clock.Now().Add(2 * time.Minute)
 	return r
 }
 
@@ -892,7 +897,7 @@ func (r *WorkloadReconciler) queueDRAPreprocessedWorkload(
 		if err := r.queues.AddOrUpdateWorkload(ctx, log, wl.DeepCopy(), draQueueOptions...); err != nil {
 			return true, ctrl.Result{}, fmt.Errorf("failed to add DRA-preprocessed workload to queue: %w", err)
 		}
-	} else if !r.cache.AddOrUpdateWorkload(ctx, log, wl.DeepCopy()) {
+	} else if !r.cache.AddOrUpdateWorkload(ctx, log, wl.DeepCopy(), draQueueOptions...) {
 		log.V(3).Info("Workload was not added to the scheduler cache")
 	}
 
@@ -1198,12 +1203,32 @@ func (r *WorkloadReconciler) reconcileQuotaReserved(
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// get the minimun non-zero value
-	recheckAfter := min(podsReadyRecheckAfter, maxExecRecheckAfter)
-	if recheckAfter == 0 {
-		recheckAfter = max(podsReadyRecheckAfter, maxExecRecheckAfter)
+	// Retry missing metrics during startup without changing quota, or delaying
+	// the normal timeout checks. Existing cached per-class values win.
+	var metricsRetry time.Duration
+	if remaining := r.draMetricRestoreDeadline.Sub(r.clock.Now()); remaining > 0 &&
+		workload.HasResourceClaimTemplates(wl) && r.cache.DRADeviceRequestsMissing(ctrl.LoggerFrom(ctx), wl) {
+		if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil {
+			ctrl.LoggerFrom(ctx).V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+			if remaining > 10*time.Second {
+				metricsRetry = 10 * time.Second
+			}
+		} else if len(reqs) > 0 {
+			r.cache.RestoreDRADeviceRequests(ctrl.LoggerFrom(ctx), wl, reqs)
+		}
 	}
-	return ctrl.Result{RequeueAfter: recheckAfter}, nil
+
+	return ctrl.Result{RequeueAfter: earliestWorkloadRecheck(podsReadyRecheckAfter, maxExecRecheckAfter, metricsRetry)}, nil
+}
+
+func earliestWorkloadRecheck(delays ...time.Duration) time.Duration {
+	var earliest time.Duration
+	for _, delay := range delays {
+		if delay > 0 && (earliest == 0 || delay < earliest) {
+			earliest = delay
+		}
+	}
+	return earliest
 }
 
 // isDisabledRequeuedByClusterQueueStopped returns true if the workload is unset requeued by cluster queue stopped.
@@ -1649,7 +1674,7 @@ func (r *WorkloadReconciler) handleCreate(ctx context.Context, e event.TypedCrea
 		r.cache.ObserveTASWorkloadIntent(wl)
 	}
 
-	if r.needsDRAReconcile(ctx, e.Object) {
+	if status == workload.StatusPending && r.needsDRAReconcile(ctx, e.Object) {
 		log.V(3).Info("Skipping DRA workload in Create event - will be handled in Reconcile")
 		return true
 	}
@@ -1660,7 +1685,16 @@ func (r *WorkloadReconciler) handleCreate(ctx context.Context, e event.TypedCrea
 		}
 		return true
 	}
-	if !r.cache.AddOrUpdateWorkload(ctx, log, wl) {
+	var opts []workload.InfoOption
+	if r.cache.ResourceMetricsEnabled() {
+		draReqs, err := r.getDRADeviceRequests(ctx, wl)
+		if err != nil {
+			log.V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+		} else if len(draReqs) > 0 {
+			opts = append(opts, workload.WithDRADeviceRequests(draReqs))
+		}
+	}
+	if !r.cache.AddOrUpdateWorkload(ctx, log, wl, opts...) {
 		log.V(3).Info("Workload was not added to the scheduler cache")
 	}
 	r.queues.QueueSecondPassIfNeeded(ctx, wl, 0)
@@ -1752,6 +1786,22 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 		// Workload update in the cache is handled here; however, some fields are immutable
 		// and are not supposed to actually change anything.
 		r.cache.AddOrUpdateWorkload(ctx, log, wl)
+	}
+
+	// A relist can skip quota release and edits to the pending Workload before
+	// observing its next reservation. Recover metrics for changed references now
+	// even if the startup retry window has expired. Restore rechecks the cached
+	// version and preserves fresh requests published during the template lookup.
+	if r.cache.ResourceMetricsEnabled() && e.ObjectOld.UID == wl.UID &&
+		workload.HasActiveQuotaReservation(e.ObjectOld) && workload.HasActiveQuotaReservation(wl) &&
+		workload.HasResourceClaimTemplates(wl) &&
+		!workload.SameResourceClaimTemplateReferences(e.ObjectOld, wl) &&
+		r.cache.DRADeviceRequestsMissing(log, wl) {
+		if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil {
+			log.V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+		} else if len(reqs) > 0 {
+			r.cache.RestoreDRADeviceRequests(log, wl, reqs)
+		}
 	}
 
 	r.reconcileAfsPenaltiesOnUpdate(log, e, wl, active, status, prevStatus, e.ObjectOld.Spec.QueueName)
@@ -2984,4 +3034,66 @@ func (r *WorkloadReconciler) needsDRAReconcile(ctx context.Context, wl *kueue.Wo
 		wi = workload.NewInfoFromClient(ctx, r.client, wl, workload.WithSkipSchedulingHash())
 	}
 	return dra.NeedsDRAReconcile(wi, r.draBackedResources)
+}
+
+func (r *WorkloadReconciler) getDRADeviceRequests(ctx context.Context, wl *kueue.Workload) ([]workload.DRADeviceRequest, error) {
+	if !features.Enabled(features.KueueDRAIntegration) || !workload.HasResourceClaimTemplates(wl) || r.draMapper == nil || r.client == nil {
+		return nil, nil
+	}
+	if wl.Status.Admission == nil || wl.CreationTimestamp.IsZero() {
+		return nil, nil
+	}
+	guarded := &draRestartReader{Client: r.client, before: wl.CreationTimestamp.Time}
+	sliceCache := dra.NewResourceSliceCache(guarded)
+	forPodSet, draRequests, errs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, guarded, sliceCache, r.draMapper, wl, true)
+	if guarded.unknown {
+		return nil, nil
+	}
+	if guarded.readErr != nil {
+		return nil, guarded.readErr
+	}
+	if len(errs) > 0 {
+		return nil, nil
+	}
+	granted := workload.ExtractGrantedPodSetCounts(wl)
+	for _, assignment := range wl.Status.Admission.PodSetAssignments {
+		for name, perPod := range forPodSet[assignment.Name] {
+			usage, present := assignment.ResourceUsage[name]
+			estimate := resources.AmountFromQuantity(name, perPod).MulInt64(int64(granted[assignment.Name]))
+			if !present || assignment.Flavors[name] == "" || estimate.Cmp(resources.AmountFromQuantity(name, usage)) > 0 {
+				return nil, nil
+			}
+		}
+	}
+	return draRequests, nil
+}
+
+// draRestartReader rejects definitely incompatible or timestamp-ambiguous
+// template reads. This is a best-effort metric, not a historical snapshot.
+type draRestartReader struct {
+	client.Client
+	before  time.Time
+	unknown bool
+	readErr error
+}
+
+func (r *draRestartReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := r.Client.Get(ctx, key, obj, opts...)
+	tmpl, isTemplate := obj.(*resourcev1.ResourceClaimTemplate)
+	if !isTemplate {
+		return err
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			r.unknown = true
+		} else {
+			r.readErr = err
+		}
+		return err
+	}
+	if tmpl.CreationTimestamp.IsZero() || !tmpl.CreationTimestamp.Time.Before(r.before) {
+		r.unknown = true
+		return fmt.Errorf("cannot recover historical DRA counts for template %s", key)
+	}
+	return nil
 }

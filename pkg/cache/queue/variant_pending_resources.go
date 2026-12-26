@@ -39,9 +39,10 @@ type variantPendingResources struct {
 // a Parent and its requests, which are in the pending resources total while a
 // Variant is pending.
 type parentPendingResources struct {
-	variants int
-	inflight int
-	requests resources.MapRequests
+	variants    int
+	inflight    int
+	requests    resources.MapRequests
+	draRequests map[string]resources.Amount
 }
 
 func newVariantPendingResources() *variantPendingResources {
@@ -65,6 +66,7 @@ func (v *variantPendingResources) addPending(total resources.MapRequests, key wo
 	}
 	parent.requests = resources.MapRequests{}
 	addRequests(parent.requests, wInfo)
+	parent.draRequests = wInfo.DRADevicePendingCounts()
 	total.Add(parent.requests)
 	parent.variants++
 }
