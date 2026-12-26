@@ -1684,6 +1684,67 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, prc, true)
 		})
 
+		ginkgo.It("Should count the backoff from the failure if a ProvisioningRequest fails after some time in Pending", framework.SlowSpec, func() {
+			const backoffSeconds = 60
+			ginkgo.By("Setting the backoff in the ProvisioningRequestConfig", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prc), prc)).To(gomega.Succeed())
+					prc.Spec.RetryStrategy.BackoffBaseSeconds = new(int32(backoffSeconds))
+					g.Expect(k8sClient.Update(ctx, prc)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				// The controller reads the manager cache, so wait for it to see the new backoff.
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cachedPRC kueue.ProvisioningRequestConfig
+					g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(prc), &cachedPRC)).To(gomega.Succeed())
+					g.Expect(cachedPRC.Spec.RetryStrategy).NotTo(gomega.BeNil())
+					g.Expect(cachedPRC.Spec.RetryStrategy.BackoffBaseSeconds).To(gomega.HaveValue(gomega.Equal(int32(backoffSeconds))))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			ginkgo.By("Waiting until the check is Pending for some time", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+					check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(ac.Name))
+					g.Expect(check).NotTo(gomega.BeNil())
+					g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+					g.Expect(time.Since(check.LastTransitionTime.Time)).To(gomega.BeNumerically(">", 2*time.Second))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			var failedAt time.Time
+			ginkgo.By("Setting the provision request-1 as Failed", func() {
+				provReqKey = types.NamespacedName{
+					Namespace: wlKey.Namespace,
+					Name:      provisioning.ProvisioningRequestName(wlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).Should(gomega.Succeed())
+					apimeta.SetStatusCondition(&createdRequest.Status.Conditions, metav1.Condition{
+						Type:   autoscaling.Failed,
+						Status: metav1.ConditionTrue,
+						Reason: autoscaling.Failed,
+					})
+					failedAt = time.Now().Truncate(time.Second)
+					g.Expect(k8sClient.Status().Update(ctx, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking the Workload is evicted and waits for the whole backoff after the failure", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
+					g.Expect(evicted).To(gomega.BeTrue())
+					g.Expect(updatedWl.Status.RequeueState).NotTo(gomega.BeNil())
+					g.Expect(updatedWl.Status.RequeueState.RequeueAt).NotTo(gomega.BeNil())
+					g.Expect(updatedWl.Status.RequeueState.RequeueAt.Time).To(gomega.BeTemporally(">=", failedAt.Add(backoffSeconds*time.Second)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
 		ginkgo.It("Should retry twice if a ProvisioningRequest fails twice", framework.SlowSpec, func() {
 			ginkgo.By("Setting the quota reservation to the workload", func() {
 				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)

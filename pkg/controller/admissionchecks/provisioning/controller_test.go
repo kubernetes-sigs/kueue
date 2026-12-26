@@ -616,11 +616,16 @@ func TestPodSetUpdates(t *testing.T) {
 }
 
 var (
-	wlCmpOptions = cmp.Options{
+	// wlCmpOptions without ignoring the transition times of the admission checks.
+	wlCmpOptionsWithCheckTransitionTimes = cmp.Options{
 		cmpopts.EquateEmpty(),
 		cmpopts.IgnoreTypes(metav1.ObjectMeta{}, metav1.TypeMeta{}),
 		cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
 		cmpopts.IgnoreFields(kueue.RequeueState{}, "RequeueAt"),
+	}
+
+	wlCmpOptions = cmp.Options{
+		wlCmpOptionsWithCheckTransitionTimes,
 		cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 	}
 
@@ -1616,6 +1621,7 @@ func TestReconcile(t *testing.T) {
 		featureGates         map[featuregate.Feature]bool
 		wantReconcileError   error
 		wantWorkloads        map[string]*kueue.Workload
+		workloadCmpOptions   cmp.Options
 		wantRequests         map[string]*autoscaling.ProvisioningRequest
 		wantTemplates        map[string]*corev1.PodTemplate
 		templateCmpOptions   cmp.Options
@@ -2921,6 +2927,115 @@ func TestReconcile(t *testing.T) {
 					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after failure: By test`,
 				},
 			},
+		},
+		"when request fails after a long time in Pending, the retry backoff counts from the failure": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check1",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.Failed, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:                "check1",
+						State:               kueue.CheckStateRetry,
+						LastTransitionTime:  metav1.NewTime(now),
+						Message:             "Retrying after failure: By test",
+						RequeueAfterSeconds: new(backoffBaseSeconds),
+					}).
+					Obj(),
+			},
+			workloadCmpOptions: wlCmpOptionsWithCheckTransitionTimes,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after failure: By test`,
+				},
+			},
+		},
+		"when booking expires after a long time in Pending, the retry backoff counts from the expiration": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check1",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest.Obj(), autoscaling.BookingExpired, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:                "check1",
+						State:               kueue.CheckStateRetry,
+						LastTransitionTime:  metav1.NewTime(now),
+						Message:             "Retrying after booking expired: By test",
+						RequeueAfterSeconds: new(backoffBaseSeconds),
+					}).
+					Obj(),
+			},
+			workloadCmpOptions: wlCmpOptionsWithCheckTransitionTimes,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after booking expired: By test`,
+				},
+			},
+		},
+		"when only the check message changes, the check transition time is kept": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check1",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithConditions(baseRequest.Obj(), []metav1.Condition{
+					{
+						Type:   autoscaling.Accepted,
+						Status: metav1.ConditionTrue,
+					},
+					{
+						Type:    autoscaling.Provisioned,
+						Status:  metav1.ConditionFalse,
+						Message: "Provisioned ETA 1h",
+					},
+				}),
+			},
+			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:               "check1",
+						State:              kueue.CheckStatePending,
+						LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+						Message:            "Provisioned ETA 1h",
+					}).
+					Obj(),
+			},
+			workloadCmpOptions: wlCmpOptionsWithCheckTransitionTimes,
 		},
 		"when request fails, and there is no retry": {
 			workload: baseWorkload.DeepCopy(),
@@ -5878,6 +5993,7 @@ func TestReconcile(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Setting up the provisioning request controller: %v", err)
 				}
+				controller.clock = fakeClock
 
 				req := reconcile.Request{
 					Namespace: TestNamespace,
@@ -5895,7 +6011,11 @@ func TestReconcile(t *testing.T) {
 						t.Errorf("unexpected error getting workload %q", name)
 					}
 
-					if diff := cmp.Diff(wantWl, gotWl, wlCmpOptions...); diff != "" {
+					cmpOpts := wlCmpOptions
+					if tc.workloadCmpOptions != nil {
+						cmpOpts = tc.workloadCmpOptions
+					}
+					if diff := cmp.Diff(wantWl, gotWl, cmpOpts...); diff != "" {
 						t.Errorf("unexpected workload %q (-want/+got):\n%s", name, diff)
 					}
 				}
