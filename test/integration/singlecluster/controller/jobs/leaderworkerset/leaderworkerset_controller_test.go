@@ -661,22 +661,28 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, workerPod)
 
-			for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
-					g.Expect(pod.Labels).To(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
-					g.Expect(pod.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leaderPod), leaderPod)).To(gomega.Succeed())
+				g.Expect(leaderPod.Labels).To(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+				g.Expect(leaderPod.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workerPod), workerPod)).To(gomega.Succeed())
+				g.Expect(workerPod.Labels).To(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+				g.Expect(workerPod.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			// Wait longer than UpdatesBatchPeriod so the batched Pod-adoption update
 			// settles before each spec deletes the LeaderWorkerSet or child StatefulSet.
 			gomega.Consistently(func(g gomega.Gomega) {
-				for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
-					got := &corev1.Pod{}
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
-					g.Expect(got.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
-				}
+				gotLeader := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leaderPod), gotLeader)).To(gomega.Succeed())
+				g.Expect(gotLeader.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
+
+				gotWorker := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workerPod), gotWorker)).To(gomega.Succeed())
+				g.Expect(gotWorker.Spec.SchedulingGates).To(gomega.ConsistOf(expectedGates))
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -686,13 +692,17 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			})
 
 			ginkgo.By("Verifying both leader and worker Pods have all Kueue scheduling gates removed", func() {
-				for _, pod := range []*corev1.Pod{leaderPod, workerPod} {
-					gomega.Eventually(func(g gomega.Gomega) {
-						got := &corev1.Pod{}
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), got)).To(gomega.Succeed())
-						g.Expect(got.Spec.SchedulingGates).To(gomega.BeEmpty())
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					got := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leaderPod), got)).To(gomega.Succeed())
+					g.Expect(got.Spec.SchedulingGates).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				gomega.Eventually(func(g gomega.Gomega) {
+					got := &corev1.Pod{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workerPod), got)).To(gomega.Succeed())
+					g.Expect(got.Spec.SchedulingGates).To(gomega.BeEmpty())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
 
