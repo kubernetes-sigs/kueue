@@ -1847,6 +1847,123 @@ func TestNormalizeActiveSlices(t *testing.T) {
 	}
 }
 
+// The replacement is deleted in two writes, the removal of its finalizer and the delete request.
+// These cases change the replacement around those writes.
+func TestNormalizeActiveSlicesWithdrawnReplacementChanged(t *testing.T) {
+	now := time.Now()
+	fakeClock := testingclock.NewFakeClock(now)
+	updateReplacementStatus := func(update func(*kueue.Workload)) func(context.Context, client.Client) error {
+		return func(ctx context.Context, clnt client.Client) error {
+			wl := &kueue.Workload{}
+			if err := clnt.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "wl-b"}, wl); err != nil {
+				return err
+			}
+			update(wl)
+			return clnt.Status().Update(ctx, wl)
+		}
+	}
+
+	tests := map[string]struct {
+		beforeNormalize func(context.Context, client.Client) error
+		beforeDelete    func(context.Context, client.Client) error
+		wantConflict    bool
+		// wantNextSurvivor is the slice that the next pass selects.
+		wantNextSurvivor string
+	}{
+		"quota reserved before the delete request, keep the replacement": {
+			beforeDelete: updateReplacementStatus(func(wl *kueue.Workload) {
+				workload.SetQuotaReservation(wl, utiltestingapi.MakeAdmission("cq").Obj(), fakeClock)
+			}),
+			wantConflict:     true,
+			wantNextSurvivor: "wl-b",
+		},
+		"written without a quota reservation before the delete request, delete the replacement in the next pass": {
+			beforeDelete: updateReplacementStatus(func(wl *kueue.Workload) {
+				apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: "Pending"})
+			}),
+			wantConflict:     true,
+			wantNextSurvivor: "wl-a",
+		},
+		"already gone": {
+			beforeNormalize: func(ctx context.Context, clnt client.Client) error {
+				wl := &kueue.Workload{}
+				if err := clnt.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "wl-b"}, wl); err != nil {
+					return err
+				}
+				_, err := workload.Delete(ctx, clnt, wl)
+				return err
+			},
+			wantNextSurvivor: "wl-a",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			admission := utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+			).Obj()
+			admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(1))}
+			beforeDelete := tc.beforeDelete
+			clnt := testWorkloadClientBuilder().
+				WithObjects(
+					utiltestingapi.MakeWorkload("wl-a", "ns").
+						Creation(now.Add(-time.Minute)).
+						Annotation(constants.PartialPreemptionAnnotation, "true").
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+						ReserveQuotaAt(admission, now).
+						Obj(),
+					utiltestingapi.MakeWorkload("wl-b", "ns").
+						Creation(now).
+						Finalizers(kueue.ResourceInUseFinalizerName).
+						Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+						Obj()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if change := beforeDelete; change != nil {
+							beforeDelete = nil
+							if err := change(ctx, c); err != nil {
+								return err
+							}
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			var read kueue.WorkloadList
+			if err := clnt.List(ctx, &read); err != nil {
+				t.Fatalf("Listing workloads: %v", err)
+			}
+			if tc.beforeNormalize != nil {
+				if err := tc.beforeNormalize(ctx, clnt); err != nil {
+					t.Fatalf("Changing the replacement: %v", err)
+				}
+			}
+			_, err := normalizeActiveSlices(ctx, clnt, fakeClock, sortAndFilterNotFinishedWorkloads(read.Items))
+			if tc.wantConflict != apierrors.IsConflict(err) || (!tc.wantConflict && err != nil) {
+				t.Fatalf("normalizeActiveSlices() error = %v, want a Conflict: %v", err, tc.wantConflict)
+			}
+
+			if err := clnt.List(ctx, &read); err != nil {
+				t.Fatalf("Listing workloads: %v", err)
+			}
+			survivor, err := normalizeActiveSlices(ctx, clnt, fakeClock, sortAndFilterNotFinishedWorkloads(read.Items))
+			if err != nil {
+				t.Fatalf("normalizeActiveSlices() error in the next pass = %v", err)
+			}
+			if survivor == nil || survivor.Name != tc.wantNextSurvivor {
+				t.Errorf("normalizeActiveSlices() survivor in the next pass = %v, want %q", survivor, tc.wantNextSurvivor)
+			}
+			err = clnt.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "wl-b"}, &kueue.Workload{})
+			if wantGone := tc.wantNextSurvivor != "wl-b"; wantGone != apierrors.IsNotFound(err) {
+				t.Errorf("Getting the replacement returned %v, want it gone: %v", err, wantGone)
+			}
+		})
+	}
+}
+
 func TestFinishReplacedWorkloadSlices(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	admission := utiltestingapi.MakeAdmission("cq").Obj()
