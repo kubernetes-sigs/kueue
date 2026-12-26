@@ -67,9 +67,9 @@ func (s *FlavorScanState) Clone() *FlavorScanState {
 		SchedulingCycle:               s.SchedulingCycle,
 		SchedulingHash:                s.SchedulingHash,
 	}
-	// Both slices are left nil when the source is nil: a state that recorded nothing has
-	// to compare equal to a zero-valued one, and cloning must not turn "no rejections"
-	// into an empty slice that a later comparison reads as a difference.
+	// TriedFlavors is left nil when the source is nil: a state that recorded nothing has to
+	// compare equal to a zero-valued one, and cloning must not turn it into an empty slice
+	// that a later comparison reads as a difference.
 	if s.TriedFlavors != nil {
 		c.TriedFlavors = make([]map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference], len(s.TriedFlavors))
 		for ps, resFlavors := range s.TriedFlavors {
