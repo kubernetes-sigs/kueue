@@ -528,11 +528,7 @@ The following limitations apply:
   [MultiKueue](#multikueue).
 - **The `ResourceSlice` CEL check has a search limit**: when the first devices
   Kueue picks leave a request short, the check tries other combinations, and
-  after 1,000,000 device visits it lets the claim through. The check runs
-  per node that the PodSet's `nodeName`, `nodeSelector`, and required `nodeAffinity`
-  allow, so each claim's CEL-checked requests must fit on one such node. Nodes are
-  not filtered by taints, since a ResourceFlavor can add tolerations later. The
-  1,000,000 device visits are shared by all nodes checked for one claim. The Workload can then
+  after 1,000,000 device visits it lets the claim through. The Workload can then
   hold its quota while its Pods stay `Pending`; see
   [Pods pending after the workload is admitted](/docs/tasks/run/dra/#pods-pending-after-the-workload-is-admitted).
 - **Recreating a ResourceClaimTemplate updates only some charges**: a

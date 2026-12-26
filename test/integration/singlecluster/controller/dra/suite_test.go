@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
-	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -74,10 +73,6 @@ var _ = ginkgo.BeforeSuite(func() {
 	cfg = fwk.Init()
 
 	ctx, k8sClient = fwk.SetupClient(cfg)
-
-	// The CEL device check evaluates devices per Node, and the ResourceSlice
-	// wrapper publishes devices on "fake-node", so the suite needs that Node.
-	gomega.Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, node.MakeNode("fake-node").Obj()))).To(gomega.Succeed())
 })
 
 var _ = ginkgo.AfterSuite(func() {

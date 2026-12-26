@@ -642,10 +642,6 @@ This story is for `KueueDRADeviceFeasibility`.
   When a request falls short, the check tries other device choices for the claim. Kueue
   retries a Workload that still falls short with backoff. If the search reaches its limit,
   Kueue lets the claim through, because kube-scheduler still decides per node.
-  The check evaluates each claim on each node that the PodSet's `nodeName`, `nodeSelector`,
-  and required `nodeAffinity` allow, so the claim's CEL-checked requests must all fit on one
-  such node. It does not filter nodes by taints, because a ResourceFlavor can add tolerations
-  to the Pod at admission. All nodes of one claim share the search limit.
   For MultiKueue manager behavior, see [MultiKueue Integration](#multikueue-integration).
 
 - The CEL device check asks whether the cluster has enough devices that match the selectors,

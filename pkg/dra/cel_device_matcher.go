@@ -32,9 +32,10 @@ import (
 // maxCELSearchSteps caps the device visits of the search after the first pass.
 const maxCELSearchSteps = 1_000_000
 
-// celDeviceMatcher finds distinct devices for the CEL requests of one claim. Like
-// the kube-scheduler allocator, its search tries requests, alternatives and
-// devices in order and stops at the first CEL evaluation error.
+// celDeviceMatcher finds distinct devices for the CEL requests of one claim. Its
+// search tries requests, alternatives and devices in order. A device whose
+// selector evaluation fails counts as not matching, and the evaluation error is
+// returned only when the claim cannot find enough other matching devices.
 type celDeviceMatcher struct {
 	cl         client.Client
 	devices    []dracel.Device
@@ -45,25 +46,21 @@ type celDeviceMatcher struct {
 	alternatives [][]*celAlternativeMatcher
 	// used[d] reports whether a request holds devices[d].
 	used []bool
-	// steps counts device visits against maxCELSearchSteps. Nodes checked for
-	// the same claim share one counter.
-	steps *int
-	// selectable[d] reports whether devices[d] can be allocated on the node
-	// being checked. Other devices are still evaluated, as kube-scheduler does
-	// for slices with per-device node selection.
-	selectable []bool
+	// steps counts device visits against maxCELSearchSteps.
+	steps int
+	// evalErrs holds the CEL evaluation errors met on devices, in the order met.
+	evalErrs field.ErrorList
 }
 
-func newCELDeviceMatcherWithCache(cl client.Client, devices []dracel.Device, requests []celDeviceRequest, basePath *field.Path, classCache map[string]*resourcev1.DeviceClass) *celDeviceMatcher {
+func newCELDeviceMatcher(cl client.Client, devices []dracel.Device, requests []celDeviceRequest, basePath *field.Path) *celDeviceMatcher {
 	m := &celDeviceMatcher{
 		cl:           cl,
 		devices:      devices,
 		requests:     requests,
 		basePath:     basePath,
-		classCache:   classCache,
+		classCache:   make(map[string]*resourcev1.DeviceClass),
 		alternatives: make([][]*celAlternativeMatcher, len(requests)),
 		used:         make([]bool, len(devices)),
-		steps:        new(int),
 	}
 	for r, cr := range requests {
 		m.alternatives[r] = make([]*celAlternativeMatcher, len(cr.alternatives))
@@ -87,49 +84,43 @@ const (
 	celNotEvaluated celMatchResult = iota
 	celMatching
 	celNotMatching
+	// celFailed marks a device whose selector evaluation failed. It counts as not
+	// matching, and its error is already recorded.
+	celFailed
 )
 
-// check returns the errors that the first pass or the search reaches, and the
-// first shortage that takeFirstMatches finds, which the workload controller
-// retries. It returns nil when the search finds distinct devices for every request,
-// or when it reaches maxCELSearchSteps: kube-scheduler still decides per node, and a
-// retry would stop at the same limit.
+// check returns the errors of the first pass or the search, such as a missing
+// DeviceClass or a selector that does not compile. When the claim falls short, it
+// returns the CEL evaluation errors met on devices, or else the shortage that
+// takeFirstMatches finds, which the workload controller retries. It returns nil
+// when the search finds distinct devices for every request, or when it reaches
+// maxCELSearchSteps: kube-scheduler still decides per node, and a retry would stop
+// at the same limit.
 func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
-	shortage, errs := m.checkNode(ctx)
-	if shortage != nil {
-		return append(errs, shortage)
-	}
-	return errs
-}
-
-// checkNode returns a device shortage separately from CEL and DeviceClass
-// errors, so that a caller stops at an error but tries the next node after a
-// shortage.
-func (m *celDeviceMatcher) checkNode(ctx context.Context) (*field.Error, field.ErrorList) {
 	shortage, errs := m.takeFirstMatches(ctx)
-	if shortage == nil {
-		return nil, errs
-	}
-	// The search would stop at the same error.
 	if errs != nil {
-		return shortage, errs
+		return errs
 	}
-	// If an earlier node already exhausted the shared search budget, skip
-	// backtracking here; takeFirstMatches above still checked CEL errors.
-	if m.outOfSteps() {
-		return nil, nil
+	if shortage == nil {
+		return nil
 	}
 	clear(m.used)
 	found, errs := m.search(ctx, 0)
+	if errs != nil {
+		return errs
+	}
 	if found {
-		return nil, nil
+		return nil
 	}
 	if m.outOfSteps() {
 		ctrl.LoggerFrom(ctx).V(3).Info("CEL device search reached its step limit, letting the claim through",
 			"maxSteps", maxCELSearchSteps, "shortage", shortage.Field)
-		return nil, nil
+		return nil
 	}
-	return shortage, errs
+	if len(m.evalErrs) > 0 {
+		return m.evalErrs
+	}
+	return field.ErrorList{shortage}
 }
 
 // takeFirstMatches gives each request in turn its first matching devices. It
@@ -175,18 +166,15 @@ func (m *celDeviceMatcher) takeFirstMatch(ctx context.Context, r int) (*field.Er
 }
 
 // firstUnusedMatches returns up to count unused devices that match am, in order.
-// It stops at the first CEL evaluation error.
+// A device whose evaluation fails counts as not matching.
 func (m *celDeviceMatcher) firstUnusedMatches(ctx context.Context, am *celAlternativeMatcher, count int64) ([]int, field.ErrorList) {
 	var picked []int
 	for d := range m.devices {
 		if m.used[d] {
 			continue
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return picked, errs
-		}
-		if match && m.canSelect(d) {
+		match := m.matches(ctx, am, d)
+		if match {
 			picked = append(picked, d)
 			if int64(len(picked)) >= count {
 				break
@@ -229,18 +217,14 @@ func (m *celDeviceMatcher) pick(ctx context.Context, r int, am *celAlternativeMa
 		return false, errs
 	}
 	for d := from; d < len(m.devices); d++ {
-		*m.steps++
+		m.steps++
 		if m.outOfSteps() {
 			return false, nil
 		}
 		if m.used[d] {
 			continue
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return false, errs
-		}
-		if !match || !m.canSelect(d) {
+		if !m.matches(ctx, am, d) {
 			continue
 		}
 		m.used[d] = true
@@ -259,11 +243,11 @@ func (m *celDeviceMatcher) pick(ctx context.Context, r int, am *celAlternativeMa
 func (m *celDeviceMatcher) fits(ctx context.Context, am *celAlternativeMatcher, remaining int64, from int) (bool, field.ErrorList) {
 	var possible int64
 	for d := from; d < len(m.devices) && possible < remaining; d++ {
-		*m.steps++
+		m.steps++
 		if m.outOfSteps() {
 			return false, nil
 		}
-		if !m.used[d] && m.canSelect(d) && am.results[d] != celNotMatching {
+		if !m.used[d] && am.results[d] != celNotMatching {
 			possible++
 		}
 	}
@@ -271,16 +255,14 @@ func (m *celDeviceMatcher) fits(ctx context.Context, am *celAlternativeMatcher, 
 		return true, nil
 	}
 	for d := from; d < len(m.devices); d++ {
-		*m.steps++
+		m.steps++
 		if m.outOfSteps() {
 			return false, nil
 		}
 		if m.used[d] {
 			continue
 		}
-		if _, errs := am.matches(ctx, d, m.devices[d]); errs != nil {
-			return false, errs
-		}
+		m.matches(ctx, am, d)
 	}
 	return false, nil
 }
@@ -292,15 +274,11 @@ func (m *celDeviceMatcher) holdAll(ctx context.Context, r int, am *celAlternativ
 	var held []int
 	conflict := false
 	for d := range m.devices {
-		*m.steps++
+		m.steps++
 		if m.outOfSteps() {
 			return false, nil
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return false, errs
-		}
-		if match && m.canSelect(d) {
+		if m.matches(ctx, am, d) {
 			conflict = conflict || m.used[d]
 			held = append(held, d)
 		}
@@ -318,13 +296,8 @@ func (m *celDeviceMatcher) holdAll(ctx context.Context, r int, am *celAlternativ
 	return found, errs
 }
 
-// canSelect reports whether devices[d] can satisfy a request on this node.
-func (m *celDeviceMatcher) canSelect(d int) bool {
-	return m.selectable == nil || m.selectable[d]
-}
-
 func (m *celDeviceMatcher) outOfSteps() bool {
-	return *m.steps > maxCELSearchSteps
+	return m.steps > maxCELSearchSteps
 }
 
 // alternative returns the matcher of requests[r].alternatives[a], built on first use.
@@ -358,8 +331,22 @@ func (m *celDeviceMatcher) requestPath(r int) *field.Path {
 	return m.basePath.Child("devices", "requests").Index(m.requests[r].index)
 }
 
-// matches reports whether device d matches the class and request selectors.
-func (am *celAlternativeMatcher) matches(ctx context.Context, d int, dev dracel.Device) (bool, field.ErrorList) {
+// matches reports whether device d matches the class and request selectors of am.
+// An evaluation error is recorded on the matcher and the device counts as not matching.
+func (m *celDeviceMatcher) matches(ctx context.Context, am *celAlternativeMatcher, d int) bool {
+	match, errs := am.evaluate(ctx, d, m.devices[d])
+	if errs != nil {
+		m.evalErrs = append(m.evalErrs, errs...)
+		return false
+	}
+	return match
+}
+
+// evaluate reports whether device d matches the class and request selectors.
+func (am *celAlternativeMatcher) evaluate(ctx context.Context, d int, dev dracel.Device) (bool, field.ErrorList) {
+	if am.results[d] == celFailed {
+		return false, nil
+	}
 	if am.results[d] != celNotEvaluated {
 		return am.results[d] == celMatching, nil
 	}
@@ -370,6 +357,7 @@ func (am *celAlternativeMatcher) matches(ctx context.Context, d int, dev dracel.
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(4).Info("CEL evaluation error encountered while matching devices",
 			"deviceClass", klog.KRef("", am.deviceClassName), "error", err)
+		am.results[d] = celFailed
 		return false, field.ErrorList{field.Invalid(
 			am.selectorsPath,
 			nil,
@@ -395,7 +383,7 @@ func shortageError(cr celDeviceRequest, reqPath *field.Path, matchCounts []int64
 		}
 		return field.InternalError(
 			cr.selectorsPath(reqPath, alt),
-			fmt.Errorf("insufficient matching devices for CEL selector in DeviceClass %s: %d device(s) match on the node but %d requested",
+			fmt.Errorf("insufficient matching devices for CEL selector in DeviceClass %s: %d device(s) match in the cluster but %d requested",
 				alt.deviceClassName, matchCounts[0], alt.count),
 		)
 	}

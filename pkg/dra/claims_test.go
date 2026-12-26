@@ -38,7 +38,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
-	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 )
 
 func Test_GetResourceRequests(t *testing.T) {
@@ -57,16 +56,6 @@ func Test_GetResourceRequests(t *testing.T) {
 	claim := utiltesting.MakeResourceClaim("claim-2", "ns1").
 		DeviceRequest("device-request", "test-deviceclass-2", 1).
 		Obj()
-
-	wantSingleGPU := map[kueue.PodSetReference]corev1.ResourceList{
-		kueue.DefaultPodSetName: {"res-1": resource.MustParse("1")},
-	}
-	exactlyErrPath := field.NewPath("spec", "podSets").Index(0).
-		Child("template", "spec", "resourceClaims").Index(0).
-		Child("devices", "requests").Index(0).Child("exactly", "selectors")
-	firstAvailableErrPath := field.NewPath("spec", "podSets").Index(0).
-		Child("template", "spec", "resourceClaims").Index(0).
-		Child("devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("selectors")
 
 	tests := map[string]struct {
 		workload     *kueue.Workload
@@ -1185,7 +1174,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		"Multi-request CEL selectors return the evaluation error of the first device tried": {
+		"Multi-request CEL selectors skip a device whose evaluation fails when other devices satisfy the claim": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("fails-on-c", "test-deviceclass-1", 1).
@@ -1211,14 +1200,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-backtrack", "claim-tmpl-backtrack").
 					Obj()).
 				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
-					nil, "",
-				),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		"Multi-request CEL selectors keep the shortage with an evaluation error reached while trying other devices": {
+		"Multi-request CEL selectors skip a device whose evaluation fails while trying other devices": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("any", "test-deviceclass-1", 1).
@@ -1244,18 +1230,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-backtrack", "claim-tmpl-backtrack").
 					Obj()).
 				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					nil, "",
-				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
-					errors.New(""),
-				),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		"Multi-request CEL selectors return the evaluation error of a device that an earlier request gives back, even when the later request cannot fit": {
+		"Multi-request CEL selectors return the evaluation error of a device that an earlier request gives back, when the later request cannot fit": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("not-c", "test-deviceclass-1", 1).
@@ -1285,10 +1264,6 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
 					nil, "",
-				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
 				),
 			},
 		},
@@ -1322,7 +1297,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		"Multi-request CEL selectors return the evaluation errors and the shortage of the first request that falls short": {
+		"Multi-request CEL selectors return the evaluation error when the first request that falls short has no other match": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("fails", "test-deviceclass-1", 1).
@@ -1349,13 +1324,9 @@ func Test_GetResourceRequests(t *testing.T) {
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
 					nil, "",
 				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
-				),
 			},
 		},
-		"Multi-request CEL selectors report the shortage of a request that needs a device matched before an evaluation error": {
+		"Multi-request CEL selectors return the evaluation error when a request needs a device matched before it": {
 			extraObjects: []runtime.Object{
 				// two-yes matches dev-a and then fails on dev-b, so only-a cannot take dev-a.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
@@ -1383,10 +1354,6 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
 					nil, "",
-				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
 				),
 			},
 		},
@@ -1424,10 +1391,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
 					nil, "",
 				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
-				),
 			},
 		},
 		"Multi-request CEL selectors return the DeviceClass error of a request that only the search reaches": {
@@ -1461,10 +1424,6 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Index(0).Child("cel", "expression"),
 					nil, "",
-				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
-					errors.New(""),
 				),
 			},
 		},
@@ -1542,10 +1501,6 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(3).Index(0).Child("cel", "expression"),
 					nil, "",
-				),
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
-					errors.New(""),
 				),
 			},
 		},
@@ -1735,7 +1690,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0), "", ""),
 			},
 		},
-		"AdminAccess request with AllocationMode All returns the CEL evaluation error before its first matching device": {
+		"AdminAccess request with AllocationMode All skips a device whose evaluation fails when a later device matches": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
 					DeviceRequest("admin-all", "test-deviceclass-1", 0).
@@ -1757,12 +1712,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("req-admin-all", "claim-tmpl-admin-all").
 					Obj()).
 				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
-					nil, "",
-				),
-			},
 		},
 		"AdminAccess request with AllocationMode All needs at least one matching device": {
 			extraObjects: []runtime.Object{
@@ -2416,16 +2365,13 @@ func Test_GetResourceRequests(t *testing.T) {
 			excluded: []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
 			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		"CEL node scope: exactly: nodeSelector excludes node with CEL error (error slice listed first)": {
+		"CEL evaluation error: exactly: device without the attribute listed before a matching device is skipped": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
 					DeviceRequest("gpu", "test-deviceclass-1", 1).
 					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				// Name "a-slice-b" sorts before "z-slice-a" in fake client listing.
 				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
 					Pool("node-b", 1, 1).
 					NodeName("node-b").
@@ -2440,19 +2386,66 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
 					ResourceClaimTemplate("gpu", "claim").
 					Obj()).
 				Obj(),
-			want: wantSingleGPU,
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("1")}},
 		},
-		"CEL node scope: firstAvailable: nodeSelector excludes node with CEL error": {
+		"CEL evaluation error: exactly: device without the attribute listed after a matching device is skipped": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
+					DeviceRequest("gpu", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
+					Pool("node-a", 1, 1).
+					NodeName("node-a").
+					Device("dev-a").
+					Attribute("test-driver/tier", "slow").
+					Obj(),
+				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
+					Pool("node-b", 1, 1).
+					NodeName("node-b").
+					Device("dev-b").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("1")}},
+		},
+		"CEL evaluation error: exactly: returns the error when no other device matches": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
+					DeviceRequest("gpu", "test-deviceclass-1", 1).
+					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
+					Pool("node-b", 1, 1).
+					NodeName("node-b").
+					Device("dev-b").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"), nil, ""),
+			},
+		},
+		"CEL evaluation error: firstAvailable: preferred alternative skips a device without the attribute and matches another": {
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
 						testingdra.MakeDeviceSubRequest("preferred", "test-deviceclass-1", 1).
-							CELSelector(`device.attributes["test-driver"].tier == "fast"`).
+							CELSelector(`device.attributes["test-driver"].tier == "slow"`).
 							Obj(),
 						testingdra.MakeDeviceSubRequest("fallback", "test-deviceclass-1", 1).
 							CELSelector(`device.driver == "test-driver"`).
@@ -2460,72 +2453,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					).Obj()).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: required nodeAffinity excludes node with CEL error": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{{
-						MatchExpressions: []corev1.NodeSelectorRequirement{{
-							Key:      "pool",
-							Operator: corev1.NodeSelectorOpIn,
-							Values:   []string{"a"},
-						}},
-					}}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: untolerated taint does not exclude node, so its CEL error is preserved": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Taints(corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}).Obj(),
 				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
 					Pool("node-b", 1, 1).
 					NodeName("node-b").
@@ -2543,509 +2470,7 @@ func Test_GetResourceRequests(t *testing.T) {
 					ResourceClaimTemplate("gpu", "claim").
 					Obj()).
 				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(exactlyErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: exactly: tolerated taint keeps node allowed and preserves CEL error": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Taints(corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					Toleration(corev1.Toleration{
-						Key:      "dedicated",
-						Operator: corev1.TolerationOpEqual,
-						Value:    "other",
-						Effect:   corev1.TaintEffectNoSchedule,
-					}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(exactlyErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: exactly: both nodes allowed preserves CEL error regardless of listing order": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(exactlyErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: firstAvailable: both nodes allowed preserves CEL error": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
-						testingdra.MakeDeviceSubRequest("preferred", "test-deviceclass-1", 1).
-							CELSelector(`device.attributes["test-driver"].tier == "fast"`).
-							Obj(),
-						testingdra.MakeDeviceSubRequest("fallback", "test-deviceclass-1", 1).
-							CELSelector(`device.driver == "test-driver"`).
-							Obj(),
-					).Obj()).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(firstAvailableErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: exactly: podSpec.NodeName excludes other node with CEL error": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeName("node-a").
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: devices split across two allowed nodes do not satisfy single-pod count": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 2).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Obj(),
-				testingdra.MakeResourceSlice("slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-				testingdra.MakeResourceSlice("slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.InternalError(exactlyErrPath, errors.New("")),
-			},
-		},
-		"CEL node scope: exactly: AllNodes slice satisfies allowed node": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-all", "test-driver").
-					Pool("shared", 1, 1).
-					AllNodes().
-					Device("dev-shared").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: AllNodes slice with CEL error listed before the node's own slice is evaluated first": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-all", "test-driver").
-					Pool("shared", 1, 1).
-					AllNodes().
-					Device("dev-shared").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(exactlyErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: exactly: node's own slice listed before an AllNodes slice with CEL error is evaluated first": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-all", "test-driver").
-					Pool("shared", 1, 1).
-					AllNodes().
-					Device("dev-shared").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: ResourceSlice NodeSelector filters devices per node": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("zone", "us-west").Obj(),
-				testingnode.MakeNode("node-b").Label("zone", "us-east").Obj(),
-				testingdra.MakeResourceSlice("a-slice-east", "test-driver").
-					Pool("east", 1, 1).
-					NodeSelector(&corev1.NodeSelector{
-						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-							MatchExpressions: []corev1.NodeSelectorRequirement{{
-								Key:      "zone",
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"us-east"},
-							}},
-						}},
-					}).
-					Device("dev-east").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-west", "test-driver").
-					Pool("west", 1, 1).
-					NodeSelector(&corev1.NodeSelector{
-						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-							MatchExpressions: []corev1.NodeSelectorRequirement{{
-								Key:      "zone",
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{"us-west"},
-							}},
-						}},
-					}).
-					Device("dev-west").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"zone": "us-west"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: PerDeviceNodeSelection evaluates every device of a slice that reaches the node": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("per-device-slice", "test-driver").
-					Pool("shared-pool", 1, 1).
-					ClearNodeName().
-					PerDeviceNodeSelection(true).
-					Device("dev-b").
-					DeviceNodeName("node-b").
-					Device("dev-a").
-					DeviceNodeName("node-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(exactlyErrPath, nil, ""),
-			},
-		},
-		"CEL node scope: exactly: PerDeviceNodeSelection matching device assigned to another node is a shortage": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("per-device-slice", "test-driver").
-					Pool("shared-pool", 1, 1).
-					ClearNodeName().
-					PerDeviceNodeSelection(true).
-					Device("dev-b").
-					DeviceNodeName("node-b").
-					Attribute("test-driver/tier", "slow").
-					Device("dev-a").
-					DeviceNodeName("node-a").
-					Attribute("test-driver/tier", "fast").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.InternalError(exactlyErrPath, errors.New("")),
-			},
-		},
-		"CEL node scope: exactly: PerDeviceNodeSelection matching device assigned to the allowed node is charged": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingnode.MakeNode("node-b").Label("pool", "b").Obj(),
-				testingdra.MakeResourceSlice("per-device-slice", "test-driver").
-					Pool("shared-pool", 1, 1).
-					ClearNodeName().
-					PerDeviceNodeSelection(true).
-					Device("dev-b").
-					DeviceNodeName("node-b").
-					Attribute("test-driver/tier", "fast").
-					Device("dev-a").
-					DeviceNodeName("node-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "a"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: succeeds when one allowed node fits and another allowed node simply does not match": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Obj(),
-				testingdra.MakeResourceSlice("a-slice-fast", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Attribute("test-driver/tier", "fast").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: matching device only on a NoSchedule-tainted node is not a shortage": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Taints(corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				testingdra.MakeResourceSlice("a-slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "fast").
-					Obj(),
-				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: firstAvailable: matching device only on a NoSchedule-tainted node is not a shortage": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
-						testingdra.MakeDeviceSubRequest("preferred", "test-deviceclass-1", 1).
-							CELSelector(`device.attributes["test-driver"].tier == "fast"`).
-							Obj(),
-						testingdra.MakeDeviceSubRequest("fallback", "test-deviceclass-1", 1).
-							CELSelector(`device.driver == "test-driver"`).
-							Obj(),
-					).Obj()).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Obj(),
-				testingnode.MakeNode("node-b").Taints(corev1.Taint{Key: "dedicated", Value: "other", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				testingdra.MakeResourceSlice("z-slice-b", "test-driver").
-					Pool("node-b", 1, 1).
-					NodeName("node-b").
-					Device("dev-b").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			want: wantSingleGPU,
-		},
-		"CEL node scope: exactly: no allowed nodes returns shortage error": {
-			extraObjects: []runtime.Object{
-				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
-					DeviceRequest("gpu", "test-deviceclass-1", 1).
-					WithCELSelectors(`device.attributes["test-driver"].tier == "slow"`).
-					Obj(),
-				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
-				testingnode.MakeNode("node-a").Label("pool", "a").Obj(),
-				testingdra.MakeResourceSlice("slice-a", "test-driver").
-					Pool("node-a", 1, 1).
-					NodeName("node-a").
-					Device("dev-a").
-					Attribute("test-driver/tier", "slow").
-					Obj(),
-			},
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					NodeSelector(map[string]string{"pool": "nonexistent"}).
-					ResourceClaimTemplate("gpu", "claim").
-					Obj()).
-				Obj(),
-			wantErr: field.ErrorList{
-				field.InternalError(exactlyErrPath, errors.New("")),
-			},
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("1")}},
 		},
 	}
 
@@ -3073,7 +2498,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				t.Fatalf("Failed to initialize DRA mapper: %v", err)
 			}
 
-			objs := []client.Object{tmpl, claim, testingnode.MakeNode("fake-node").Obj()}
+			objs := []client.Object{tmpl, claim}
 			if tc.extraObjects != nil {
 				for _, o := range tc.extraObjects {
 					objs = append(objs, o.(client.Object))
