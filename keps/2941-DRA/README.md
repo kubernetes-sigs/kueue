@@ -909,7 +909,7 @@ data:
 This validation approach eliminates ambiguity at configuration time rather than requiring
 complex runtime resolution logic, ensuring predictable and efficient workload admission.
 
-**Note**: A single mapping can have multiple capacity sources that sum into one quota
+**Note**: A single mapping can have multiple capacity sources that charge one quota
 resource, which does not violate this constraint. Tracking independent capacity
 dimensions as separate quota resources (same DeviceClass, different resource names)
 works when the capacity names differ, as it does for counter-based mappings with
@@ -1876,8 +1876,8 @@ borrowing only operates within the same resource.
 
 - At config load time: each counter source requires the `KueueDRAIntegrationPartitionableDevices`
   feature gate; each capacity source requires `KueueDRAIntegrationConsumableCapacity`.
-  A mapping can have several counter sources or several capacity sources, and their charges
-  sum into one quota resource (see [Consumable Capacity Validation](#validation-1)).
+  A mapping can have several counter sources or several capacity sources, and they charge
+  one quota resource (see [Consumable Capacity Validation](#validation-1)).
   Counter and capacity sources must not be mixed within the same mapping. Each source is validated for
   required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
   is compiled at config load time using the upstream `dracel` compiler to catch syntax
@@ -2039,10 +2039,10 @@ Quota usage examples against `gpu.memory: 800Gi`:
 When `sources` is absent on a mapping, the mapping behaves exactly as today (device-count
 quota). This is backward compatible.
 
-A single mapping can have multiple capacity sources, whose charges are summed into the
-mapping's quota resource. Each source should track the same dimension (e.g., `gpu.memory`)
-with different `deviceSelector` scopes, for example, aggregating memory from two GPU
-models into one pool. Mixing different dimensions (e.g., memory + cores) into one mapping
+A single mapping can have multiple capacity sources that track the same dimension
+(e.g., `gpu.memory`) for devices of different drivers, for example, aggregating memory from
+GPUs of two drivers into one pool. See step 9 below for how Kueue combines the charges.
+Mixing different dimensions (e.g., memory + cores) into one mapping
 produces a meaningless sum and is not a supported use case. Independent dimensions require
 separate mappings with distinct resource names.
 
@@ -2052,9 +2052,9 @@ as partitionable devices do for different counter names.
 
 #### Processing Flow
 
-The device matching pipeline (steps 1-6) is identical to partitionable devices. Only
-the charge computation (step 7) differs: capacity reads the charge from the workload's
-request, while counters read it from the device's `consumesCounters`.
+Capacity charging uses the same device selectors as partitionable devices. Capacity
+sources read the request and the device's policy, while counters read the device's
+`consumesCounters`.
 
 Each PodSet in the workload is processed independently. Multi-PodSet workloads (e.g.,
 RayJob with head and worker PodSets) can have different capacity requests per PodSet,
@@ -2070,8 +2070,9 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
 5. Filters devices by `deviceSelector` to narrow the candidate pool
 6. From filtered devices, matches using DeviceClass selectors and the workload's
    ResourceClaimTemplate request selectors using the `dracel` compiler
-7. Resolves the effective charge per device independently, then takes the
-   maximum across all matched devices:
+7. Counts distinct matched devices across drivers, identifying each device by driver,
+   pool and name. If fewer than `count` devices match, Kueue retries with backoff
+   before evaluating any policy. Otherwise, it computes each source's charge:
    - For each matched device with the capacity dimension, determines the
      base charge: `capacity.requests[<name>]` if specified, otherwise the
      device's own `RequestPolicy.Default` if set, otherwise the device's
@@ -2082,13 +2083,19 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
      `ValidRange` rounds up to `Min` if below, aligns to `Min + n*Step`
      if `Step` is set. If the rounded value exceeds `Max` or all valid
      values, the device is skipped (it cannot satisfy the request)
-   - Takes the maximum rounded charge across all devices. This ensures
-     Kueue never under-charges even if the `deviceSelector` matches
-     heterogeneous devices with different Defaults or policies
-   - If no matched device has the capacity dimension or can satisfy the
-     request, the workload is marked inadmissible
-8. For `count > 1`, multiplies per-device charge by count using saturating
-   arithmetic (capped at `MaxInt64` rather than wrapping)
+   - A device counts only if it satisfies every explicitly requested dimension tracked
+     for its driver. A device that lacks a requested dimension or whose policy refuses
+     it contributes no charge, even for dimensions it can satisfy.
+   - For an omitted dimension, a device can count even if the source does not select it
+     or the device lacks that dimension. If a usable driver has no matching device or
+     no capacity data for that source, Kueue retries with backoff to avoid undercharging.
+8. Takes the largest rounded charge per source among devices that can serve the request
+   and multiplies it by `count` using saturating arithmetic (capped at `MaxInt64`).
+9. Groups the capacity sources from all mappings for the DeviceClass by driver, even
+   when there is only one driver. Devices from different drivers can together satisfy
+   `count`. Kueue skips drivers with no usable devices and sums each remaining driver's
+   source charges by quota resource. For each quota resource, it charges the largest
+   driver total once. Different drivers can set the maximum for different quota resources.
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
@@ -2134,16 +2141,18 @@ Capacity resources participate in Cohort borrowing and lending like any other re
 
 #### Capacity Lifecycle Scenarios
 
-1. **No capacity data on matched devices**: the driver published devices without the
-   configured capacity dimension. The workload is marked inadmissible.
+1. **No capacity data on matched devices**: A device missing a requested dimension
+   cannot serve the request. Another driver can still supply enough devices. If a
+   usable driver lacks data for an omitted dimension, Kueue retries with backoff.
 
-2. **RequestPolicy violation**: the workload requests more capacity than
-   `ValidRange.Max` or exceeds all `ValidValues`. The workload is marked inadmissible.
+2. **RequestPolicy violation**: A device whose policy refuses the request does not
+   contribute to the count or charge. Other devices, including those of another
+   driver, can still serve the request. See [Validation](#validation-1) for retry behavior.
 
 3. **Request omits capacity**: For each matched device, Kueue charges the device's
    own `RequestPolicy.Default` if set, or the device's full `Capacity.Value` if
-   `Default` is unset or no `RequestPolicy` exists. The maximum charge across all
-   devices is used.
+   `Default` is unset or no `RequestPolicy` exists. Kueue uses the maximum charge among
+   devices that can serve the request.
 
 4. **AllowMultipleAllocations not set**: the apiserver enforces that `RequestPolicy`
    requires `AllowMultipleAllocations: true`. If the `deviceSelector` also matches
@@ -2162,18 +2171,20 @@ inadmissible workload requeuing. No new controller logic is needed.
 - At config load time: when a `capacity` source is present on a `deviceClassMappings`
   entry, the `KueueDRAIntegrationConsumableCapacity` feature gate must be enabled.
   Each source entry must be either a counter or a capacity source (not both). Multiple
-  counter sources or multiple capacity sources are allowed per mapping (summed into one
-  quota resource). Two sources with the same `(driver, name)` are rejected. Counter and
-  capacity sources must not be mixed within the same mapping. Each source is validated for
-  required fields (`name`, `driver`, `deviceSelector`). The `deviceSelector` CEL expression
-  is compiled at config load time using the upstream `dracel` compiler to catch syntax and
-  type errors early.
+  counter sources (summed into one quota resource) or multiple capacity sources (charged per
+  driver, as described above) are allowed per mapping. Two sources with the same
+  `(driver, name)` are rejected. Counter and capacity sources must not be mixed within the
+  same mapping. Each source is validated for required fields (`name`, `driver`,
+  `deviceSelector`). The `deviceSelector` CEL expression is compiled at config load time
+  using the upstream `dracel` compiler to catch syntax and type errors early.
 - At runtime: no cross-validation between `name` and actual ResourceSlice capacity keys.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
-- At runtime: each capacity source must match at least the requested count of devices in the
-  ResourceSlices, as for counter sources. Otherwise the Workload is not admitted, and Kueue
-  retries it with backoff.
+- At runtime: Kueue checks the number of matching devices before applying request
+  policies. If enough devices match but every driver refuses the same requested
+  dimension under its `RequestPolicy`, Kueue marks the Workload inadmissible
+  without a timer retry. For a shortage of matching or usable devices, including
+  devices that refuse different dimensions, Kueue retries with backoff.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 
@@ -3014,6 +3025,11 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - reuses the existing ResourceSlice controller from partitionable devices; capacity
   source drivers are added to the watched driver set at startup
 - integration and e2e tests
+
+###### v0.22
+
+- count only devices that can serve the request and charge the largest per-driver
+  total for each quota resource across all capacity mappings for a DeviceClass
 
 ##### KueueDRADeviceFeasibility
 

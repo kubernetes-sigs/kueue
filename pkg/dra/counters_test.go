@@ -33,7 +33,7 @@ import (
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 )
 
-func makeDevice(name string, profile string, memoryValue string) resourcev1.Device {
+func makeDevice(name string, profile string, memoryValue string) matchedDevice {
 	dev := resourcev1.Device{
 		Name: name,
 		Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
@@ -50,10 +50,10 @@ func makeDevice(name string, profile string, memoryValue string) resourcev1.Devi
 			},
 		}
 	}
-	return dev
+	return matchedDevice{Device: &dev}
 }
 
-func makeDeviceWithMultipleCounters(name string, profile string, memory string, multiprocessors string) resourcev1.Device {
+func makeDeviceWithMultipleCounters(name string, profile string, memory string, multiprocessors string) matchedDevice {
 	dev := makeDevice(name, profile, memory)
 	dev.ConsumesCounters[0].Counters["multiprocessors"] = resourcev1.Counter{Value: resource.MustParse(multiprocessors)}
 	return dev
@@ -68,14 +68,14 @@ func TestComputeCounterCharges(t *testing.T) {
 	tests := map[string]struct {
 		cc            *deviceClassCounterConfig
 		quotaResource corev1.ResourceName
-		matched       []resourcev1.Device
+		matched       []matchedDevice
 		count         int64
 		want          corev1.ResourceList
 	}{
 		"single device, count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("mig-1g10gb-0", "1g.10gb", "9856Mi"),
 			},
 			count: 1,
@@ -86,7 +86,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"single device, count=3": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("mig-1g10gb-0", "1g.10gb", "9856Mi"),
 			},
 			count: 3,
@@ -97,7 +97,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"multiple devices same value, MAX is same": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("mig-1g10gb-0", "1g.10gb", "9856Mi"),
 				makeDevice("mig-1g10gb-1", "1g.10gb", "9856Mi"),
 				makeDevice("mig-1g10gb-2", "1g.10gb", "9856Mi"),
@@ -110,7 +110,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"multiple devices different values, MAX wins": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("mig-1g10gb-0", "1g.10gb", "9856Mi"),
 				makeDevice("mig-3g40gb-0", "3g.40gb", "40Gi"),
 			},
@@ -122,7 +122,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"counter not in config, skipped": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDeviceWithMultipleCounters("mig-1g10gb-0", "1g.10gb", "9856Mi", "14"),
 			},
 			count: 1,
@@ -133,8 +133,8 @@ func TestComputeCounterCharges(t *testing.T) {
 		"multiple ConsumesCounters entries, MAX across counter sets": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
-				{
+			matched: []matchedDevice{
+				{Device: &resourcev1.Device{
 					Name: "multi-set-device",
 					ConsumesCounters: []resourcev1.DeviceCounterConsumption{
 						{
@@ -150,7 +150,7 @@ func TestComputeCounterCharges(t *testing.T) {
 							},
 						},
 					},
-				},
+				}},
 			},
 			count: 1,
 			want: corev1.ResourceList{
@@ -160,7 +160,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"no consumesCounters, no deviceSelector": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("whole-gpu-0", "", ""),
 			},
 			count: 1,
@@ -169,7 +169,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"count multiplication saturates instead of overflowing int64": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("big-counter-0", "big", "8000000000000000000"),
 			},
 			count: 2,
@@ -182,7 +182,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"counter that Value() would truncate is clamped before multiply": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("truncating-0", "big", "10000000000000000000"),
 			},
 			count: 2,
@@ -193,7 +193,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"counter above int64 is clamped at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("overmax-0", "big", "9223372036854775808"),
 			},
 			count: 1,
@@ -204,7 +204,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"negative counter is clamped to zero": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("negative-0", "big", "-5"),
 			},
 			count: 2,
@@ -218,7 +218,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"fractional counter rounds up at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("fractional-0", "small", "500m"),
 			},
 			count: 1,
@@ -229,7 +229,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"negative counter is clamped to zero at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("negative-count1-0", "big", "-5"),
 			},
 			count: 1,
@@ -242,7 +242,7 @@ func TestComputeCounterCharges(t *testing.T) {
 		"sub-integer negative counter is clamped to zero": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
-			matched: []resourcev1.Device{
+			matched: []matchedDevice{
 				makeDevice("negative-fractional-0", "small", "-500m"),
 			},
 			count: 1,
@@ -282,7 +282,7 @@ func TestComputeCounterChargesLogsNegativeCounter(t *testing.T) {
 		funcr.Options{Verbosity: 1},
 	)
 
-	got := computeCounterCharges(logger, cc, "gpu.memory", []resourcev1.Device{
+	got := computeCounterCharges(logger, cc, "gpu.memory", []matchedDevice{
 		makeDevice("negative-0", "big", "-5"),
 	}, 1)
 

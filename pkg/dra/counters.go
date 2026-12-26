@@ -148,7 +148,7 @@ func matchDevicesForSource(
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
-) ([]resourcev1.Device, field.ErrorList) {
+) ([]matchedDevice, field.ErrorList) {
 	log := ctrl.LoggerFrom(ctx)
 
 	selectorSelectors, compErrs := compileCELSelectors(
@@ -225,6 +225,17 @@ func processCounterCharge(
 	)}
 }
 
+// deviceID identifies a device within the ResourceSlices of one driver.
+type deviceID struct {
+	pool   string
+	device string
+}
+
+type matchedDevice struct {
+	id deviceID
+	*resourcev1.Device
+}
+
 func matchDevicesWithSelectors(
 	ctx context.Context,
 	slices []*resourcev1.ResourceSlice,
@@ -232,8 +243,8 @@ func matchDevicesWithSelectors(
 	classSelectors []dracel.CompilationResult,
 	requestSelectors []dracel.CompilationResult,
 	reqPath *field.Path,
-) ([]resourcev1.Device, field.ErrorList) {
-	var allMatched []resourcev1.Device
+) ([]matchedDevice, field.ErrorList) {
+	var allMatched []matchedDevice
 	for _, slice := range slices {
 		for i := range slice.Spec.Devices {
 			dev := &slice.Spec.Devices[i]
@@ -256,7 +267,10 @@ func matchDevicesWithSelectors(
 				continue
 			}
 			if requestMatch, err := evaluateSelectorsOnDevice(ctx, requestSelectors, celDev); requestMatch {
-				allMatched = append(allMatched, *dev)
+				allMatched = append(allMatched, matchedDevice{
+					id:     deviceID{pool: slice.Spec.Pool.Name, device: dev.Name},
+					Device: dev,
+				})
 			} else if err != nil {
 				return nil, field.ErrorList{field.InternalError(reqPath, fmt.Errorf("CEL evaluation error in request selector for device %s: %w", dev.Name, err))}
 			}
@@ -270,7 +284,7 @@ func computeCounterCharges(
 	log logr.Logger,
 	counterConfig *deviceClassCounterConfig,
 	quotaResource corev1.ResourceName,
-	matched []resourcev1.Device,
+	matched []matchedDevice,
 	count int64,
 ) corev1.ResourceList {
 	var maxValue resource.Quantity
