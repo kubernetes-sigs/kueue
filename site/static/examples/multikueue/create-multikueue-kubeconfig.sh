@@ -87,6 +87,7 @@ rules:
   - get
   - list
   - watch
+  - patch
 - apiGroups:
   - leaderworkerset.x-k8s.io
   resources:
