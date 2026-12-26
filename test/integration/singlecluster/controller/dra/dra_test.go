@@ -1067,7 +1067,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("Should admit a workload once the ResourceSlice fixes the device that failed the CEL search", func() {
+		ginkgo.It("Should admit a workload when another device choice avoids the device that fails CEL evaluation", func() {
 			ginkgo.By("Creating a ResourceSlice whose dev-c lacks an attribute that b-unless-c reads")
 			slice := testingdra.MakeResourceSlice("cel-retry-slice", "test-driver").
 				Pool("test-pool", 1, 1).
@@ -1103,31 +1103,9 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl)
 
-			ginkgo.By("Verifying the workload is pending with the CEL error and the shortage")
-			gomega.Eventually(func(g gomega.Gomega) {
-				var updatedWl kueue.Workload
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
-				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeFalse())
-				g.Expect(updatedWl.Status.Conditions).To(gomega.ContainElement(gomega.And(
-					gomega.HaveField("Type", kueue.WorkloadQuotaReserved),
-					gomega.HaveField("Status", metav1.ConditionFalse),
-					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
-					gomega.HaveField("Message", gomega.And(
-						gomega.ContainSubstring("CEL evaluation failed"),
-						gomega.ContainSubstring("insufficient matching devices for CEL selector"),
-					)),
-				)))
-			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
-
-			ginkgo.By("Adding the missing attribute to dev-c")
-			gomega.Eventually(func(g gomega.Gomega) {
-				var updatedSlice resourcev1.ResourceSlice
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), &updatedSlice)).To(gomega.Succeed())
-				updatedSlice.Spec.Devices[2].Attributes["test-driver/missing"] = resourcev1.DeviceAttribute{StringValue: new("yes")}
-				g.Expect(k8sClient.Update(ctx, &updatedSlice)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			ginkgo.By("Verifying the workload is admitted without being changed")
+			// dev-c fails the b-unless-c selector and counts as not matching, so "any" can
+			// take dev-c and leave dev-a to only-a.
+			ginkgo.By("Verifying the workload is admitted")
 			gomega.Eventually(func(g gomega.Gomega) {
 				var updatedWl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
@@ -1137,7 +1115,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("Should admit a workload once a DeviceClass selector change fixes the CEL device check", func() {
+		ginkgo.It("Should admit a workload when another device matches and one device fails CEL evaluation", func() {
 			ginkgo.By("Creating a ResourceSlice whose dev-a lacks the attribute that the request reads")
 			slice := testingdra.MakeResourceSlice("class-update-slice", "test-driver").
 				Pool("test-pool", 1, 1).
@@ -1168,30 +1146,8 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl)
 
-			ginkgo.By("Verifying the workload is pending with the CEL error")
-			gomega.Eventually(func(g gomega.Gomega) {
-				var updatedWl kueue.Workload
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
-				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeFalse())
-				g.Expect(updatedWl.Status.Conditions).To(gomega.ContainElement(gomega.And(
-					gomega.HaveField("Type", kueue.WorkloadQuotaReserved),
-					gomega.HaveField("Status", metav1.ConditionFalse),
-					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
-					gomega.HaveField("Message", gomega.ContainSubstring("CEL evaluation failed")),
-				)))
-			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
-
-			ginkgo.By("Adding a DeviceClass selector that keeps only dev-b")
-			gomega.Eventually(func(g gomega.Gomega) {
-				var updatedDC resourcev1.DeviceClass
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deviceClass), &updatedDC)).To(gomega.Succeed())
-				updatedDC.Spec.Selectors = []resourcev1.DeviceSelector{{
-					CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["test-driver"].id == "b"`},
-				}}
-				g.Expect(k8sClient.Update(ctx, &updatedDC)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			ginkgo.By("Verifying the workload is admitted without being changed")
+			// dev-a fails the selector and counts as not matching, and dev-b matches.
+			ginkgo.By("Verifying the workload is admitted")
 			gomega.Eventually(func(g gomega.Gomega) {
 				var updatedWl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())

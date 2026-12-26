@@ -32,9 +32,10 @@ import (
 // maxCELSearchSteps caps the device visits of the search after the first pass.
 const maxCELSearchSteps = 1_000_000
 
-// celDeviceMatcher finds distinct devices for the CEL requests of one claim. Like
-// the kube-scheduler allocator, its search tries requests, alternatives and
-// devices in order and stops at the first CEL evaluation error.
+// celDeviceMatcher finds distinct devices for the CEL requests of one claim. Its
+// search tries requests, alternatives and devices in order. A device whose
+// selector evaluation fails counts as not matching, and the evaluation error is
+// returned only when the claim cannot find enough other matching devices.
 type celDeviceMatcher struct {
 	cl         client.Client
 	devices    []dracel.Device
@@ -47,6 +48,8 @@ type celDeviceMatcher struct {
 	used []bool
 	// steps counts device visits against maxCELSearchSteps.
 	steps int
+	// evalErrs holds the CEL evaluation errors met on devices, in the order met.
+	evalErrs field.ErrorList
 }
 
 func newCELDeviceMatcher(cl client.Client, devices []dracel.Device, requests []celDeviceRequest, basePath *field.Path) *celDeviceMatcher {
@@ -81,24 +84,31 @@ const (
 	celNotEvaluated celMatchResult = iota
 	celMatching
 	celNotMatching
+	// celFailed marks a device whose selector evaluation failed. It counts as not
+	// matching, and its error is already recorded.
+	celFailed
 )
 
-// check returns the errors that the first pass or the search reaches, and the
-// first shortage that takeFirstMatches finds, which the workload controller
-// retries. It returns nil when the search finds distinct devices for every request,
-// or when it reaches maxCELSearchSteps: kube-scheduler still decides per node, and a
-// retry would stop at the same limit.
+// check returns the errors of the first pass or the search, such as a missing
+// DeviceClass or a selector that does not compile. When the claim falls short, it
+// returns the CEL evaluation errors met on devices, or else the shortage that
+// takeFirstMatches finds, which the workload controller retries. It returns nil
+// when the search finds distinct devices for every request, or when it reaches
+// maxCELSearchSteps: kube-scheduler still decides per node, and a retry would stop
+// at the same limit.
 func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
 	shortage, errs := m.takeFirstMatches(ctx)
-	if shortage == nil {
+	if errs != nil {
 		return errs
 	}
-	// The search would stop at the same error.
-	if errs != nil {
-		return append(errs, shortage)
+	if shortage == nil {
+		return nil
 	}
 	clear(m.used)
 	found, errs := m.search(ctx, 0)
+	if errs != nil {
+		return errs
+	}
 	if found {
 		return nil
 	}
@@ -107,7 +117,10 @@ func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
 			"maxSteps", maxCELSearchSteps, "shortage", shortage.Field)
 		return nil
 	}
-	return append(errs, shortage)
+	if len(m.evalErrs) > 0 {
+		return m.evalErrs
+	}
+	return field.ErrorList{shortage}
 }
 
 // takeFirstMatches gives each request in turn its first matching devices. It
@@ -153,17 +166,14 @@ func (m *celDeviceMatcher) takeFirstMatch(ctx context.Context, r int) (*field.Er
 }
 
 // firstUnusedMatches returns up to count unused devices that match am, in order.
-// It stops at the first CEL evaluation error.
+// A device whose evaluation fails counts as not matching.
 func (m *celDeviceMatcher) firstUnusedMatches(ctx context.Context, am *celAlternativeMatcher, count int64) ([]int, field.ErrorList) {
 	var picked []int
 	for d := range m.devices {
 		if m.used[d] {
 			continue
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return picked, errs
-		}
+		match := m.matches(ctx, am, d)
 		if match {
 			picked = append(picked, d)
 			if int64(len(picked)) >= count {
@@ -214,11 +224,7 @@ func (m *celDeviceMatcher) pick(ctx context.Context, r int, am *celAlternativeMa
 		if m.used[d] {
 			continue
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return false, errs
-		}
-		if !match {
+		if !m.matches(ctx, am, d) {
 			continue
 		}
 		m.used[d] = true
@@ -256,9 +262,7 @@ func (m *celDeviceMatcher) fits(ctx context.Context, am *celAlternativeMatcher, 
 		if m.used[d] {
 			continue
 		}
-		if _, errs := am.matches(ctx, d, m.devices[d]); errs != nil {
-			return false, errs
-		}
+		m.matches(ctx, am, d)
 	}
 	return false, nil
 }
@@ -274,11 +278,7 @@ func (m *celDeviceMatcher) holdAll(ctx context.Context, r int, am *celAlternativ
 		if m.outOfSteps() {
 			return false, nil
 		}
-		match, errs := am.matches(ctx, d, m.devices[d])
-		if errs != nil {
-			return false, errs
-		}
-		if match {
+		if m.matches(ctx, am, d) {
 			conflict = conflict || m.used[d]
 			held = append(held, d)
 		}
@@ -331,8 +331,22 @@ func (m *celDeviceMatcher) requestPath(r int) *field.Path {
 	return m.basePath.Child("devices", "requests").Index(m.requests[r].index)
 }
 
-// matches reports whether device d matches the class and request selectors.
-func (am *celAlternativeMatcher) matches(ctx context.Context, d int, dev dracel.Device) (bool, field.ErrorList) {
+// matches reports whether device d matches the class and request selectors of am.
+// An evaluation error is recorded on the matcher and the device counts as not matching.
+func (m *celDeviceMatcher) matches(ctx context.Context, am *celAlternativeMatcher, d int) bool {
+	match, errs := am.evaluate(ctx, d, m.devices[d])
+	if errs != nil {
+		m.evalErrs = append(m.evalErrs, errs...)
+		return false
+	}
+	return match
+}
+
+// evaluate reports whether device d matches the class and request selectors.
+func (am *celAlternativeMatcher) evaluate(ctx context.Context, d int, dev dracel.Device) (bool, field.ErrorList) {
+	if am.results[d] == celFailed {
+		return false, nil
+	}
 	if am.results[d] != celNotEvaluated {
 		return am.results[d] == celMatching, nil
 	}
@@ -343,6 +357,7 @@ func (am *celAlternativeMatcher) matches(ctx context.Context, d int, dev dracel.
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(4).Info("CEL evaluation error encountered while matching devices",
 			"deviceClass", klog.KRef("", am.deviceClassName), "error", err)
+		am.results[d] = celFailed
 		return false, field.ErrorList{field.Invalid(
 			am.selectorsPath,
 			nil,
