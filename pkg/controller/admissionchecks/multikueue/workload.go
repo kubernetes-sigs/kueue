@@ -93,6 +93,11 @@ var (
 // in this package point here rather than repeating it.
 const syncDeferredRequeueAfter = 2 * time.Second
 
+// primaryTakeoverDelay is how long a workload of a job with several workloads holds
+// quota before it selects the worker cluster in place of a workload with a lower index
+// that has no quota. See isPrimaryComponentWorkload.
+const primaryTakeoverDelay = 2 * time.Second
+
 // noWorkerReservedQuotaMessagePrefix starts the admission check message that reports
 // why no worker reserved quota.
 const noWorkerReservedQuotaMessagePrefix = "No worker cluster reserved quota: "
@@ -247,7 +252,11 @@ func (g *wlGroup) quotaReservationFailuresMessage() string {
 // jobHasMultipleWorkloads reports whether the job creates a workload per component,
 // e.g. one per LeaderWorkerSet group.
 func (g *wlGroup) jobHasMultipleWorkloads() bool {
-	_, ok := g.jobAdapter.(jobframework.MultiKueueMultiWorkloadAdapter)
+	return hasMultipleWorkloads(g.jobAdapter)
+}
+
+func hasMultipleWorkloads(adapter jobframework.MultiKueueAdapter) bool {
+	_, ok := adapter.(jobframework.MultiKueueMultiWorkloadAdapter)
 	return ok
 }
 
@@ -618,19 +627,26 @@ func (w *wlReconciler) remoteClientsForWorkload(
 	return availableClients, unavailableClusters, nil
 }
 
+// annotatedJobOwner returns the job that the job owner annotations of a multi-owner
+// workload (e.g., LWS) name, and its adapter. Both are nil without the annotations,
+// or when no adapter handles the kind of the job.
+func annotatedJobOwner(adapters map[string]jobframework.MultiKueueAdapter, wl *kueue.Workload) (jobframework.MultiKueueAdapter, *metav1.OwnerReference) {
+	adapter, found := adapters[wl.Annotations[constants.JobOwnerGVKAnnotation]]
+	jobName := wl.Annotations[constants.JobOwnerNameAnnotation]
+	if !found || jobName == "" {
+		return nil, nil
+	}
+	apiVersion, kind := adapter.GVK().ToAPIVersionAndKind()
+	return adapter, &metav1.OwnerReference{
+		APIVersion: apiVersion,
+		Kind:       kind,
+		Name:       jobName,
+	}
+}
+
 func (w *wlReconciler) adapter(local *kueue.Workload) (jobframework.MultiKueueAdapter, *metav1.OwnerReference) {
-	// Try job owner annotations for multi-owner workloads (e.g., LWS).
-	if gvkStr, ok := local.Annotations[constants.JobOwnerGVKAnnotation]; ok {
-		if adapter, found := w.adapters[gvkStr]; found {
-			if jobName, ok := local.Annotations[constants.JobOwnerNameAnnotation]; ok && jobName != "" {
-				apiVersion, kind := adapter.GVK().ToAPIVersionAndKind()
-				return adapter, &metav1.OwnerReference{
-					APIVersion: apiVersion,
-					Kind:       kind,
-					Name:       jobName,
-				}
-			}
-		}
+	if adapter, owner := annotatedJobOwner(w.adapters, local); adapter != nil {
+		return adapter, owner
 	}
 
 	if controller := metav1.GetControllerOf(local); controller != nil {
@@ -821,8 +837,12 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		reportErr = fmt.Errorf("syncing quota reservation failures: %w", err)
 	}
 
-	if err := w.nominateAndSynchronizeWorkers(ctx, group); err != nil {
+	recheckPrimaryAfter, err := w.nominateAndSynchronizeWorkers(ctx, group)
+	if err != nil {
 		return reconcile.Result{}, errors.Join(resetErr, reportErr, err)
+	}
+	if recheckPrimaryAfter > 0 && (requeueAfterSynchronize == 0 || recheckPrimaryAfter < requeueAfterSynchronize) {
+		requeueAfterSynchronize = recheckPrimaryAfter
 	}
 	return reconcile.Result{RequeueAfter: requeueAfterSynchronize}, errors.Join(resetErr, reportErr)
 }
@@ -1296,28 +1316,56 @@ func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, comp
 	return clusterName, nil
 }
 
-func isPrimaryComponentWorkload(wl *kueue.Workload, adapter jobframework.MultiKueueAdapter, componentWorkloads *kueue.WorkloadList) bool {
+// isPrimaryComponentWorkload reports whether wl selects the worker cluster for all
+// workloads of its job. It is the workload that reserved quota first, so that a
+// workload that waits for quota does not block the ones that hold it, and so that a
+// later reservation does not replace a primary that is already dispatched.
+//
+// Reservation times have a precision of one second, and the lower index wins a tie.
+// So while a workload with a lower index has no quota yet, wl waits for
+// primaryTakeoverDelay, after which that workload can no longer tie with it.
+// The returned duration is the rest of that delay.
+func (w *wlReconciler) isPrimaryComponentWorkload(wl *kueue.Workload, adapter jobframework.MultiKueueAdapter, componentWorkloads *kueue.WorkloadList) (bool, time.Duration) {
 	multiWorkloadAdapter, hasMultiWorkload := adapter.(jobframework.MultiKueueMultiWorkloadAdapter)
 	if !hasMultiWorkload || componentWorkloads == nil {
-		return true
+		return true, 0
 	}
 
 	if multiWorkloadAdapter.GetWorkloadIndex(wl) < 0 {
-		return false
+		return false, 0
 	}
 
+	reservedAt := quotaReservedAt(wl)
+	lowerIndexWithoutQuota := false
 	for i := range componentWorkloads.Items {
 		member := &componentWorkloads.Items[i]
-		if member.Name == wl.Name {
+		if member.Name == wl.Name || multiWorkloadAdapter.GetWorkloadIndex(member) < 0 || workload.IsFinished(member) {
 			continue
 		}
 
-		if hasLowerIndex(multiWorkloadAdapter, member, wl) {
-			return false
+		lowerIndex := hasLowerIndex(multiWorkloadAdapter, member, wl)
+		if !workload.HasQuotaReservation(member) {
+			lowerIndexWithoutQuota = lowerIndexWithoutQuota || lowerIndex
+			continue
+		}
+		memberReservedAt := quotaReservedAt(member)
+		if memberReservedAt.Before(reservedAt) || lowerIndex && memberReservedAt.Equal(reservedAt) {
+			return false, 0
 		}
 	}
 
-	return true
+	if lowerIndexWithoutQuota {
+		if remaining := primaryTakeoverDelay - w.clock.Since(reservedAt); remaining > 0 {
+			return false, remaining
+		}
+	}
+	return true, 0
+}
+
+// quotaReservedAt returns when the workload reserved its quota. It must be called only
+// for a workload with quota reservation.
+func quotaReservedAt(wl *kueue.Workload) time.Time {
+	return apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime.Time
 }
 
 func hasLowerIndex(adapter jobframework.MultiKueueMultiWorkloadAdapter, member, wl *kueue.Workload) bool {
@@ -1402,38 +1450,40 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, 
 	return errors.Join(errs...)
 }
 
-func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group *wlGroup) error {
+// nominateAndSynchronizeWorkers nominates worker clusters for the workload and creates
+// its remote workloads there. It returns when to check again whether the workload
+// selects the worker cluster for its job, or 0 when no such check is needed.
+func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group *wlGroup) (time.Duration, error) {
 	log := ctrl.LoggerFrom(ctx).WithValues("op", "nominateAndSynchronizeWorkers")
 	log.V(3).Info("Nominate and Synchronize Worker Clusters")
 
 	componentWorkloads, err := listComponentWorkloads(ctx, w.client, group.local)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// check nonMK AdmissionChecks are Ready before nominating clusters, to avoid nominating clusters for workloads that are not fully admitted yet.
 	if ready, ac := allNonMKAdmissionChecksReady(group.local, group.acName); !ready {
 		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", ac)
-		return nil
+		return 0, nil
 	}
 
 	if group.jobHasMultipleWorkloads() && componentWorkloads != nil {
 		allExist, err := w.allExpectedWorkloadsExist(ctx, group.local, group.jobAdapter, len(componentWorkloads.Items))
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !allExist {
 			log.V(3).Info("Waiting for all component workloads to exist")
-			return nil
+			return 0, nil
 		}
 		w.enqueueComponentWorkloads(ctx, group.local)
 	}
 
 	assignedWorkerCluster, err := w.getComponentWorkloadsClusterName(group.local, componentWorkloads)
 	if err != nil {
-		return fmt.Errorf("checking component workloads: %w", err)
+		return 0, fmt.Errorf("checking component workloads: %w", err)
 	}
-	isPrimary := isPrimaryComponentWorkload(group.local, group.jobAdapter, componentWorkloads)
 
 	if assignedWorkerCluster != "" {
 		log.V(3).Info("Using cluster from component workloads", "workerCluster", assignedWorkerCluster)
@@ -1443,18 +1493,18 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 					wl.Status.NominatedClusterNames = []string{assignedWorkerCluster}
 					return true, nil
 				}); err != nil {
-					return err
+					return 0, err
 				}
 			}
-			return w.syncToSingleCluster(ctx, group, assignedWorkerCluster)
+			return 0, w.syncToSingleCluster(ctx, group, assignedWorkerCluster)
 		}
 		log.V(3).Info("Worker cluster not available", "workerCluster", assignedWorkerCluster)
-		return fmt.Errorf("assigned worker cluster %q is not available", assignedWorkerCluster)
+		return 0, fmt.Errorf("assigned worker cluster %q is not available", assignedWorkerCluster)
 	}
 
-	if !isPrimary {
-		log.V(3).Info("Waiting for primary workload to nominate cluster")
-		return nil
+	if isPrimary, recheckAfter := w.isPrimaryComponentWorkload(group.local, group.jobAdapter, componentWorkloads); !isPrimary {
+		log.V(3).Info("Waiting for primary workload to nominate cluster", "recheckAfter", recheckAfter)
+		return recheckAfter, nil
 	}
 
 	var nominatedWorkers []string
@@ -1480,10 +1530,10 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 			wl.Status.NominatedClusterNames = nominatedWorkers
 			return true, nil
 		}); err != nil {
-			return fmt.Errorf("patching nominated clusters: %w", err)
+			return 0, fmt.Errorf("patching nominated clusters: %w", err)
 		}
 		if len(nominatedWorkers) == 0 && len(group.unavailableClusters) > 0 {
-			return fmt.Errorf("no connected cluster to nominate, unavailable clusters: %v", group.unavailableClusters)
+			return 0, fmt.Errorf("no connected cluster to nominate, unavailable clusters: %v", group.unavailableClusters)
 		}
 	} else {
 		// Incremental dispatcher and External dispatcher path
@@ -1519,7 +1569,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 			group.remotes[rem] = nil
 		}
 	}
-	return errors.Join(errs...)
+	return 0, errors.Join(errs...)
 }
 
 func (w *wlReconciler) Create(_ event.CreateEvent) bool {
@@ -1794,6 +1844,53 @@ func (h *localJobHandler) queue(ctx context.Context, obj client.Object, q workqu
 	}
 }
 
+// quotaReleaseHandler enqueues the other workloads of a job that hold quota and are not
+// on a worker cluster yet, when a workload of the job releases its quota. They may
+// wait for that workload to select the worker cluster.
+type quotaReleaseHandler struct {
+	client            client.Client
+	eventsBatchPeriod time.Duration
+}
+
+var _ handler.EventHandler = (*quotaReleaseHandler)(nil)
+
+func (h *quotaReleaseHandler) Create(context.Context, event.CreateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *quotaReleaseHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	oldWl, isOldWl := e.ObjectOld.(*kueue.Workload)
+	newWl, isNewWl := e.ObjectNew.(*kueue.Workload)
+	if !isOldWl || !isNewWl || !holdsQuota(oldWl) || holdsQuota(newWl) {
+		return
+	}
+	componentWorkloads, err := listComponentWorkloads(ctx, h.client, newWl)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to list component workloads", "workload", klog.KObj(newWl))
+		return
+	}
+	if componentWorkloads == nil {
+		return
+	}
+	for i := range componentWorkloads.Items {
+		member := &componentWorkloads.Items[i]
+		if member.Name != newWl.Name && holdsQuota(member) && workload.ClusterName(member) == "" {
+			q.AddAfter(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(member)}, h.eventsBatchPeriod)
+		}
+	}
+}
+
+// Delete does nothing, because the reconcile of a deleted workload enqueues the other
+// workloads of its job.
+func (h *quotaReleaseHandler) Delete(context.Context, event.DeleteEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *quotaReleaseHandler) Generic(context.Context, event.GenericEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func holdsQuota(wl *kueue.Workload) bool {
+	return workload.HasQuotaReservation(wl) && !workload.IsFinished(wl)
+}
+
 // workloadEventHandler enqueues a workload with the priority carried by its event.
 // The priority queue keeps the highest priority of an item, so a low priority event
 // never delays a workload that is already queued at a higher priority.
@@ -1830,6 +1927,13 @@ func (w *wlReconciler) setupWithManager(mgr ctrl.Manager) error {
 		}).
 		Build(w)
 	if err != nil {
+		return err
+	}
+
+	// Added on the built controller, because the event filter of the builder tracks
+	// workload updates and must see each of them only once.
+	releaseHandler := &quotaReleaseHandler{client: w.client, eventsBatchPeriod: w.eventsBatchPeriod}
+	if err := c.Watch(source.Kind[client.Object](mgr.GetCache(), &kueue.Workload{}, releaseHandler)); err != nil {
 		return err
 	}
 

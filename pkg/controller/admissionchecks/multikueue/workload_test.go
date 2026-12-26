@@ -5535,6 +5535,179 @@ func TestRemoveRemoteObjectsOfLeaderWorkerSetGroups(t *testing.T) {
 	}
 }
 
+func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
+	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
+	now := time.Now().Truncate(time.Second)
+
+	pendingWorkloadBuilder := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		OwnerReference(lwsGVK, "lws1", "lws1-uid").
+		Annotation(constants.JobOwnerGVKAnnotation, lwsGVK.String()).
+		Annotation(constants.JobOwnerNameAnnotation, "lws1").
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending})
+	wl0 := pendingWorkloadBuilder.Clone().Name("wl0").Annotation(constants.ComponentWorkloadIndexAnnotation, "0")
+	wl1 := pendingWorkloadBuilder.Clone().Name("wl1").Annotation(constants.ComponentWorkloadIndexAnnotation, "1")
+	admission := utiltestingapi.MakeAdmission("q1").Obj()
+
+	cases := map[string]struct {
+		managerWorkloads []kueue.Workload
+		// wantDispatched maps each reconciled Workload to whether it is created on the worker.
+		wantDispatched map[string]bool
+		// wantRequeueAfter maps a reconciled Workload to its delay, if any.
+		wantRequeueAfter map[string]time.Duration
+	}{
+		"the lower index selects the worker when both reserved quota in the same second": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now).Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now).Obj(),
+			},
+			wantDispatched: map[string]bool{"wl0": true, "wl1": false},
+		},
+		"the group that reserved quota first selects the worker": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now).Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-time.Second)).Obj(),
+			},
+			wantDispatched: map[string]bool{"wl0": false, "wl1": true},
+		},
+		"a group waits shortly for a lower index without quota": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-time.Second)).Obj(),
+			},
+			wantDispatched:   map[string]bool{"wl1": false},
+			wantRequeueAfter: map[string]time.Duration{"wl1": primaryTakeoverDelay - time.Second},
+		},
+		"a group selects the worker when a lower index still has no quota": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-primaryTakeoverDelay)).Obj(),
+			},
+			wantDispatched: map[string]bool{"wl1": true},
+		},
+		"a finished group does not select the worker": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).Finished().Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now).Obj(),
+			},
+			wantDispatched: map[string]bool{"wl1": true},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			managerClient := getClientBuilder(ctx).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+				}).
+				WithLists(&kueue.WorkloadList{Items: tc.managerWorkloads}).
+				WithStatusSubresource(utilslices.Map(tc.managerWorkloads, func(w *kueue.Workload) client.Object { return w })...).
+				WithObjects(
+					testingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).UID("lws1-uid").Replicas(2).Obj(),
+					utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1").Obj(),
+					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
+						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
+						Obj(),
+				).
+				Build()
+
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("leaderworkerset.x-k8s.io/leaderworkerset"))
+			cRec := newClustersReconciler(managerClient, TestNamespace, withAdapters(adapters))
+			worker1Client := NewNeverCachingClient(getClientBuilder(ctx).Build())
+			w1remoteClient := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "worker1", adapters)
+			w1remoteClient.client = worker1Client
+			w1remoteClient.connState.markConnected()
+			cRec.remoteClients["worker1"] = w1remoteClient
+
+			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
+			reconciler := newWlReconciler(managerClient, helper, cRec, defaultOrigin, &utiltesting.EventRecorder{},
+				defaultWorkerLostTimeout, time.Second, adapters, config.MultiKueueDispatcherModeAllAtOnce, nil,
+				WithClock(t, testingclock.NewFakeClock(now)))
+
+			gotDispatched := make(map[string]bool, len(tc.wantDispatched))
+			gotRequeueAfter := make(map[string]time.Duration)
+			for wlName := range tc.wantDispatched {
+				key := types.NamespacedName{Name: wlName, Namespace: TestNamespace}
+				res, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				if err != nil {
+					t.Fatalf("unexpected reconcile error for %q: %v", wlName, err)
+				}
+				if res.RequeueAfter > 0 {
+					gotRequeueAfter[wlName] = res.RequeueAfter
+				}
+				err = worker1Client.Get(ctx, key, &kueue.Workload{})
+				if client.IgnoreNotFound(err) != nil {
+					t.Fatalf("unexpected get remote workload error for %q: %v", wlName, err)
+				}
+				gotDispatched[wlName] = err == nil
+			}
+			if diff := cmp.Diff(tc.wantDispatched, gotDispatched); diff != "" {
+				t.Errorf("unexpected dispatched workloads (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantRequeueAfter, gotRequeueAfter, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected requeue after (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestQuotaReleaseHandlerUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
+	baseWl := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		OwnerReference(lwsGVK, "lws1", "lws1-uid").
+		Annotation(constants.JobOwnerGVKAnnotation, lwsGVK.String())
+	withQuota := baseWl.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now)
+	otherWorkloads := []kueue.Workload{
+		*withQuota.Clone().Name("waiting").Obj(),
+		*withQuota.Clone().Name("on-worker").ClusterName("worker1").Obj(),
+		*withQuota.Clone().Name("finished").Finished().Obj(),
+		*baseWl.Clone().Name("without-quota").Obj(),
+	}
+
+	cases := map[string]struct {
+		oldWl         *kueue.Workload
+		newWl         *kueue.Workload
+		wantQueuedWLs []string
+	}{
+		"quota released - waiting workloads are queued": {
+			oldWl:         withQuota.Clone().Obj(),
+			newWl:         baseWl.Clone().Obj(),
+			wantQueuedWLs: []string{"waiting"},
+		},
+		"workload finished - waiting workloads are queued": {
+			oldWl:         withQuota.Clone().Obj(),
+			newWl:         withQuota.Clone().Finished().Obj(),
+			wantQueuedWLs: []string{"waiting"},
+		},
+		"quota kept - no workloads queued": {
+			oldWl: withQuota.Clone().Obj(),
+			newWl: withQuota.Clone().Obj(),
+		},
+		"quota reserved - no workloads queued": {
+			oldWl: baseWl.Clone().Obj(),
+			newWl: withQuota.Clone().Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			h := &quotaReleaseHandler{
+				client: getClientBuilder(ctx).WithLists(&kueue.WorkloadList{Items: otherWorkloads}).WithObjects(tc.newWl).Build(),
+			}
+			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
+			h.Update(ctx, event.UpdateEvent{ObjectOld: tc.oldWl, ObjectNew: tc.newWl}, mockQ)
+
+			var gotQueuedWLs []string
+			for _, req := range mockQ.Items {
+				gotQueuedWLs = append(gotQueuedWLs, req.Name)
+			}
+			if diff := cmp.Diff(tc.wantQueuedWLs, gotQueuedWLs); diff != "" {
+				t.Errorf("unexpected queued workloads (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // setupAdmittedMetricTest builds a reconciler with a manager workload whose
 // admission check starts in acState and a worker1 remote workload that is
 // already admitted, so reconciliation reaches the admitted-metric code path.
@@ -6102,7 +6275,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			err := wlRec.nominateAndSynchronizeWorkers(ctx, group)
+			_, err := wlRec.nominateAndSynchronizeWorkers(ctx, group)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("expected error: %v, got: %v", tt.wantErr, err)
 			}

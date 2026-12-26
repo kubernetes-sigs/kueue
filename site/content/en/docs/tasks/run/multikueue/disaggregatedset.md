@@ -30,7 +30,7 @@ Kueue creates one Workload per slice of a DisaggregatedSet. All slices run on th
 worker cluster:
 
 1. Kueue waits until the Workloads of all slices exist on the manager cluster.
-2. The Workload of the first slice selects the worker cluster.
+2. The Workload that reserves quota first on the manager cluster selects the worker cluster.
 3. The Workloads of the other slices follow to the same worker cluster. So does a
    slice that you add later.
 4. The DisaggregatedSet is created on the worker cluster. The Pods of a slice stay
@@ -48,11 +48,16 @@ Update the DisaggregatedSet only on the manager cluster:
   [feature gate](/docs/getting-started/installation/#feature-gates-for-alpha-and-beta-features),
   which is enabled by default.
 
-## Limitation
+## Limitations
 
 DisaggregatedSet does not currently support the `managedBy` field. Its status on the
 manager cluster describes the gated Pods there. To get the actual status, access the
 worker cluster.
+
+The Pods on the manager cluster stay gated and never become ready. Do not enable
+[`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready) on the manager cluster,
+because Kueue would evict every slice after the timeout. You can enable it on the worker
+clusters.
 
 ## Example
 

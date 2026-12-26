@@ -90,8 +90,9 @@ var _ = ginkgo.Describe("MultiKueue DisaggregatedSet", ginkgo.Label("area:multik
 	}
 
 	// admitTwoSlicesOnWorker2 creates a DisaggregatedSet with two slices and
-	// admits both on worker2. It returns the manager and the remote objects.
-	admitTwoSlicesOnWorker2 := func() (*disaggregatedsetv1.DisaggregatedSet, *disaggregatedsetv1.DisaggregatedSet) {
+	// admits both on worker2, starting with the given slice. It returns the
+	// manager and the remote objects.
+	admitTwoSlicesOnWorker2 := func(first int32) (*disaggregatedsetv1.DisaggregatedSet, *disaggregatedsetv1.DisaggregatedSet) {
 		ginkgo.GinkgoHelper()
 		ds := testingds.MakeDisaggregatedSet("ds", f.managerNs.Name).
 			Queue(f.managerLq.Name).
@@ -103,9 +104,9 @@ var _ = ginkgo.Describe("MultiKueue DisaggregatedSet", ginkgo.Label("area:multik
 			Obj()
 		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, ds)
 
-		admitWorkloadAndCheckWorkerCopies(f.multiKueueAC.Name, sliceKey(ds, 0), admission())
-		ginkgo.By("admitting the second slice on the worker of the first one", func() {
-			admitSliceOnWorker2(sliceKey(ds, 1))
+		admitWorkloadAndCheckWorkerCopies(f.multiKueueAC.Name, sliceKey(ds, first), admission())
+		ginkgo.By("admitting the other slice on the same worker", func() {
+			admitSliceOnWorker2(sliceKey(ds, 1-first))
 		})
 
 		remoteDS := &disaggregatedsetv1.DisaggregatedSet{}
@@ -147,7 +148,7 @@ var _ = ginkgo.Describe("MultiKueue DisaggregatedSet", ginkgo.Label("area:multik
 	}
 
 	ginkgo.It("Should keep the remote DisaggregatedSet until its last slice is evicted", func() {
-		ds, remoteDS := admitTwoSlicesOnWorker2()
+		ds, remoteDS := admitTwoSlicesOnWorker2(0)
 
 		ginkgo.By("evicting the first slice, only its remote workload is deleted", func() {
 			evictWorkload(sliceKey(ds, 0))
@@ -168,8 +169,37 @@ var _ = ginkgo.Describe("MultiKueue DisaggregatedSet", ginkgo.Label("area:multik
 		})
 	})
 
+	ginkgo.It("Should let a slice select the worker while a slice with a lower index has no quota", func() {
+		admitTwoSlicesOnWorker2(1)
+	})
+
+	ginkgo.It("Should delete the remote DisaggregatedSet after reconnect when it was deleted on the manager", func() {
+		ds, remoteDS := admitTwoSlicesOnWorker2(0)
+
+		restoreConnectionToWorker2 := behavioral.BreakConnection(managerTestCluster.ctx, managerTestCluster.client, f.workerCluster2, managersConfigNamespace.Name)
+
+		ginkgo.By("deleting the DisaggregatedSet and its workloads on the manager", func() {
+			behavioral.ExpectObjectToBeDeleted(managerTestCluster.ctx, managerTestCluster.client, ds, true)
+			for slice := range int32(2) {
+				// The test environment has no garbage collector for the owned workloads.
+				wl := utiltestingapi.MakeWorkload(sliceKey(ds, slice).Name, ds.Namespace).Obj()
+				behavioral.ExpectObjectToBeDeleted(managerTestCluster.ctx, managerTestCluster.client, wl, true)
+			}
+			gomega.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, client.ObjectKeyFromObject(ds), remoteDS)).To(gomega.Succeed())
+		})
+
+		restoreConnectionToWorker2()
+
+		ginkgo.By("checking the garbage collector deletes the remote objects", func() {
+			for slice := range int32(2) {
+				waitForRemoteWorkloadToBeDeleted(worker2TestCluster.ctx, worker2TestCluster.client, sliceKey(ds, slice), "worker2", behavioral.MediumTimeout)
+			}
+			expectRemoteDeleted(remoteDS)
+		})
+	})
+
 	ginkgo.It("Should scale the slices of the remote DisaggregatedSet", func() {
-		ds, remoteDS := admitTwoSlicesOnWorker2()
+		ds, remoteDS := admitTwoSlicesOnWorker2(0)
 
 		ginkgo.By("removing a slice", func() {
 			updateDS(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) { ds.Spec.Slices = new(int32(1)) })
@@ -195,7 +225,7 @@ var _ = ginkgo.Describe("MultiKueue DisaggregatedSet", ginkgo.Label("area:multik
 	})
 
 	ginkgo.It("Should copy a changed template to the remote DisaggregatedSet", func() {
-		ds, remoteDS := admitTwoSlicesOnWorker2()
+		ds, remoteDS := admitTwoSlicesOnWorker2(0)
 
 		updateDS(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 			ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Image = "new-image"

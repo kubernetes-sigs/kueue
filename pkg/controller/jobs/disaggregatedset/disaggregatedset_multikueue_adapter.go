@@ -42,6 +42,10 @@ import (
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 )
 
+// errStaleRemote reports that the remote DisaggregatedSet belonged to an earlier
+// local DisaggregatedSet with the same name.
+var errStaleRemote = errors.New("deleted the remote DisaggregatedSet of an earlier DisaggregatedSet with the same name")
+
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
@@ -65,6 +69,9 @@ func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client
 	// support managedBy, so the local DisaggregatedSet controller would
 	// immediately overwrite any status synced from the worker cluster.
 	if err == nil {
+		if remoteDS.Annotations[kueue.MultiKueueOriginUIDAnnotation] != string(localDS.UID) {
+			return false, deleteStaleRemote(ctx, remoteClient, remoteDS)
+		}
 		return false, syncRemoteSpec(ctx, remoteClient, remoteDS, localDS)
 	}
 
@@ -90,39 +97,66 @@ func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client
 	return false, client.IgnoreAlreadyExists(remoteClient.Create(ctx, remoteDS))
 }
 
+// deleteStaleRemote deletes a remote DisaggregatedSet that was created for an
+// earlier local DisaggregatedSet with the same name. Its Pods belong to the
+// Workloads of the earlier one, so it cannot be reused. The returned error makes
+// the caller retry, because the events of the stale object queue only the earlier
+// Workloads.
+func deleteStaleRemote(ctx context.Context, remoteClient client.Client, remoteDS *disaggregatedsetv1.DisaggregatedSet) error {
+	if err := remoteClient.Delete(ctx, remoteDS, client.Preconditions{UID: &remoteDS.UID}); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("deleting stale remote DisaggregatedSet: %w", err)
+	}
+	return errStaleRemote
+}
+
 // syncRemoteSpec applies the changes that the webhook accepts on a running
 // DisaggregatedSet to the remote one, which is kept while any slice runs on the
-// worker. The slices are patched on their own first, so that a worker that
-// rejects the rest of the spec still scales them.
+// worker. The whole spec is patched at once, because LWS can accept a change of
+// the slices only together with the rollout strategy. When the worker rejects
+// that patch, the slices are still scaled on their own.
 func syncRemoteSpec(ctx context.Context, remoteClient client.Client, remoteDS, localDS *disaggregatedsetv1.DisaggregatedSet) error {
-	localSlices := ptr.Deref(localDS.Spec.Slices, defaultSlices)
-	if err := clientutil.Patch(ctx, remoteClient, remoteDS, func() (bool, error) {
-		if ptr.Deref(remoteDS.Spec.Slices, defaultSlices) == localSlices {
-			return false, nil
+	if features.Enabled(features.MultiKueueRemoteSpecSync) {
+		if err := patchRemoteSpec(ctx, remoteClient, remoteDS, "spec", func() bool {
+			return copySpec(remoteDS, localDS)
+		}); err != nil {
+			return err
 		}
-		remoteDS.Spec.Slices = new(localSlices)
-		return true, nil
-	}); err != nil {
-		return fmt.Errorf("syncing slices: %w", err)
 	}
+	return patchRemoteSpec(ctx, remoteClient, remoteDS, "slices", func() bool {
+		return copySlices(remoteDS, localDS)
+	})
+}
 
-	if !features.Enabled(features.MultiKueueRemoteSpecSync) {
-		return nil
-	}
+// patchRemoteSpec patches the remote DisaggregatedSet with the change that copyFn
+// makes to its spec. A Forbidden error is only logged and leaves remoteDS
+// unchanged. Webhooks and RBAC of the worker return it, for example when the
+// worker runs another Kueue version, and returning it would keep MultiKueue from
+// finishing or evicting the Workload.
+func patchRemoteSpec(ctx context.Context, remoteClient client.Client, remoteDS *disaggregatedsetv1.DisaggregatedSet, field string, copyFn func() bool) error {
+	beforePatch := remoteDS.DeepCopy()
 	err := clientutil.Patch(ctx, remoteClient, remoteDS, func() (bool, error) {
-		return copySpec(remoteDS, localDS), nil
+		return copyFn(), nil
 	})
 	if apierrors.IsForbidden(err) {
-		// A Forbidden error is permanent, for example when the worker runs
-		// another Kueue version or denies the patch by RBAC. Returning it would
-		// keep MultiKueue from finishing or evicting the Workload.
-		ctrl.LoggerFrom(ctx).Error(err, "Worker rejected the spec change of the remote DisaggregatedSet", "disaggregatedSet", klog.KObj(remoteDS))
+		ctrl.LoggerFrom(ctx).Error(err, "Worker rejected the spec change of the remote DisaggregatedSet", "disaggregatedSet", klog.KObj(remoteDS), "field", field)
+		*remoteDS = *beforePatch
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("syncing spec: %w", err)
+		return fmt.Errorf("syncing %s: %w", field, err)
 	}
 	return nil
+}
+
+// copySlices copies the number of slices to the remote DisaggregatedSet, and
+// reports whether it changed.
+func copySlices(remoteDS, localDS *disaggregatedsetv1.DisaggregatedSet) bool {
+	localSlices := ptr.Deref(localDS.Spec.Slices, defaultSlices)
+	if ptr.Deref(remoteDS.Spec.Slices, defaultSlices) == localSlices {
+		return false
+	}
+	remoteDS.Spec.Slices = new(localSlices)
+	return true
 }
 
 // copySpec copies the local spec to the remote DisaggregatedSet, and reports

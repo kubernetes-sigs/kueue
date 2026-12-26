@@ -1090,7 +1090,12 @@ func (rc *remoteClient) queueWatchEndedEvent(ctx context.Context) {
 // remoteControllerOf returns the controller reference of remWl in the worker cluster, the adapter
 // for the controller kind, and the key of the controller object. The controller reference is nil
 // when remWl has no controller, and the adapter is nil when no adapter handles the controller kind.
+// The job owner annotations take precedence, because the workloads of some jobs, such as a
+// LeaderWorkerSet, have no controller reference.
 func (rc *remoteClient) remoteControllerOf(remWl *kueue.Workload) (*metav1.OwnerReference, jobframework.MultiKueueAdapter, types.NamespacedName) {
+	if adapter, owner := annotatedJobOwner(rc.adapters, remWl); adapter != nil {
+		return owner, adapter, types.NamespacedName{Name: owner.Name, Namespace: remWl.Namespace}
+	}
 	controller := metav1.GetControllerOf(remWl)
 	if controller == nil {
 		return nil, nil, types.NamespacedName{}
@@ -1099,9 +1104,16 @@ func (rc *remoteClient) remoteControllerOf(remWl *kueue.Workload) (*metav1.Owner
 	return controller, adapter, types.NamespacedName{Name: controller.Name, Namespace: remWl.Namespace}
 }
 
+// remoteOwner identifies the job that owns remote workloads.
+type remoteOwner struct {
+	gvk schema.GroupVersionKind
+	key types.NamespacedName
+}
+
 // runGC - lists all the remote workloads having the same multikueue-origin and remove those who
 // no longer have a local correspondent (missing or awaiting deletion). If the remote workload
-// is owned by a job, also delete the job.
+// is owned by a job, also delete the job, unless the job has several workloads and another one
+// still has a local correspondent.
 // A remote workload whose local correspondent neither names nor nominates this cluster is
 // handed to the workload reconciler, see queuePreviousClusterCleanup.
 func (rc *remoteClient) runGC(ctx context.Context) {
@@ -1125,29 +1137,42 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 		return
 	}
 
-	for _, remoteWl := range wls.Items {
+	var orphans []*kueue.Workload
+	// The owners of the remote workloads that are not deleted.
+	ownersInUse := sets.New[remoteOwner]()
+	for i := range wls.Items {
+		remoteWl := &wls.Items[i]
 		localWl := &kueue.Workload{}
-		wlLog := log.WithValues("remoteWorkload", klog.KObj(&remoteWl))
-		err := rc.localClient.Get(ctx, client.ObjectKeyFromObject(&remoteWl), localWl)
-		if client.IgnoreNotFound(err) != nil {
+		wlLog := log.WithValues("remoteWorkload", klog.KObj(remoteWl))
+		err := rc.localClient.Get(ctx, client.ObjectKeyFromObject(remoteWl), localWl)
+		if apierrors.IsNotFound(err) || (err == nil && !localWl.DeletionTimestamp.IsZero()) {
+			orphans = append(orphans, remoteWl)
+			continue
+		}
+		if _, adapter, controllerKey := rc.remoteControllerOf(remoteWl); adapter != nil {
+			ownersInUse.Insert(remoteOwner{gvk: adapter.GVK(), key: controllerKey})
+		}
+		if err != nil {
 			wlLog.Error(err, "Failed to get local Workload")
 			continue
 		}
+		// The local workload exists and isn't being deleted, so the remote workload is still
+		// relevant, unless the local workload no longer uses this cluster.
+		rc.queuePreviousClusterCleanup(wlLog, localWl)
+	}
 
-		if err == nil && localWl.DeletionTimestamp.IsZero() {
-			// The local workload exists and isn't being deleted, so the remote workload is still
-			// relevant, unless the local workload no longer uses this cluster.
-			rc.queuePreviousClusterCleanup(wlLog, localWl)
-			continue
-		}
-
+	for _, remoteWl := range orphans {
+		wlLog := log.WithValues("remoteWorkload", klog.KObj(remoteWl))
 		// if the remote wl has a controller(owning Job), delete the job
-		if controller, adapter, controllerKey := rc.remoteControllerOf(&remoteWl); controller != nil {
+		if controller, adapter, controllerKey := rc.remoteControllerOf(remoteWl); controller != nil {
 			ownerKey := klog.KRef(remoteWl.Namespace, controller.Name)
-			if adapter == nil {
+			switch {
+			case adapter == nil:
 				adapterKey := schema.FromAPIVersionAndKind(controller.APIVersion, controller.Kind).String()
 				wlLog.V(1).Info("No MultiKueue adapter found for the remote Workload owner, deleting only the remote Workload", "ownerGVK", adapterKey, "owner", ownerKey)
-			} else {
+			case hasMultipleWorkloads(adapter) && ownersInUse.Has(remoteOwner{gvk: adapter.GVK(), key: controllerKey}):
+				wlLog.V(5).Info("Keeping remote Workload owner used by another Workload", "owner", ownerKey, "ownerKind", controller.Kind)
+			default:
 				wlLog.V(5).Info("Deleting remote Workload owner", "owner", ownerKey, "ownerKind", controller.Kind)
 				err := jobframework.DeleteRemoteObjectIfOwned(ctx, rc.localClient, remoteCl, adapter, controllerKey, rc.origin)
 				if client.IgnoreNotFound(err) != nil {
@@ -1156,7 +1181,7 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 			}
 		}
 		wlLog.V(5).Info("Deleting remote Workload")
-		if err := remoteCl.Delete(ctx, &remoteWl); client.IgnoreNotFound(err) != nil {
+		if err := remoteCl.Delete(ctx, remoteWl); client.IgnoreNotFound(err) != nil {
 			wlLog.Error(err, "Failed to delete remote Workload")
 		}
 	}

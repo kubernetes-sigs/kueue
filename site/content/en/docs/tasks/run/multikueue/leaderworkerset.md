@@ -18,7 +18,7 @@ LeaderWorkerSet creates one Workload per replica, which requires special handlin
 All workloads from a LeaderWorkerSet are dispatched to the same worker cluster atomically:
 
 1. Each workload waits for all workload group members to exist on the manager cluster.
-2. The primary workload (index 0) nominates and dispatches to the target worker cluster.
+2. The primary workload nominates and dispatches to the target worker cluster. It is the workload that reserved quota first, or the one with the lowest index if several reserved quota in the same second.
 3. Once the remote workload is admitted on the worker, the primary's `ClusterName` is set.
 4. All other workload group members see the `ClusterName` and follow to the same worker cluster.
 5. The LeaderWorkerSet is created on the worker cluster after all workloads are synchronized.
