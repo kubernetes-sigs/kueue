@@ -614,7 +614,7 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		result := assignment.FindTopologyAssignments(ctx, a.cq, tasRequests, findOpts...)
 		if failure := result.Failure(); failure != nil {
 			// There is at least one PodSet which does not fit. The simulated-empty search below
-			// records the placement failure when no flavor can host it even after preemption.
+			// records the placement failure when this flavor cannot host it even after preemption.
 			assignment.RecordPreemptionReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
 			assignment.ResolvePodSetFailure(
 				failure.PodSetName,
@@ -918,9 +918,14 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		// status reads as Fit: AssignFlavors would stop at that group, with the PodSets
 		// behind it missing from the assignment.
 		rejected := sets.New[kueue.ResourceFlavorReference]()
+		groupFlavors := sets.New(resourceGroup.Flavors...)
 		for _, psID := range psIDs {
 			for fName := range a.wl.PlacementRejected[a.wl.Obj.Spec.PodSets[psID].Name] {
-				rejected.Insert(fName)
+				// A rejection of a flavor outside this group says nothing about the flavors
+				// the group can offer, so only the group's own flavors are skipped.
+				if groupFlavors.Has(fName) {
+					rejected.Insert(fName)
+				}
 			}
 		}
 		if combined := triedFlavors.Union(rejected); !combined.HasAll(resourceGroup.Flavors...) {

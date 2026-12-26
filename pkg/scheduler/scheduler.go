@@ -508,11 +508,21 @@ func (s *Scheduler) finishEntry(ctx context.Context, log logr.Logger, e *entry) 
 // it, and stops as soon as a pair repeats: that is the case where the scan has no flavor left to
 // reach, so the Workload keeps the assignment and the message the cycle started with rather than
 // reporting the last alternative's reason.
+//
+// The scan state has the lifetime of the retry, not of the Workload. Each recompute starts from the
+// state the cycle started with, so a rejection recorded for one PodSet cannot advance the scan for
+// a PodSet that already fit the flavor, and a give-up leaves no progress behind: a state that
+// still reports pending flavors keeps the Workload out of the inadmissible set
+// (see RequeueWorkload), which for a BestEffortFIFO ClusterQueue means it is pushed back to the
+// active heap every cycle and starves the Workloads behind it, and for a StrictFIFO one means the
+// next cycle skips the flavor it started with.
 func (s *Scheduler) retryPastRejectedFlavors(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot) {
 	if e.assignment.RepresentativeMode() != flavorassigner.NoFit || e.assignment.PlacementFailure == nil {
 		return
 	}
 	original, originalMessage := e.assignment, e.inadmissibleMsg
+	// The scan state the cycle started with. Every recompute below starts from a copy of it.
+	cycleScanState := original.FlavorScanState.Clone()
 	e.PlacementRejected = make(map[kueue.PodSetReference]sets.Set[kueue.ResourceFlavorReference])
 	defer func() { e.PlacementRejected = nil }()
 	for failure := e.assignment.PlacementFailure; failure != nil; failure = e.assignment.PlacementFailure {
@@ -525,6 +535,10 @@ func (s *Scheduler) retryPastRejectedFlavors(ctx context.Context, log logr.Logge
 		e.PlacementRejected[failure.PodSet].Insert(failure.Flavor)
 		log.V(3).Info("Re-computing the assignment as topology placement failed on a flavor",
 			"podSet", failure.PodSet, "flavor", failure.Flavor)
+		// Start the scan where the cycle did, with the rejections recorded so far on top of
+		// it, so this recompute cannot consume the scan progress of the one before it.
+		e.assignment.FlavorScanState = *cycleScanState.Clone()
+		e.FlavorScanState = &e.assignment.FlavorScanState
 		result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
 		if err != nil {
 			log.Error(err, "Failed to re-compute the assignment after a placement failure")
@@ -535,12 +549,13 @@ func (s *Scheduler) retryPastRejectedFlavors(ctx context.Context, log logr.Logge
 			return
 		}
 	}
-	// Keep the scan progress the retry recorded, so the next cycle still starts past the flavor
-	// that could not place the PodSet, and report the failure this cycle began with.
-	scanState := e.assignment.FlavorScanState
+	// Report the failure this cycle began with, and keep no scan progress: the rejections were
+	// recorded for this retry, and the flavor that failed placement is still recorded as tried
+	// from the scan before it, so carrying either into the next cycle would skip that flavor.
+	// The next cycle starts the scan over instead.
 	e.assignment = original
-	e.assignment.FlavorScanState = scanState
-	e.FlavorScanState = &e.assignment.FlavorScanState
+	e.assignment.FlavorScanState = workload.FlavorScanState{}
+	e.FlavorScanState = nil
 	e.inadmissibleMsg = originalMessage
 }
 
