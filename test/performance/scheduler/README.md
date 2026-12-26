@@ -251,3 +251,23 @@ default is used. For example:
 ```bash
 SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 SCALABILITY_REFILL_BUDGET=2 make run-tas-performance-scheduler
 ```
+
+### Preemption-heavy configs
+
+Three configs make preemption the dominant activity under Fair Sharing. Each runs 5 cohorts of 20 ClusterQueues
+with a cohort capacity of 400. Workloads run 2 s or longer, above the inadmissible requeue batch period.
+They have no `rangespec.yaml` or make target, and CI does not run them.
+
+| Config | Scenario |
+|---|---|
+| `configs/preemption-reclaim-burst` | Half of the ClusterQueues borrow the whole cohort, then the other half reclaims its nominal quota. |
+| `configs/preemption-fair-sharing` | All Workloads have the same priority. Two ClusterQueues borrow the whole cohort, then three waves of ClusterQueues arrive with demand above their nominal quota. |
+| `configs/preemption-high-priority-burst` | Low-priority Workloads fill nominal and borrowed quota, then high-priority Workloads arrive in every ClusterQueue. |
+
+```bash
+SCALABILITY_GENERATOR_CONFIG=$(pwd)/test/performance/scheduler/configs/preemption-reclaim-burst/generator.yaml \
+  SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
+  SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-performance-scheduler
+```
+
+The `num evictions` column of `wlStates.csv` gives the evictions of each Workload.
