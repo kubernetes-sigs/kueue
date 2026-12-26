@@ -46,6 +46,7 @@
     - [Unschedulable fallback of the DisaggregatedSet planner](#unschedulable-fallback-of-the-disaggregatedset-planner)
     - [Rollouts with <code>waitForPodsReady</code>](#rollouts-with-waitforpodsready)
   - [Interactions with Kueue features](#interactions-with-kueue-features)
+  - [MultiKueue](#multikueue)
   - [Observability](#observability)
   - [Test Plan](#test-plan)
     - [Prerequisite testing updates](#prerequisite-testing-updates)
@@ -53,6 +54,7 @@
     - [Integration tests](#integration-tests)
       - [Webhook tests](#webhook-tests)
       - [Controller tests](#controller-tests)
+      - [MultiKueue tests](#multikueue-tests)
     - [e2e tests](#e2e-tests)
   - [Graduation Criteria](#graduation-criteria)
     - [Alpha (v0.21)](#alpha-v021)
@@ -133,7 +135,6 @@ primitives.
 - Managing the child LWS objects of a managed DisaggregatedSet on their own. See
   [Handling of child objects](#handling-of-child-objects).
 - Partial admission inside a slice, or resizing one role of an admitted slice.
-- MultiKueue support in alpha.
 - Translating the DisaggregatedSet `placementPolicy` into TAS constraints in alpha.
 
 ## Proposal
@@ -1133,9 +1134,79 @@ Users avoid this in one of two ways:
 | `manageJobsWithoutQueueName` | A DisaggregatedSet without a queue name in a namespace that `managedJobsNamespaceSelector` selects is managed, as for other integrations. |
 | Partial admission | Not supported. A slice is admitted as a whole. |
 | Elastic jobs, `kueue.x-k8s.io/elastic-job` | Rejected, as for LWS. |
-| MultiKueue | Not supported in alpha. The Kueue DisaggregatedSet webhook does not reject a DisaggregatedSet whose ClusterQueue has a MultiKueue admission check, and the behavior of its slices is unspecified and not tested. Required for beta. |
+| MultiKueue | Supported since v0.22. Every slice of a DisaggregatedSet runs on the same worker cluster. See [MultiKueue](#multikueue). |
 | Dynamic Resource Allocation | No integration-specific handling, as for the other integrations without DRA-specific code. Not tested in alpha. |
 | LeaderWorkerSet, StatefulSet and Pod integrations | No changes. The Kueue LWS validating webhook still checks child LWS objects. See [Handling of child objects](#handling-of-child-objects). |
+
+### MultiKueue
+
+A DisaggregatedSet has one Workload per slice, but a single DisaggregatedSet on the
+worker cluster that all its slices share. The adapter follows the LWS adapter, which
+has the same shape with one Workload per group.
+
+**Dispatch.** The adapter reports the expected number of slice Workloads and the
+index of each, so the MultiKueue controller waits until every slice Workload exists,
+lets the one that reserved quota first select the worker, and sends the others to that
+worker. The lowest index wins when several slices reserved quota in the same second. A
+slice without quota therefore never blocks a slice that holds it, for example when the
+ClusterQueue has quota for one slice only. A slice that is added or re-admitted later
+follows the slices that already have a worker. Slices of one DisaggregatedSet never run
+on different workers.
+
+**Slices on the worker.** The remote DisaggregatedSet has all the slices of the
+local one, also while only some of them are admitted. It carries the
+`kueue.x-k8s.io/multikueue-origin` label and the UID of the local DisaggregatedSet in
+the `kueue.x-k8s.io/multikueue-origin-uid` annotation. The Kueue DisaggregatedSet
+reconciler on the worker names the slice Workloads after that UID, so that Pods join
+the Workloads that MultiKueue copied. It creates no Workloads itself, so the Pods of a
+slice that is not dispatched stay gated.
+
+The annotations in which the DisaggregatedSet controller of the manager records its own
+state, `disaggregatedset.x-k8s.io/revision-hash-version` and
+`disaggregatedset.x-k8s.io/max-unavailable`, are not copied. LWS installs a
+ValidatingAdmissionPolicy that rejects them from any other writer.
+
+**Removal of one slice.** Eviction, preemption or removal of a slice deletes only its
+remote Workload, and the pod-group reconciler on the worker stops its Pods. The
+remote DisaggregatedSet is deleted with the last slice that is admitted on, or
+nominated to, the worker. When the DisaggregatedSet is deleted while the worker is
+disconnected, the MultiKueue garbage collector deletes the remote one after the worker
+reconnects, unless another slice still has a Workload on the manager.
+
+**Recreation under the same name.** A remote DisaggregatedSet whose origin UID differs
+from the UID of the local one belongs to an earlier DisaggregatedSet. The adapter
+deletes it and creates a new one.
+
+**Changes of the spec.** The remote DisaggregatedSet outlives single slices, so the
+changes that the Kueue DisaggregatedSet webhook accepts are copied to it:
+
+- `slices` is always copied, for scaling up and down.
+- The rest of the spec, such as the role templates and the rollout strategy, is
+  copied while the `MultiKueueRemoteSpecSync` feature gate is enabled, which is the
+  default. It is copied in one patch together with `slices`. A new template then never
+  reaches the worker without the strategy that limits its rollout, and LWS accepts
+  an update that finishes a partial `Slices` canary and changes `slices`. The worker
+  then rolls out the change within the quota of each slice, as described in
+  [Rollouts](#rollouts).
+- Role `replicas` are not copied. They change only through zero, which deletes every
+  slice Workload and with them the remote DisaggregatedSet.
+
+When the worker rejects that patch, `slices` is patched on its own. A worker that
+rejects a patch keeps running the previous spec, and the manager logs the error.
+
+**Recovery.** When the pod-group reconciler on the worker finishes a remote slice
+Workload as `OutOfSync`, the MultiKueue controller sets the admission check of the
+slice to `Retry`, and the slice is dispatched again.
+
+**Status.** DisaggregatedSet has no `managedBy` field, so the DisaggregatedSet
+controller on the manager also creates Pods, which stay gated, and reports their
+status. The status of the remote DisaggregatedSet is therefore not copied, as for LWS
+and StatefulSet.
+
+**`waitForPodsReady`.** The Pods on the manager stay gated, so a slice never becomes
+ready there. With `waitForPodsReady` enabled on the manager, the slice is evicted after
+`timeout`, also when its Pods on the worker are ready. LWS and StatefulSet have the same
+limitation. `waitForPodsReady` can be enabled on the workers instead.
 
 ### Observability
 
@@ -1171,6 +1242,9 @@ to implement this enhancement.
 - PodSet construction, including a leader role with `size: 1` that produces no
   worker PodSet, per-slice Workload naming, webhook defaulting and validation,
   ownership-checked Pod adoption, and Pod labeling.
+- The MultiKueue adapter: creating and updating the remote DisaggregatedSet, and the
+  names, count and index of its slice Workloads. On a worker, the reconciler creates
+  no Workloads and names them after the manager UID.
 - The integration cannot be set up while the `DisaggregatedSetIntegration` feature
   gate is disabled, and listing the framework enables the pod integration.
 
@@ -1284,6 +1358,19 @@ In the controller suite, which runs the Kueue reconcilers, scheduler and webhook
   StatefulSet is gone, one test for each, while a Pod that fails the adoption
   checks with all owners present stays gated.
 
+##### MultiKueue tests
+
+In the MultiKueue suite:
+
+- every slice is dispatched to the worker of the first one, also when a slice with a
+  lower index has no quota yet;
+- deleting the DisaggregatedSet while the worker is disconnected deletes the remote
+  one after the worker reconnects;
+- evicting one slice keeps the remote DisaggregatedSet, and evicting the last one
+  deletes it;
+- scaling slices down and up, and every role to zero, reaches the worker;
+- a changed template reaches the worker.
+
 #### e2e tests
 
 In the extended suite:
@@ -1319,6 +1406,12 @@ In the TAS extended suite:
   shipped by the LWS project and the Kueue LWS webhook. This is the only coverage
   of the LWS project's webhook, which integration tests do not run.
 
+In the extended MultiKueue suite:
+
+- A DisaggregatedSet with two slices runs on one worker, while its Pods on the manager
+  stay gated. It is scaled down and up and rolls out a changed template there, and
+  deleting it removes the remote objects.
+
 ### Graduation Criteria
 
 #### Alpha (v0.21)
@@ -1334,7 +1427,8 @@ In the TAS extended suite:
 - The feature gate is enabled by default.
 - Feedback from at least one adopter running disaggregated inference, for example
   through llm-d.
-- A MultiKueue adapter for an object with several Workloads, one per slice.
+- A MultiKueue adapter for an object with several Workloads, one per slice. See
+  [MultiKueue](#multikueue).
 - A path to disable the integration without deleting DisaggregatedSets, so that
   `disable-supported` becomes `true`.
 - A slice Workload keeps only the DisaggregatedSet as its owner instead of every
@@ -1386,6 +1480,7 @@ In the TAS extended suite:
 ## Implementation History
 
 - 2026-10-20: KEP proposed.
+- 2026-12-25: MultiKueue support.
 
 ## Drawbacks
 

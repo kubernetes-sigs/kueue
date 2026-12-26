@@ -58,10 +58,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
@@ -72,6 +74,7 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -1651,15 +1654,25 @@ func TestConnectedMessageReportsLastingAdapterWatchFailures(t *testing.T) {
 func TestRemoteClientGC(t *testing.T) {
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace)
 	baseWlBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace).ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "test-uuid")
+	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
+	// The Workloads of a LeaderWorkerSet name it in annotations only on the worker.
+	baseGroupWlBuilder := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		Annotation(constants.JobOwnerGVKAnnotation, lwsGVK.String()).
+		Annotation(constants.JobOwnerNameAnnotation, "lws1")
+	remoteLWS := testingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		Obj()
 
 	cases := map[string]struct {
 		managersWorkloads []kueue.Workload
 		workersWorkloads  []kueue.Workload
 		managersJobs      []batchv1.Job
 		workersJobs       []batchv1.Job
+		workersLWS        []leaderworkersetv1.LeaderWorkerSet
 
 		wantWorkersWorkloads []kueue.Workload
 		wantWorkersJobs      []batchv1.Job
+		wantWorkersLWS       []leaderworkersetv1.LeaderWorkerSet
 		// wantQueuedCleanups lists the manager's workloads queued to have their remote
 		// objects removed from the worker.
 		wantQueuedCleanups []types.NamespacedName
@@ -1795,6 +1808,27 @@ func TestRemoteClientGC(t *testing.T) {
 					Obj(),
 			},
 		},
+		"the LeaderWorkerSet of missing workloads is deleted": {
+			workersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl0").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+				*baseGroupWlBuilder.Clone().Name("wl1").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+			},
+			workersLWS: []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
+		},
+		"the LeaderWorkerSet of a missing workload is kept for another workload": {
+			managersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl1").ClusterName("worker1").Obj(),
+			},
+			workersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl0").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+				*baseGroupWlBuilder.Clone().Name("wl1").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+			},
+			workersLWS: []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl1").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+			},
+			wantWorkersLWS: []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
+		},
 		"unrelated workers and jobs are not deleted": {
 			workersWorkloads: []kueue.Workload{
 				*baseWlBuilder.Clone().
@@ -1828,10 +1862,11 @@ func TestRemoteClientGC(t *testing.T) {
 			managerClient := manageBuilder.Build()
 
 			worker1Builder := getClientBuilder(ctx)
-			worker1Builder = worker1Builder.WithLists(&kueue.WorkloadList{Items: tc.workersWorkloads}, &batchv1.JobList{Items: tc.workersJobs})
+			worker1Builder = worker1Builder.WithLists(&kueue.WorkloadList{Items: tc.workersWorkloads}, &batchv1.JobList{Items: tc.workersJobs},
+				&leaderworkersetv1.LeaderWorkerSetList{Items: tc.workersLWS})
 			worker1Client := NewNeverCachingClient(worker1Builder.Build())
 
-			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job", "leaderworkerset.x-k8s.io/leaderworkerset"))
 			wlUpdateCh := make(chan event.TypedGenericEvent[workloadEvent], len(tc.workersWorkloads))
 			w1remoteClient := newRemoteClient(managerClient, wlUpdateCh, nil, nil, defaultOrigin, "worker1", adapters)
 			w1remoteClient.client = worker1Client
@@ -1870,6 +1905,14 @@ func TestRemoteClientGC(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantWorkersJobs, gotWorker1Job.Items, objCheckOpts...); diff != "" {
 				t.Errorf("unexpected worker's jobs (-want/+got):\n%s", diff)
+			}
+
+			gotWorker1LWS := &leaderworkersetv1.LeaderWorkerSetList{}
+			if err := worker1Client.List(ctx, gotWorker1LWS); err != nil {
+				t.Errorf("unexpected list worker's LeaderWorkerSets error: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantWorkersLWS, gotWorker1LWS.Items, objCheckOpts...); diff != "" {
+				t.Errorf("unexpected worker's LeaderWorkerSets (-want/+got):\n%s", diff)
 			}
 		})
 	}

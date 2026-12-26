@@ -40,9 +40,11 @@ integrations:
   - "deployment"
   - "statefulset"
   - "leaderworkerset.x-k8s.io/leaderworkerset"
+  - "disaggregatedset.x-k8s.io/disaggregatedset"
   - "sparkoperator.k8s.io/sparkapplication"
 featureGates:
   ConcurrentAdmission: true
+  DisaggregatedSetIntegration: true
   SparkApplicationIntegration: true
 tls:
   minVersion: "VersionTLS12"
