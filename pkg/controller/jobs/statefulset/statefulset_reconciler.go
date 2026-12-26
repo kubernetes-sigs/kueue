@@ -348,9 +348,9 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 
 	// Resync the pod set counts before the hold is released, otherwise a scale-up to a
 	// different size is re-admitted with the count captured at creation. The same applies
-	// to a deactivated workload, which is admitted after it is activated again. Neither
-	// holds a quota reservation, which is what makes spec.podSets mutable here.
-	if replicas > 0 && canScaleUpFromZero(wl) {
+	// to a deactivated workload, even if it is activated again before this reconcile.
+	// spec.podSets is mutable only while the workload holds no quota reservation.
+	if replicas > 0 && !workload.IsFinished(wl) && !workload.HasQuotaReservation(wl) {
 		desiredCounts := workload.PodSetsCounts{kueue.DefaultPodSetName: replicas}
 		if !desiredCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
 			workload.ApplyPodSetCounts(wl, desiredCounts)

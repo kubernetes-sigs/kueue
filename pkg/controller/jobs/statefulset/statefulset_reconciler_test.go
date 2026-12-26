@@ -198,6 +198,44 @@ func TestReconciler(t *testing.T) {
 				Active(false).
 				Condition(deactivated).Obj()},
 		},
+		"resume raises the replica count of a workload activated again before the reconcile": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(5).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(deactivated).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(deactivated).Obj()},
+		},
+		"resume lowers the replica count of a workload activated again before the reconcile": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(2).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(2).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(deactivated).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(deactivated).Obj()},
+		},
 		"resume keeps the replica count of a deactivated workload that still holds quota": {
 			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
 			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
@@ -1884,13 +1922,13 @@ func TestReconciler(t *testing.T) {
 			},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").
-					PodSets(*indexedSinglePodSet.Obj()).
+					PodSets(*indexedPodSet.Obj()).
 					Queue("queue").
 					Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload(GetWorkloadName("", "sts"), "ns").
-					PodSets(*indexedSinglePodSet.Obj()).
+					PodSets(*indexedPodSet.Obj()).
 					Queue("queue").
 					OwnerReference(gvk, "sts", "sts-uid").
 					Annotation(controllerconstants.JobOwnerGVKAnnotation, gvk.String()).

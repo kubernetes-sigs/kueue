@@ -84,7 +84,8 @@ Then set `spec.replicas` to `5`.
 
 A deactivated Workload (`spec.active` is `false`) does not get the reason `OnHold`.
 You can scale up once it holds no quota, that is, when its `QuotaReserved` condition is not `True`.
-The Workload stays deactivated, so set its `spec.active` to `true` to let Kueue admit the new Pods.
+The Workload stays deactivated. Wait until its `spec.podSets[0].count` matches the new `spec.replicas`,
+then set its `spec.active` to `true` to let Kueue admit the new Pods.
 
 ### d. Updating the Pod template
 
