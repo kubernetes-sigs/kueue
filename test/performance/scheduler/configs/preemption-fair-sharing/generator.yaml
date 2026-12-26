@@ -1,0 +1,68 @@
+# Preemption-heavy: Fair Sharing preemption.
+# All Workloads have the same priority. Two ClusterQueues per cohort start
+# first and borrow the whole cohort; three waves of ClusterQueues arrive later
+# with demand above their nominal quota, so Fair Sharing keeps rebalancing.
+# 5 cohorts x 20 ClusterQueues, cohort capacity 400. 16,000 Workloads.
+cohorts:
+  - className: cohort
+    count: 5
+    queuesSets:
+    - className: early
+      count: 2
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 250
+        creationIntervalMs: 10
+        workloads:
+        - className: early
+          runtimeMs: 3000
+          priority: 100
+          request: 4
+    - className: wave1
+      count: 6
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 150
+        initialDelayMs: 2000
+        creationIntervalMs: 10
+        workloads:
+        - className: wave1
+          runtimeMs: 2000
+          priority: 100
+          request: 4
+    - className: wave2
+      count: 6
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 150
+        initialDelayMs: 5000
+        creationIntervalMs: 10
+        workloads:
+        - className: wave2
+          runtimeMs: 2000
+          priority: 100
+          request: 4
+    - className: wave3
+      count: 6
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 150
+        initialDelayMs: 8000
+        creationIntervalMs: 10
+        workloads:
+        - className: wave3
+          runtimeMs: 2000
+          priority: 100
+          request: 4

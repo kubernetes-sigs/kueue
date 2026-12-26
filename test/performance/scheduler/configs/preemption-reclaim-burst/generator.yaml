@@ -1,0 +1,37 @@
+# Preemption-heavy: reclaim burst.
+# Borrowers fill the whole cohort with long-running Workloads, then the other
+# half of the ClusterQueues wake up and reclaim their nominal quota.
+# 5 cohorts x 20 ClusterQueues, cohort capacity 400. 17,500 Workloads.
+cohorts:
+  - className: cohort
+    count: 5
+    queuesSets:
+    - className: borrower
+      count: 10
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 150
+        creationIntervalMs: 10
+        workloads:
+        - className: borrowed
+          runtimeMs: 3000
+          priority: 100
+          request: 4
+    - className: reclaimer
+      count: 10
+      nominalQuota: 20
+      borrowingLimit: 380
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 200
+        initialDelayMs: 3000
+        creationIntervalMs: 20
+        workloads:
+        - className: reclaim
+          runtimeMs: 3000
+          priority: 100
+          request: 2

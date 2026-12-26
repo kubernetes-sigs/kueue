@@ -1,0 +1,30 @@
+# Preemption-heavy: high-priority burst.
+# Low-priority fillers occupy nominal and borrowed quota, then high-priority
+# Workloads arrive in every ClusterQueue and preempt them.
+# 5 cohorts x 20 ClusterQueues, cohort capacity 400. 23,000 Workloads.
+cohorts:
+  - className: cohort
+    count: 5
+    queuesSets:
+    - className: cq
+      count: 20
+      nominalQuota: 20
+      borrowingLimit: 60
+      reclaimWithinCohort: Any
+      withinClusterQueue: LowerPriority
+      workloadsSets:
+      - count: 200
+        creationIntervalMs: 20
+        workloads:
+        - className: filler
+          runtimeMs: 3000
+          priority: 10
+          request: 1
+      - count: 30
+        initialDelayMs: 3000
+        creationIntervalMs: 200
+        workloads:
+        - className: high
+          runtimeMs: 3000
+          priority: 200
+          request: 10
