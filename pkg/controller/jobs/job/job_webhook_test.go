@@ -1050,6 +1050,15 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 			wantValidationErrs: nil,
 		},
+		"rejects adding an empty job-min-parallelism annotation": {
+			oldJob: testingutil.MakeJob("job", "default").Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				SetAnnotation(JobMinParallelismAnnotation, "").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(minPodsCountAnnotationsPath, "", `strconv.ParseInt: parsing "": invalid syntax`),
+			},
+		},
 		"validates kueue.x-k8s.io/job-min-parallelism annotation value (bad format)": {
 			oldJob: testingutil.MakeJob("job", "default").
 				Parallelism(4).
