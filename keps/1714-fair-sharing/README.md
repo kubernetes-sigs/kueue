@@ -13,6 +13,7 @@
   - [Risks and Mitigations](#risks-and-mitigations)
     - [Borrowed capacity is kept until the borrower finishes](#borrowed-capacity-is-kept-until-the-borrower-finishes)
     - [The name can be read as &quot;do not preempt&quot;](#the-name-can-be-read-as-do-not-preempt)
+    - [<code>ReclaimOnly</code> can preempt more workloads than needed](#reclaimonly-can-preempt-more-workloads-than-needed)
 - [Design Details](#design-details)
   - [Nominal-first admission ordering](#nominal-first-admission-ordering)
   - [Share value function and weights](#share-value-function-and-weights)
