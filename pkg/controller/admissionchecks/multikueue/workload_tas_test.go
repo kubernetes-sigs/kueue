@@ -135,7 +135,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 		wantEvents       []utiltesting.EventRecord
 		wantWorkload     *kueue.Workload
 	}{
-		"Pending DelayedTopologyRequest and Pending AC transition to Ready in one write": {
+		"admission check and delayed topology request are Pending, both become Ready in one write": {
 			localWorkload: baseLocalWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				AdmissionCheck(kueue.AdmissionCheckState{
@@ -156,7 +156,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
 				Obj(),
 		},
-		"already Ready DelayedTopologyRequest with local nil TopologyAssignment and TAS worker issues zero writes": {
+		"admission check and delayed topology request are Ready, nothing is written": {
 			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
@@ -173,7 +173,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				AdmittedAt(true, now).
 				Obj(),
 		},
-		"non-TAS manager with nil DelayedTopologyRequest and TAS worker issues zero writes": {
+		"manager has no delayed topology request but worker assigns a topology, nothing is written": {
 			localWorkload: baseReadyLocalWl.Clone().
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 				AdmittedAt(true, now).
@@ -187,7 +187,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				AdmittedAt(true, now).
 				Obj(),
 		},
-		"remote without TopologyAssignment transitions Pending AC to Ready and leaves Pending DelayedTopologyRequest unchanged": {
+		"worker assigns no topology, admission check becomes Ready and delayed topology request stays Pending": {
 			localWorkload: baseLocalWl.Clone().
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:               "ac1",
@@ -205,7 +205,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				ReserveQuotaAt(singlePodSetPendingAdmission.DeepCopy(), now).
 				Obj(),
 		},
-		"multi-PodSet with two Pending updates only the one with remote TopologyAssignment in one write": {
+		"worker assigns a topology to one of two PodSets, its delayed topology request becomes Ready and the other stays Pending": {
 			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(multiTASPodSets...).
 				ReserveQuotaAt(
@@ -253,7 +253,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				).
 				Obj(),
 		},
-		"multi-PodSet with non-TAS PodSet and Pending TAS PodSet updates only TAS PodSet in one write": {
+		"worker assigns a topology to both PodSets, only the existing delayed topology request becomes Ready": {
 			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(mixedTASPodSets...).
 				ReserveQuotaAt(
