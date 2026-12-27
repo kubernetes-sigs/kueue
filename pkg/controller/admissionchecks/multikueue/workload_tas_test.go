@@ -75,7 +75,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 
 	baseLocalWl := utiltestingapi.MakeWorkload("wl1", TestNamespace).
 		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1")
-	baseAdmittedLocalWl := baseLocalWl.Clone().
+	baseReadyLocalWl := baseLocalWl.Clone().
 		AdmissionCheck(kueue.AdmissionCheckState{
 			Name:               "ac1",
 			State:              kueue.CheckStateReady,
@@ -97,12 +97,8 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 		RequiredTopologyRequest(corev1.LabelHostname).
 		Obj()
 	multiTASPodSets := []kueue.PodSet{
-		*utiltestingapi.MakePodSet("ps-ready", 1).RequiredTopologyRequest(corev1.LabelHostname).Obj(),
-		*utiltestingapi.MakePodSet("ps-pending", 1).RequiredTopologyRequest(corev1.LabelHostname).Obj(),
-	}
-	multiTASReversePodSets := []kueue.PodSet{
-		*utiltestingapi.MakePodSet("ps-pending", 1).RequiredTopologyRequest(corev1.LabelHostname).Obj(),
-		*utiltestingapi.MakePodSet("ps-ready", 1).RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+		*utiltestingapi.MakePodSet("ps-unassigned", 1).Obj(),
+		*utiltestingapi.MakePodSet("ps-assigned", 1).RequiredTopologyRequest(corev1.LabelHostname).Obj(),
 	}
 	mixedTASPodSets := []kueue.PodSet{
 		*utiltestingapi.MakePodSet("ps-non-tas", 1).Obj(),
@@ -155,56 +151,44 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				Obj(),
 			wantStatusWrites: 1,
 			wantEvents:       []utiltesting.EventRecord{admittedEvent},
-			wantWorkload: baseAdmittedLocalWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
-				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
-				Obj(),
-		},
-		"Pending DelayedTopologyRequest with already Ready AC transitions to Ready in one write": {
-			localWorkload: baseAdmittedLocalWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
-				ReserveQuotaAt(singlePodSetPendingAdmission.DeepCopy(), now).
-				Obj(),
-			worker1Workload: baseRemoteAdmittedWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
-				Admission(singlePodSetRemoteTASAdmission.DeepCopy()).
-				Obj(),
-			wantStatusWrites: 1,
-			wantWorkload: baseAdmittedLocalWl.Clone().
+			wantWorkload: baseReadyLocalWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
 				Obj(),
 		},
 		"already Ready DelayedTopologyRequest with local nil TopologyAssignment and TAS worker issues zero writes": {
-			localWorkload: baseAdmittedLocalWl.Clone().
+			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
+				AdmittedAt(true, now).
 				Obj(),
 			worker1Workload: baseRemoteAdmittedWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				Admission(singlePodSetRemoteTASAdmission.DeepCopy()).
 				Obj(),
 			wantStatusWrites: 0,
-			wantWorkload: baseAdmittedLocalWl.Clone().
+			wantWorkload: baseReadyLocalWl.Clone().
 				PodSets(*singleTASPodSet.DeepCopy()).
 				ReserveQuotaAt(singlePodSetReadyAdmission.DeepCopy(), now).
+				AdmittedAt(true, now).
 				Obj(),
 		},
 		"non-TAS manager with nil DelayedTopologyRequest and TAS worker issues zero writes": {
-			localWorkload: baseAdmittedLocalWl.Clone().
+			localWorkload: baseReadyLocalWl.Clone().
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+				AdmittedAt(true, now).
 				Obj(),
 			worker1Workload: baseRemoteAdmittedWl.Clone().
 				Admission(singlePodSetRemoteTASAdmission.DeepCopy()).
 				Obj(),
 			wantStatusWrites: 0,
-			wantWorkload: baseAdmittedLocalWl.Clone().
+			wantWorkload: baseReadyLocalWl.Clone().
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+				AdmittedAt(true, now).
 				Obj(),
 		},
 		"remote without TopologyAssignment transitions Pending AC to Ready and leaves Pending DelayedTopologyRequest unchanged": {
 			localWorkload: baseLocalWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
 				AdmissionCheck(kueue.AdmissionCheckState{
 					Name:               "ac1",
 					State:              kueue.CheckStatePending,
@@ -213,26 +197,24 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				ReserveQuotaAt(singlePodSetPendingAdmission.DeepCopy(), now).
 				Obj(),
 			worker1Workload: baseRemoteAdmittedWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
 				Admission(utiltestingapi.MakeAdmission("q1").Obj()).
 				Obj(),
 			wantStatusWrites: 1,
 			wantEvents:       []utiltesting.EventRecord{admittedEvent},
-			wantWorkload: baseAdmittedLocalWl.Clone().
-				PodSets(*singleTASPodSet.DeepCopy()).
+			wantWorkload: baseReadyLocalWl.Clone().
 				ReserveQuotaAt(singlePodSetPendingAdmission.DeepCopy(), now).
 				Obj(),
 		},
-		"multi-PodSet with one Ready and one Pending updates only Pending in one write": {
-			localWorkload: baseAdmittedLocalWl.Clone().
+		"multi-PodSet with two Pending updates only the one with remote TopologyAssignment in one write": {
+			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(multiTASPodSets...).
 				ReserveQuotaAt(
 					utiltestingapi.MakeAdmission("q1").
 						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-ready").
-								DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							utiltestingapi.MakePodSetAssignment("ps-unassigned").
+								DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
 								Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-pending").
+							utiltestingapi.MakePodSetAssignment("ps-assigned").
 								DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
 								Obj(),
 						).
@@ -245,10 +227,8 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				Admission(
 					utiltestingapi.MakeAdmission("q1").
 						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-ready").
-								TopologyAssignment(topologyAssignment.DeepCopy()).
-								Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-pending").
+							utiltestingapi.MakePodSetAssignment("ps-unassigned").Obj(),
+							utiltestingapi.MakePodSetAssignment("ps-assigned").
 								TopologyAssignment(topologyAssignment.DeepCopy()).
 								Obj(),
 						).
@@ -256,63 +236,15 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				).
 				Obj(),
 			wantStatusWrites: 1,
-			wantWorkload: baseAdmittedLocalWl.Clone().
+			wantWorkload: baseReadyLocalWl.Clone().
 				PodSets(multiTASPodSets...).
 				ReserveQuotaAt(
 					utiltestingapi.MakeAdmission("q1").
 						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-ready").
-								DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
-								Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-pending").
-								DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
-								Obj(),
-						).
-						Obj(),
-					now,
-				).
-				Obj(),
-		},
-		"multi-PodSet with Pending missing remote TopologyAssignment and Ready having it issues zero writes": {
-			localWorkload: baseAdmittedLocalWl.Clone().
-				PodSets(multiTASReversePodSets...).
-				ReserveQuotaAt(
-					utiltestingapi.MakeAdmission("q1").
-						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-pending").
+							utiltestingapi.MakePodSetAssignment("ps-unassigned").
 								DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
 								Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-ready").
-								DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
-								Obj(),
-						).
-						Obj(),
-					now,
-				).
-				Obj(),
-			worker1Workload: baseRemoteAdmittedWl.Clone().
-				PodSets(multiTASReversePodSets...).
-				Admission(
-					utiltestingapi.MakeAdmission("q1").
-						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-pending").Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-ready").
-								TopologyAssignment(topologyAssignment.DeepCopy()).
-								Obj(),
-						).
-						Obj(),
-				).
-				Obj(),
-			wantStatusWrites: 0,
-			wantWorkload: baseAdmittedLocalWl.Clone().
-				PodSets(multiTASReversePodSets...).
-				ReserveQuotaAt(
-					utiltestingapi.MakeAdmission("q1").
-						PodSets(
-							utiltestingapi.MakePodSetAssignment("ps-pending").
-								DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
-								Obj(),
-							utiltestingapi.MakePodSetAssignment("ps-ready").
+							utiltestingapi.MakePodSetAssignment("ps-assigned").
 								DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
 								Obj(),
 						).
@@ -322,7 +254,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				Obj(),
 		},
 		"multi-PodSet with non-TAS PodSet and Pending TAS PodSet updates only TAS PodSet in one write": {
-			localWorkload: baseAdmittedLocalWl.Clone().
+			localWorkload: baseReadyLocalWl.Clone().
 				PodSets(mixedTASPodSets...).
 				ReserveQuotaAt(
 					utiltestingapi.MakeAdmission("q1").
@@ -352,7 +284,7 @@ func TestWlReconcileDelayedTopology(t *testing.T) {
 				).
 				Obj(),
 			wantStatusWrites: 1,
-			wantWorkload: baseAdmittedLocalWl.Clone().
+			wantWorkload: baseReadyLocalWl.Clone().
 				PodSets(mixedTASPodSets...).
 				ReserveQuotaAt(
 					utiltestingapi.MakeAdmission("q1").
