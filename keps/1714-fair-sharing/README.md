@@ -272,6 +272,16 @@ It also still preempts inside the preemptor's ClusterQueue when `withinClusterQu
 The configuration reference has to say both next to the value, so an administrator does not read the name as disabling preemption.
 `reclaimWithinCohort: Never` is what disables cross-ClusterQueue reclaim.
 
+#### `ReclaimOnly` can preempt more workloads than needed
+
+`ReclaimOnly` visits candidates farthest first and restarts from the farthest LeastCommonAncestor after each target.
+It does not look for the smallest set of preemptions that lets the incoming workload in.
+In the nested example under [Order of candidates](#order-of-candidates), preempting only `T` frees 6 CPU, and with the 2 CPU already free `P` fits in the 8 CPU it requests.
+The rules still preempt `S` first, because `t` is not a reclaim target while `cohort-c` would exceed its subtree nominal quota, and then preempt `T`.
+`S` is evicted even though `P` did not need it.
+The fill back step can put a target back only when the remaining targets still pass the nominal-quota checks, and `T` is a valid reclaim only while `S` stays preempted, so `S` is not put back.
+A later improvement could try dropping earlier targets when a later one frees enough on its own.
+
 
 ## Design Details
 
@@ -530,10 +540,9 @@ Removing `fairSharing` from the configuration turns Fair Sharing off, including 
 Kueue reads the configuration at startup, so a change applies when kueue-controller-manager restarts.
 
 The `FairSharingReclaimOnly` feature gate (Alpha since v0.22, disabled by default) controls whether `["ReclaimOnly"]` is accepted.
-With the gate disabled, or in a version that does not accept the value, `["ReclaimOnly"]` is rejected: `config.Validate` fails and kueue-controller-manager exits without starting.
+With the gate disabled, or in a version that does not accept the value, `["ReclaimOnly"]` is rejected: configuration validation fails and kueue-controller-manager exits without starting.
 Remove `ReclaimOnly` from the configuration, or replace the list with one of the share-based lists above, before disabling the gate or rolling back to such a version.
 The gate only affects configuration validation, so enabling or disabling it needs a restart of kueue-controller-manager, like any configuration change.
-The strategy is Alpha because it may be deprecated once Configurable Preemptions covers Fair Sharing.
 
 #### Handling
 
@@ -636,6 +645,7 @@ In the example above, `T` is a valid reclaim only while `S` stays preempted, so 
 | `LessThanOrEqualToFinalShare`, `LessThanInitialShare` | Not evaluated. A list that also contains `ReclaimOnly` is rejected at startup. |
 | `FairSharingPreemptWithinNominal` | Ignored. The nominal-quota check always runs. Turning the gate off does not switch `ReclaimOnly` to share comparison. |
 | `FairSharingVerifyFinalTargets` | Ignored. The final target set is always checked, including while dropping targets. |
+| `FairSharingPreemptWithinClusterQueueFallback` | Still applies (Beta, on by default since v0.21). When the final check rejects the targets, the same search is retried over the candidates in the preemptor's own ClusterQueue. Because `ReclaimOnly` always runs the final check, this does not depend on `FairSharingVerifyFinalTargets`. |
 | `FairSharingReevaluatePreemptionCandidates` | Ignored. The restart from the farthest LeastCommonAncestor is unconditional. |
 | `ConfigurablePreemptions` | When the gate is enabled and the ClusterQueue references a `PreemptionConfig`, those rules still run after `ReclaimOnly` candidates are exhausted. They can preempt workloads that `ReclaimOnly` would keep. |
 
@@ -766,8 +776,8 @@ The comparison has no single answer in that case.
 ### Configurable Preemptions instead of a new value
 
 [KEP-13396](../13396-configurable-preemptions/README.md) is still Alpha and does not cover reclaim or Fair Sharing.
-That coverage is not planned for v0.21.
-Waiting for it leaves Story 4 unconfigurable on the API that already selects the share strategies.
+That coverage is planned for v0.22 at the earliest, and it may not be released in time for clusters that need Story 4.
+`ReclaimOnly` is the short-term option: waiting for Configurable Preemptions would leave Story 4 unconfigurable on the API that already selects the share strategies.
 `ReclaimOnly` is that selection.
 Once Configurable Preemptions can express "Fair Sharing admission, reclaim only", this value can be revisited.
 Matching the behavior still requires the farthest-first order, not only a filter on the existing highest-share order.
