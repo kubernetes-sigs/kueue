@@ -62,7 +62,7 @@ import (
 
 const (
 	// admissionCheckAnnotationKey records which AdmissionCheck a CapacityBuffer
-	// and its PodTemplate were created for. It is an annotation because an
+	// was created for. It is an annotation because an
 	// AdmissionCheck name can be longer than a label value allows. Buffers created
 	// by Kueue v0.21 have a label with the same key instead, see bufferCheck.
 	admissionCheckAnnotationKey = "kueue.x-k8s.io/capacity-buffer-admission-check"

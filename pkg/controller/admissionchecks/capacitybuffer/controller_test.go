@@ -93,18 +93,31 @@ func makeCapacityBuffer(name, check, podSet string, created time.Time, condition
 	}
 }
 
+// capacityBufferWrapper wraps a CapacityBuffer for test fixtures.
+type capacityBufferWrapper struct {
+	autoscaling.CapacityBuffer
+}
+
+func wrapCapacityBuffer(cb *autoscaling.CapacityBuffer) *capacityBufferWrapper {
+	return &capacityBufferWrapper{*cb}
+}
+
 // withCheckLabel moves the check from the annotation to a label, as on buffers
 // created by Kueue v0.21.
-func withCheckLabel(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
-	cb.Labels[admissionCheckAnnotationKey] = cb.Annotations[admissionCheckAnnotationKey]
-	delete(cb.Annotations, admissionCheckAnnotationKey)
-	return cb
+func (w *capacityBufferWrapper) withCheckLabel() *capacityBufferWrapper {
+	w.Labels[admissionCheckAnnotationKey] = w.Annotations[admissionCheckAnnotationKey]
+	delete(w.Annotations, admissionCheckAnnotationKey)
+	return w
 }
 
 // withoutCheck drops the check annotation.
-func withoutCheck(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer {
-	delete(cb.Annotations, admissionCheckAnnotationKey)
-	return cb
+func (w *capacityBufferWrapper) withoutCheck() *capacityBufferWrapper {
+	delete(w.Annotations, admissionCheckAnnotationKey)
+	return w
+}
+
+func (w *capacityBufferWrapper) obj() *autoscaling.CapacityBuffer {
+	return &w.CapacityBuffer
 }
 
 // reservedAt sets when the workload reserved quota, which the timeout is measured from.
@@ -703,7 +716,7 @@ func TestReconcile(t *testing.T) {
 			workload: baseWorkload.Clone().Obj(),
 			config:   gpuConfig,
 			buffers: []*autoscaling.CapacityBuffer{
-				withCheckLabel(makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity))),
+				wrapCapacityBuffer(makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity))).withCheckLabel().obj(),
 			},
 			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
 			wantTransitioned: true,
@@ -714,7 +727,7 @@ func TestReconcile(t *testing.T) {
 			config:   gpuConfig,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
-				withoutCheck(makeCapacityBuffer(CapacityBufferName("wl", "unknown-check", "trainer"), "unknown-check", "trainer", now)),
+				wrapCapacityBuffer(makeCapacityBuffer(CapacityBufferName("wl", "unknown-check", "trainer"), "unknown-check", "trainer", now)).withoutCheck().obj(),
 			},
 			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
 			wantTransitioned: true,
