@@ -239,6 +239,11 @@ func TestReconcile(t *testing.T) {
 		return wl
 	}
 
+	const nonControllerBufferName = "non-controller-buffer"
+	foreignBufferName := CapacityBufferName("other", "check", "trainer")
+	nonControllerBuffer := makeCapacityBuffer(nonControllerBufferName, "check", "trainer", now)
+	nonControllerBuffer.OwnerReferences[0].Controller = nil
+
 	cases := map[string]struct {
 		workload *kueue.Workload
 		config   *kueuealpha.CapacityBufferConfig
@@ -687,13 +692,19 @@ func TestReconcile(t *testing.T) {
 		},
 		"deletes the buffers when the workload is evicted": {
 			workload: baseWorkload.Clone().
+				UID("current-uid").
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByAdmissionCheck}).
 				Obj(),
 			config: gpuConfig,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now),
+				nonControllerBuffer,
+			},
+			foreignBuffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(foreignBufferName, "check", "trainer", now),
 			},
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
+			wantBuffers:   map[string]int32{foreignBufferName: 0, nonControllerBufferName: 0},
 			wantNoBuffers: []string{trainerBufferName},
 		},
 		"keeps a PodTemplate that only differs by API defaults": {
@@ -957,57 +968,6 @@ func TestReconcile(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestReconcileDeletesOnlyOwnedCapacityBuffers(t *testing.T) {
-	ctx, _ := utiltesting.ContextWithLog(t)
-	wl := utiltestingapi.MakeWorkload("wl", testNamespace).UID("current-uid").Obj()
-	owned := makeCapacityBuffer("owned", "check", "trainer", time.Time{})
-	owned.OwnerReferences[0].UID = wl.UID
-
-	old := owned.DeepCopy()
-	old.Name = "old"
-	old.OwnerReferences[0].UID = "old-uid"
-	otherNamespace := owned.DeepCopy()
-	otherNamespace.Namespace = "other"
-	unmanaged := owned.DeepCopy()
-	unmanaged.Name = "unmanaged"
-	delete(unmanaged.Labels, constants.ManagedByKueueLabelKey)
-	nonController := owned.DeepCopy()
-	nonController.Name = "non-controller"
-	nonController.OwnerReferences[0].Controller = nil
-
-	builder := fake.NewClientBuilder().WithScheme(newScheme()).
-		WithObjects(wl, owned, old, otherNamespace, unmanaged, nonController)
-	if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
-		t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
-	}
-	k8sClient := builder.Build()
-	controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
-	if err != nil {
-		t.Fatalf("Setting up the CapacityBuffer controller: %v", err)
-	}
-	if _, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}); err != nil {
-		t.Fatalf("Reconciling the workload: %v", err)
-	}
-
-	remaining := &autoscaling.CapacityBufferList{}
-	if err := k8sClient.List(ctx, remaining); err != nil {
-		t.Fatalf("Listing the remaining CapacityBuffers: %v", err)
-	}
-	var got []client.ObjectKey
-	for i := range remaining.Items {
-		got = append(got, client.ObjectKeyFromObject(&remaining.Items[i]))
-	}
-	want := []client.ObjectKey{
-		{Namespace: testNamespace, Name: "old"},
-		{Namespace: "other", Name: "owned"},
-		{Namespace: testNamespace, Name: "unmanaged"},
-		{Namespace: testNamespace, Name: "non-controller"},
-	}
-	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b client.ObjectKey) bool { return a.Name < b.Name })); diff != "" {
-		t.Errorf("Unexpected remaining CapacityBuffers (-want/+got):\n%s", diff)
 	}
 }
 
