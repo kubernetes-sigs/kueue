@@ -1369,6 +1369,23 @@ func TestValidateUpdate(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlices: true,
 			},
 		},
+		"rejects adding an empty partial preemption floor": {
+			oldJob: testingutil.MakeJob("job", "default").Queue("queue").Obj(),
+			newJob: testingutil.MakeJob("job", "default").Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, "", "must be a non-negative integer"),
+			},
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"ignores an empty partial preemption floor when disabled": {
+			oldJob: testingutil.MakeJob("job", "default").Queue("queue").Obj(),
+			newJob: testingutil.MakeJob("job", "default").Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
+		},
 		"changing the partial preemption floor to an invalid value is rejected on update": {
 			oldJob: testingutil.MakeJob("job", "default").
 				Queue("queue").
