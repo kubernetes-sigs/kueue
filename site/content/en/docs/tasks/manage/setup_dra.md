@@ -503,11 +503,14 @@ Kueue rounds capacity requests according to the device's `RequestPolicy`:
 |---------------|----------|
 | `ValidValues` | Rounds up to the smallest valid value >= request |
 | `ValidRange` with `Step` | Rounds up to `Min + n*Step` |
-| `ValidRange` without `Step` | Rounds up to `Min` if below; errors if exceeds `Max` |
+| `ValidRange` without `Step` | Rounds up to `Min` if below it and skips the device if the request exceeds `Max` |
 | No policy | Uses request as-is |
 
-If the rounded value exceeds `Max` or all valid values, the workload is
-marked inadmissible.
+If the rounded value exceeds `Max` or all valid values, Kueue skips that
+device. Other devices, including those from another driver, can still serve
+the request. Kueue marks the Workload inadmissible without a timer retry only
+when enough devices match, all refuse the same requested dimension, and
+there is no retryable error such as missing capacity data.
 
 If the Kubernetes `DRAFractionalCapacityRange` feature gate is enabled,
 kube-scheduler aligns a fractional `ValidRange` in milli units, while Kueue

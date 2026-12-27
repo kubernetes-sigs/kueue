@@ -267,8 +267,33 @@ type driverCharge struct {
 	errs      field.ErrorList
 }
 
+// servesCapacityRequests reports whether the device publishes every requested
+// capacity and its RequestPolicy accepts the amount.
+func servesCapacityRequests(dev *resourcev1.Device, exactly *resourcev1.ExactDeviceRequest) bool {
+	if exactly.Capacity == nil {
+		return true
+	}
+	for name, q := range exactly.Capacity.Requests {
+		dim, ok := dev.Capacity[name]
+		if !ok {
+			return false
+		}
+		if _, err := chargeForDevice(dim, &q); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.ExactDeviceRequest, reqPath *field.Path) driverCharge {
-	usable := m.candidates
+	usable := sets.New[deviceID]()
+	for _, source := range m.sources {
+		for _, dev := range source.devices {
+			if servesCapacityRequests(dev.Device, exactly) {
+				usable.Insert(dev.id)
+			}
+		}
+	}
 	result := driverCharge{refused: sets.New[resourcev1.QualifiedName]()}
 	charges := make([]capacitySourceCharge, 0, len(m.sources))
 	var missing field.ErrorList
@@ -291,13 +316,6 @@ func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.Ex
 				}
 			}
 			continue
-		}
-		if explicit != nil {
-			for id := range usable {
-				if _, ok := charge.rounded[id]; !ok {
-					usable.Delete(id)
-				}
-			}
 		}
 		charges = append(charges, charge)
 	}

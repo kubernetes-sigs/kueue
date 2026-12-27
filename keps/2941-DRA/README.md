@@ -2080,12 +2080,10 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
      `ValidRange` rounds up to `Min` if below, aligns to `Min + n*Step`
      if `Step` is set. If the rounded value exceeds `Max` or all valid
      values, the device is skipped (it cannot satisfy the request)
-   - A device counts only if it satisfies every explicitly requested dimension tracked
-     for its driver. A device that lacks a requested dimension or whose policy refuses
-     it contributes no charge, even for dimensions it can satisfy.
-   - For an omitted dimension, a device can count even if the source does not select it
-     or the device lacks that dimension. If a usable driver has no matching device or
-     no capacity data for that source, Kueue retries with backoff to avoid undercharging.
+   - A device counts only if it publishes every requested capacity and its `RequestPolicy`
+     accepts the amount. Each source charges only the counted devices it selects.
+   - If a usable driver has no matching device or no capacity data for a source of an
+     omitted dimension, Kueue retries with backoff to avoid undercharging.
 8. Takes the largest rounded charge per source among devices that can serve the request
    and multiplies it by `count` using saturating arithmetic (capped at `MaxInt64`).
 9. Groups the capacity sources from all mappings for the DeviceClass by driver, even
@@ -2178,10 +2176,12 @@ inadmissible workload requeuing. No new controller logic is needed.
   This is consistent with how `deviceClassMappings` does not validate DeviceClass
   existence at config load time.
 - At runtime: Kueue checks the number of matching devices before applying request
-  policies. If enough devices match but every driver refuses the same requested
-  dimension under its `RequestPolicy`, Kueue marks the Workload inadmissible
-  without a timer retry. For a shortage of matching or usable devices, including
-  devices that refuse different dimensions, Kueue retries with backoff.
+  policies. If enough devices match and all refuse the same requested dimension
+  under their `RequestPolicy`, Kueue marks the Workload inadmissible without a
+  timer retry unless there is also a retryable error. For example, if the only
+  device refuses `x` and lacks the requested capacity `y`, Kueue retries with
+  backoff. It also retries when too few devices match or devices refuse different
+  dimensions.
 - `KueueDRAIntegrationConsumableCapacity` requires `KueueDRAIntegration` to be enabled.
   Validated at startup in `pkg/config/validation.go`.
 
