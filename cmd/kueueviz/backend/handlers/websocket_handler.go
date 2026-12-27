@@ -55,11 +55,11 @@ const (
 	tokenValidationTimeout = 5 * time.Second
 )
 
-// secondaryWatch is cluster-wide unless the socket filters notifications to
-// a specific object. In that case, authorize the same key as the filter.
 type secondaryWatch struct {
 	gvk schema.GroupVersionKind
 	gvr schema.GroupVersionResource
+	// key limits the watch authorization to one object. Set it only when the
+	// socket filter drops notifications for every other object.
 	key cache.ObjectName
 }
 
