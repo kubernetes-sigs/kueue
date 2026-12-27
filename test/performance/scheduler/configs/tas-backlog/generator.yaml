@@ -1,0 +1,90 @@
+# Refill without topology contention: the control for tas-contended.
+#
+# One deep ClusterQueue holds the whole backlog and borrows the unused quota of
+# fifteen shallow ones, while the topology has room for everything the deep
+# queue can borrow. Without refill the deep queue admits one workload per
+# scheduling cycle, so this measures refill's benefit when topology placement
+# rarely fails.
+#
+# Topology: 1 block × 32 racks × 16 nodes × 8 CPU = 512 nodes, 4,096 CPU.
+# Queues: 1 deep ClusterQueue (256 CPU nominal, can borrow 3,840 CPU) and
+# 15 shallow ones (256 CPU nominal each, no borrowing), in one cohort.
+# Workloads: 12,000 in the deep queue (8 pods × 1 CPU within one rack), created
+# by 10 sets in parallel so that arrivals outpace one admission per cycle, and
+# 20 small ones (2 pods × 1 CPU) in each shallow queue. Total: 12,300 workloads.
+#
+# The deep workloads run 3 s, longer than the inadmissible requeue batch period
+# (1 s by default). Once the deep queue is full its head is parked until the next
+# requeue, so with a shorter runtime the queue would sit idle with free capacity
+# and the run would measure that batching rather than the scheduler.
+
+topology:
+  name: "default-topology"
+  levels:
+    - name: block
+      count: 1
+      nodeLabel: "cloud.provider.com/topology-block"
+    - name: rack
+      count: 32
+      nodeLabel: "cloud.provider.com/topology-rack"
+    - name: node
+      count: 16
+      nodeLabel: "kubernetes.io/hostname"
+      capacity:
+        cpu: "8"
+        memory: "64Gi"
+
+resourceFlavor:
+  name: "tas-flavor"
+  nodeLabel: "tas-node-group"
+  topologyName: "default-topology"
+
+cohorts:
+  - className: cohort
+    count: 1
+    queuesSets:
+    - className: deep
+      count: 1
+      nominalQuota: "256"
+      borrowingLimit: "3840"
+      reclaimWithinCohort: Never
+      withinClusterQueue: Never
+      # Each set is created by its own goroutine; one set alone is slower than the scheduler.
+      workloadsSets:
+      - &deepSet
+        count: 1200
+        creationIntervalMs: 0
+        workloads:
+        - className: deep-required-rack
+          runtimeMs: 3000
+          priority: 100
+          request: "1"
+          podCount: 8
+          tasConstraint: "required"
+          tasLevel: "cloud.provider.com/topology-rack"
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+      - *deepSet
+    - className: shallow
+      count: 15
+      nominalQuota: "256"
+      borrowingLimit: "0"
+      reclaimWithinCohort: Never
+      withinClusterQueue: Never
+      workloadsSets:
+      - count: 20
+        creationIntervalMs: 0
+        workloads:
+        - className: shallow-required-rack
+          runtimeMs: 1000
+          priority: 100
+          request: "1"
+          podCount: 2
+          tasConstraint: "required"
+          tasLevel: "cloud.provider.com/topology-rack"

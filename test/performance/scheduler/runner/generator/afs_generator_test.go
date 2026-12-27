@@ -184,10 +184,12 @@ func TestCheckedInConfigsLoad(t *testing.T) {
 		wantAFS bool
 		wantDRA *DRAConfig
 	}{
-		"baseline":    {},
-		"large-scale": {},
-		"tas":         {},
-		"tas-dra":     {wantDRA: &DRAConfig{DevicesPerNode: 8}},
+		"baseline":      {},
+		"large-scale":   {},
+		"tas":           {},
+		"tas-contended": {},
+		"tas-backlog":   {},
+		"tas-dra":       {wantDRA: &DRAConfig{DevicesPerNode: 8}},
 		"tas-dra-attributes": {wantDRA: &DRAConfig{
 			DevicesPerNode: 8,
 			DeviceAttributes: map[string]resourcev1.DeviceAttribute{
