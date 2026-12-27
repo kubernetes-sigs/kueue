@@ -550,6 +550,14 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	if len(cachedMissingWI.DRADeviceRequests()) != 0 {
 		t.Errorf("Expected no DRA device requests for workload with missing template, got %v", cachedMissingWI.DRADeviceRequests())
 	}
+	// Preserve startup behavior: a missing template without an observed reference
+	// change is unknown, not a new periodic retry source.
+	previousLookups := missingTemplateLookups
+	missingReq := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(admittedMissingTemplateWL)}
+	result, err = r.reconcileQuotaReserved(ctx, missingReq, admittedMissingTemplateWL, true, lq, "cq")
+	if err != nil || result.RequeueAfter != 0 || missingTemplateLookups != previousLookups+1 || !cache.DRADeviceRequestsMissing(log, admittedMissingTemplateWL) {
+		t.Fatalf("Expected startup NotFound to remain unknown without requeue, got %v, %v, lookups %d", result, err, missingTemplateLookups)
+	}
 }
 
 func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
@@ -561,19 +569,54 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 	)
 	oldRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classA, LogicalResource: logical, CountPerPod: 2}}
 	newRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classB, LogicalResource: logical, CountPerPod: 2}}
+	freshRequests := []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: classB, LogicalResource: logical, CountPerPod: 1}}
 	cases := map[string]struct {
 		newerTemplate       bool
 		readFailure         bool
+		notFound            bool
 		preloaded           bool
-		advanceDuringLookup bool
+		advanceDuringLookup int
+		freshDuringLookup   int
+		transition          string
 		wantBReads          int
 		wantRequests        []workload.DRADeviceRequest
+		wantFinalRequests   []workload.DRADeviceRequest
+		wantFinalBReads     int
+		wantFinalAReads     int
+		wantFinalAGauge     float64
+		wantFinalBGauge     float64
 	}{
-		"recover new reservation":                     {wantBReads: 1, wantRequests: newRequests},
-		"leave newer template unknown":                {newerTemplate: true, wantBReads: 1},
-		"leave failed lookup unknown":                 {readFailure: true, wantBReads: 1},
-		"preserve already supplied requests":          {preloaded: true, wantRequests: newRequests},
-		"another cache version arrives during lookup": {advanceDuringLookup: true, wantBReads: 1},
+		"recover new reservation": {wantBReads: 1, wantRequests: newRequests, wantFinalRequests: newRequests,
+			wantFinalBReads: 1, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"leave newer template unknown": {newerTemplate: true, wantBReads: 1, wantFinalBReads: 1, wantFinalAReads: 1},
+		"retry failed lookup without another event": {readFailure: true, transition: "scheduled retry", wantBReads: 1, wantFinalRequests: newRequests,
+			wantFinalBReads: 3, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"retry informer NotFound without another event": {readFailure: true, notFound: true, transition: "scheduled retry", wantBReads: 1, wantFinalRequests: newRequests,
+			wantFinalBReads: 3, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"NotFound remains bounded even if the template later appears": {readFailure: true, notFound: true, transition: "expire",
+			wantBReads: 1, wantFinalBReads: 2, wantFinalAReads: 1},
+		"NotFound followed by a newer template remains unknown": {readFailure: true, notFound: true, newerTemplate: true, transition: "scheduled retry",
+			wantBReads: 1, wantFinalBReads: 3, wantFinalAReads: 1},
+		"retry survives metadata updates": {readFailure: true, wantBReads: 1, wantFinalRequests: newRequests,
+			wantFinalBReads: 3, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"preserve already supplied requests": {preloaded: true, wantRequests: newRequests, wantFinalRequests: newRequests,
+			wantFinalAReads: 1, wantFinalBGauge: 2},
+		"another cache version arrives during event lookup": {advanceDuringLookup: 1, wantBReads: 1,
+			wantFinalRequests: newRequests, wantFinalBReads: 2, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"another cache version arrives during retry": {readFailure: true, advanceDuringLookup: 2, wantBReads: 1,
+			wantFinalRequests: newRequests, wantFinalBReads: 3, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"metadata updates do not extend the recovery window": {readFailure: true, transition: "expire",
+			wantBReads: 1, wantFinalBReads: 2, wantFinalAReads: 1},
+		"replacement UID does not inherit the recovery window": {readFailure: true, transition: "replace UID",
+			wantBReads: 1, wantFinalBReads: 2, wantFinalAReads: 1},
+		"quota release ends recovery": {readFailure: true, transition: "release and readmit",
+			wantBReads: 1, wantFinalBReads: 2, wantFinalAReads: 1},
+		"new references get their own recovery window": {readFailure: true, transition: "new references",
+			wantBReads: 1, wantFinalRequests: oldRequests, wantFinalBReads: 2, wantFinalAReads: 4, wantFinalAGauge: 2},
+		"fresh requests end scheduled recovery": {readFailure: true, transition: "fresh requests",
+			wantBReads: 1, wantFinalRequests: newRequests, wantFinalBReads: 2, wantFinalAReads: 1, wantFinalBGauge: 2},
+		"fresh requests arriving during retry win": {readFailure: true, freshDuringLookup: 2, wantBReads: 1,
+			wantFinalRequests: freshRequests, wantFinalBReads: 2, wantFinalAReads: 1, wantFinalBGauge: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -592,10 +635,10 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "5").Obj()).Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
-			bReads := 0
-			failReads := tc.readFailure
+			aReads, bReads := 0, 0
+			failAReads, failReads := false, tc.readFailure
 			var cache *schdcache.Cache
-			var lookupWorkload *kueue.Workload
+			var lookupWorkload, apiWorkload *kueue.Workload
 			oldLabels := map[string]string{"cluster_queue": cq.Name, "device_class": classA, "flavor": "default", "replica_role": roletracker.RoleFollower}
 			newLabels := map[string]string{"cluster_queue": cq.Name, "device_class": classB, "flavor": "default", "replica_role": roletracker.RoleFollower}
 			cl := utiltesting.NewClientBuilder().
@@ -603,17 +646,35 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if w, isWorkload := obj.(*kueue.Workload); isWorkload && apiWorkload != nil && key == client.ObjectKeyFromObject(apiWorkload) {
+							apiWorkload.DeepCopyInto(w)
+							return nil
+						}
+						if _, isTemplate := obj.(*resourcev1.ResourceClaimTemplate); isTemplate && key == client.ObjectKeyFromObject(templateA) {
+							aReads++
+							if failAReads {
+								return apierrors.NewServiceUnavailable("template A cache not ready")
+							}
+						}
 						if _, isTemplate := obj.(*resourcev1.ResourceClaimTemplate); isTemplate && key == client.ObjectKeyFromObject(templateB) {
 							bReads++
 							if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 0 {
 								t.Errorf("Stale old-class gauge must be cleared before lookup, got %v", points)
 							}
-							if tc.advanceDuringLookup {
+							if bReads == tc.advanceDuringLookup {
 								if !cache.AddOrUpdateWorkload(ctx, log, lookupWorkload) {
 									t.Fatal("expected a newer version to be cached during the template lookup")
 								}
 							}
+							if bReads == tc.freshDuringLookup {
+								if !cache.AddOrUpdateWorkload(ctx, log, lookupWorkload, workload.WithDRADeviceRequests(freshRequests)) {
+									t.Fatal("expected fresh requests to be cached during the retry lookup")
+								}
+							}
 							if failReads {
+								if tc.notFound {
+									return apierrors.NewNotFound(resourcev1.Resource("resourceclaimtemplates"), key.Name)
+								}
 								return apierrors.NewServiceUnavailable("template cache not ready")
 							}
 						}
@@ -658,6 +719,9 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				if wi == nil {
 					t.Fatal("expected cached quota reservation")
 				}
+				if wi.Obj.UID != wl.UID {
+					t.Errorf("Cached UID = %q, want %q", wi.Obj.UID, wl.UID)
+				}
 				if wi.Obj.ResourceVersion != wl.ResourceVersion {
 					t.Errorf("Cached resourceVersion = %q, want %q", wi.Obj.ResourceVersion, wl.ResourceVersion)
 				}
@@ -669,6 +733,15 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				}
 			}
 			h.Create(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: old.Obj()}, q)
+			if q.Len() != 1 {
+				t.Fatalf("Expected one initial reconciliation, got %d", q.Len())
+			}
+			initial, shutdown := q.Get()
+			if shutdown || initial.NamespacedName != client.ObjectKeyFromObject(old.Obj()) {
+				t.Fatalf("Expected initial reconciliation for the Workload, got %v", initial)
+			}
+			q.Done(initial)
+			q.Forget(initial)
 			checkRequests(old.Obj(), oldRequests)
 			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 2 {
 				t.Fatalf("Expected initial old-class gauge of 2, got %v", points)
@@ -685,13 +758,21 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				t.Fatal("expected fresh requests to be in cache before event")
 			}
 			current := next
-			if tc.advanceDuringLookup {
+			if tc.advanceDuringLookup != 0 {
 				lookupWorkload = next.DeepCopy()
 				lookupWorkload.ResourceVersion = "5"
-				current = lookupWorkload
+				if tc.advanceDuringLookup == 1 {
+					current = lookupWorkload
+				}
+			}
+			if tc.freshDuringLookup != 0 {
+				lookupWorkload = next.DeepCopy()
 			}
 			// A relist can skip the released quota and pending generations of this Workload.
 			h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: old.Obj(), ObjectNew: next}, q)
+			if q.Len() != 1 {
+				t.Fatalf("Expected workload reconciliation to be enqueued, got %d requests", q.Len())
+			}
 			checkRequests(current, tc.wantRequests)
 			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 0 {
 				t.Errorf("Expected stale old-class gauge to be zero, got %v", points)
@@ -708,21 +789,105 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 				t.Errorf("Template B lookups = %d, want %d", bReads, tc.wantBReads)
 			}
 
-			// Even if a failed template lookup becomes available, ordinary metadata
-			// updates do not restart the expired startup recovery window.
+			reconcileReservation := func(wl *kueue.Workload, wantRetry time.Duration) {
+				t.Helper()
+				req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}
+				apiWorkload = wl
+				result, err := r.Reconcile(ctx, req)
+				if err != nil || result.RequeueAfter != wantRetry {
+					t.Errorf("Quota reconciliation = %v, %v; want requeue after %v", result, err, wantRetry)
+				}
+			}
+			if tc.readFailure {
+				// A retryable read error, or a successful read rejected because its
+				// exact resourceVersion became stale, schedules another attempt.
+				if tc.advanceDuringLookup == 2 || tc.freshDuringLookup == 2 {
+					failReads = false
+				}
+				wantRetry := 10 * time.Second
+				var wantAfterRetry []workload.DRADeviceRequest
+				if tc.freshDuringLookup == 2 {
+					wantRetry = 0
+					wantAfterRetry = freshRequests
+				}
+				reconcileReservation(current, wantRetry)
+				if tc.advanceDuringLookup == 2 {
+					current = lookupWorkload
+				}
+				checkRequests(current, wantAfterRetry)
+				if bReads != 2 {
+					t.Errorf("Expected two B reads before the next attempt, got %d", bReads)
+				}
+			}
 			failReads = false
 			meta := current.DeepCopy()
 			meta.ResourceVersion = "6"
 			meta.Labels = map[string]string{"changed": "metadata"}
-			h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: current, ObjectNew: meta}, q)
-			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(meta)}
-			result, err := r.reconcileQuotaReserved(ctx, req, meta, true, lq, kueue.ClusterQueueReference(cq.Name))
-			if err != nil || result.RequeueAfter != 0 {
-				t.Fatalf("Unexpected post-startup quota reconciliation result: %v, %v", result, err)
+			switch tc.transition {
+			case "expire":
+				fakeClock.Step(90 * time.Second)
+			case "replace UID":
+				meta.UID = "replacement-uid"
+			case "release and readmit":
+				workload.UnsetQuotaReservationWithCondition(meta, "Released", "Quota released", fakeClock.Now())
+				h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: current, ObjectNew: meta}, q)
+				pending := meta
+				meta = current.DeepCopy()
+				meta.ResourceVersion = "7"
+				current = pending
+			case "new references":
+				fakeClock.Step(110 * time.Second)
+				failAReads = true
+				meta.Generation++
+				meta.Spec.PodSets = []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "template-a").Obj()}
+			case "fresh requests":
+				if !cache.AddOrUpdateWorkload(ctx, log, meta, workload.WithDRADeviceRequests(newRequests)) {
+					t.Fatal("expected newly supplied requests to be cached")
+				}
 			}
-			checkRequests(meta, tc.wantRequests)
-			if bReads != tc.wantBReads {
-				t.Errorf("Unchanged references caused another lookup: got %d, want %d", bReads, tc.wantBReads)
+			if tc.transition == "scheduled retry" {
+				// A delayed reconcile must recover without relying on another informer event.
+				meta = current
+			} else {
+				beforeUpdateBReads := bReads
+				h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: current, ObjectNew: meta}, q)
+				if bReads != beforeUpdateBReads {
+					t.Errorf("Unchanged B references caused another lookup on the event: got %d, want %d", bReads, beforeUpdateBReads)
+				}
+			}
+			switch tc.transition {
+			case "expire":
+				fakeClock.Step(31 * time.Second)
+			case "new references":
+				checkRequests(meta, nil)
+				reconcileReservation(meta, 10*time.Second)
+				// A has a new window, not the almost-expired B deadline.
+				fakeClock.Step(11 * time.Second)
+				failAReads = false
+			default:
+				fakeClock.Step(10 * time.Second)
+			}
+			reconcileReservation(meta, 0)
+			if tc.notFound && tc.newerTemplate {
+				// The now-visible newer template cannot prove historical usage,
+				// and subsequent reconciliation must not start another lookup.
+				fakeClock.Step(10 * time.Second)
+				reconcileReservation(meta, 0)
+			}
+			checkRequests(meta, tc.wantFinalRequests)
+			if bReads != tc.wantFinalBReads || aReads != tc.wantFinalAReads {
+				t.Errorf("Final template lookups A=%d B=%d, want A=%d B=%d", aReads, bReads, tc.wantFinalAReads, tc.wantFinalBReads)
+			}
+			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != tc.wantFinalAGauge {
+				t.Errorf("Final A gauge = %v, want %g", points, tc.wantFinalAGauge)
+			}
+			points = testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, newLabels)
+			if tc.wantFinalBGauge == 0 {
+				if len(points) != 0 {
+					t.Errorf("Unexpected B gauge: %v", points)
+				}
+			} else if len(points) != 1 || points[0].Value != tc.wantFinalBGauge {
+				t.Errorf("Final B gauge = %v, want %g", points, tc.wantFinalBGauge)
 			}
 		})
 	}

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -142,6 +143,8 @@ type clusterQueue struct {
 	admittedActiveResync sync.Mutex
 	draUsage             map[workload.DRADeviceFlavorKey]resources.Amount
 	dirtyDRAFlavors      sets.Set[workload.DRADeviceFlavorKey]
+	// Restoration deadlines belong to the cached reservation and its template references.
+	draMetricRestoreDeadlines map[workload.Reference]time.Time
 }
 
 func (c *clusterQueue) GetName() kueue.ClusterQueueReference {
@@ -595,11 +598,15 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		c.sliceTracker.forget(k)
 		chain, isSlice = sliceChainOf(wi)
 	}
+	var restoreDeadline time.Time
 	if old, exist := c.Workloads[k]; exist {
 		if old.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0 &&
-			len(old.DRADeviceRequests()) > 0 && workload.HasResourceClaimTemplates(w) &&
-			workload.SameResourceClaimTemplateReferences(old.Obj, w) {
-			wi.SetDRADeviceRequests(old.DRADeviceRequests())
+			workload.HasResourceClaimTemplates(w) && workload.SameResourceClaimTemplateReferences(old.Obj, w) {
+			if len(old.DRADeviceRequests()) > 0 {
+				wi.SetDRADeviceRequests(old.DRADeviceRequests())
+			} else {
+				restoreDeadline = c.draMetricRestoreDeadlines[k]
+			}
 		}
 		c.deleteWorkload(log, k)
 	}
@@ -608,6 +615,9 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		return
 	}
 	c.Workloads[k] = wi
+	if !restoreDeadline.IsZero() {
+		c.draMetricRestoreDeadlines[k] = restoreDeadline
+	}
 	if features.Enabled(features.CustomMetricLabels) {
 		c.customLabels.Store(cfg.SourceKindWorkload, string(k), w.Labels, w.Annotations)
 	}
@@ -662,6 +672,7 @@ func (c *clusterQueue) forgetWorkload(log logr.Logger, wlKey workload.Reference)
 }
 
 func (c *clusterQueue) deleteWorkload(log logr.Logger, wlKey workload.Reference) {
+	delete(c.draMetricRestoreDeadlines, wlKey)
 	sliceTracking := features.Enabled(features.ElasticJobsViaWorkloadSlices)
 	if sliceTracking {
 		c.sliceTracker.forget(wlKey)

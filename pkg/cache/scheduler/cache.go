@@ -24,6 +24,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -1099,18 +1100,78 @@ func (c *Cache) DRADeviceRequestsMissing(log logr.Logger, w *kueue.Workload) boo
 	return wi != nil && wi.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0
 }
 
+// draReservationWithoutLock identifies the cached reservation independently of resourceVersion.
+// A metadata update may advance the version without changing its template references.
+func (c *Cache) draReservationWithoutLock(w *kueue.Workload) (*clusterQueue, *workload.Info) {
+	if !c.resourceMetricsEnabled || !features.Enabled(features.KueueDRAIntegration) {
+		return nil, nil
+	}
+	key := workload.Key(w)
+	cqName, assigned := c.workloadAssignedQueues[key]
+	if !assigned {
+		return nil, nil
+	}
+	cq := c.hm.ClusterQueue(cqName)
+	if cq == nil {
+		return nil, nil
+	}
+	wi := cq.Workloads[key]
+	if wi == nil || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 || !workload.SameResourceClaimTemplateReferences(wi.Obj, w) {
+		return nil, nil
+	}
+	return cq, wi
+}
+
+// StartDRADeviceRequestsRestore opens a bounded recovery window for changed template
+// references. A newer metadata-only cache entry can retain the window, but only the
+// exact version is eligible for a lookup immediately.
+func (c *Cache) StartDRADeviceRequestsRestore(w *kueue.Workload, deadline time.Time) bool {
+	c.Lock()
+	defer c.Unlock()
+	cq, wi := c.draReservationWithoutLock(w)
+	if wi == nil {
+		return false
+	}
+	key := workload.Key(w)
+	if cq.draMetricRestoreDeadlines == nil {
+		cq.draMetricRestoreDeadlines = make(map[workload.Reference]time.Time)
+	}
+	if _, exists := cq.draMetricRestoreDeadlines[key]; !exists {
+		cq.draMetricRestoreDeadlines[key] = deadline
+	}
+	return wi.Obj.ResourceVersion == w.ResourceVersion
+}
+
+// DRADeviceRequestsRestoreState returns lookup eligibility for the exact version and
+// any pending recovery deadline for this reservation and reference set.
+func (c *Cache) DRADeviceRequestsRestoreState(w *kueue.Workload) (missing bool, deadline time.Time) {
+	c.RLock()
+	defer c.RUnlock()
+	cq, wi := c.draReservationWithoutLock(w)
+	if wi == nil {
+		return false, time.Time{}
+	}
+	return wi.Obj.ResourceVersion == w.ResourceVersion, cq.draMetricRestoreDeadlines[workload.Key(w)]
+}
+
 // RestoreDRADeviceRequests updates metrics only, without changing cached quota or scheduling state.
-func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, reqs []workload.DRADeviceRequest) {
+// It reports whether the exact version's recovery is complete, either because data was already
+// supplied, because it was restored, or because an empty result left the historical counts unknown.
+func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, reqs []workload.DRADeviceRequest) bool {
 	c.Lock()
 	defer c.Unlock()
 	cq := c.clusterQueueForUnchangedWorkloadWithoutLock(log, w)
 	if cq == nil {
-		return
+		return false
 	}
 	key := workload.Key(w)
 	wi := cq.Workloads[key]
-	if wi == nil || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 {
-		return
+	if wi == nil || wi.Obj.UID != w.UID {
+		return false
+	}
+	delete(cq.draMetricRestoreDeadlines, key)
+	if len(wi.DRADeviceRequests()) != 0 || len(reqs) == 0 {
+		return true
 	}
 	// Scheduling snapshots share cached Infos. Publish the restored requests on a copy.
 	updated := *wi
@@ -1118,6 +1179,7 @@ func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, req
 	cq.Workloads[key] = &updated
 	cq.updateWorkloadDRAUsage(&updated, add)
 	c.finalizeDRAResourceMetrics(cq)
+	return true
 }
 
 func (c *Cache) deleteFromQueueIfPresent(log logr.Logger, wlKey workload.Reference, cqName kueue.ClusterQueueReference) {

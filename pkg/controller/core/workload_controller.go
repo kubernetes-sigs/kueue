@@ -82,6 +82,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
+const (
+	draMetricRestoreWindow   = 2 * time.Minute
+	draMetricRestoreInterval = 10 * time.Second
+)
+
 var (
 	realClock = clock.RealClock{}
 
@@ -452,7 +457,7 @@ func NewWorkloadReconciler(client client.Client, queues *qcache.Manager, cache *
 	for _, option := range options {
 		option(r)
 	}
-	r.draMetricRestoreDeadline = r.clock.Now().Add(2 * time.Minute)
+	r.draMetricRestoreDeadline = r.clock.Now().Add(draMetricRestoreWindow)
 	return r
 }
 
@@ -1203,22 +1208,52 @@ func (r *WorkloadReconciler) reconcileQuotaReserved(
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Retry missing metrics during startup without changing quota, or delaying
-	// the normal timeout checks. Existing cached per-class values win.
-	var metricsRetry time.Duration
-	if remaining := r.draMetricRestoreDeadline.Sub(r.clock.Now()); remaining > 0 &&
-		workload.HasResourceClaimTemplates(wl) && r.cache.DRADeviceRequestsMissing(ctrl.LoggerFrom(ctx), wl) {
-		if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil {
-			ctrl.LoggerFrom(ctx).V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
-			if remaining > 10*time.Second {
-				metricsRetry = 10 * time.Second
-			}
-		} else if len(reqs) > 0 {
-			r.cache.RestoreDRADeviceRequests(ctrl.LoggerFrom(ctx), wl, reqs)
+	// Retry missing metrics without changing quota or delaying normal timeout checks.
+	metricsRetry := r.retryDRADeviceRequests(ctx, wl)
+	return ctrl.Result{RequeueAfter: earliestWorkloadRecheck(podsReadyRecheckAfter, maxExecRecheckAfter, metricsRetry)}, nil
+}
+
+func (r *WorkloadReconciler) tryRestoreDRADeviceRequests(ctx context.Context, wl *kueue.Workload, retryNotFound bool) bool {
+	reqs, err := r.getDRADeviceRequestsWithRetryPolicy(ctx, wl, retryNotFound)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
+		return false
+	}
+	return r.cache.RestoreDRADeviceRequests(ctrl.LoggerFrom(ctx), wl, reqs)
+}
+
+func (r *WorkloadReconciler) retryDRADeviceRequests(ctx context.Context, wl *kueue.Workload) time.Duration {
+	if !r.cache.ResourceMetricsEnabled() || !features.Enabled(features.KueueDRAIntegration) || !workload.HasResourceClaimTemplates(wl) {
+		return 0
+	}
+	missing, pending := r.cache.DRADeviceRequestsRestoreState(wl)
+	deadline := r.draMetricRestoreDeadline
+	if pending.After(deadline) {
+		deadline = pending
+	}
+	if !deadline.After(r.clock.Now()) {
+		return 0
+	}
+	if missing {
+		if r.tryRestoreDRADeviceRequests(ctx, wl, pending.After(r.clock.Now())) {
+			return 0
 		}
+	} else if pending.IsZero() {
+		return 0
 	}
 
-	return ctrl.Result{RequeueAfter: earliestWorkloadRecheck(podsReadyRecheckAfter, maxExecRecheckAfter, metricsRetry)}, nil
+	// A successful fresh write, quota release, or changed reference set can end
+	// this recovery while the lookup is in flight. Stale version rejection alone
+	// leaves the deadline in the cache for the next reconciliation.
+	if !pending.IsZero() {
+		if _, current := r.cache.DRADeviceRequestsRestoreState(wl); current.IsZero() {
+			return 0
+		}
+	}
+	if deadline.Sub(r.clock.Now()) > draMetricRestoreInterval {
+		return draMetricRestoreInterval
+	}
+	return 0
 }
 
 func earliestWorkloadRecheck(delays ...time.Duration) time.Duration {
@@ -1797,12 +1832,8 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 		workload.HasActiveQuotaReservation(e.ObjectOld) && workload.HasActiveQuotaReservation(wl) &&
 		workload.HasResourceClaimTemplates(wl) &&
 		!workload.SameResourceClaimTemplateReferences(e.ObjectOld, wl) &&
-		r.cache.DRADeviceRequestsMissing(log, wl) {
-		if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil {
-			log.V(3).Info("Could not restore DRA reservation metrics for workload", "error", err)
-		} else if len(reqs) > 0 {
-			r.cache.RestoreDRADeviceRequests(log, wl, reqs)
-		}
+		r.cache.StartDRADeviceRequestsRestore(wl, r.clock.Now().Add(draMetricRestoreWindow)) {
+		r.tryRestoreDRADeviceRequests(ctx, wl, true)
 	}
 
 	r.reconcileAfsPenaltiesOnUpdate(log, e, wl, active, status, prevStatus, e.ObjectOld.Spec.QueueName)
@@ -3037,13 +3068,17 @@ func (r *WorkloadReconciler) needsDRAReconcile(ctx context.Context, wl *kueue.Wo
 }
 
 func (r *WorkloadReconciler) getDRADeviceRequests(ctx context.Context, wl *kueue.Workload) ([]workload.DRADeviceRequest, error) {
+	return r.getDRADeviceRequestsWithRetryPolicy(ctx, wl, false)
+}
+
+func (r *WorkloadReconciler) getDRADeviceRequestsWithRetryPolicy(ctx context.Context, wl *kueue.Workload, retryNotFound bool) ([]workload.DRADeviceRequest, error) {
 	if !features.Enabled(features.KueueDRAIntegration) || !workload.HasResourceClaimTemplates(wl) || r.draMapper == nil || r.client == nil {
 		return nil, nil
 	}
 	if wl.Status.Admission == nil || wl.CreationTimestamp.IsZero() {
 		return nil, nil
 	}
-	guarded := &draRestartReader{Client: r.client, before: wl.CreationTimestamp.Time}
+	guarded := &draRestartReader{Client: r.client, before: wl.CreationTimestamp.Time, retryNotFound: retryNotFound}
 	sliceCache := dra.NewResourceSliceCache(guarded)
 	forPodSet, draRequests, errs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, guarded, sliceCache, r.draMapper, wl, true)
 	if guarded.unknown {
@@ -3072,9 +3107,12 @@ func (r *WorkloadReconciler) getDRADeviceRequests(ctx context.Context, wl *kueue
 // template reads. This is a best-effort metric, not a historical snapshot.
 type draRestartReader struct {
 	client.Client
-	before  time.Time
-	unknown bool
-	readErr error
+	before time.Time
+	// A changed-reference relist can outrun the independent template informer.
+	// Retry its NotFound only during the reservation's bounded recovery window.
+	retryNotFound bool
+	unknown       bool
+	readErr       error
 }
 
 func (r *draRestartReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -3084,7 +3122,7 @@ func (r *draRestartReader) Get(ctx context.Context, key client.ObjectKey, obj cl
 		return err
 	}
 	if err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+		if (!r.retryNotFound && apierrors.IsNotFound(err)) || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
 			r.unknown = true
 		} else {
 			r.readErr = err
