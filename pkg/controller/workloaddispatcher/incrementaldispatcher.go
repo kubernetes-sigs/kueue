@@ -123,7 +123,7 @@ func (r *IncrementalDispatcherReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	// Remote Workloads are created only once the other admission checks are Ready.
-	if notReady := workload.NotReadyOtherChecks(wl, mkAc.Name); len(notReady) > 0 {
+	if notReady := workload.NotReadyChecksExcept(wl, mkAc.Name); len(notReady) > 0 {
 		log.V(3).Info("Waiting for the other admission checks to be ready before nominating clusters", "admissionCheck", notReady)
 		// Clusters nominated earlier keep their copy, so their round keeps running.
 		if len(wl.Status.NominatedClusterNames) == 0 {

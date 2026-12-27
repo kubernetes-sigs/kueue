@@ -1406,7 +1406,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	}
 
 	// check nonMK AdmissionChecks are Ready before nominating clusters, to avoid nominating clusters for workloads that are not fully admitted yet.
-	if notReady := workload.NotReadyOtherChecks(group.local, group.acName); len(notReady) > 0 {
+	if notReady := workload.NotReadyChecksExcept(group.local, group.acName); len(notReady) > 0 {
 		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", notReady)
 		return nil
 	}

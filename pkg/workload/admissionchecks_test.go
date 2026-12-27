@@ -530,24 +530,24 @@ func TestSyncAdmittedCondition(t *testing.T) {
 	}
 }
 
-func TestNotReadyOtherChecks(t *testing.T) {
+func TestNotReadyChecksExcept(t *testing.T) {
 	cases := map[string]struct {
 		checks []kueue.AdmissionCheckState
 		want   []kueue.AdmissionCheckReference
 	}{
 		"no admission checks": {},
-		"only the MultiKueue check, Pending": {
-			checks: []kueue.AdmissionCheckState{{Name: "mk", State: kueue.CheckStatePending}},
+		"only the excluded check, Pending": {
+			checks: []kueue.AdmissionCheckState{{Name: "excluded", State: kueue.CheckStatePending}},
 		},
 		"another check Ready": {
 			checks: []kueue.AdmissionCheckState{
-				{Name: "mk", State: kueue.CheckStatePending},
+				{Name: "excluded", State: kueue.CheckStatePending},
 				{Name: "prov", State: kueue.CheckStateReady},
 			},
 		},
 		"other checks Pending, Retry, Rejected and Ready": {
 			checks: []kueue.AdmissionCheckState{
-				{Name: "mk", State: kueue.CheckStatePending},
+				{Name: "excluded", State: kueue.CheckStatePending},
 				{Name: "pending", State: kueue.CheckStatePending},
 				{Name: "retry", State: kueue.CheckStateRetry},
 				{Name: "rejected", State: kueue.CheckStateRejected},
@@ -559,7 +559,7 @@ func TestNotReadyOtherChecks(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionChecks(tc.checks...).Obj()
-			if diff := cmp.Diff(tc.want, NotReadyOtherChecks(wl, "mk")); diff != "" {
+			if diff := cmp.Diff(tc.want, NotReadyChecksExcept(wl, "excluded")); diff != "" {
 				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
 			}
 		})
