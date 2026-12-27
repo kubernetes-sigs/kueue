@@ -20,14 +20,11 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -195,12 +192,7 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlA)
 
 			ginkgo.By("The workload in b should stay admitted")
-			gomega.Consistently(func(g gomega.Gomega) {
-				got := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlB), got)).To(gomega.Succeed())
-				g.Expect(workload.HasQuotaReservation(got)).To(gomega.BeTrue())
-				g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, wlB)
 		})
 
 		ginkgo.It("should not preempt to balance shares", func() {
@@ -216,21 +208,15 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 			behavioral.MustCreate(ctx, k8sClient, wlB)
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlB)
 
-			gomega.Consistently(func(g gomega.Gomega) {
-				for _, wl := range []*kueue.Workload{wlA1, wlA2} {
-					got := &kueue.Workload{}
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
-					g.Expect(workload.HasQuotaReservation(got)).To(gomega.BeTrue())
-					g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
-				}
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, wlA1, wlA2)
 		})
 
 		ginkgo.It("should reclaim when the preemptor stays within its nominal quota", func() {
 			ginkgo.By("Admitting workloads in a that borrow from b")
-			wlA1 := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			// a2 has the lower priority, so it is the one preempted.
+			wlA1 := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Priority(100).Obj()
 			behavioral.MustCreate(ctx, k8sClient, wlA1)
-			wlA2 := utiltestingapi.MakeWorkload("a2", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			wlA2 := utiltestingapi.MakeWorkload("a2", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Priority(10).Obj()
 			behavioral.MustCreate(ctx, k8sClient, wlA2)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlA1, wlA2)
 
@@ -238,20 +224,10 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 			wlB := utiltestingapi.MakeWorkload("b1", ns.Name).Queue("b").Request(corev1.ResourceCPU, "5").Obj()
 			behavioral.MustCreate(ctx, k8sClient, wlB)
 
-			ginkgo.By("One workload of a should be preempted")
-			var evicted []*kueue.Workload
-			gomega.Eventually(func(g gomega.Gomega) {
-				evicted = nil
-				for _, wl := range []*kueue.Workload{wlA1, wlA2} {
-					got := &kueue.Workload{}
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
-					if apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted) {
-						evicted = append(evicted, wl)
-					}
-				}
-				g.Expect(evicted).To(gomega.HaveLen(1))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, evicted...)
+			ginkgo.By("The lower priority workload of a should be preempted")
+			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlA2)
+			behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, wlA1)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlA2)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlB)
 		})
 	})
