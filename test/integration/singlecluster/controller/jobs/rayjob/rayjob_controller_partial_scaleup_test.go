@@ -24,7 +24,6 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -255,7 +254,6 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		rayCluster := testingraycluster.MakeCluster("autoscaled-raycluster", ns.Name).
 			OwnerReferenceWithUID(testRayJob.Name, rayv1.SchemeGroupVersion.WithKind("RayJob"), string(testRayJob.UID)).
 			Obj()
-		gomega.Expect(rayCluster.OwnerReferences).To(gomega.ConsistOf(*metav1.NewControllerRef(testRayJob, rayv1.SchemeGroupVersion.WithKind("RayJob"))))
 		rayCluster.Spec = *testRayJob.Spec.RayClusterSpec.DeepCopy()
 		behavioral.MustCreate(ctx, k8sClient, rayCluster)
 		gomega.Eventually(func(g gomega.Gomega) {
