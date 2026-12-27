@@ -1536,15 +1536,13 @@ func (c *configHandler) Generic(context.Context, event.GenericEvent, workqueue.T
 }
 
 func (c *configHandler) queueWorkloadsForConfig(ctx context.Context, configName string, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
-	admissionChecks := &kueue.AdmissionCheckList{}
-	var errs []error
-
-	if err := c.client.List(ctx, admissionChecks, client.MatchingFields{AdmissionCheckUsingConfigKey: configName}); err != nil {
-		errs = append(errs, err)
-		return errors.Join(errs...)
+	admissionChecks, err := admissionChecksUsingConfig(ctx, c.client, configName)
+	if err != nil {
+		return err
 	}
 
-	for _, admissionCheck := range admissionChecks.Items {
+	var errs []error
+	for _, admissionCheck := range admissionChecks {
 		requests, err := workloadRequestsForAdmissionCheck(ctx, c.client, admissionCheck.Name)
 		if err != nil {
 			errs = append(errs, err)
@@ -1588,6 +1586,14 @@ func admissionCheckHandler(c client.Client) handler.EventHandler {
 			enqueue.Update(ctx, e, q)
 		},
 	}
+}
+
+func admissionChecksUsingConfig(ctx context.Context, c client.Client, configName string) ([]kueue.AdmissionCheck, error) {
+	admissionChecks := &kueue.AdmissionCheckList{}
+	if err := c.List(ctx, admissionChecks, client.MatchingFields{AdmissionCheckUsingConfigKey: configName}); err != nil {
+		return nil, err
+	}
+	return admissionChecks.Items, nil
 }
 
 func workloadRequestsForAdmissionCheck(ctx context.Context, c client.Client, admissionCheckName string) ([]reconcile.Request, error) {
