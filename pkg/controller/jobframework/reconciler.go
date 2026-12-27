@@ -411,15 +411,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	log := ctrl.LoggerFrom(ctx).WithValues("job", req.String(), "gvk", job.GVK())
 	ctx = ctrl.LoggerInto(ctx, log)
 
-	// A priority class that is not found yet does not stop the reconcile. The
-	// matched workload is still finished, evicted or stopped below, and the error
-	// is returned at the end, so the job retries with backoff and picks up the
-	// class once it is created.
-	var missingPriorityClassErr error
 	defer func() {
-		if err == nil {
-			err = missingPriorityClassErr
-		}
 		err = r.ignoreUnretryableError(log, err)
 		// controller-runtime logs the returned error without the gvk of log.
 		err = utillogging.ErrorWithValues(err, "gvk", job.GVK())
@@ -466,9 +458,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	// Attempt to retrieve an existing workload (if any) for this job.
 	wl, err := r.ensureOneWorkload(ctx, job)
-	if isMissingPriorityClass(err) {
-		missingPriorityClassErr = err
-	} else if err != nil {
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1060,7 +1050,19 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 			wl.Spec.QueueName = QueueName(job)
 		}
 	}
-	return updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareQueueNameChange, wls...)
+	err := updateWorkloadPriority(ctx, r.client, r.record, job.Object(), getCustomPriorityClassFuncFromJob(job), prepareQueueNameChange, wls...)
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	for _, wl := range wls {
+		// A missing class must not block the finish or eviction of a job that holds
+		// quota. The WorkloadPriorityClass watch reconciles the job once the class
+		// is created.
+		if wl != nil && workload.HasQuotaReservation(wl) {
+			return nil
+		}
+	}
+	return err
 }
 
 func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob GenericJob, ancestorJob client.Object) (bool, error) {
@@ -1278,48 +1280,10 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
 	// The quota-reserved/no-priorityClassRef legality check lives in
 	// UpdateWorkloadPriority so the ordinary Job and LeaderWorkerSet paths, which
 	// reach the shared helper without this caller's filtering, get the same guard.
-	priorityErr := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, live...), live...)
-	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
-		return priorityErr
-	}
-	if err := UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...); err != nil {
+	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
 		return err
 	}
-	return priorityErr
-}
-
-// missingPriorityClassError marks a priority class that does not exist yet,
-// found while syncing a workload that reserved quota. The job of such a
-// workload may be running or done, so the callers finish syncing the workload
-// and ReconcileGenericJob handles its finish or eviction before it returns
-// the error.
-type missingPriorityClassError struct {
-	err error
-}
-
-func (e *missingPriorityClassError) Error() string { return e.err.Error() }
-
-func (e *missingPriorityClassError) Unwrap() error { return e.err }
-
-// deferMissingPriorityClass wraps a not found error from syncing the priority
-// as a missingPriorityClassError when one of wls reserved quota, and returns
-// any other error unchanged. A pending workload still stops the reconcile, so
-// that its queue name and priority keep changing together.
-func deferMissingPriorityClass(err error, wls ...*kueue.Workload) error {
-	if err == nil || !apierrors.IsNotFound(err) {
-		return err
-	}
-	for _, wl := range wls {
-		if wl != nil && workload.HasQuotaReservation(wl) {
-			return &missingPriorityClassError{err: err}
-		}
-	}
-	return err
-}
-
-func isMissingPriorityClass(err error) bool {
-	var missing *missingPriorityClassError
-	return errors.As(err, &missing)
+	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
 }
 
 // workloadOwnedBy reports whether the workload is already associated with the
@@ -1497,8 +1461,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		return nil, false, nil
 	}
 
-	err = r.syncWorkloadSliceState(ctx, job, jobObj, wl)
-	if err != nil && !isMissingPriorityClass(err) {
+	if err := r.syncWorkloadSliceState(ctx, job, jobObj, wl); err != nil {
 		return nil, true, err
 	}
 	if wl != nil {
@@ -1507,7 +1470,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		}
 	}
 
-	return wl, true, err
+	return wl, true, nil
 }
 
 // syncCustomAnnotations merges the custom annotations of job into its annotations and patches job if they changed.
@@ -1568,13 +1531,12 @@ func (r *JobReconciler) ensureMatchingWorkload(ctx context.Context, job GenericJ
 	}
 
 	if match != nil {
-		err = r.syncMatchingWorkload(ctx, job, match)
-		if err != nil && !isMissingPriorityClass(err) {
+		if err := r.syncMatchingWorkload(ctx, job, match); err != nil {
 			return nil, err
 		}
 	}
 
-	return match, err
+	return match, nil
 }
 
 // findMatchingWorkloads returns the Workload that matches job and the Workloads to delete.
@@ -1670,16 +1632,11 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
 		return err
 	}
 
-	priorityErr := deferMissingPriorityClass(r.updateWorkloadPriorityAndQueueName(ctx, job, match), match)
-	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
-		return priorityErr
-	}
-
-	if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, match); err != nil {
+	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, match); err != nil {
 		return err
 	}
 
-	return priorityErr
+	return UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, match)
 }
 
 // UpdateAdmissionGatedBy propagates the AdmissionGatedBy annotation from the job object

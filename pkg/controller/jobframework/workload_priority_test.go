@@ -136,8 +136,7 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 		},
 
 		// A missing class still fails the helper, also for a workload that reserved
-		// quota, so the job keeps retrying with backoff and picks up the class once
-		// it is created. ReconcileGenericJob carries on past this error.
+		// quota. Only updateWorkloadPriorityAndQueueName ignores this error.
 		"fails on a missing class when a reserved workload already names it": {
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("reserved", "ns").WorkloadPriorityClassRef("high").Priority(100).

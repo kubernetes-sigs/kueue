@@ -4417,9 +4417,6 @@ func TestReconciler(t *testing.T) {
 					Message:   "Workload 'ns/wl' is declared finished",
 				},
 			},
-			// Returned after the workload is handled, so the job retries until
-			// the class is created.
-			wantErr: cmpopts.AnyError,
 		},
 		"a running job whose label names a missing WorkloadPriorityClass is still stopped when its workload is evicted": {
 			job: baseJobWrapper.Clone().
@@ -4471,9 +4468,6 @@ func TestReconciler(t *testing.T) {
 					Reason:    "Stopped",
 				},
 			},
-			// Returned after the workload is handled, so the job retries until
-			// the class is created.
-			wantErr: cmpopts.AnyError,
 		},
 		"a running job whose label names a missing WorkloadPriorityClass still updates WaitForPodsReady of its workload": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
@@ -4525,10 +4519,8 @@ func TestReconciler(t *testing.T) {
 					Message:   "Updated workload spec WaitForPodsReady to timeoutSeconds=200",
 				},
 			},
-			wantErr: cmpopts.AnyError,
 		},
-		// Once the workload is finished, the missing class no longer fails the
-		// reconcile, so the completed job stops retrying.
+		// A finished workload is not synced, so there is no event about the class.
 		"a completed job whose label names a missing WorkloadPriorityClass does not fail once its workload is finished": {
 			job: baseJobWrapper.Clone().
 				Suspend(false).
