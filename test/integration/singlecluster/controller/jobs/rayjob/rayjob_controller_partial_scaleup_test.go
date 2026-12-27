@@ -86,6 +86,7 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 				Resource(corev1.ResourcePods, "4").
 				Resource(corev1.ResourceCPU, "100").
 				Obj()).
+			Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, clusterQueue)
 
@@ -107,8 +108,8 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 			Queue(localQueue.Name).
 			WithSubmissionMode(rayv1.InteractiveMode).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			WorkerReplicas(2).
 			Obj()
-		testRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(2))
 
 		ginkgo.By("creating the rayjob with 2 worker replicas")
 		behavioral.MustCreate(ctx, k8sClient, testRayJob)
@@ -152,17 +153,8 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 			Queue(localQueue.Name).
 			WithSubmissionMode(rayv1.InteractiveMode).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			WorkerReplicas(2).
 			Obj()
-		testRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(2))
-
-		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
-			clusterQueue.Spec.Preemption = &kueue.ClusterQueuePreemption{
-				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
-			}
-			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("creating the rayjob with 2 workers and scaling it to 5, of which 3 are admitted")
 		behavioral.MustCreate(ctx, k8sClient, testRayJob)
@@ -239,24 +231,15 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 			Queue(localQueue.Name).
 			WithSubmissionMode(rayv1.InteractiveMode).
 			WithEnableAutoscaling(new(true)).
+			// The default autoscaler sidecar also requests memory, which the cluster queue does not cover.
+			WithAutoscalerOptions(&rayv1.AutoscalerOptions{
+				Resources: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+				},
+			}).
 			RequestWorkerGroup(corev1.ResourceCPU, "1").
+			WorkerReplicas(3).
 			Obj()
-		testRayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(3))
-		// The default autoscaler sidecar also requests memory, which the cluster queue does not cover.
-		testRayJob.Spec.RayClusterSpec.AutoscalerOptions = &rayv1.AutoscalerOptions{
-			Resources: &corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
-			},
-		}
-
-		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
-			clusterQueue.Spec.Preemption = &kueue.ClusterQueuePreemption{
-				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
-			}
-			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("the first slice is admitted with 3 workers: 1 head + 3 workers = the whole quota")
 		behavioral.MustCreate(ctx, k8sClient, testRayJob)
@@ -269,10 +252,10 @@ var _ = ginkgo.Describe("RayJob with partial replica scale-up for elastic jobs",
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("creating the child RayCluster and reporting it in the RayJob status, as KubeRay would")
-		rayCluster := testingraycluster.MakeCluster("autoscaled-raycluster", ns.Name).Obj()
-		rayCluster.OwnerReferences = []metav1.OwnerReference{
-			*metav1.NewControllerRef(testRayJob, rayv1.SchemeGroupVersion.WithKind("RayJob")),
-		}
+		rayCluster := testingraycluster.MakeCluster("autoscaled-raycluster", ns.Name).
+			OwnerReferenceWithUID(testRayJob.Name, rayv1.SchemeGroupVersion.WithKind("RayJob"), string(testRayJob.UID)).
+			Obj()
+		gomega.Expect(rayCluster.OwnerReferences).To(gomega.ConsistOf(*metav1.NewControllerRef(testRayJob, rayv1.SchemeGroupVersion.WithKind("RayJob"))))
 		rayCluster.Spec = *testRayJob.Spec.RayClusterSpec.DeepCopy()
 		behavioral.MustCreate(ctx, k8sClient, rayCluster)
 		gomega.Eventually(func(g gomega.Gomega) {
