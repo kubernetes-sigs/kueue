@@ -92,7 +92,9 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 		// slices without the rollout strategy.
 		slicesPatchErr error
 		wantErr        error
-		wantWorkerDS   *disaggregatedsetv1.DisaggregatedSet
+		// slice is the index of the slice whose Workload is synced.
+		slice        int32
+		wantWorkerDS *disaggregatedsetv1.DisaggregatedSet
 	}{
 		"creates the remote DisaggregatedSet": {
 			managerDS:    managerDS.Clone().RoleStatus("prefill", 1).Obj(),
@@ -113,6 +115,13 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 			concurrentWorkerDS: unchangedWorkerDS.Clone().Obj(),
 			createErr:          errAlreadyExists,
 			wantWorkerDS:       unchangedWorkerDS.Clone().Obj(),
+		},
+		"syncs a remote DisaggregatedSet created for another slice from an older spec": {
+			managerDS: baseDS.Clone().UID("manager-uid").Slices(3).
+				Roles(prefill.Clone().Image("new"), decode).Obj(),
+			concurrentWorkerDS: unchangedWorkerDS.Clone().Obj(),
+			createErr:          errAlreadyExists,
+			wantWorkerDS:       workerDS.Clone().Slices(3).Roles(prefill.Clone().Image("new"), decode).Obj(),
 		},
 		"retries when another DisaggregatedSet with the same name is created concurrently": {
 			managerDS:          managerDS.Clone().UID("new-manager-uid").Obj(),
@@ -189,6 +198,21 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 			slicesPatchErr: errRejected,
 			wantWorkerDS:   withSlicesCanary(unchangedWorkerDS.Clone().Obj(), 50),
 		},
+		"fails for the slice that a worker rejecting the slices lacks": {
+			featureGates:   map[featuregate.Feature]bool{features.MultiKueueRemoteSpecSync: false},
+			managerDS:      withSlicesCanary(managerDS.Clone().Slices(3).Obj(), 100),
+			workerDS:       withSlicesCanary(unchangedWorkerDS.Clone().Obj(), 50),
+			slicesPatchErr: errRejected,
+			slice:          2,
+			wantErr:        errSliceNotOnWorker,
+			wantWorkerDS:   withSlicesCanary(unchangedWorkerDS.Clone().Obj(), 50),
+		},
+		"tolerates the Workload of a slice that is scaled down": {
+			managerDS:    managerDS.Clone().Slices(1).Obj(),
+			workerDS:     unchangedWorkerDS.Clone().Obj(),
+			slice:        1,
+			wantWorkerDS: unchangedWorkerDS.Clone().Slices(1).Obj(),
+		},
 		"deletes the remote DisaggregatedSet of an earlier one with the same name": {
 			managerDS: managerDS.Clone().UID("new-manager-uid").Obj(),
 			workerDS:  unchangedWorkerDS.Clone().Obj(),
@@ -244,7 +268,7 @@ func TestMultiKueueAdapterSyncJob(t *testing.T) {
 			}
 			workerClient := workerBuilder.Build()
 
-			deferred, err := (&multiKueueAdapter{}).SyncJob(ctx, managerBuilder.Build(), workerClient, dsKey, GetWorkloadName("manager-uid", testDS, 0), "origin1")
+			deferred, err := (&multiKueueAdapter{}).SyncJob(ctx, managerBuilder.Build(), workerClient, dsKey, GetWorkloadName("manager-uid", testDS, tc.slice), "origin1")
 			if !errors.Is(err, tc.wantErr) && (!apierrors.IsNotFound(tc.wantErr) || !apierrors.IsNotFound(err)) {
 				t.Errorf("Unexpected error: want %v, got %v", tc.wantErr, err)
 			}

@@ -46,6 +46,10 @@ import (
 // local DisaggregatedSet with the same name.
 var errStaleRemote = errors.New("deleted the remote DisaggregatedSet of an earlier DisaggregatedSet with the same name")
 
+// errSliceNotOnWorker reports that the worker rejected the number of slices, so that
+// the remote DisaggregatedSet has no Pods for a Workload.
+var errSliceNotOnWorker = errors.New("the remote DisaggregatedSet does not have the slice of the Workload")
+
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
@@ -53,7 +57,7 @@ var _ jobframework.MultiKueueWatcher = (*multiKueueAdapter)(nil)
 var _ jobframework.MultiKueueMultiWorkloadAdapter = (*multiKueueAdapter)(nil)
 var _ jobframework.MultiKueueLocalJobWatcher = (*multiKueueAdapter)(nil)
 
-func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, _, origin string) (bool, error) {
+func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, workloadName, origin string) (bool, error) {
 	localDS := &disaggregatedsetv1.DisaggregatedSet{}
 	if err := localClient.Get(ctx, key, localDS); err != nil {
 		return false, err
@@ -72,7 +76,7 @@ func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client
 		if remoteDS.Annotations[kueue.MultiKueueOriginUIDAnnotation] != string(localDS.UID) {
 			return false, deleteStaleRemote(ctx, remoteClient, remoteDS)
 		}
-		return false, syncRemoteSpec(ctx, remoteClient, remoteDS, localDS)
+		return false, syncRemoteSpec(ctx, remoteClient, remoteDS, localDS, workloadName)
 	}
 
 	remoteDS = &disaggregatedsetv1.DisaggregatedSet{
@@ -106,7 +110,7 @@ func (*multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client
 	if existingDS.Annotations[kueue.MultiKueueOriginUIDAnnotation] != string(localDS.UID) {
 		return false, createErr
 	}
-	return false, nil
+	return false, syncRemoteSpec(ctx, remoteClient, existingDS, localDS, workloadName)
 }
 
 // deleteStaleRemote deletes a remote DisaggregatedSet that was created for an
@@ -125,8 +129,9 @@ func deleteStaleRemote(ctx context.Context, remoteClient client.Client, remoteDS
 // DisaggregatedSet to the remote one, which is kept while any slice runs on the
 // worker. The whole spec is patched at once, because LWS can accept a change of
 // the slices only together with the rollout strategy. When the worker rejects
-// that patch, the slices are still scaled on their own.
-func syncRemoteSpec(ctx context.Context, remoteClient client.Client, remoteDS, localDS *disaggregatedsetv1.DisaggregatedSet) error {
+// that patch, the slices are still scaled on their own. It returns an error when the
+// remote DisaggregatedSet then lacks the slice of the given Workload.
+func syncRemoteSpec(ctx context.Context, remoteClient client.Client, remoteDS, localDS *disaggregatedsetv1.DisaggregatedSet, workloadName string) error {
 	if features.Enabled(features.MultiKueueRemoteSpecSync) {
 		if err := patchRemoteSpec(ctx, remoteClient, remoteDS, "spec", func() bool {
 			return copySpec(remoteDS, localDS)
@@ -134,9 +139,24 @@ func syncRemoteSpec(ctx context.Context, remoteClient client.Client, remoteDS, l
 			return err
 		}
 	}
-	return patchRemoteSpec(ctx, remoteClient, remoteDS, "slices", func() bool {
+	if err := patchRemoteSpec(ctx, remoteClient, remoteDS, "slices", func() bool {
 		return copySlices(remoteDS, localDS)
-	})
+	}); err != nil {
+		return err
+	}
+	return checkRemoteSlice(remoteDS, localDS, workloadName)
+}
+
+// checkRemoteSlice returns an error when the Workload belongs to a slice that the
+// remote DisaggregatedSet lacks. Such a slice has no Pods, so its Workload must not be
+// reported as running on the worker. The Workloads of the other slices are not affected.
+func checkRemoteSlice(remoteDS, localDS *disaggregatedsetv1.DisaggregatedSet, workloadName string) error {
+	for slice := ptr.Deref(remoteDS.Spec.Slices, defaultSlices); slice < sliceCount(localDS); slice++ {
+		if GetWorkloadName(localDS.UID, localDS.Name, slice) == workloadName {
+			return fmt.Errorf("%w: slice %d", errSliceNotOnWorker, slice)
+		}
+	}
+	return nil
 }
 
 // patchRemoteSpec patches the remote DisaggregatedSet with the change that copyFn

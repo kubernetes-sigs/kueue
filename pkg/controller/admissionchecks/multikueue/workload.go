@@ -93,9 +93,9 @@ var (
 // in this package point here rather than repeating it.
 const syncDeferredRequeueAfter = 2 * time.Second
 
-// primaryTakeoverDelay is how long a workload of a job with several workloads holds
-// quota before it selects the worker cluster in place of a workload with a lower index
-// that has no quota. See isPrimaryComponentWorkload.
+// primaryTakeoverDelay is how long a workload of a job with several workloads is
+// dispatchable before it selects the worker cluster in place of a workload with a lower
+// index that is not. See isPrimaryComponentWorkload.
 const primaryTakeoverDelay = 2 * time.Second
 
 // noWorkerReservedQuotaMessagePrefix starts the admission check message that reports
@@ -1316,27 +1316,30 @@ func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, comp
 	return clusterName, nil
 }
 
-// isPrimaryComponentWorkload reports whether wl selects the worker cluster for all
-// workloads of its job. It is the workload that reserved quota first, so that a
-// workload that waits for quota does not block the ones that hold it, and so that a
-// later reservation does not replace a primary that is already dispatched.
+// isPrimaryComponentWorkload reports whether the local workload of the group, wl,
+// selects the worker cluster for all workloads of its job. It is the workload that
+// became dispatchable first, so that a workload that waits for quota or for another
+// admission check does not block the others, and so that a workload that becomes
+// dispatchable later does not replace a primary that is already dispatched.
+// wl must be dispatchable.
 //
-// Reservation times have a precision of one second, and the lower index wins a tie.
-// So while a workload with a lower index has no quota yet, wl waits for
+// The times have a precision of one second, and the lower index wins a tie. So while
+// a workload with a lower index is not dispatchable yet, wl waits for
 // primaryTakeoverDelay, after which that workload can no longer tie with it.
 // The returned duration is the rest of that delay.
-func (w *wlReconciler) isPrimaryComponentWorkload(wl *kueue.Workload, adapter jobframework.MultiKueueAdapter, componentWorkloads *kueue.WorkloadList) (bool, time.Duration) {
-	multiWorkloadAdapter, hasMultiWorkload := adapter.(jobframework.MultiKueueMultiWorkloadAdapter)
+func (w *wlReconciler) isPrimaryComponentWorkload(group *wlGroup, componentWorkloads *kueue.WorkloadList) (bool, time.Duration) {
+	multiWorkloadAdapter, hasMultiWorkload := group.jobAdapter.(jobframework.MultiKueueMultiWorkloadAdapter)
 	if !hasMultiWorkload || componentWorkloads == nil {
 		return true, 0
 	}
 
+	wl := group.local
 	if multiWorkloadAdapter.GetWorkloadIndex(wl) < 0 {
 		return false, 0
 	}
 
-	reservedAt := quotaReservedAt(wl)
-	lowerIndexWithoutQuota := false
+	readyAt := dispatchableAt(wl, group.acName)
+	waitForLowerIndex := false
 	for i := range componentWorkloads.Items {
 		member := &componentWorkloads.Items[i]
 		if member.Name == wl.Name || multiWorkloadAdapter.GetWorkloadIndex(member) < 0 || workload.IsFinished(member) {
@@ -1344,28 +1347,41 @@ func (w *wlReconciler) isPrimaryComponentWorkload(wl *kueue.Workload, adapter jo
 		}
 
 		lowerIndex := hasLowerIndex(multiWorkloadAdapter, member, wl)
-		if !workload.HasQuotaReservation(member) {
-			lowerIndexWithoutQuota = lowerIndexWithoutQuota || lowerIndex
+		if !isDispatchable(member, group.acName) {
+			waitForLowerIndex = waitForLowerIndex || lowerIndex
 			continue
 		}
-		memberReservedAt := quotaReservedAt(member)
-		if memberReservedAt.Before(reservedAt) || lowerIndex && memberReservedAt.Equal(reservedAt) {
+		memberReadyAt := dispatchableAt(member, group.acName)
+		if memberReadyAt.Before(readyAt) || lowerIndex && memberReadyAt.Equal(readyAt) {
 			return false, 0
 		}
 	}
 
-	if lowerIndexWithoutQuota {
-		if remaining := primaryTakeoverDelay - w.clock.Since(reservedAt); remaining > 0 {
+	if waitForLowerIndex {
+		if remaining := primaryTakeoverDelay - w.clock.Since(readyAt); remaining > 0 {
 			return false, remaining
 		}
 	}
 	return true, 0
 }
 
-// quotaReservedAt returns when the workload reserved its quota. It must be called only
-// for a workload with quota reservation.
-func quotaReservedAt(wl *kueue.Workload) time.Time {
-	return apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime.Time
+// isDispatchable reports whether the workload can be nominated to worker clusters: it
+// holds quota, and all its admission checks other than the MultiKueue one are Ready.
+func isDispatchable(wl *kueue.Workload, mkACName kueue.AdmissionCheckReference) bool {
+	ready, _ := allNonMKAdmissionChecksReady(wl, mkACName)
+	return ready && workload.HasQuotaReservation(wl)
+}
+
+// dispatchableAt returns when a dispatchable workload became so, which is the latest of
+// its quota reservation and the transitions of its non-MultiKueue admission checks.
+func dispatchableAt(wl *kueue.Workload, mkACName kueue.AdmissionCheckReference) time.Time {
+	at := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime.Time
+	for _, ac := range wl.Status.AdmissionChecks {
+		if ac.Name != mkACName && ac.LastTransitionTime.After(at) {
+			at = ac.LastTransitionTime.Time
+		}
+	}
+	return at
 }
 
 func hasLowerIndex(adapter jobframework.MultiKueueMultiWorkloadAdapter, member, wl *kueue.Workload) bool {
@@ -1502,7 +1518,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 		return 0, fmt.Errorf("assigned worker cluster %q is not available", assignedWorkerCluster)
 	}
 
-	if isPrimary, recheckAfter := w.isPrimaryComponentWorkload(group.local, group.jobAdapter, componentWorkloads); !isPrimary {
+	if isPrimary, recheckAfter := w.isPrimaryComponentWorkload(group, componentWorkloads); !isPrimary {
 		log.V(3).Info("Waiting for primary workload to nominate cluster", "recheckAfter", recheckAfter)
 		return recheckAfter, nil
 	}
@@ -1844,23 +1860,27 @@ func (h *localJobHandler) queue(ctx context.Context, obj client.Object, q workqu
 	}
 }
 
-// quotaReleaseHandler enqueues the other workloads of a job that hold quota and are not
-// on a worker cluster yet, when a workload of the job releases its quota. They may
-// wait for that workload to select the worker cluster.
-type quotaReleaseHandler struct {
+// primaryReleaseHandler enqueues the other workloads of a job that hold quota and are not
+// on a worker cluster yet, when a workload of the job releases its quota or gets an
+// admission check that is not Ready. They may wait for that workload to select the
+// worker cluster, which it no longer does.
+type primaryReleaseHandler struct {
 	client            client.Client
 	eventsBatchPeriod time.Duration
 }
 
-var _ handler.EventHandler = (*quotaReleaseHandler)(nil)
+var _ handler.EventHandler = (*primaryReleaseHandler)(nil)
 
-func (h *quotaReleaseHandler) Create(context.Context, event.CreateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *primaryReleaseHandler) Create(context.Context, event.CreateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
-func (h *quotaReleaseHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *primaryReleaseHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	oldWl, isOldWl := e.ObjectOld.(*kueue.Workload)
 	newWl, isNewWl := e.ObjectNew.(*kueue.Workload)
-	if !isOldWl || !isNewWl || !holdsQuota(oldWl) || holdsQuota(newWl) {
+	if !isOldWl || !isNewWl || !holdsQuota(oldWl) {
+		return
+	}
+	if holdsQuota(newWl) && notReadyAdmissionChecks(newWl) <= notReadyAdmissionChecks(oldWl) {
 		return
 	}
 	componentWorkloads, err := listComponentWorkloads(ctx, h.client, newWl)
@@ -1881,14 +1901,26 @@ func (h *quotaReleaseHandler) Update(ctx context.Context, e event.UpdateEvent, q
 
 // Delete does nothing, because the reconcile of a deleted workload enqueues the other
 // workloads of its job.
-func (h *quotaReleaseHandler) Delete(context.Context, event.DeleteEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *primaryReleaseHandler) Delete(context.Context, event.DeleteEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
-func (h *quotaReleaseHandler) Generic(context.Context, event.GenericEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *primaryReleaseHandler) Generic(context.Context, event.GenericEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
 func holdsQuota(wl *kueue.Workload) bool {
 	return workload.HasQuotaReservation(wl) && !workload.IsFinished(wl)
+}
+
+// notReadyAdmissionChecks counts the admission checks that are not Ready. A check that
+// applies only to some flavors is added after the workload has reserved quota.
+func notReadyAdmissionChecks(wl *kueue.Workload) int {
+	count := 0
+	for _, ac := range wl.Status.AdmissionChecks {
+		if ac.State != kueue.CheckStateReady {
+			count++
+		}
+	}
+	return count
 }
 
 // workloadEventHandler enqueues a workload with the priority carried by its event.
@@ -1932,7 +1964,7 @@ func (w *wlReconciler) setupWithManager(mgr ctrl.Manager) error {
 
 	// Added on the built controller, because the event filter of the builder tracks
 	// workload updates and must see each of them only once.
-	releaseHandler := &quotaReleaseHandler{client: w.client, eventsBatchPeriod: w.eventsBatchPeriod}
+	releaseHandler := &primaryReleaseHandler{client: w.client, eventsBatchPeriod: w.eventsBatchPeriod}
 	if err := c.Watch(source.Kind[client.Object](mgr.GetCache(), &kueue.Workload{}, releaseHandler)); err != nil {
 		return err
 	}

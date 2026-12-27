@@ -30,7 +30,9 @@ Kueue creates one Workload per slice of a DisaggregatedSet. All slices run on th
 worker cluster:
 
 1. Kueue waits until the Workloads of all slices exist on the manager cluster.
-2. The Workload that reserves quota first on the manager cluster selects the worker cluster.
+2. The first Workload that has quota on the manager cluster, and whose other admission
+   checks are ready, selects the worker cluster. If several Workloads get there in the
+   same second, the one with the lowest slice index selects it.
 3. The Workloads of the other slices follow to the same worker cluster. So does a
    slice that you add later.
 4. The DisaggregatedSet is created on the worker cluster. The Pods of a slice stay
@@ -49,15 +51,25 @@ Update the DisaggregatedSet only on the manager cluster:
   which is enabled by default.
 - Role `replicas` can change only through zero. When you scale every role to zero, the
   DisaggregatedSet is deleted from the worker cluster. When you scale the roles up
-  again, it is dispatched as a new one, possibly to another worker cluster. This does
-  not depend on the feature gate.
+  again, it is dispatched as a new one, possibly to another worker cluster. Wait until
+  the DisaggregatedSet is deleted from the worker cluster before you scale up, or it
+  can keep running with the previous `replicas`. This does not depend on the feature gate.
 
-The worker cluster can reject a change that the manager cluster accepted, for example
-when it runs another Kueue version. Kueue then copies only `spec.slices`, and the
-DisaggregatedSet on the worker cluster keeps the rest of its previous spec. If the
-worker cluster rejects `spec.slices` too, nothing changes there. Kueue reports these
-rejections only in the logs of the controller manager on the manager cluster, as
-`Worker rejected the spec change of the remote DisaggregatedSet`.
+A webhook or the permissions of the worker cluster can reject a change that the manager
+cluster accepted, for example when the worker cluster runs another Kueue version. If the
+worker cluster answers `Forbidden`:
+
+- Kueue copies only `spec.slices`, and the DisaggregatedSet on the worker cluster keeps
+  the rest of its previous spec.
+- If `spec.slices` is rejected too, nothing changes on the worker cluster. The slices that
+  run there are not affected. The Workload of a slice that is missing there is not
+  admitted on the manager cluster.
+- The controller manager on the manager cluster logs
+  `Worker rejected the spec change of the remote DisaggregatedSet`. The rejection is not
+  reported elsewhere.
+
+After any other error, Kueue retries the whole change. Until it succeeds, a Workload that
+finished on the worker cluster is not marked as finished on the manager cluster.
 
 ## Limitations
 
@@ -65,10 +77,15 @@ DisaggregatedSet does not currently support the `managedBy` field. Its status on
 manager cluster describes the gated Pods there. To get the actual status, access the
 worker cluster.
 
-The Pods on the manager cluster stay gated and never become ready. Do not enable
+The Pods on the manager cluster stay gated and never become ready. With
 [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready) on the manager cluster,
-because Kueue would evict every slice after the timeout. You can enable it on the worker
-clusters.
+which is enabled by default, Kueue evicts every slice after the timeout (30 minutes by
+default), also when its Pods run on the worker cluster. To avoid this, enable the
+`DisableWaitForPodsReady`
+[feature gate](/docs/installation/#change-the-feature-gates-configuration) on the manager
+cluster. This turns off the check for all workloads of the manager cluster. The gate is
+deprecated and planned for removal in v0.23. You can keep `waitForPodsReady` enabled on
+the worker clusters.
 
 ## Example
 

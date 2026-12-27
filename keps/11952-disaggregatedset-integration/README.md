@@ -1146,12 +1146,13 @@ has the same shape with one Workload per group.
 
 **Dispatch.** The adapter reports the expected number of slice Workloads and the
 index of each, so the MultiKueue controller waits until every slice Workload exists,
-lets the one that reserved quota first select the worker, and sends the others to that
-worker. The lowest index wins when several slices reserved quota in the same second. A
-slice without quota therefore never blocks a slice that holds it, for example when the
-ClusterQueue has quota for one slice only. A slice that is added or re-admitted later
-follows the slices that already have a worker. Slices of one DisaggregatedSet never run
-on different workers.
+lets the one that became dispatchable first select the worker, and sends the others to
+that worker. A slice is dispatchable when it has quota and its other admission checks are
+`Ready`. The lowest index wins when several slices became dispatchable in the same second.
+A slice that still waits for quota or for another check therefore never blocks a
+dispatchable slice, for example when the ClusterQueue has quota for one slice only. A
+slice that is added or re-admitted later follows the slices that already have a worker.
+Slices of one DisaggregatedSet never run on different workers.
 
 **Slices on the worker.** The remote DisaggregatedSet has all the slices of the
 local one, also while only some of them are admitted. It carries the
@@ -1171,7 +1172,8 @@ remote Workload, and the pod-group reconciler on the worker stops its Pods. The
 remote DisaggregatedSet is deleted with the last slice that is admitted on, or
 nominated to, the worker. When the DisaggregatedSet is deleted while the worker is
 disconnected, the MultiKueue garbage collector deletes the remote one after the worker
-reconnects, unless another slice still has a Workload on the manager.
+reconnects, unless another slice still has a Workload on the manager. With
+`multiKueue.gcInterval: 0` the garbage collector is disabled, and the remote one stays.
 
 **Recreation under the same name.** A remote DisaggregatedSet whose origin UID differs
 from the UID of the local one belongs to an earlier DisaggregatedSet. The adapter
@@ -1191,8 +1193,11 @@ changes that the Kueue DisaggregatedSet webhook accepts are copied to it:
 - Role `replicas` are not copied. They change only through zero, which deletes every
   slice Workload and with them the remote DisaggregatedSet.
 
-When the worker rejects that patch, `slices` is patched on its own. A worker that
-rejects a patch keeps running the previous spec, and the manager logs the error.
+When the worker answers `Forbidden` to that patch, the manager logs the error and patches
+`slices` on its own. If that is `Forbidden` too, the manager logs it, and the slices that
+run on the worker are not affected. The admission check of a slice that the remote
+DisaggregatedSet then lacks does not become `Ready`, because the slice has no Pods. Any
+other error is returned, and the sync is retried.
 
 **Recovery.** When the pod-group reconciler on the worker finishes a remote slice
 Workload as `OutOfSync`, the MultiKueue controller sets the admission check of the
@@ -1204,9 +1209,11 @@ status. The status of the remote DisaggregatedSet is therefore not copied, as fo
 and StatefulSet.
 
 **`waitForPodsReady`.** The Pods on the manager stay gated, so a slice never becomes
-ready there. With `waitForPodsReady` enabled on the manager, the slice is evicted after
-`timeout`, also when its Pods on the worker are ready. LWS and StatefulSet have the same
-limitation. `waitForPodsReady` can be enabled on the workers instead.
+ready there. With `waitForPodsReady` on the manager, which is enabled by default, the
+slice is evicted after `timeout`, also when its Pods on the worker are ready. LWS and
+StatefulSet have the same limitation. Until it is solved, users enable the
+`DisableWaitForPodsReady` feature gate on the manager. `waitForPodsReady` can stay enabled
+on the workers.
 
 ### Observability
 

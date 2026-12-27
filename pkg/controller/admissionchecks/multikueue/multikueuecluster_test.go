@@ -1669,6 +1669,8 @@ func TestRemoteClientGC(t *testing.T) {
 		managersJobs      []batchv1.Job
 		workersJobs       []batchv1.Job
 		workersLWS        []leaderworkersetv1.LeaderWorkerSet
+		// deleteLWSErr is returned when the LeaderWorkerSet is deleted on the worker.
+		deleteLWSErr error
 
 		wantWorkersWorkloads []kueue.Workload
 		wantWorkersJobs      []batchv1.Job
@@ -1815,6 +1817,17 @@ func TestRemoteClientGC(t *testing.T) {
 			},
 			workersLWS: []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
 		},
+		"the missing workload is kept when its LeaderWorkerSet cannot be deleted": {
+			workersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl0").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+			},
+			workersLWS:   []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
+			deleteLWSErr: errFake,
+			wantWorkersWorkloads: []kueue.Workload{
+				*baseGroupWlBuilder.Clone().Name("wl0").Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj(),
+			},
+			wantWorkersLWS: []leaderworkersetv1.LeaderWorkerSet{*remoteLWS},
+		},
 		"the LeaderWorkerSet of a missing workload is kept for another workload": {
 			managersWorkloads: []kueue.Workload{
 				*baseGroupWlBuilder.Clone().Name("wl1").ClusterName("worker1").Obj(),
@@ -1863,7 +1876,15 @@ func TestRemoteClientGC(t *testing.T) {
 
 			worker1Builder := getClientBuilder(ctx)
 			worker1Builder = worker1Builder.WithLists(&kueue.WorkloadList{Items: tc.workersWorkloads}, &batchv1.JobList{Items: tc.workersJobs},
-				&leaderworkersetv1.LeaderWorkerSetList{Items: tc.workersLWS})
+				&leaderworkersetv1.LeaderWorkerSetList{Items: tc.workersLWS}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if _, isLWS := obj.(*leaderworkersetv1.LeaderWorkerSet); isLWS && tc.deleteLWSErr != nil {
+							return tc.deleteLWSErr
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				})
 			worker1Client := NewNeverCachingClient(worker1Builder.Build())
 
 			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job", "leaderworkerset.x-k8s.io/leaderworkerset"))

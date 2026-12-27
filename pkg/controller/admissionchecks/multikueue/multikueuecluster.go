@@ -1176,7 +1176,9 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 				wlLog.V(5).Info("Deleting remote Workload owner", "owner", ownerKey, "ownerKind", controller.Kind)
 				err := jobframework.DeleteRemoteObjectIfOwned(ctx, rc.localClient, remoteCl, adapter, controllerKey, rc.origin)
 				if client.IgnoreNotFound(err) != nil {
-					wlLog.Error(err, "Failed to delete remote Workload owner", "owner", ownerKey)
+					// Only the remote Workload leads to its owner, so keep it for the next run.
+					wlLog.Error(err, "Failed to delete remote Workload owner, keeping the remote Workload", "owner", ownerKey)
+					continue
 				}
 			}
 		}

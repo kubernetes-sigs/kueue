@@ -5584,6 +5584,40 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 			},
 			wantDispatched: map[string]bool{"wl1": true},
 		},
+		"a group that waits for another admission check does not block the others": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Second)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady, LastTransitionTime: metav1.NewTime(now.Add(-time.Second))}).
+					Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute))}).
+					Obj(),
+			},
+			wantDispatched: map[string]bool{"wl0": true, "wl1": false},
+		},
+		"a group waits shortly for a lower index that waits for another admission check": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute))}).
+					Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady, LastTransitionTime: metav1.NewTime(now.Add(-time.Second))}).
+					Obj(),
+			},
+			wantDispatched:   map[string]bool{"wl0": false, "wl1": false},
+			wantRequeueAfter: map[string]time.Duration{"wl1": primaryTakeoverDelay - time.Second},
+		},
+		"a group whose other admission check becomes ready later does not replace the primary": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady, LastTransitionTime: metav1.NewTime(now)}).
+					Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-30*time.Second)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady, LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Second))}).
+					Obj(),
+			},
+			wantDispatched: map[string]bool{"wl0": false, "wl1": true},
+		},
 		"a finished group does not select the worker": {
 			managerWorkloads: []kueue.Workload{
 				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).Finished().Obj(),
@@ -5650,7 +5684,7 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 	}
 }
 
-func TestQuotaReleaseHandlerUpdate(t *testing.T) {
+func TestPrimaryReleaseHandlerUpdate(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lwsGVK := leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet")
 	baseWl := utiltestingapi.MakeWorkload("wl", TestNamespace).
@@ -5679,6 +5713,21 @@ func TestQuotaReleaseHandlerUpdate(t *testing.T) {
 			newWl:         withQuota.Clone().Finished().Obj(),
 			wantQueuedWLs: []string{"waiting"},
 		},
+		"another admission check added after the quota - waiting workloads are queued": {
+			oldWl: withQuota.Clone().Obj(),
+			newWl: withQuota.Clone().
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending}).
+				Obj(),
+			wantQueuedWLs: []string{"waiting"},
+		},
+		"another admission check becomes ready - no workloads queued": {
+			oldWl: withQuota.Clone().
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending}).
+				Obj(),
+			newWl: withQuota.Clone().
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady}).
+				Obj(),
+		},
 		"quota kept - no workloads queued": {
 			oldWl: withQuota.Clone().Obj(),
 			newWl: withQuota.Clone().Obj(),
@@ -5691,7 +5740,7 @@ func TestQuotaReleaseHandlerUpdate(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			h := &quotaReleaseHandler{
+			h := &primaryReleaseHandler{
 				client: getClientBuilder(ctx).WithLists(&kueue.WorkloadList{Items: otherWorkloads}).WithObjects(tc.newWl).Build(),
 			}
 			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
