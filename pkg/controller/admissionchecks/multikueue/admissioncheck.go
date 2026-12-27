@@ -211,14 +211,21 @@ func (m *mkConfigHandler) Generic(ctx context.Context, event event.GenericEvent,
 	}
 }
 
-func queueReconcileForConfigUsers(ctx context.Context, config string, c client.Client, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
-	users := &kueue.AdmissionCheckList{}
+func admissionChecksUsingConfig(ctx context.Context, c client.Client, configName string) ([]kueue.AdmissionCheck, error) {
+	admissionChecks := &kueue.AdmissionCheckList{}
+	if err := c.List(ctx, admissionChecks, client.MatchingFields{mkindexer.AdmissionCheckUsingConfigKey: configName}); err != nil {
+		return nil, err
+	}
+	return admissionChecks.Items, nil
+}
 
-	if err := c.List(ctx, users, client.MatchingFields{mkindexer.AdmissionCheckUsingConfigKey: config}); err != nil {
+func queueReconcileForConfigUsers(ctx context.Context, config string, c client.Client, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	users, err := admissionChecksUsingConfig(ctx, c, config)
+	if err != nil {
 		return err
 	}
 
-	for _, user := range users.Items {
+	for _, user := range users {
 		req := reconcile.Request{
 			Name: user.Name,
 		}
