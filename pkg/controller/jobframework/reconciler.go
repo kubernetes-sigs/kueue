@@ -1497,9 +1497,9 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		return nil, false, nil
 	}
 
-	priorityErr := r.syncWorkloadSliceState(ctx, job, jobObj, wl)
-	if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
-		return nil, true, priorityErr
+	err = r.syncWorkloadSliceState(ctx, job, jobObj, wl)
+	if err != nil && !isMissingPriorityClass(err) {
+		return nil, true, err
 	}
 	if wl != nil {
 		if err := UpdateWaitForPodsReady(ctx, r.client, r.record, jobObj, wl); err != nil {
@@ -1507,7 +1507,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 		}
 	}
 
-	return wl, true, priorityErr
+	return wl, true, err
 }
 
 // syncCustomAnnotations merges the custom annotations of job into its annotations and patches job if they changed.
@@ -1567,15 +1567,14 @@ func (r *JobReconciler) ensureMatchingWorkload(ctx context.Context, job GenericJ
 		return r.updateWorkloadToMatchJob(ctx, job, job.Object(), toUpdate)
 	}
 
-	var priorityErr error
 	if match != nil {
-		priorityErr = r.syncMatchingWorkload(ctx, job, match)
-		if priorityErr != nil && !isMissingPriorityClass(priorityErr) {
-			return nil, priorityErr
+		err = r.syncMatchingWorkload(ctx, job, match)
+		if err != nil && !isMissingPriorityClass(err) {
+			return nil, err
 		}
 	}
 
-	return match, priorityErr
+	return match, err
 }
 
 // findMatchingWorkloads returns the Workload that matches job and the Workloads to delete.
