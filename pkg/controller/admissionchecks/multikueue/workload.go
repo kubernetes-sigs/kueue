@@ -1916,9 +1916,8 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 	}
 
 	if err := workloadpatching.PatchAdmissionStatus(ctx, w.client, group.local, w.clock, func(wl *kueue.Workload) (bool, error) {
-		var topologyUpdated bool
 		if needsTopologyUpdate {
-			topologyUpdated = updateDelayedTopologyRequest(wl, group.remotes[admittingRemote])
+			updateDelayedTopologyRequest(wl, group.remotes[admittingRemote])
 		}
 
 		if needsACUpdate {
@@ -1938,7 +1937,7 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 			wl.Status.NominatedClusterNames = nil
 		}
 
-		return topologyUpdated || needsACUpdate, nil
+		return true, nil
 	}); err != nil {
 		return fmt.Errorf("patching admission status from admitting worker cluster %q: %w", admittingRemote, err)
 	}
@@ -1953,12 +1952,11 @@ func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGr
 	return nil
 }
 
-func updateDelayedTopologyRequest(local, remote *kueue.Workload) bool {
+func updateDelayedTopologyRequest(local, remote *kueue.Workload) {
 	if remote == nil || remote.Status.Admission == nil || local == nil || local.Status.Admission == nil {
-		return false
+		return
 	}
 
-	var updated bool
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
 		if remotePSA.TopologyAssignment == nil {
 			continue
@@ -1972,10 +1970,8 @@ func updateDelayedTopologyRequest(local, remote *kueue.Workload) bool {
 		if localPSA.DelayedTopologyRequest != nil &&
 			*localPSA.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending {
 			localPSA.DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStateReady)
-			updated = true
 		}
 	}
-	return updated
 }
 
 func (w *wlReconciler) workloadToOpenPreemptionGate(ctx context.Context, group *wlGroup) (*string, time.Duration) {
