@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -265,6 +266,12 @@ func (j *ClusterWrapper) SchedulingGate(name string) *ClusterWrapper {
 		wgs := &j.Spec.WorkerGroupSpecs[i]
 		wgs.Template.Spec.SchedulingGates = append(wgs.Template.Spec.SchedulingGates, gate)
 	}
+	return j
+}
+
+// OwnerReferenceWithUID adds a controller ownerReference with the given UID to the RayCluster.
+func (j *ClusterWrapper) OwnerReferenceWithUID(ownerName string, ownerGVK schema.GroupVersionKind, uid string) *ClusterWrapper {
+	utiltesting.AppendOwnerReference(&j.RayCluster, ownerGVK, ownerName, uid, new(true), new(true))
 	return j
 }
 
