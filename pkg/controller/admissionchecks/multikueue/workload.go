@@ -1687,14 +1687,22 @@ func admissionCheckHandler(c client.Client) handler.EventHandler {
 	}
 }
 
-func workloadRequestsForConfig(ctx context.Context, c client.Client, configName string) ([]reconcile.Request, error) {
+func admissionChecksUsingConfig(ctx context.Context, c client.Client, configName string) ([]kueue.AdmissionCheck, error) {
 	admissionChecks := &kueue.AdmissionCheckList{}
 	if err := c.List(ctx, admissionChecks, client.MatchingFields{mkindexer.AdmissionCheckUsingConfigKey: configName}); err != nil {
 		return nil, err
 	}
+	return admissionChecks.Items, nil
+}
+
+func workloadRequestsForConfig(ctx context.Context, c client.Client, configName string) ([]reconcile.Request, error) {
+	admissionChecks, err := admissionChecksUsingConfig(ctx, c, configName)
+	if err != nil {
+		return nil, err
+	}
 	var requests []reconcile.Request
 	var errs []error
-	for _, admissionCheck := range admissionChecks.Items {
+	for _, admissionCheck := range admissionChecks {
 		admissionCheckRequests, err := workloadRequestsForAdmissionCheck(ctx, c, admissionCheck.Name)
 		if err != nil {
 			errs = append(errs, err)

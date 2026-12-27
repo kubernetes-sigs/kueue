@@ -194,17 +194,18 @@ type workloadEvent struct {
 }
 
 type remoteClient struct {
-	clusterName  string
-	localClient  client.Client
-	client       SelectivelyCachingClient
-	wlUpdateCh   chan<- event.TypedGenericEvent[workloadEvent]
-	watchEndedCh chan<- event.GenericEvent
-	cqUpdateCh   chan<- event.TypedGenericEvent[kueue.ClusterQueueReference]
-	watchCancel  func()
-	watchers     sync.WaitGroup
-	config       *clientConfig
-	origin       string
-	adapters     map[string]jobframework.MultiKueueAdapter
+	clusterName    string
+	localClient    client.Client
+	client         SelectivelyCachingClient
+	wlUpdateCh     chan<- event.TypedGenericEvent[workloadEvent]
+	watchEndedCh   chan<- event.GenericEvent
+	cqUpdateCh     chan<- event.TypedGenericEvent[kueue.ClusterQueueReference]
+	watchCancel    func()
+	watchers       sync.WaitGroup
+	config         *clientConfig
+	origin         string
+	adapters       map[string]jobframework.MultiKueueAdapter
+	dispatcherName string
 
 	// watchEstablishing marks, per watch kind, whether a watch of that kind is being opened, so that
 	// a slow open of one kind does not block the others. A watch kind is the adapter's GVK string
@@ -317,14 +318,15 @@ func newRemoteClient(
 	adapters map[string]jobframework.MultiKueueAdapter,
 ) *remoteClient {
 	rc := &remoteClient{
-		clusterName:  clusterName,
-		wlUpdateCh:   wlUpdateCh,
-		watchEndedCh: watchEndedCh,
-		cqUpdateCh:   cqUpdateCh,
-		localClient:  localClient,
-		origin:       origin,
-		adapters:     adapters,
-		clock:        clock.RealClock{},
+		clusterName:    clusterName,
+		wlUpdateCh:     wlUpdateCh,
+		watchEndedCh:   watchEndedCh,
+		cqUpdateCh:     cqUpdateCh,
+		localClient:    localClient,
+		origin:         origin,
+		adapters:       adapters,
+		dispatcherName: configapi.MultiKueueDispatcherModeAllAtOnce,
+		clock:          clock.RealClock{},
 	}
 	// Start in the disconnected state, tracking the loss from creation. If the worker is
 	// unreachable when the client is created (e.g. the admitting worker is down right after a
@@ -505,17 +507,60 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	return true, nil, nil
 }
 
+// admissionChecksUsingCluster returns the names of the MultiKueue AdmissionChecks whose
+// MultiKueueConfig lists the cluster of this remote client.
+func (rc *remoteClient) admissionChecksUsingCluster(ctx context.Context) (sets.Set[kueue.AdmissionCheckReference], error) {
+	configs := &kueue.MultiKueueConfigList{}
+	if err := rc.localClient.List(ctx, configs, client.MatchingFields{mkindexer.UsingMultiKueueClusters: rc.clusterName}); err != nil {
+		return nil, fmt.Errorf("listing MultiKueueConfigs using the cluster: %w", err)
+	}
+	checks := sets.New[kueue.AdmissionCheckReference]()
+	for i := range configs.Items {
+		acs, err := admissionChecksUsingConfig(ctx, rc.localClient, configs.Items[i].Name)
+		if err != nil {
+			return nil, fmt.Errorf("listing AdmissionChecks using MultiKueueConfig %q: %w", configs.Items[i].Name, err)
+		}
+		for j := range acs {
+			checks.Insert(kueue.AdmissionCheckReference(acs[j].Name))
+		}
+	}
+	return checks, nil
+}
+
+// hasPendingCheck returns true when the Workload has a Pending admission check from the set.
+func hasPendingCheck(wl *kueue.Workload, checks sets.Set[kueue.AdmissionCheckReference]) bool {
+	return slices.ContainsFunc(wl.Status.AdmissionChecks, func(state kueue.AdmissionCheckState) bool {
+		return state.State == kueue.CheckStatePending && checks.Has(state.Name)
+	})
+}
+
 func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Duration {
+	log := ctrl.LoggerFrom(ctx)
+	var checks sets.Set[kueue.AdmissionCheckReference]
+	if rc.dispatcherName == configapi.MultiKueueDispatcherModeAllAtOnce {
+		var err error
+		checks, err = rc.admissionChecksUsingCluster(ctx)
+		if err != nil {
+			log.Error(err, "Failed to list the MultiKueue AdmissionChecks using the cluster for resync after reconnect")
+			retryAfter := resyncRetryInterval
+			return &retryAfter
+		}
+	}
 	wls := &kueue.WorkloadList{}
 	if err := rc.localClient.List(ctx, wls); err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Failed to list manager Workloads for resync after reconnect")
+		log.Error(err, "Failed to list manager Workloads for resync after reconnect")
 		retryAfter := resyncRetryInterval
 		return &retryAfter
 	}
 	for i := range wls.Items {
 		wl := &wls.Items[i]
+		// Under AllAtOnce, also resync a Workload with quota reserved and a Pending check using
+		// this cluster: it is not nominated on the cluster if the cluster was disconnected at nomination.
+		isPendingAllAtOnce := rc.dispatcherName == configapi.MultiKueueDispatcherModeAllAtOnce &&
+			workload.HasQuotaReservation(wl) && hasPendingCheck(wl, checks)
 		if ptr.Deref(wl.Status.ClusterName, "") != rc.clusterName &&
-			!slices.Contains(wl.Status.NominatedClusterNames, rc.clusterName) {
+			!slices.Contains(wl.Status.NominatedClusterNames, rc.clusterName) &&
+			!isPendingAllAtOnce {
 			continue
 		}
 		// A finished workload only needs its remote objects removed. The re-established
@@ -1210,7 +1255,8 @@ type clustersReconciler struct {
 	gcInterval time.Duration
 
 	// the multikueue-origin value used
-	origin string
+	origin         string
+	dispatcherName string
 
 	// workerLostTimeout - how long an adapter watch can fail before the Active condition reports it.
 	workerLostTimeout time.Duration
@@ -1305,6 +1351,7 @@ func (c *clustersReconciler) findOrCreateRemoteClient(clusterName, origin string
 	client, found := c.remoteClients[clusterName]
 	if !found {
 		client = newRemoteClient(c.localClient, c.wlUpdateCh, c.watchEndedCh, c.cqUpdateCh, origin, clusterName, c.adapters)
+		client.dispatcherName = c.dispatcherName
 		if c.builderOverride != nil {
 			client.builderOverride = c.builderOverride
 		}
@@ -1758,6 +1805,7 @@ type clustersReconcilerOptions struct {
 	recorder                     events.EventRecorder
 	clientConnection             *configapi.ClientConnection
 	workerLostTimeout            time.Duration
+	dispatcherName               string
 }
 
 type clustersReconcilerOption func(*clustersReconcilerOptions)
@@ -1822,6 +1870,12 @@ func withClusterWorkerLostTimeout(d time.Duration) clustersReconcilerOption {
 	}
 }
 
+func withClustersDispatcherName(dispatcherName string) clustersReconcilerOption {
+	return func(o *clustersReconcilerOptions) {
+		o.dispatcherName = dispatcherName
+	}
+}
+
 func newClustersReconciler(
 	c client.Client,
 	namespace string,
@@ -1830,6 +1884,7 @@ func newClustersReconciler(
 	options := clustersReconcilerOptions{
 		origin:            defaultOrigin,
 		workerLostTimeout: defaultWorkerLostTimeout,
+		dispatcherName:    configapi.MultiKueueDispatcherModeAllAtOnce,
 	}
 	for _, opt := range opts {
 		opt(&options)
@@ -1849,6 +1904,7 @@ func newClustersReconciler(
 		gcInterval:                   options.gcInterval,
 		origin:                       options.origin,
 		workerLostTimeout:            options.workerLostTimeout,
+		dispatcherName:               options.dispatcherName,
 		fsWatcher:                    options.fsWatcher,
 		adapters:                     options.adapters,
 		clusterProfileAccessProvider: options.clusterProfileAccessProvider,
