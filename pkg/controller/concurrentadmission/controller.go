@@ -362,6 +362,17 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		if err := deleteVariant(admittedVariant); err != nil {
 			return ctrl.Result{}, err
 		}
+		// Keep tracking the parent if the admitted variant is still terminating
+		// (e.g., held by an external finalizer) so we do not remove the parent
+		// label while both workloads may still hold active quota reservations.
+		remaining := &kueue.Workload{}
+		if err := r.client.Get(ctx, client.ObjectKeyFromObject(admittedVariant), remaining); err == nil {
+			if workload.HasActiveQuotaReservation(remaining) {
+				return ctrl.Result{}, nil
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("checking admitted variant deletion %s: %w", klog.KObj(admittedVariant), err)
+		}
 	}
 
 	_, hasParentLabel := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]

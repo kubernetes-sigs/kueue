@@ -3935,6 +3935,79 @@ func TestVariantCleanupRetryAfterFailedParentLabelUpdate(t *testing.T) {
 	}
 }
 
+func TestVariantCleanupWaitsForAdmittedVariantFinalizer(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	fakeNow := time.Now().Truncate(time.Second)
+
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Obj()).Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").UID("wl-12345-uid").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").Obj()
+	variant := utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+		Queue("lq-no-policy").UID("wl-variant-uid").
+		AllowedFlavors("on-demand").Request(corev1.ResourceCPU, "1").
+		PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.Name, parent.UID).
+		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
+		AdmittedAt(true, fakeNow).
+		Finalizers("example.com/cleanup").Obj()
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lq, parent, variant).
+		WithStatusSubresource(cq, lq, parent, variant).Build()
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+	r := &variantReconciler{
+		logName: ConcurrentAdmissionController, client: cl, queues: qManager,
+		roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
+		clock: testingclock.NewFakeClock(fakeNow), recorder: &utiltesting.EventRecorder{},
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	gotVariant := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(variant), gotVariant); err != nil {
+		t.Fatalf("finalizer-held admitted variant should remain: %v", err)
+	}
+	if gotVariant.DeletionTimestamp.IsZero() || !workload.HasActiveQuotaReservation(gotVariant) {
+		t.Fatalf("variant should be terminating with a quota reservation: %+v", gotVariant)
+	}
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatal(err)
+	}
+	if !workload.IsAdmitted(gotParent) || gotParent.Labels[constants.ConcurrentAdmissionParentLabelKey] != "true" {
+		t.Fatalf("parent must remain tracked while admitted variant holds quota: %+v", gotParent)
+	}
+
+	gotVariant.Finalizers = nil
+	if err := cl.Update(t.Context(), gotVariant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, tracked := gotParent.Labels[constants.ConcurrentAdmissionParentLabelKey]; tracked {
+		t.Fatal("parent should stop being tracked after admitted variant deletion completes")
+	}
+	if !workload.IsAdmitted(gotParent) || workload.IsEvicted(gotParent) {
+		t.Fatal("parent should retain its promoted admission")
+	}
+}
+
 func TestVariantCleanupRetryWithTerminatingVariant(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 	fakeNow := time.Now().Truncate(time.Second)
