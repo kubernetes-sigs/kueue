@@ -3966,9 +3966,12 @@ func TestVariantCleanupWaitsForAdmittedVariantFinalizer(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &variantReconciler{
-		logName: ConcurrentAdmissionController, client: cl, queues: qManager,
+		logName:     ConcurrentAdmissionController,
+		client:      cl,
+		queues:      qManager,
 		roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
-		clock: testingclock.NewFakeClock(fakeNow), recorder: &utiltesting.EventRecorder{},
+		clock:       testingclock.NewFakeClock(fakeNow),
+		recorder:    &utiltesting.EventRecorder{},
 	}
 	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
