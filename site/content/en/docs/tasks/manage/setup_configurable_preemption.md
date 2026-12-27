@@ -348,7 +348,7 @@ spec:
 To bound the rate of configurable preemptions targeting workloads in each `ClusterQueue` instead, use `aggregation: "ByPreempteeClusterQueue"` with `preempteeClusterQueueSelector`.
 
 {{% alert title="Strict protection of critical ClusterQueues" color="warning" %}}
-Because `PreemptionLimit` state is maintained in memory and can be briefly unpopulated right after a controller restart, upgrade, or leader failover until existing limits are loaded, do not rely solely on a `PreemptionLimit` with `limit: 0` to strictly protect mission-critical queues (such as `hero-jobs-cq`). Exclude protected queues directly using `clusterQueueSelector` in your `PreemptionConfig` rules (as shown in [Scenario: Hero workload preemption](#scenario-hero-workload-preemption-restricted-queue)).
+Because `PreemptionLimit` state is maintained in memory, active counts reset on a controller restart, upgrade, or leader failover, and limits can be briefly unpopulated right after a restart or an upgrade until existing limits are loaded. Do not rely solely on a `PreemptionLimit` with `limit: 0` to strictly protect mission-critical queues (such as `hero-jobs-cq`). Exclude protected queues directly using `clusterQueueSelector` in your `PreemptionConfig` rules (as shown in [Scenario: Hero workload preemption](#scenario-hero-workload-preemption-restricted-queue)).
 {{% /alert %}}
 
 ## Common pitfalls
@@ -358,7 +358,7 @@ Because `PreemptionLimit` state is maintained in memory and can be briefly unpop
 - **Label propagation**: Custom numeric labels or tier labels on Jobs are not copied to Kueue `Workload` resources unless added to `integrations.labelKeysToCopy` in your [Kueue Configuration](/docs/reference/kueue-config.v1beta2).
 - **Manual labeling for `PreemptionLimit` selectors**: Kueue does not automatically inject name or metadata labels onto `ClusterQueue` or `PreemptionConfig` objects. Label those resources manually so `configSelector`, `preemptorClusterQueueSelector`, and `preempteeClusterQueueSelector` match as intended.
 - **Topology defragmentation requires quota feasibility**: A workload blocked by both quota exhaustion and topology fragmentation cannot activate `QuotaFeasibleAndInsufficientTopology` until its quota requirement is satisfied by classical or Fair Sharing preemption, `Always` rules, or an `InsufficientQuota` rule.
-- **Controller restarts and leader failovers reset `PreemptionLimit` state**: In Alpha, `PreemptionLimit` event timestamps are kept strictly in memory. Restarting, upgrading, or failing over the Kueue controller resets active counts and can briefly leave limits unenforced until existing `PreemptionLimit` resources are loaded.
+- **Controller restarts and leader failovers reset `PreemptionLimit` state**: In Alpha, `PreemptionLimit` event timestamps are kept strictly in memory. Restarting, upgrading, or failing over the Kueue controller resets active counts. After a restart or an upgrade, limits can also be briefly unenforced until existing `PreemptionLimit` resources are loaded.
 
 ## Verification and observability
 

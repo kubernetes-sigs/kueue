@@ -192,6 +192,12 @@ func (r *PreemptionLimitReconciler) preemptionLimitStatus(now time.Time, limit *
 // need the leader election, so the followers also keep the in-memory state of the
 // PreemptionLimits, which the scheduler of a new leader relies on. See Reconcile for the
 // part that is left to the leader.
+//
+// SetupWithManager does not make the scheduler wait for the initial
+// PreemptionLimits (TrackInitialSync): that would only cover the event
+// handlers, while the tracker is updated in Reconcile. If a replica takes the
+// lease before its first Reconcile (for example after a restart or an upgrade),
+// the scheduler may briefly run without those limits until Reconcile loads them.
 func (r *PreemptionLimitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.pruneInterval <= 0 {
 		return errors.New("PreemptionLimit prune interval must be positive")
