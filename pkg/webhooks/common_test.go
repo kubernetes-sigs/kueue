@@ -58,7 +58,7 @@ func TestValidateFairSharing(t *testing.T) {
 				field.Invalid(fairSharingPath, "1n", "When not 0, weight must be > 1e-9"),
 			},
 		},
-		"weight below 1n": {
+		"weight that rounds up to 1n": {
 			fairSharing: &kueue.FairSharing{
 				Weight: new(resource.MustParse("0.0000000001")),
 			},
