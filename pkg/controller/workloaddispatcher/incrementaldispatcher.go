@@ -122,16 +122,6 @@ func (r *IncrementalDispatcherReconciler) Reconcile(ctx context.Context, req ctr
 		return reconcile.Result{}, nil
 	}
 
-	// Remote Workloads are created only once the other admission checks are Ready.
-	if notReady := workload.NotReadyChecksExcept(wl, mkAc.Name); len(notReady) > 0 {
-		log.V(3).Info("Waiting for the other admission checks to be ready before nominating clusters", "admissionCheck", notReady)
-		// Clusters nominated earlier keep their copy, so their round keeps running.
-		if len(wl.Status.NominatedClusterNames) == 0 {
-			r.clearRoundStartTime(req.NamespacedName)
-		}
-		return reconcile.Result{}, nil
-	}
-
 	remoteClusters, err := admissioncheck.GetRemoteClusters(ctx, r.helper, mkAc.Name)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("getting remote clusters: %w", err)
@@ -140,6 +130,16 @@ func (r *IncrementalDispatcherReconciler) Reconcile(ctx context.Context, req ctr
 	if workload.IsFinished(wl) || !workload.HasQuotaReservation(wl) {
 		log.V(3).Info("Workload is already finished or has no quota reserved, skip the reconciliation")
 		r.clearRoundStartTime(req.NamespacedName)
+		return reconcile.Result{}, nil
+	}
+
+	// Remote Workloads are created only once the other admission checks are Ready.
+	if notReady := workload.NotReadyChecksExcept(wl, mkAc.Name); len(notReady) > 0 {
+		log.V(3).Info("Waiting for the other admission checks to be ready before nominating clusters", "admissionCheck", notReady)
+		// Clusters nominated earlier keep their copy, so their round keeps running.
+		if len(wl.Status.NominatedClusterNames) == 0 {
+			r.clearRoundStartTime(req.NamespacedName)
+		}
 		return reconcile.Result{}, nil
 	}
 

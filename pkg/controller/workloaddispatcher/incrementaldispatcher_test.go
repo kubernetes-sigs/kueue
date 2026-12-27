@@ -207,6 +207,30 @@ func TestIncrementalDispatcherReconciler_Reconcile(t *testing.T) {
 			wantRoundStartTimeKept: true,
 			wantNominatedClusters:  []string{"cluster1"},
 		},
+		"finished workload with a nomination while another admission check is pending": {
+			workload: baseWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "prov",
+					State: kueue.CheckStatePending,
+				}).
+				NominatedClusterNames("cluster1").
+				Finished().
+				Obj(),
+			mkAcState: &kueue.AdmissionCheckState{
+				Name:  "ac1",
+				State: kueue.CheckStatePending,
+			},
+			remoteClusters: []string{"cluster1"},
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("cluster1").
+					KubeConfig(kueue.SecretLocationType, "cluster1").
+					Generation(1).
+					Obj(),
+			},
+			wantRoundStartTimeCleared: true,
+			wantNominatedClusters:     []string{"cluster1"},
+		},
 		"workload has quota reserved": {
 			workload: baseWorkload.DeepCopy(),
 			mkAcState: &kueue.AdmissionCheckState{
