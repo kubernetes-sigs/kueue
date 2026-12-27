@@ -45,7 +45,16 @@ func afsCandidate(t *testing.T, name, cq, lq string, priority int32, usage *floa
 	return &candidateElem{wl: info}
 }
 
-func TestSortCandidateGroup(t *testing.T) {
+func drainQueues(queues []*candidateQueue, comparator func(a, b *candidateElem) int) []string {
+	names := []string{}
+	allValid := func(*candidateElem) bool { return true }
+	for candidate := popFirst(queues, comparator, allValid); candidate != nil; candidate = popFirst(queues, comparator, allValid) {
+		names = append(names, candidate.wl.Obj.Name)
+	}
+	return names
+}
+
+func TestCandidateQueuesOrder(t *testing.T) {
 	now := time.Now()
 	_, log := utiltesting.ContextWithLog(t)
 
@@ -84,23 +93,17 @@ func TestSortCandidateGroup(t *testing.T) {
 				for _, i := range permutation {
 					input = append(input, candidates[i])
 				}
-				got := sortCandidateGroup(input, tc.afsEnabled, comparator)
-				gotNames := make([]string, 0, len(got))
-				for _, candidate := range got {
-					gotNames = append(gotNames, candidate.wl.Obj.Name)
-				}
+				_, queues := buildCandidateQueues(input, tc.afsEnabled, comparator)
+				gotNames := drainQueues(queues, comparator)
 				if diff := cmp.Diff(tc.want, gotNames); diff != "" {
-					t.Errorf("sortCandidateGroup(%v) returned unexpected order (-want,+got):\n%s", permutation, diff)
-				}
-				if len(got) != len(input) {
-					t.Errorf("sortCandidateGroup(%v) returned %d candidates, want %d", permutation, len(got), len(input))
+					t.Errorf("buildCandidateQueues(%v) returned unexpected order (-want,+got):\n%s", permutation, diff)
 				}
 			}
 		})
 	}
 }
 
-func TestSortCandidateGroupKeepsEvictedFirst(t *testing.T) {
+func TestCandidateQueuesSplitEvicted(t *testing.T) {
 	now := time.Now()
 	_, log := utiltesting.ContextWithLog(t)
 
@@ -120,17 +123,11 @@ func TestSortCandidateGroupKeepsEvictedFirst(t *testing.T) {
 		return policy.CandidatesOrdering(log, true, a.wl, b.wl, "p", now)
 	}
 
-	got := sortCandidateGroup(candidates, true, comparator)
-	gotNames := make([]string, 0, len(got))
-	for _, candidate := range got {
-		gotNames = append(gotNames, candidate.wl.Obj.Name)
+	evictedQueues, nonEvictedQueues := buildCandidateQueues(candidates, true, comparator)
+	if diff := cmp.Diff([]string{"evicted"}, drainQueues(evictedQueues, comparator)); diff != "" {
+		t.Errorf("buildCandidateQueues returned unexpected evicted candidates (-want,+got):\n%s", diff)
 	}
-	if diff := cmp.Diff([]string{"evicted", "c", "a", "b"}, gotNames); diff != "" {
-		t.Errorf("sortCandidateGroup returned unexpected order (-want,+got):\n%s", diff)
-	}
-
-	evictedPrefix, nonEvicted := splitEvicted(got)
-	if len(evictedPrefix) != 1 || len(nonEvicted) != 3 {
-		t.Errorf("splitEvicted got %d evicted and %d non-evicted candidates, want 1 and 3; evicted candidates must form a prefix", len(evictedPrefix), len(nonEvicted))
+	if diff := cmp.Diff([]string{"c", "a", "b"}, drainQueues(nonEvictedQueues, comparator)); diff != "" {
+		t.Errorf("buildCandidateQueues returned unexpected non-evicted candidates (-want,+got):\n%s", diff)
 	}
 }

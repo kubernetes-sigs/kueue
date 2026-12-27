@@ -217,6 +217,9 @@ func getCandidatesFromCQ(cq *schdcache.ClusterQueueSnapshot, lca *schdcache.Coho
 		if preemptionVariant == Never {
 			continue
 		}
+		if preemptionVariant != WithinCQ && !isReclaimable(cq, lca, candidateWl, ctx.FrsNeedPreemption) {
+			continue
+		}
 		candidates = append(candidates,
 			&candidateElem{
 				wl:                candidateWl,

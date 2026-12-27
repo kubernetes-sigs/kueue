@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
@@ -200,6 +201,99 @@ func TestAdmissionFairSharingClassicalPreemptionVictimStability(t *testing.T) {
 						t.Errorf("the classical preemption victim = %q, want %q; the candidate order cache must not change the victim", victim, tc.wantVictim)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestAdmissionFairSharingClassicalReclaimMergesReclaimableHeads pins that a
+// workload which stops being reclaimable does not hide the next workload of its
+// ClusterQueue from the merge across ClusterQueues.
+func TestAdmissionFairSharingClassicalReclaimMergesReclaimableHeads(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	const gpu = corev1.ResourceName("example.com/gpu")
+	// q1 is above its nominal quota for GPU and CPU, and q2 only for CPU.
+	clusterQueues := []*kueue.ClusterQueue{
+		utiltestingapi.MakeClusterQueue("p").Cohort("all").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(gpu, "1").Resource(corev1.ResourceCPU, "2").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny}).
+			Obj(),
+		utiltestingapi.MakeClusterQueue("q1").Cohort("all").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(gpu, "1").Resource(corev1.ResourceCPU, "0").Obj()).
+			AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+			Obj(),
+		utiltestingapi.MakeClusterQueue("q2").Cohort("all").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+			Obj(),
+	}
+	// In q1 the usage of lq1 puts its workloads before the one of lq2.
+	// Removing gpu-low brings q1 back within its GPU quota, so gpu-high is not reclaimable anymore.
+	// The next workload of q1 is then cpu-low, which goes before cpu-mid of q2.
+	admitted := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("gpu-low", "default").UID("gpu-low").Queue("lq1").Priority(0).
+			Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+		*utiltestingapi.MakeWorkload("gpu-high", "default").UID("gpu-high").Queue("lq1").Priority(5).
+			Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+		*utiltestingapi.MakeWorkload("cpu-low", "default").UID("cpu-low").Queue("lq2").Priority(1).
+			Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+		*utiltestingapi.MakeWorkload("cpu-mid", "default").UID("cpu-mid").Queue("lq3").Priority(3).
+			Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q2", "default", now).Obj(),
+	}
+	localQueues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("lq1", "default").ClusterQueue("q1").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq2", "default").ClusterQueue("q1").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq3", "default").ClusterQueue("q2").Obj(),
+	}
+	wantTargets := []string{"cpu-low", "gpu-low"}
+
+	for _, cacheEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ClassicalPreemptionCandidateOrderCache=%t", cacheEnabled), func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.AdmissionFairSharing:                   true,
+				features.ClassicalPreemptionCandidateOrderCache: cacheEnabled,
+			})
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithLists(&kueue.WorkloadList{Items: admitted}, &kueue.LocalQueueList{Items: localQueues}).
+				Build()
+			afsConfig := &config.AdmissionFairSharing{}
+			cqCache := schdcache.New(cl, schdcache.WithAdmissionFairSharing(afsConfig))
+			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+			for _, cq := range clusterQueues {
+				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+				}
+			}
+			ledger := queueafs.NewAfsUsageLedger()
+			ledger.SetForTest(utilqueue.LocalQueueReference("default/lq1"),
+				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}, now)
+			ledger.SetForTest(utilqueue.LocalQueueReference("default/lq2"),
+				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, now)
+			snapshot, err := cqCache.Snapshot(ctx, schdcache.WithAfsUsageLedger(ledger))
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil,
+				afs.Enabled(afsConfig), clocktesting.NewFakeClock(now), nil,
+				preemptexpectations.New(), nil, nil)
+
+			wlInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+				Request(gpu, "1").Request(corev1.ResourceCPU, "1").Obj())
+			wlInfo.ClusterQueue = "p"
+			assignment := singlePodSetAssignment(flavorassigner.ResourceAssignment{
+				gpu:                &flavorassigner.FlavorAssignment{Name: "default", Mode: flavorassigner.Preempt},
+				corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: "default", Mode: flavorassigner.Preempt},
+			})
+			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment)
+			got := utilslices.Map(preemptor.GetTargetsWithStrategy(ctx, strategies), func(t **Target) string {
+				return (*t).WorkloadInfo.Obj.Name
+			})
+			slices.Sort(got)
+			if diff := cmp.Diff(wantTargets, got); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
 			}
 		})
 	}

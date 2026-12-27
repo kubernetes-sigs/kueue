@@ -140,8 +140,9 @@ func newBucket(cc classifiedClusterQueue, sortedWorkloads []*workload.Info) *buc
 	}
 }
 
-// noRealCandidate reports whether none of these classes holds a preemptible
-// workload, i.e. every workload classifies as Never.
+// noRealCandidate reports whether none of these classes, which belong to other
+// ClusterQueues, holds a preemptible workload.
+// A workload is not preemptible if it classifies as Never or is not reclaimable.
 func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedClusterQueue) bool {
 	for _, cc := range classes {
 		for _, cachedWl := range cc.sortedWorkloads {
@@ -149,7 +150,8 @@ func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedCluster
 			if !ok {
 				continue
 			}
-			if classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) != Never {
+			if classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) != Never &&
+				isReclaimable(cc.cq, cc.lca, wl, ctx.FrsNeedPreemption) {
 				return false
 			}
 		}
@@ -269,6 +271,8 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	// Whole-bucket pruning: once a target CQ (or a node on its path up
 	// to the lca) is back within nominal, none of its remaining
 	// candidates can be preempted, so drop the entire bucket.
+	// This covers all resources needing preemption, because a workload further
+	// down the bucket can use a resource that the current head does not use.
 	if !b.isSameQueue && isAnyNodeBelowAncestorWithinNominal(b.cq, b.lca, c.frsNeedPreemption) {
 		b.drain()
 		return Never, false
@@ -281,7 +285,8 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 			continue
 		}
 		variant := classifyPreemptionVariant(c.hierarchicalReclaimCtx, cachedWorkload, b.hasHierarchicalAdvantage)
-		if variant != Never && (!borrow || variant != ReclaimWithoutBorrowing) {
+		if variant != Never && (!borrow || variant != ReclaimWithoutBorrowing) &&
+			(b.isSameQueue || isReclaimable(b.cq, b.lca, cachedWorkload, c.frsNeedPreemption)) {
 			return variant, true
 		}
 		b.advance()
