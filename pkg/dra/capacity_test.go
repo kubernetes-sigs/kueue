@@ -362,7 +362,7 @@ func TestDetermineCapacityResourcesForWorkload(t *testing.T) {
 		},
 	}, {
 		Name:             "example.com/shared-x",
-		DeviceClassNames: []corev1.ResourceName{"shared.example.com", "y-on-a.example.com", "y-on-b.example.com"},
+		DeviceClassNames: []corev1.ResourceName{"shared.example.com", "partial-shared.example.com", "y-on-a.example.com", "y-on-b.example.com"},
 		Sources: []configapi.DeviceClassSourceConfig{
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: "x", Driver: driverA, DeviceSelector: allDevices}},
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: "x", Driver: driverB, DeviceSelector: allDevices}},
@@ -372,6 +372,13 @@ func TestDetermineCapacityResourcesForWorkload(t *testing.T) {
 		DeviceClassNames: []corev1.ResourceName{"shared.example.com"},
 		Sources: []configapi.DeviceClassSourceConfig{
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverA, DeviceSelector: allDevices}},
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverB, DeviceSelector: allDevices}},
+		},
+	}, {
+		Name:             "example.com/partial-y",
+		DeviceClassNames: []corev1.ResourceName{"partial-shared.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverA, DeviceSelector: modelY}},
 			{Capacity: &configapi.DeviceClassCapacitySource{Name: "y", Driver: driverB, DeviceSelector: allDevices}},
 		},
 	}, {
@@ -750,6 +757,41 @@ func TestDetermineCapacityResourcesForWorkload(t *testing.T) {
 				kueue.DefaultPodSetName: {"example.com/x": resource.MustParse("80"), "example.com/model-y": resource.MustParse("50")},
 			},
 		},
+		"a refused y source does not lower the maximum x charge across drivers": {
+			slices: []client.Object{
+				testingdra.MakeResourceSlice("a", driverA).Pool("a", 1, 1).
+					Device("a-0").Attribute("model", "x").DeviceCapacity("x", "100", roundUp).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+					Device("a-1").Attribute("model", "y").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", refuse50).AllowMultipleAllocations(true).Obj(),
+				testingdra.MakeResourceSlice("b", driverB).Pool("b", 1, 1).
+					Device("b-0").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).Obj(),
+			},
+			request: testingdra.MakeDeviceRequest("gpu", "partial-shared.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/shared-x": resource.MustParse("80"), "example.com/partial-y": resource.MustParse("50")},
+			},
+		},
+		"a refused y source does not exclude a usable device on the same driver": {
+			slices: []client.Object{
+				testingdra.MakeResourceSlice("a", driverA).Pool("a", 1, 1).
+					Device("a-0").Attribute("model", "x").DeviceCapacity("x", "100", roundUp).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+					Device("a-1").Attribute("model", "y").DeviceCapacity("x", "100", nil).DeviceCapacity("y", "100", refuse50).AllowMultipleAllocations(true).Obj(),
+			},
+			request: testingdra.MakeDeviceRequest("gpu", "partial.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/x": resource.MustParse("80")},
+			},
+		},
+		"a y source without capacity data does not exclude a usable device outside its selector": {
+			slices: []client.Object{
+				testingdra.MakeResourceSlice("a", driverA).Pool("a", 1, 1).
+					Device("a-0").Attribute("model", "x").DeviceCapacity("x", "100", roundUp).DeviceCapacity("y", "100", nil).AllowMultipleAllocations(true).
+					Device("a-1").Attribute("model", "y").DeviceCapacity("x", "100", nil).AllowMultipleAllocations(true).Obj(),
+			},
+			request: testingdra.MakeDeviceRequest("gpu", "partial.example.com", 1).CapacityRequests(map[string]string{"x": "50", "y": "50"}).Obj(),
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/x": resource.MustParse("80")},
+			},
+		},
 		"a driver without a y source still needs to publish y": {
 			slices: []client.Object{
 				testingdra.MakeResourceSlice("a", driverA).Pool("a", 1, 1).
@@ -817,18 +859,23 @@ func TestDetermineCapacityResourcesForWorkload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			rct := utiltesting.MakeResourceClaimTemplate("pixel", "default").DeviceRequests(tc.request).Obj()
-			class := testingdra.MakeDeviceClass(tc.request.Exactly.DeviceClassName)
-			if tc.request.Exactly.DeviceClassName == "a.example.com" {
-				class.CELSelector(`device.driver == "driver-a.example.com"`)
-			} else {
-				class.CELSelector("true")
-			}
 			cl := utiltesting.NewClientBuilder().
 				WithIndex(&resourcev1.ResourceSlice{}, "spec.driver", func(obj client.Object) []string {
 					return []string{obj.(*resourcev1.ResourceSlice).Spec.Driver}
 				}).
-				WithObjects(class.Obj(), rct).
-				WithObjects(tc.slices...).
+				WithObjects(append([]client.Object{
+					testingdra.MakeDeviceClass("a.example.com").CELSelector(`device.driver == "driver-a.example.com"`).Obj(),
+					testingdra.MakeDeviceClass("both.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("single.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("xy.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("partial.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("partial-shared.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("shared.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("y-on-a.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("y-on-b.example.com").CELSelector("true").Obj(),
+					testingdra.MakeDeviceClass("disjoint.example.com").CELSelector("true").Obj(),
+					rct,
+				}, tc.slices...)...).
 				Build()
 			wl := utiltestingapi.MakeWorkload("wl", "default").Obj()
 			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{

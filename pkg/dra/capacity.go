@@ -319,12 +319,13 @@ func driverCapacityCharge(log logr.Logger, m driverMatch, exactly *resourcev1.Ex
 		}
 		charges = append(charges, charge)
 	}
-	if len(result.errs) > 0 || len(usable) == 0 {
+	if len(usable) == 0 {
 		return result
 	}
+	// A requested source that failed selects none of the usable devices and charges nothing.
 	result.accepted = int64(len(usable))
+	result.errs = missing
 	if len(missing) > 0 {
-		result.errs = missing
 		return result
 	}
 	result.resources = corev1.ResourceList{}
