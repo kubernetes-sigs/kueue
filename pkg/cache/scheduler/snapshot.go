@@ -315,9 +315,8 @@ func WithAfsUsageLedger(ledger *queueafs.AfsUsageLedger) SnapshotOption {
 	}
 }
 
-// WithSchedulerSimulator initializes Snapshot's scheduling simulators
-// (ShallowSimulator and DeepSimulator) in setupTAS for active ClusterQueues
-// that use them.
+// WithSchedulerSimulator sets up ShallowSimulator and DeepSimulator for the
+// active ClusterQueues that use them. Snapshots used for scheduling need it.
 func WithSchedulerSimulator() SnapshotOption {
 	return func(o *snapshotOption) {
 		o.withSchedulerSimulator = true
