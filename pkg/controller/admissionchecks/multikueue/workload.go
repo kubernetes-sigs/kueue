@@ -973,7 +973,8 @@ func (w *wlReconciler) reconcileRemoteEviction(
 //   - A known admitting worker that is unreachable (e.g. its watch is reconnecting): the
 //     remote is likely still running, so keep the workload admitted and retry only once the
 //     worker stays unreachable past workerLostTimeout, measured from when the loss was first
-//     observed. If its MultiKueueCluster is missing or being deleted, retry immediately.
+//     observed. If its MultiKueueCluster is missing or being deleted, retry on the next reconcile
+//     instead of waiting for workerLostTimeout from the loss.
 //   - An empty ClusterName: this cannot arise from normal admission, so surface it and retry.
 //   - Otherwise (reachable with no admitted remote, e.g. reconcileGroup deleted its remote
 //     as out of sync): the admitted remote is gone, so retry immediately.
@@ -982,7 +983,7 @@ func (w *wlReconciler) reconcileAdmittingRemoteLost(ctx context.Context, log klo
 	if admitting != "" && slices.Contains(group.unavailableClusters, admitting) {
 		// The clusters reconciler drops the client of a MultiKueueCluster that is deleted or being
 		// deleted, even while it is still listed in the MultiKueueConfig, so its loss time is never
-		// recorded. Nothing can reconnect it, so retry right away.
+		// recorded. Nothing can reconnect it, so retry on this reconcile instead of waiting for workerLostTimeout.
 		cluster := &kueue.MultiKueueCluster{}
 		err := w.client.Get(ctx, types.NamespacedName{Name: admitting}, cluster)
 		if client.IgnoreNotFound(err) != nil {
