@@ -1465,7 +1465,11 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	// supporting preferred or required placement constraints.
 	if clusterName := workload.ClusterName(group.local); group.IsElasticWorkload() && clusterName != "" {
 		nominatedWorkers = []string{clusterName}
-	} else if w.dispatcherName == config.MultiKueueDispatcherModeAllAtOnce {
+	} else if !features.Enabled(features.MultiKueueAllAtOnceExternal) && w.dispatcherName == config.MultiKueueDispatcherModeAllAtOnce {
+		// Inline AllAtOnce nomination, which disabling MultiKueueAllAtOnceExternal
+		// falls back to if the AllAtOnceDispatcherReconciler misbehaves.
+		// TODO(#6803): remove this branch, together with the gate check in
+		// workloaddispatcher.SetupControllers, once MultiKueueAllAtOnceExternal is GA.
 		for workerName := range group.remotes {
 			nominatedWorkers = append(nominatedWorkers, workerName)
 		}
@@ -1486,7 +1490,9 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 			return fmt.Errorf("no connected cluster to nominate, unavailable clusters: %v", group.unavailableClusters)
 		}
 	} else {
-		// Incremental dispatcher and External dispatcher path
+		// A dispatcher placed outside this file (AllAtOnce when MultiKueueAllAtOnceExternal=true,
+		// Incremental, or External) is responsible for populating
+		// Status.NominatedClusterNames; the synchronizer just reads it.
 		nominatedWorkers = group.local.Status.NominatedClusterNames
 	}
 
@@ -1627,11 +1633,11 @@ func newWlReconciler(c client.Client, helper *admissioncheck.MultiKueueStoreHelp
 	return r
 }
 
-// configHandler queues the workloads of the MultiKueue admission checks that use a
-// MultiKueueConfig when its clusters change or it is deleted.
-func configHandler(c client.Client) handler.EventHandler {
+// NewWorkloadConfigHandler queues the workloads of the MultiKueue admission checks that
+// use a MultiKueueConfig when its clusters change or it is deleted.
+func NewWorkloadConfigHandler(c client.Client) handler.EventHandler {
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-		requests, err := workloadRequestsForConfig(ctx, c, obj.GetName())
+		requests, err := WorkloadRequestsForConfig(ctx, c, obj.GetName())
 		if err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue workloads of MultiKueueConfig", "multiKueueConfig", klog.KObj(obj))
 		}
@@ -1654,9 +1660,9 @@ func configHandler(c client.Client) handler.EventHandler {
 	}
 }
 
-// admissionCheckHandler queues the workloads that use a MultiKueue admission check when
-// the check is created or starts using another MultiKueueConfig.
-func admissionCheckHandler(c client.Client) handler.EventHandler {
+// NewWorkloadAdmissionCheckHandler queues the workloads that use a MultiKueue admission
+// check when the check is created or starts using another MultiKueueConfig.
+func NewWorkloadAdmissionCheckHandler(c client.Client) handler.EventHandler {
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 		requests, err := workloadRequestsForAdmissionCheck(ctx, c, obj.GetName())
 		if err != nil {
@@ -1687,7 +1693,9 @@ func admissionCheckHandler(c client.Client) handler.EventHandler {
 	}
 }
 
-func workloadRequestsForConfig(ctx context.Context, c client.Client, configName string) ([]reconcile.Request, error) {
+// WorkloadRequestsForConfig returns a request for every workload whose MultiKueue
+// admission check uses the MultiKueueConfig named configName.
+func WorkloadRequestsForConfig(ctx context.Context, c client.Client, configName string) ([]reconcile.Request, error) {
 	admissionChecks := &kueue.AdmissionCheckList{}
 	if err := c.List(ctx, admissionChecks, client.MatchingFields{mkindexer.AdmissionCheckUsingConfigKey: configName}); err != nil {
 		return nil, err
@@ -1820,8 +1828,8 @@ func (w *wlReconciler) setupWithManager(mgr ctrl.Manager) error {
 		Named("multikueue_workload").
 		For(&kueue.Workload{}).
 		WatchesRawSource(source.TypedChannel(w.clusters.wlUpdateCh, w.workloadEventHandler())).
-		Watches(&kueue.MultiKueueConfig{}, configHandler(w.client)).
-		Watches(&kueue.AdmissionCheck{}, admissionCheckHandler(w.client))
+		Watches(&kueue.MultiKueueConfig{}, NewWorkloadConfigHandler(w.client)).
+		Watches(&kueue.AdmissionCheck{}, NewWorkloadAdmissionCheckHandler(w.client))
 
 	c, err := builder.
 		WithEventFilter(w).

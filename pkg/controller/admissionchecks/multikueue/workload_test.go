@@ -425,6 +425,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			useSecondWorker:      true,
@@ -456,6 +457,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			worker1Workloads: []kueue.Workload{
@@ -519,6 +521,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -567,6 +570,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -641,6 +645,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -711,6 +716,7 @@ func TestWlReconcile(t *testing.T) {
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -777,6 +783,7 @@ func TestWlReconcile(t *testing.T) {
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -841,6 +848,7 @@ func TestWlReconcile(t *testing.T) {
 					}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -3335,7 +3343,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"a pending local workload is not dispatched to a cluster removed from the config": {
-			featureGates:             map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			featureGates:             map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false, features.MultiKueueAllAtOnceExternal: false},
 			reconcileFor:             "wl1",
 			worker1RemovedFromConfig: true,
 			useSecondWorker:          true,
@@ -3932,6 +3940,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -3972,6 +3981,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -4074,6 +4084,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -4160,6 +4171,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -4246,6 +4258,7 @@ func TestWlReconcile(t *testing.T) {
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1", "worker2").
 					Obj(),
 			},
 			managersJobs: []batchv1.Job{
@@ -4786,12 +4799,12 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			wantError:        resetErr,
 		},
 		"wl with reservation not admitted by any remote resets the local status": {
-			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).NominatedClusterNames("worker1").Obj(),
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
 			wantWorker1Workload: true,
 		},
 		"wl with reservation and a remote that is not admitted resets the local status": {
-			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).NominatedClusterNames("worker1").Obj(),
 			worker1Workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl1", TestNamespace).
 					ReserveQuotaAt(admission, now).
@@ -4871,7 +4884,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				Obj(),
 		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
-			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).NominatedClusterNames("worker1").Obj(),
 			resetErr:            resetErr,
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
 			wantError:           resetErr,
@@ -5967,6 +5980,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 
 	tests := map[string]struct {
 		dispatcherMode            string
+		featureGates              map[featuregate.Feature]bool
 		remotes                   map[string]*kueue.Workload
 		unavailableClusters       []string
 		nominatedWorkers          []string
@@ -5977,46 +5991,61 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 		wantErr                   bool
 		wantNominatedClusterNames []string // if non-nil, asserts NominatedClusterNames after reconcile
 	}{
-		"AllClusters: clone to all remotes, nominates all": {
+		"AllClusters: clone to all nominated remotes": {
+			dispatcherMode:   config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:          map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
+			nominatedWorkers: []string{remoteNames[0], remoteNames[1]},
+			wantCreated:      []string{remoteNames[0], remoteNames[1]},
+		},
+		"AllClusters: workloads already created on remotes, do not create again": {
+			dispatcherMode:   config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:          map[string]*kueue.Workload{remoteNames[0]: {}, remoteNames[1]: {}},
+			nominatedWorkers: []string{remoteNames[0], remoteNames[1]},
+			wantCreated:      nil,
+		},
+		// Legacy inline AllAtOnce path: with the feature gate disabled,
+		// nominateAndSynchronizeWorkers itself populates NominatedClusterNames
+		// from group.remotes (no pre-populated nominatedWorkers needed).
+		"AllClusters legacy: gate off, inline branch nominates from group.remotes": {
 			dispatcherMode:            config.MultiKueueDispatcherModeAllAtOnce,
+			featureGates:              map[featuregate.Feature]bool{features.MultiKueueAllAtOnceExternal: false},
 			remotes:                   map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
 			wantCreated:               []string{remoteNames[0], remoteNames[1]},
 			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]}, // stored sorted after patch
 		},
-		"AllClusters: workloads already created on remotes, do not create again": {
-			dispatcherMode: config.MultiKueueDispatcherModeAllAtOnce,
-			remotes:        map[string]*kueue.Workload{remoteNames[0]: {}, remoteNames[1]: {}},
-			wantCreated:    nil,
-		},
-		"AllClusters: nominate all workers when called directly with ClusterName set": {
+		"AllClusters legacy: gate off, nominate all workers when called directly with ClusterName set": {
 			dispatcherMode:            config.MultiKueueDispatcherModeAllAtOnce,
+			featureGates:              map[featuregate.Feature]bool{features.MultiKueueAllAtOnceExternal: false},
 			remotes:                   map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
 			localClusterName:          new(remoteNames[0]),
 			wantCreated:               []string{remoteNames[0], remoteNames[1]},
 			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]},
 		},
-		"AllClusters: same set in reversed order does not trigger unnecessary patch": {
+		"AllClusters legacy: gate off, same set in reversed order does not trigger unnecessary patch": {
 			dispatcherMode:            config.MultiKueueDispatcherModeAllAtOnce,
+			featureGates:              map[featuregate.Feature]bool{features.MultiKueueAllAtOnceExternal: false},
 			remotes:                   map[string]*kueue.Workload{remoteNames[0]: {}, remoteNames[1]: {}},
 			nominatedWorkers:          []string{remoteNames[1], remoteNames[0]}, // reversed (not sorted)
 			wantCreated:               nil,
 			wantNominatedClusterNames: []string{remoteNames[1], remoteNames[0]}, // unchanged: set is equal, so no patch
 		},
-		"AllClusters: retry while no cluster is connected": {
+		"AllClusters legacy: gate off, retry while no cluster is connected": {
 			dispatcherMode:      config.MultiKueueDispatcherModeAllAtOnce,
+			featureGates:        map[featuregate.Feature]bool{features.MultiKueueAllAtOnceExternal: false},
 			remotes:             map[string]*kueue.Workload{},
 			unavailableClusters: []string{remoteNames[0]},
 			wantCreated:         nil,
 			wantErr:             true,
 		},
-		"AllClusters: nominate only the connected clusters when some are connected": {
+		"AllClusters legacy: gate off, nominate only the connected clusters when some are connected": {
 			dispatcherMode:            config.MultiKueueDispatcherModeAllAtOnce,
+			featureGates:              map[featuregate.Feature]bool{features.MultiKueueAllAtOnceExternal: false},
 			remotes:                   map[string]*kueue.Workload{remoteNames[1]: nil},
 			unavailableClusters:       []string{remoteNames[0]},
 			wantCreated:               []string{remoteNames[1]},
 			wantNominatedClusterNames: []string{remoteNames[1]},
 		},
-		// Incremental dispatcher tests were moved to a separate file.
+		// Incremental and AllAtOnce dispatcher unit tests live in pkg/controller/workloaddispatcher.
 		"External controller: no nominated workers, nothing created": {
 			dispatcherMode: externalMultiKueueDispatcherController,
 			remotes:        remotes,
@@ -6046,6 +6075,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			fakeClock := testingclock.NewFakeClock(now)
 
 			local := &kueue.Workload{
@@ -6204,7 +6234,7 @@ func TestConfigHandlerUpdate(t *testing.T) {
 			}
 
 			fakeClient := clientBuilder.Build()
-			handler := configHandler(fakeClient)
+			handler := NewWorkloadConfigHandler(fakeClient)
 			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
 
 			updateEvent := event.UpdateEvent{
@@ -6287,7 +6317,7 @@ func TestAdmissionCheckHandlerCreate(t *testing.T) {
 			}
 
 			fakeClient := clientBuilder.Build()
-			handler := admissionCheckHandler(fakeClient)
+			handler := NewWorkloadAdmissionCheckHandler(fakeClient)
 			mockQ := &utiltesting.MockPriorityQueue{}
 
 			createEvent := event.CreateEvent{Object: tc.admissionCheck, IsInInitialList: tc.isInInitialList}
@@ -6533,7 +6563,7 @@ func TestAdmissionCheckHandlerUpdate(t *testing.T) {
 			}
 
 			fakeClient := clientBuilder.Build()
-			handler := admissionCheckHandler(fakeClient)
+			handler := NewWorkloadAdmissionCheckHandler(fakeClient)
 			mockQ := &utiltesting.MockTypedRateLimitingInterface{}
 
 			updateEvent := event.UpdateEvent{
@@ -6571,7 +6601,7 @@ func TestConfigHandlerDelete(t *testing.T) {
 	clientBuilder = clientBuilder.WithObjects(admissionCheck, workload)
 	fakeClient := clientBuilder.Build()
 
-	handler := configHandler(fakeClient)
+	handler := NewWorkloadConfigHandler(fakeClient)
 	mockQ := &utiltesting.MockTypedRateLimitingInterface{}
 
 	config := utiltestingapi.MakeMultiKueueConfig("config1").Clusters("cluster1").Obj()
