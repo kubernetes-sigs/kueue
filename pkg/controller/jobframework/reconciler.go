@@ -2536,8 +2536,10 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 // class, and a NotFound raised anywhere else keeps its existing handling.
 //
 // The event does not stand in for the error, which is returned unchanged, so
-// the reconcile still fails and no Workload is created or updated. A later
-// reconciliation succeeds once the class exists.
+// no Workload is created or updated. The reconcile fails too, unless the
+// Workload holds quota: updateWorkloadPriorityAndQueueName ignores the error
+// then, so that the job can still finish or be evicted. A later reconciliation
+// succeeds once the class exists.
 func ExtractPriority(
 	ctx context.Context,
 	c client.Client,

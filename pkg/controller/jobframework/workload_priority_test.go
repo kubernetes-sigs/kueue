@@ -666,7 +666,7 @@ func TestExtractPriorityReportsMissingClass(t *testing.T) {
 			}
 			recorder := &utiltesting.EventRecorder{}
 
-			// The event does not stand in for the error: the reconcile still fails.
+			// The event does not stand in for the error, which is still returned.
 			_, _, err := ExtractPriority(t.Context(), cl, recorder, tc.job, podSets, tc.customPriorityClassFunc)
 
 			if diff := cmp.Diff(tc.wantErr, err); diff != "" {
