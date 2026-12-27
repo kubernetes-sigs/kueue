@@ -2124,7 +2124,11 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 		opts = append(opts, equality.WithIgnoreTopologyRequest())
 	}
 	if optJob, ok := job.(JobWithCustomEquivalenceOptions); ok {
-		opts = append(opts, optJob.CustomEquivalenceOptions(ctx, c, wl)...)
+		customOpts, err := optJob.CustomEquivalenceOptions(ctx, c, wl)
+		if err != nil {
+			return false, err
+		}
+		opts = append(opts, customOpts...)
 	}
 
 	if runningPodSets := expectedRunningPodSets(ctx, c, wl); runningPodSets != nil {

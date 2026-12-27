@@ -148,14 +148,14 @@ func (m *IntegrationManager) WorkloadShouldBeSuspended(ctx context.Context, jobO
 
 	// Logic for managing jobs without queue names.
 	if manageJobsWithoutQueueName {
-		return namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+		return NamespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	}
 	return false, nil
 }
 
-// namespaceMatchesSelector returns true if the namespace matches the given selector.
+// NamespaceMatchesSelector returns true if the namespace matches the given selector.
 // If the selector is nil, all namespaces are considered matching.
-func namespaceMatchesSelector(ctx context.Context, k8sClient client.Client, namespace string, selector labels.Selector) (bool, error) {
+func NamespaceMatchesSelector(ctx context.Context, k8sClient client.Client, namespace string, selector labels.Selector) (bool, error) {
 	if selector == nil {
 		return true, nil
 	}

@@ -1965,8 +1965,8 @@ type jobWithCustomEquivalence struct {
 
 var _ JobWithCustomEquivalenceOptions = (*jobWithCustomEquivalence)(nil)
 
-func (j *jobWithCustomEquivalence) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
-	return j.options
+func (j *jobWithCustomEquivalence) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
+	return j.options, nil
 }
 
 func TestEquivalentToWorkload(t *testing.T) {

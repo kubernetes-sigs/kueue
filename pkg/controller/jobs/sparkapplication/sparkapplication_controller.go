@@ -147,17 +147,17 @@ var _ jobframework.JobWithManagedBy = (*SparkApplication)(nil)
 // change from role-only to template-aware init-container accounting.
 // TODO(https://github.com/kubernetes-sigs/kueue/issues/20014): Revisit compatibility
 // after two minor releases containing the fix, accounting for supported upgrade paths.
-func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption {
+func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.Client, wl *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
 	if !workload.HasQuotaReservation(wl) {
-		return nil
+		return nil, nil
 	}
 	// Stopped applications no longer need their previous reservation preserved.
 	if j.IsSuspended() && !j.IsActive() {
-		return nil
+		return nil, nil
 	}
 	// The compatibility path expects one driver and one executor PodSet.
 	if len(wl.Spec.PodSets) != podSetsCount {
-		return nil
+		return nil, nil
 	}
 	// A Workload built before template init containers were counted stores only
 	// the role-level init containers for both driver and executor.
@@ -165,10 +165,10 @@ func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.
 	for i, role := range roles {
 		stored := wl.Spec.PodSets[i].Template.Spec.InitContainers
 		if !apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers)) {
-			return nil
+			return nil, nil
 		}
 	}
-	return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
+	return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}, nil
 }
 
 func (j *SparkApplication) Object() client.Object {
