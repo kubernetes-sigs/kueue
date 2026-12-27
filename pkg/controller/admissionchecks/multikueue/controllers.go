@@ -185,6 +185,7 @@ func SetupControllers(mgr ctrl.Manager, namespace string, opts ...SetupOption) e
 		withClientConnection(options.clientConnection),
 		withClusterProfileCRDPresent(options.clusterProfileCRDPresent),
 		withClusterWorkerLostTimeout(options.workerLostTimeout),
+		withClustersDispatcherName(options.dispatcherName),
 	)
 	err = cRec.setupWithManager(mgr)
 	if err != nil {
