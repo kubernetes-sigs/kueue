@@ -72,7 +72,9 @@ func WithOrigin(origin string) SetupOption {
 
 // WithWorkerLostTimeout - sets the time for which the multikueue
 // admission check is kept in Ready state after the connection to
-// the admitting worker cluster is lost.
+// the admitting worker cluster is lost. It is also how long an adapter
+// watch on a worker cluster can fail before the MultiKueueCluster's
+// Active condition message reports it.
 func WithWorkerLostTimeout(d time.Duration) SetupOption {
 	return func(o *SetupOptions) {
 		o.workerLostTimeout = d
@@ -191,6 +193,7 @@ func SetupControllers(mgr ctrl.Manager, namespace string, opts ...SetupOption) e
 		withEventRecorder(mgr.GetEventRecorder("multikueue-cluster")),
 		withClientConnection(options.clientConnection),
 		withClusterProfileCRDPresent(options.clusterProfileCRDPresent),
+		withClusterWorkerLostTimeout(options.workerLostTimeout),
 	)
 	err = cRec.setupWithManager(mgr)
 	if err != nil {
