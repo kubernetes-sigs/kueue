@@ -3950,7 +3950,7 @@ func TestVariantCleanupWaitsForAdmittedVariantFinalizer(t *testing.T) {
 		Queue("lq-no-policy").UID("wl-variant-uid").
 		AllowedFlavors("on-demand").Request(corev1.ResourceCPU, "1").
 		PreemptionGates(caGate()).
-		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.Name, parent.UID).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent.Name, string(parent.UID)).
 		SimpleReserveQuota("cq-no-policy", "on-demand", fakeNow).
 		AdmittedAt(true, fakeNow).
 		Finalizers("example.com/cleanup").Obj()
