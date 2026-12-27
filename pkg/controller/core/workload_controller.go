@@ -24,6 +24,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -430,7 +431,7 @@ type WorkloadReconciler struct {
 	workloadRetention         *workloadRetentionConfig
 	draReconcileChannel       chan event.TypedGenericEvent[*kueue.Workload]
 	draMapper                 *dra.ResourceMapper
-	draMetricRestoreDeadline  time.Time
+	draMetricRestoreDeadline  func() time.Time
 	draBackedResources        *dra.ExtendedResourceCache
 	resourceSliceAPIAvailable bool
 	admissionFSConfig         *config.AdmissionFairSharing
@@ -457,7 +458,9 @@ func NewWorkloadReconciler(client client.Client, queues *qcache.Manager, cache *
 	for _, option := range options {
 		option(r)
 	}
-	r.draMetricRestoreDeadline = r.clock.Now().Add(draMetricRestoreWindow)
+	r.draMetricRestoreDeadline = sync.OnceValue(func() time.Time {
+		return r.clock.Now().Add(draMetricRestoreWindow)
+	})
 	return r
 }
 
@@ -478,6 +481,10 @@ func (r *WorkloadReconciler) logger() logr.Logger {
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=devicetaintrules,verbs=get;list;watch
 
 func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
+	// WithLeadingManager only delegates after leader election. Start the bounded
+	// metrics recovery window with the first real reconciliation, not while
+	// a follower is warming its cache and requeuing Workload events.
+	r.draMetricRestoreDeadline()
 	var wl kueue.Workload
 	var getErr error
 	wlKey := workload.NewReference(req.Namespace, req.Name)
@@ -1227,7 +1234,7 @@ func (r *WorkloadReconciler) retryDRADeviceRequests(ctx context.Context, wl *kue
 		return 0
 	}
 	missing, pending := r.cache.DRADeviceRequestsRestoreState(wl)
-	deadline := r.draMetricRestoreDeadline
+	deadline := r.draMetricRestoreDeadline()
 	if pending.After(deadline) {
 		deadline = pending
 	}

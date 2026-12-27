@@ -84,6 +84,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 		},
 		"A prioritized list on a logical resource named cpu is charged in whole units like an Exactly request": {
+			wantDRARequests: []workload.DRADeviceRequest{},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 					ResourceClaimTemplate("req-1", "claim-tmpl-fa").

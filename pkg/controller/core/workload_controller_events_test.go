@@ -560,6 +560,150 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	}
 }
 
+func TestDRAReservationRecoveryAfterLeadershipAcquisition(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	const logical corev1.ResourceName = "example.com/gpu"
+	const class = "gpu.example.com"
+	cases := map[string]struct {
+		failAtElection bool
+		expire         bool
+		newerTemplate  bool
+	}{
+		"recover follower reservation":            {},
+		"retry transient failure after promotion": {failAtElection: true},
+		"recovery window remains bounded":         {failAtElection: true, expire: true},
+		"never attribute a newer template":        {newerTemplate: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.ClearClusterQueueDRADevicesReservedMetrics("dra-election-cq") })
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now().Truncate(time.Second)
+			fakeClock := testingclock.NewFakeClock(now)
+			elected := make(chan struct{})
+			role := roletracker.NewRoleTracker(elected)
+			template := utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").DeviceRequest("gpu", class, 2).Obj()
+			template.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+			if tc.newerTemplate {
+				template.CreationTimestamp = metav1.NewTime(now.Add(time.Minute))
+			}
+			cq := utiltestingapi.MakeClusterQueue("dra-election-cq").ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "5").Obj()).Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
+			pending := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").UID("uid").ResourceVersion("1").Generation(1).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).ResourceClaimTemplate("gpu", "gpu-template").Obj()).Obj()
+			pending.CreationTimestamp = metav1.NewTime(now)
+			reservation := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Assignment(logical, "default", "2").Obj()).Obj()
+			reserved := pending.DeepCopy()
+			reserved.ResourceVersion = "2"
+			reserved.Status.Admission = reservation
+			workload.SetQuotaReservation(reserved, reservation, testingclock.NewFakeClock(now.Add(3*time.Minute)))
+			// The follower sees an already-admitted reservation but never runs the delegate.
+			reserved.Status.Conditions = append(reserved.Status.Conditions, metav1.Condition{
+				Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", Message: "Admitted",
+				LastTransitionTime: metav1.NewTime(now.Add(3 * time.Minute)),
+			})
+			reads := 0
+			fail := tc.failAtElection
+			cl := utiltesting.NewClientBuilder().WithObjects(template, testingdra.MakeDeviceClass(class).Obj(), cq, lq, flavor, reserved).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*resourcev1.ResourceClaimTemplate); ok {
+						reads++
+						if fail {
+							return apierrors.NewServiceUnavailable("template cache not ready")
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}).Build()
+			cache := schdcache.New(cl, schdcache.WithResourceMetrics(true), schdcache.WithRoleTracker(role))
+			cache.AddOrUpdateResourceFlavor(log, flavor)
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			queues := qcache.NewManagerForUnitTests(cl, cache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			if err := queues.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := queues.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatal(err)
+			}
+			mapper := dra.NewResourceMapper()
+			if err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{Name: logical, DeviceClassNames: []corev1.ResourceName{class}}}); err != nil {
+				t.Fatal(err)
+			}
+			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{}, WithDRAMapper(mapper), WithWorkloadRoleTracker(role), func(r *WorkloadReconciler) { r.clock = fakeClock })
+			h := &workloadEventHandler{r: r, ctx: ctx}
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
+			h.Create(ctx, event.TypedCreateEvent[*kueue.Workload]{Object: pending}, q)
+			fakeClock.Step(3 * time.Minute)
+			h.Update(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: pending, ObjectNew: reserved}, q)
+			if !cache.DRADeviceRequestsMissing(log, reserved) {
+				t.Fatal("expected follower cache reservation with missing requests")
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(reserved)}
+			leaderAware := &leaderAwareReconciler{elected: elected, client: cl, delegate: r, objectPrototype: &kueue.Workload{}, requeueDuration: 15 * time.Second}
+			if result, err := leaderAware.Reconcile(ctx, req); err != nil || result.RequeueAfter != 15*time.Second || reads != 0 {
+				t.Fatalf("follower reconciliation = %v, %v, reads %d", result, err, reads)
+			}
+			fakeClock.Step(5 * time.Minute)
+			close(elected)
+			role.Start(ctx, log)
+			if got := role.GetRole(); got != roletracker.RoleLeader {
+				t.Fatalf("role = %s", got)
+			}
+			result, err := leaderAware.Reconcile(ctx, req)
+			wantRetry := time.Duration(0)
+			if tc.failAtElection {
+				wantRetry = 10 * time.Second
+			}
+			if err != nil || result.RequeueAfter != wantRetry || reads != 1 {
+				t.Fatalf("first leader reconciliation = %v, %v, reads %d; want retry %v and one read", result, err, reads, wantRetry)
+			}
+			if tc.failAtElection {
+				fail = false
+				if tc.expire {
+					fakeClock.Step(3 * time.Minute)
+				} else {
+					fakeClock.Step(10 * time.Second)
+				}
+				if result, err = leaderAware.Reconcile(ctx, req); err != nil || result.RequeueAfter != 0 {
+					t.Fatalf("second leader reconciliation = %v, %v", result, err)
+				}
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wi := snapshot.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Workloads[workload.Key(reserved)]
+			if wi == nil {
+				t.Fatal("quota reservation disappeared")
+			}
+			if diff := cmp.Diff(reservation, wi.Obj.Status.Admission); diff != "" {
+				t.Errorf("quota reservation changed: %s", diff)
+			}
+			var want []workload.DRADeviceRequest
+			if !tc.expire && !tc.newerTemplate {
+				want = []workload.DRADeviceRequest{{PodSet: "main", DeviceClass: class, LogicalResource: logical, CountPerPod: 2}}
+			}
+			if diff := cmp.Diff(want, wi.DRADeviceRequests()); diff != "" {
+				t.Errorf("DRA requests (-want,+got): %s", diff)
+			}
+			labels := map[string]string{"cluster_queue": cq.Name, "device_class": class, "flavor": "default", "replica_role": roletracker.RoleLeader}
+			points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels)
+			if len(want) == 0 {
+				if len(points) != 0 {
+					t.Errorf("unexpected leader gauge: %v", points)
+				}
+			} else if len(points) != 1 || points[0].Value != 2 {
+				t.Errorf("expected leader gauge 2, got %v", points)
+			}
+		})
+	}
+}
+
 func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
 	const logical corev1.ResourceName = "example.com/gpu"
@@ -742,13 +886,19 @@ func TestWorkloadEventHandlerDRAReservationRefreshAfterStartup(t *testing.T) {
 			}
 			q.Done(initial)
 			q.Forget(initial)
+			// This test models an already-active controller, so start the original
+			// recovery window with its initial reconciliation before advancing time.
+			apiWorkload = old.Obj()
+			if result, err := r.Reconcile(ctx, initial); err != nil || result.RequeueAfter != 0 {
+				t.Fatalf("initial reconciliation = %v, %v", result, err)
+			}
 			checkRequests(old.Obj(), oldRequests)
 			if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, oldLabels); len(points) != 1 || points[0].Value != 2 {
 				t.Fatalf("Expected initial old-class gauge of 2, got %v", points)
 			}
 
 			fakeClock.Step(3 * time.Minute)
-			if !fakeClock.Now().After(r.draMetricRestoreDeadline) {
+			if !fakeClock.Now().After(r.draMetricRestoreDeadline()) {
 				t.Fatal("expected startup restoration window to be over")
 			}
 			next := old.Clone().ResourceVersion("4").Generation(2).
