@@ -317,13 +317,17 @@ func (w *JobWebhook) validateUpdate(ctx context.Context, oldJob, newJob *Job) (f
 	// Transitions out of suspension are skipped because Kueue starts a partially admitted Job
 	// with the admitted count, which can be at or below the minimum. Check spec.suspend rather
 	// than IsSuspended(), which a user-set stopping annotation would turn false.
-	if newJob.Annotations[JobMinParallelismAnnotation] != oldJob.Annotations[JobMinParallelismAnnotation] ||
+	oldMin, hadMin := oldJob.Annotations[JobMinParallelismAnnotation]
+	newMin, hasMin := newJob.Annotations[JobMinParallelismAnnotation]
+	if hadMin != hasMin || oldMin != newMin ||
 		(ptr.Deref(oldJob.Spec.Suspend, false) && ptr.Deref(newJob.Spec.Suspend, false) && oldJob.podsCount() > newJob.podsCount()) {
 		allErrs = append(allErrs, w.validatePartialAdmissionCreate(newJob)...)
 	}
 	allErrs = append(allErrs, w.validateSyncCompletionCreate(newJob)...)
 	allErrs = append(allErrs, validatePartialPreemptionCreate(newJob)...)
-	if newJob.Spec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation] != oldJob.Spec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation] ||
+	oldFloor, hadFloor := oldJob.Spec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+	newFloor, hasFloor := newJob.Spec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+	if hadFloor != hasFloor || oldFloor != newFloor ||
 		(ptr.Deref(oldJob.Spec.Suspend, false) && ptr.Deref(newJob.Spec.Suspend, false) && oldJob.podsCount() > newJob.podsCount()) {
 		// Revalidate the scale-down floor when the annotation is created or changed, and when the
 		// Pod count drops while the Job stays suspended, so it cannot end up at or above the count.
