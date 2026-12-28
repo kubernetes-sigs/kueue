@@ -187,10 +187,11 @@ I want the manager-side owner removed a configurable period after it finishes.
 
 As a Kueue administrator, I want a single cluster-wide guarantee that finished
 job owners are reclaimed, without depending on each submitter setting a TTL
-field or on each integration implementing one. AppWrapper is the clearest case
-— its success TTL reclaims the wrapped components but never the AppWrapper object 
-— but the requirement is uniform: one policy, enforced by the operator, across 
-every integration Kueue reconciles.
+field or on each integration implementing one. AppWrapper is the clearest case —
+its success TTL reclaims the wrapped components but never the AppWrapper object
+— but the requirement is uniform rather than per-type: one policy, enforced by
+the operator, across every integration in scope (see
+[Supported integrations](#supported-integrations)).
 
 ### Notes/Constraints/Caveats
 
@@ -322,6 +323,11 @@ either, so when `JobOwnerRetentionPolicy` is disabled the field is accepted and
 ignored rather than rejected. That keeps a config valid across enabling and
 disabling the gate.
 
+While the gate is disabled, owners already carrying the annotation are neither
+evaluated nor deleted and their annotations are left untouched, so turning the
+gate off is non-destructive and turning it back on resumes from the original
+finish times.
+
 The `kueue.x-k8s.io/workload-finished-at` annotation is not validated on write,
 since Kueue writes it itself. While the Workload is still present and finished,
 Kueue writes its finish time over any annotation whose value differs, so an
@@ -336,7 +342,7 @@ for this; it indicates a hand-edited annotation rather than a Kueue failure.
 This feature requires no new RBAC. Stamping needs `patch` and collection needs
 `delete` on the owner type, and every integration in scope already declares
 `get;list;watch;update;patch;delete` on its own — audited against the
-kubebuilder markers in `pkg/controller/jobs/`: `batch/jobs`, core `pods`,
+kubebuilder markers in `pkg/controller/jobs/`: `batch/jobs`,
 `jobset.x-k8s.io/jobsets`, `ray.io/rayjobs`, `workload.codeflare.dev/appwrappers`,
 `kubeflow.org/mpijobs`, `tfjobs`, `pytorchjobs`, `paddlejobs`, `xgboostjobs`,
 `jaxjobs`, `sparkoperator.k8s.io/sparkapplications` and
@@ -438,14 +444,25 @@ owner that the jobframework does not have today; that is out of scope here.
    becomes eligible for deletion on the first reconcile after the feature is
    enabled. This matches `workloads.afterFinished`, which behaves the same way.   
 
+   These later-reconcile behaviours — stamping on enablement, retrying after a
+   failed write, and the repair described under [Validation](#validation) — all
+   depend on a subsequent reconcile observing the finished Workload. For a job
+   with workload slicing enabled that does not happen: `ensureOneWorkload` takes
+   the slice path, and the slice lookup lists only unfinished Workloads and
+   returns none once the final slice has finished, so later reconciles see no
+   Workload at all. Such a job is stamped by the reconcile that performs the
+   finish and not afterwards. Finding the finished final slice would need a
+   lookup the slicing package deliberately does not provide, so this is a stated
+   limitation rather than a gap closed here.
+
 2. During Kueue's reconciliation loop, an owner carrying this annotation is
    evaluated against `jobs.afterFinished`: if the retention period has elapsed,
-   Kueue records an event on the owner and deletes it (cascading to its
-   dependent objects via normal Kubernetes garbage collection); otherwise it is
-   requeued for reconciliation once the remaining duration has passed,
-   mirroring the evaluate-then-delete-or-requeue pattern KEP-1618 established
-   for Workloads. The event uses the same `ReasonDeleted` reason as the
-   deactivation retention path — which emits `Deleted job: deactivation
+   Kueue deletes the owner and, once the API accepts the delete, records an
+   event on it (the deletion cascades to its dependent objects via normal 
+   Kubernetes garbage collection); otherwise it is requeued for reconciliation
+   once the remaining duration has passed,mirroring the evaluate-then-delete-or-requeue
+   pattern KEP-1618 established for Workloads. The event uses the same `ReasonDeleted`
+   reason as the deactivation retention path — which emits `Deleted job: deactivation
    retention period expired` — with a message naming this policy instead, so a
    user can tell from `kubectl describe` why the owner disappeared.
 3. During Kueue's initial reconciliation loop, owners carrying the annotation
@@ -456,11 +473,13 @@ owner that the jobframework does not have today; that is out of scope here.
    to a different object, so the two cannot be atomic. If the stamp write
    fails, the Workload is Finished and the owner unstamped.
 
-   The stamp is retried whenever a subsequent event on the Workload or its
-   job reaches `finalizeJob`, but this is not guaranteed to happen: a
-   finished Workload is quiet, so a single failed write followed by no
-   further events leaves the owner unstamped until the Workload is deleted
-   under `workloads.afterFinished`, after which it can never be stamped.
+   The stamp is retried whenever a subsequent event on the Workload or its job
+   brings the reconciler back to `recordFinishedAt`, but this is not guaranteed:
+   a finished Workload is quiet, so a single failed write followed by no further
+   events leaves the owner unstamped until the Workload is deleted under
+   `workloads.afterFinished`, after which there is no timestamp left to stamp
+   from. For slicing-enabled jobs no retry happens at all, as described in
+   item 1.
 
    This is accepted as best-effort rather than mitigated. The consequence is
    that the owner is never collected — the behavior today, not a regression —
@@ -510,12 +529,13 @@ necessary to implement this enhancement.
   requeues with the remaining duration while it has not, does nothing without
   a stamp or without retention configured, and does nothing when the feature
   gate is disabled.
-- Tampering: ignores a stamp while the Workload is unfinished, and rejects a
+- Tampering: ignores a stamp while the Workload is unfinished, and ignores a
   timestamp in the future.
 - Stamp-write failure and concurrent owner deletion are covered here rather
   than at integration level: both need failure injection or a staged deletion
   race, which a fake client with `WithInterceptorFuncs` can do deterministically
-  and a real API server cannot.
+  and a real API server cannot. The concurrent-deletion case also asserts that
+  no event is recorded when the delete is rejected.
 - Config validation: `jobs.afterFinished` must be non-negative, and validation
   runs even when `workloads` is unset.
 
@@ -526,6 +546,8 @@ necessary to implement this enhancement.
 - an elastic job with multiple slices: one finishing as `WorkloadSliceReplaced`
   while another remains active, asserting no stamp appears until the surviving
   slice finishes as `Succeeded`
+- an elastic job whose final slice has already finished: a later reconcile sees
+  no Workload, so the owner is neither stamped nor collected
 - the delete-first ordering: the Workload is deleted before the job's finish is
   observed, so the owner is never stamped and is never collected by this
   policy. The Job carries a prebuilt-workload label, so the missing-Workload
