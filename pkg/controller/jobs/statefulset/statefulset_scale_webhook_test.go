@@ -39,6 +39,7 @@ func TestScaleValidateUpdate(t *testing.T) {
 		oldReplicas         int32
 		newReplicas         int32
 		scaleStatusReplicas int32
+		missingFromCache    bool
 		noop                bool
 		wantErr             error
 		wantNotFound        bool
@@ -81,6 +82,12 @@ func TestScaleValidateUpdate(t *testing.T) {
 			oldReplicas: 3,
 			newReplicas: 5,
 		},
+		"allow resizing an unmanaged StatefulSet missing from the cache": {
+			sts:              testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Replicas(3).Obj(),
+			oldReplicas:      3,
+			newReplicas:      5,
+			missingFromCache: true,
+		},
 		"allow resizing a StatefulSet managed by another framework": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
@@ -108,13 +115,18 @@ func TestScaleValidateUpdate(t *testing.T) {
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, FrameworkName))
 			clientBuilder := utiltesting.NewClientBuilder()
+			apiReaderBuilder := utiltesting.NewClientBuilder()
 			if tc.sts != nil {
-				clientBuilder.WithRuntimeObjects(tc.sts)
+				apiReaderBuilder.WithRuntimeObjects(tc.sts)
+				if !tc.missingFromCache {
+					clientBuilder.WithRuntimeObjects(tc.sts)
+				}
 			}
 			k8sClient := clientBuilder.Build()
 			wh := &scaleWebhook{
-				webhook: &Webhook{integrationManager: integrationManager, client: k8sClient},
-				noop:    tc.noop,
+				webhook:   &Webhook{integrationManager: integrationManager, client: k8sClient},
+				apiReader: apiReaderBuilder.Build(),
+				noop:      tc.noop,
 			}
 			objectMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: "test-ns"}
 			oldScale := &autoscalingv1.Scale{

@@ -21,15 +21,18 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 const scaleValidationPath = "/validate-apps-v1-statefulset-scale"
 
 type scaleWebhook struct {
-	webhook *Webhook
-	noop    bool
+	webhook   *Webhook
+	apiReader client.Reader
+	noop      bool
 }
 
 var _ admission.Validator[*autoscalingv1.Scale] = &scaleWebhook{}
@@ -46,7 +49,12 @@ func (wh *scaleWebhook) ValidateUpdate(ctx context.Context, oldScale, newScale *
 	}
 
 	sts := &appsv1.StatefulSet{}
-	if err := wh.webhook.client.Get(ctx, types.NamespacedName{Namespace: newScale.Namespace, Name: newScale.Name}, sts); err != nil {
+	key := types.NamespacedName{Namespace: newScale.Namespace, Name: newScale.Name}
+	err := wh.webhook.client.Get(ctx, key, sts)
+	if apierrors.IsNotFound(err) {
+		err = wh.apiReader.Get(ctx, key, sts)
+	}
+	if err != nil {
 		return nil, err
 	}
 
