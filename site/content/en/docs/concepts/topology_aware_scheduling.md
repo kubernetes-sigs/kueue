@@ -374,7 +374,7 @@ taint effects differ in how the Pods stop running:
   stay `Pending` for as long as the other Pods run on the node, if any of these is true:
 
   - WaitForPodsReady is turned off.
-  - `recoveryTimeout` is `0s`, and all of the workload's Pods were ready before.
+  - `recoveryTimeout` is `0s` for the workload, and all of its Pods were ready before.
   - The workload counts as ready without the Pod, for example a RayCluster whose head Pod is ready, or
     a Pod group within its not-ready limit (alpha `WaitForPodsReadyMaxNotReady` feature gate).
 
