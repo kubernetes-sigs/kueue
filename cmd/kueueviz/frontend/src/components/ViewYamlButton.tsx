@@ -14,14 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Button } from "@mui/material";
 import YamlViewer from "./YamlViewer";
+import type { ResourceType } from "../utils/urlHelper";
 
-const ViewYamlButton = ({ resourceType, resourceName, namespace = null }) => {
+type ViewYamlButtonProps = {
+  resourceType: ResourceType;
+  resourceName: string;
+  namespace?: string;
+};
+
+const ViewYamlButton = ({ resourceType, resourceName, namespace }: ViewYamlButtonProps) => {
   const [yamlViewerOpen, setYamlViewerOpen] = useState(false);
 
-  const handleViewYaml = (event) => {
+  const handleViewYaml = (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     setYamlViewerOpen(true);
   };

@@ -25,6 +25,7 @@ import UsageBar, {
   computeEffectiveQuota,
   discoverResourceNames,
 } from "./UsageBar";
+import type { ClusterQueue, ClusterQueueSummary, FlavorUsage, ResourceGroup } from "../types";
 
 afterEach(cleanup);
 
@@ -98,10 +99,16 @@ describe("formatResourceValue", () => {
 // aggregateResourceForQueue
 // ---------------------------------------------------------------------------
 describe("aggregateResourceForQueue", () => {
-  const makeQueue = ({ cohort, resourceGroups, flavorsUsage }) => ({
-    cohort: cohort ?? "",
-    resourceGroups: resourceGroups ?? [],
-    flavorsUsage: flavorsUsage ?? [],
+  type QueueFixture = {
+    cohort?: string;
+    resourceGroups?: Omit<ResourceGroup, "coveredResources">[];
+    flavorsUsage?: FlavorUsage[];
+  };
+
+  const makeQueue = ({ cohort = "", resourceGroups = [], flavorsUsage = [] }: QueueFixture) => ({
+    cohort: cohort,
+    resourceGroups: resourceGroups.map((rg) => ({ coveredResources: [], ...rg })),
+    flavorsUsage: flavorsUsage,
   });
 
   it("standalone CQ (no cohort): borrowingLimit=0, unlimitedBorrowing=false", () => {
@@ -268,11 +275,12 @@ describe("aggregateResourceForQueue", () => {
   });
 
   it("works with spec-nested structure (e.g. from detail endpoint)", () => {
-    const queue = {
+    const queue: ClusterQueue = {
       spec: {
         cohortName: "team-alpha",
         resourceGroups: [
           {
+            coveredResources: ["memory"],
             flavors: [
               {
                 name: "default",
@@ -335,34 +343,34 @@ describe("aggregateResourceForQueue", () => {
 // ---------------------------------------------------------------------------
 describe("computeEffectiveQuota", () => {
   it("unlimited borrowing, usage > quota: returns usage (bar stretches)", () => {
-    const r = { usage: 6, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
+    const r = { usage: 6, borrowed: 2, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
     expect(computeEffectiveQuota(r)).toBe(6);
   });
 
   it("unlimited borrowing, usage <= quota: returns undefined (use nominal)", () => {
-    const r = { usage: 3, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
+    const r = { usage: 3, borrowed: 0, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
     expect(computeEffectiveQuota(r)).toBeUndefined();
   });
 
   it("finite borrowingLimit: returns quota + borrowingLimit", () => {
-    const r = { usage: 5, quota: 4, borrowingLimit: 2, unlimitedBorrowing: false };
+    const r = { usage: 5, borrowed: 1, quota: 4, borrowingLimit: 2, unlimitedBorrowing: false };
     expect(computeEffectiveQuota(r)).toBe(6);
   });
 
   it("borrowingLimit=0 (explicit no-borrow in cohort): returns undefined", () => {
-    const r = { usage: 3, quota: 4, borrowingLimit: 0, unlimitedBorrowing: false };
+    const r = { usage: 3, borrowed: 0, quota: 4, borrowingLimit: 0, unlimitedBorrowing: false };
     expect(computeEffectiveQuota(r)).toBeUndefined();
   });
 
   it("standalone (not in cohort): returns undefined", () => {
-    const r = { usage: 3, quota: 4, borrowingLimit: 0, unlimitedBorrowing: false };
+    const r = { usage: 3, borrowed: 0, quota: 4, borrowingLimit: 0, unlimitedBorrowing: false };
     expect(computeEffectiveQuota(r)).toBeUndefined();
   });
 
   it("unlimited borrowing never shows overflow (regression for Bug 1)", () => {
     // A CQ in a cohort with no borrowingLimit and usage = 150% of quota
     // must NOT produce an effectiveQuota that causes isOverflow = true.
-    const r = { usage: 6, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
+    const r = { usage: 6, borrowed: 2, quota: 4, borrowingLimit: null, unlimitedBorrowing: true };
     const effective = computeEffectiveQuota(r);
     // effective equals usage, so ceiling=usage, isOverflow = usage > ceiling = false
     expect(effective).toBe(6);
@@ -376,14 +384,19 @@ describe("computeEffectiveQuota", () => {
 // ---------------------------------------------------------------------------
 describe("discoverResourceNames", () => {
   it("returns sorted names with cpu and memory first", () => {
-    const queues = [
+    const queues: Partial<ClusterQueueSummary>[] = [
       {
         resourceGroups: [
           {
+            coveredResources: ["nvidia.com/gpu", "memory", "cpu"],
             flavors: [
               {
                 name: "default",
-                resources: [{ name: "nvidia.com/gpu" }, { name: "memory" }, { name: "cpu" }],
+                resources: [
+                  { name: "nvidia.com/gpu", nominalQuota: 1 },
+                  { name: "memory", nominalQuota: 1 },
+                  { name: "cpu", nominalQuota: 1 },
+                ],
               },
             ],
           },
@@ -394,11 +407,12 @@ describe("discoverResourceNames", () => {
   });
 
   it("deduplicates across queues and flavorsUsage", () => {
-    const queues = [
+    const queues: Partial<ClusterQueueSummary>[] = [
       {
         resourceGroups: [
           {
-            flavors: [{ name: "f1", resources: [{ name: "cpu" }] }],
+            coveredResources: ["cpu"],
+            flavors: [{ name: "f1", resources: [{ name: "cpu", nominalQuota: 1 }] }],
           },
         ],
         flavorsUsage: [{ name: "f1", resources: [{ name: "cpu" }, { name: "memory" }] }],
@@ -406,7 +420,16 @@ describe("discoverResourceNames", () => {
       {
         resourceGroups: [
           {
-            flavors: [{ name: "f1", resources: [{ name: "cpu" }, { name: "memory" }] }],
+            coveredResources: ["cpu", "memory"],
+            flavors: [
+              {
+                name: "f1",
+                resources: [
+                  { name: "cpu", nominalQuota: 1 },
+                  { name: "memory", nominalQuota: 1 },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -419,12 +442,13 @@ describe("discoverResourceNames", () => {
   });
 
   it("handles spec-nested structure", () => {
-    const queues = [
+    const queues: ClusterQueue[] = [
       {
         spec: {
           resourceGroups: [
             {
-              flavors: [{ name: "f1", resources: [{ name: "cpu" }] }],
+              coveredResources: ["cpu"],
+              flavors: [{ name: "f1", resources: [{ name: "cpu", nominalQuota: 1 }] }],
             },
           ],
         },
@@ -446,7 +470,7 @@ describe("UsageBar component", () => {
   // Absolutely positioned segments are the nominal quota marker (anchored by its
   // left offset) and the overflow indicator (anchored to the right edge).
   const segments = () => {
-    const bar = screen.getByTestId("usage-bar").firstElementChild;
+    const bar = screen.getByTestId("usage-bar").firstElementChild!;
     return [...bar.children].map((el) => {
       const style = getComputedStyle(el);
       if (style.position !== "absolute") return style.width;
@@ -455,7 +479,7 @@ describe("UsageBar component", () => {
   };
 
   const showTooltip = async () => {
-    fireEvent.mouseOver(screen.getByTestId("usage-bar").firstElementChild);
+    fireEvent.mouseOver(screen.getByTestId("usage-bar").firstElementChild!);
     return screen.findByRole("tooltip");
   };
 

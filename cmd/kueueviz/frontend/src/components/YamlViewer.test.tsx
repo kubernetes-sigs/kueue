@@ -15,11 +15,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import YamlViewer from "./YamlViewer";
+import YamlViewer, { type YamlViewerProps } from "./YamlViewer";
 import { useAuthFetch } from "../context/AuthContext";
+import { type BuildResourceUrlOptions, ResourceType } from "../utils/urlHelper";
+import type { IAceEditorProps } from "react-ace";
 
 const authFetch = vi.fn();
 
@@ -27,14 +29,18 @@ vi.mock("../context/AuthContext", () => ({
   useAuthFetch: vi.fn(),
 }));
 
-vi.mock("../utils/urlHelper", () => ({
-  buildResourceUrl: (type, name, { namespace, output }) =>
-    `http://backend/api/${type}/${name}?namespace=${namespace}&output=${output}`,
+vi.mock("../utils/urlHelper", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../utils/urlHelper")>()),
+  buildResourceUrl: (
+    type: ResourceType,
+    name: string,
+    { namespace, output }: BuildResourceUrlOptions
+  ) => `http://backend/api/${type}/${name}?namespace=${namespace}&output=${output}`,
 }));
 
 // Ace needs a real browser layout engine; render its value instead.
 vi.mock("react-ace", () => ({
-  default: ({ value, readOnly, mode }) => (
+  default: ({ value, readOnly, mode }: IAceEditorProps) => (
     <pre data-testid="ace" data-readonly={String(readOnly)} data-mode={mode}>
       {value}
     </pre>
@@ -43,18 +49,18 @@ vi.mock("react-ace", () => ({
 vi.mock("ace-builds/src-noconflict/mode-yaml", () => ({}));
 vi.mock("ace-builds/src-noconflict/ext-searchbox", () => ({}));
 
-const okResponse = (content) => ({
+const okResponse = (content: string) => ({
   ok: true,
   json: () => Promise.resolve({ content }),
 });
 
-const renderViewer = (props = {}) => {
+const renderViewer = (props: Partial<YamlViewerProps> = {}) => {
   const onClose = vi.fn();
   render(
     <YamlViewer
       open
       onClose={onClose}
-      resourceType="workload"
+      resourceType={ResourceType.Workload}
       resourceName="wl-1"
       namespace="ns-1"
       {...props}
@@ -84,7 +90,11 @@ describe("YamlViewer", () => {
   it("omits the namespace from the title for cluster-scoped resources", async () => {
     authFetch.mockResolvedValue(okResponse("kind: ClusterQueue"));
 
-    renderViewer({ resourceType: "clusterqueue", resourceName: "cq-1", namespace: null });
+    renderViewer({
+      resourceType: ResourceType.ClusterQueue,
+      resourceName: "cq-1",
+      namespace: undefined,
+    });
 
     expect(await screen.findByText("Clusterqueue: cq-1")).toBeInTheDocument();
   });
@@ -104,7 +114,7 @@ describe("YamlViewer", () => {
   });
 
   it("shows a spinner while loading", async () => {
-    let resolve;
+    let resolve!: (value: unknown) => void;
     authFetch.mockReturnValue(
       new Promise((r) => {
         resolve = r;
@@ -149,9 +159,9 @@ describe("YamlViewer", () => {
 
   it("fetches once it is opened", async () => {
     authFetch.mockResolvedValue(okResponse("kind: Workload"));
-    const props = {
+    const props: Omit<YamlViewerProps, "open"> = {
       onClose: vi.fn(),
-      resourceType: "workload",
+      resourceType: ResourceType.Workload,
       resourceName: "wl-1",
       namespace: "ns-1",
     };
