@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -120,12 +121,13 @@ func (c *selectivelyCachingClient) AddCacheEventHandler(ctx context.Context, obj
 func NewSelectivelyCachingClient(
 	ctx context.Context,
 	restConfig *rest.Config,
+	mapper apimeta.RESTMapper,
 	directClient client.WithWatch,
 	scheme *runtime.Scheme,
 	cachedKinds sets.Set[schema.GroupKind],
 	indexes []CacheIndexOption,
 ) (SelectivelyCachingClient, error) {
-	remoteCache, err := cache.New(restConfig, cache.Options{Scheme: scheme})
+	remoteCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, Mapper: mapper})
 	if err != nil {
 		return nil, fmt.Errorf("creating remote cache: %w", err)
 	}

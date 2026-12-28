@@ -60,6 +60,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -116,6 +117,11 @@ var (
 	errStatusUpdateFailed         = errors.New("failed to update MultiKueueCluster status")
 
 	establishBackoff = utilwait.NewBackoff(initialEstablishTimeout, maxEstablishTimeout, 2, 0)
+
+	// remoteDiscoveryTimeout bounds each discovery request sent to a worker. Discovery requests take
+	// no context, so without it a worker that never answers them would hang the connection attempt.
+	// It is below initialEstablishTimeout, so that a stalled discovery fails the attempt with its own error.
+	remoteDiscoveryTimeout = 30 * time.Second
 )
 
 // retryAfter returns an exponentially increasing interval between
@@ -341,6 +347,12 @@ func newClientWithWatch(ctx context.Context, config *clientConfig, options clien
 		return nil, err
 	}
 
+	mapper, err := newRemoteRESTMapper(restConfig)
+	if err != nil {
+		return nil, err
+	}
+	options.Mapper = mapper
+
 	directClient, err := client.NewWithWatch(restConfig, options)
 	if err != nil {
 		return nil, err
@@ -363,7 +375,24 @@ func newClientWithWatch(ctx context.Context, config *clientConfig, options clien
 		},
 	}
 
-	return NewSelectivelyCachingClient(ctx, restConfig, directClient, options.Scheme, cachedKinds, indexOpts)
+	return NewSelectivelyCachingClient(ctx, restConfig, mapper, directClient, options.Scheme, cachedKinds, indexOpts)
+}
+
+// newRemoteRESTMapper returns the RESTMapper shared by the direct client and the remote cache. Its
+// discovery requests time out after remoteDiscoveryTimeout. The timeout is set on a copy of the config
+// that only discovery uses, because list and watch requests must stay open.
+func newRemoteRESTMapper(restConfig *rest.Config) (apimeta.RESTMapper, error) {
+	discoveryConfig := rest.CopyConfig(restConfig)
+	discoveryConfig.Timeout = remoteDiscoveryTimeout
+	discoveryHTTPClient, err := rest.HTTPClientFor(discoveryConfig)
+	if err != nil {
+		return nil, fmt.Errorf("creating discovery HTTP client: %w", err)
+	}
+	mapper, err := apiutil.NewDynamicRESTMapper(discoveryConfig, discoveryHTTPClient)
+	if err != nil {
+		return nil, fmt.Errorf("creating RESTMapper: %w", err)
+	}
+	return mapper, nil
 }
 
 type workloadKueueWatcher struct{}

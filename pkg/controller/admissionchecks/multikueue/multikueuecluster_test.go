@@ -21,8 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1171,13 +1175,15 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 
 // queueCacheTestClient is a remote client whose ClusterQueue and LocalQueue caches either sync at
 // once or never sync. A cache that never syncs waits until its context is done.
+// queueCacheTestClient registers cache event handlers at once, except for the type of neverSyncs:
+// that registration waits until its context ends, like a cache that never syncs.
 type queueCacheTestClient struct {
 	client.WithWatch
-	syncs bool
+	neverSyncs client.Object
 }
 
-func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, _ client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
-	if c.syncs {
+func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, obj client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if c.neverSyncs == nil || reflect.TypeOf(obj) != reflect.TypeOf(c.neverSyncs) {
 		return nil, nil
 	}
 	<-ctx.Done()
@@ -1186,7 +1192,7 @@ func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, _ clien
 
 func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 	cases := map[string]struct {
-		cacheSyncs         bool
+		neverSyncs         client.Object
 		wantErr            error
 		wantRetryAfter     *time.Duration
 		wantConnected      bool
@@ -1194,10 +1200,17 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 		wantWatchStopped   bool
 	}{
 		"queue caches sync": {
-			cacheSyncs:    true,
 			wantConnected: true,
 		},
-		"queue caches never sync": {
+		"ClusterQueue cache never syncs": {
+			neverSyncs:         &kueue.ClusterQueue{},
+			wantErr:            context.DeadlineExceeded,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
+		},
+		"LocalQueue cache never syncs": {
+			neverSyncs:         &kueue.LocalQueue{},
 			wantErr:            context.DeadlineExceeded,
 			wantRetryAfter:     new(retryAfter(1)),
 			wantFailedAttempts: 1,
@@ -1223,7 +1236,7 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 						return workloadWatch, nil
 					},
 				}).Build()
-				return &queueCacheTestClient{WithWatch: remoteClient, syncs: tc.cacheSyncs}, nil
+				return &queueCacheTestClient{WithWatch: remoteClient, neverSyncs: tc.neverSyncs}, nil
 			}
 			t.Cleanup(rc.StopWatchers)
 
@@ -1258,12 +1271,144 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
 				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
 			}
-			if !tc.cacheSyncs {
+			if tc.neverSyncs != nil {
 				select {
 				case <-cacheDone:
 				default:
 					t.Error("the remote cache was not stopped")
 				}
+			}
+		})
+	}
+}
+
+func TestReconnectBoundsStalledDiscovery(t *testing.T) {
+	cases := map[string]struct {
+		capacityProvider bool
+	}{
+		"discovery stalls while the client is built": {
+			capacityProvider: true,
+		},
+		"discovery stalls while the Workload watch is opened": {
+			capacityProvider: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, tc.capacityProvider)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			defaultEstablishBackoff, defaultDiscoveryTimeout := establishBackoff, remoteDiscoveryTimeout
+			establishBackoff = utilwait.NewBackoff(2*time.Second, 10*time.Second, 2, 0)
+			remoteDiscoveryTimeout = 200 * time.Millisecond
+			t.Cleanup(func() {
+				establishBackoff = defaultEstablishBackoff
+				remoteDiscoveryTimeout = defaultDiscoveryTimeout
+			})
+
+			// The fake worker API server holds every request that arrives while stalled, without
+			// answering it, until the client gives up. After that it serves discovery, empty lists
+			// and watches that stay open.
+			var stalled atomic.Bool
+			stalled.Store(true)
+			release := make(chan struct{})
+			gv := kueue.SchemeGroupVersion.String()
+			kinds := map[string]string{"workloads": "Workload", "localqueues": "LocalQueue", "clusterqueues": "ClusterQueue"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stalled.Load() {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api":
+					fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+				case "/apis":
+					fmt.Fprintf(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":%q,"versions":[{"groupVersion":%q,"version":%q}],"preferredVersion":{"groupVersion":%q,"version":%q}}]}`,
+						kueue.SchemeGroupVersion.Group, gv, kueue.SchemeGroupVersion.Version, gv, kueue.SchemeGroupVersion.Version)
+				case "/apis/" + gv:
+					fmt.Fprintf(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":%q,"resources":[`+
+						`{"name":"workloads","namespaced":true,"kind":"Workload","verbs":["list","watch"]},`+
+						`{"name":"localqueues","namespaced":true,"kind":"LocalQueue","verbs":["list","watch"]},`+
+						`{"name":"clusterqueues","namespaced":false,"kind":"ClusterQueue","verbs":["list","watch"]}]}`, gv)
+				default:
+					kind, found := kinds[path.Base(r.URL.Path)]
+					if !found {
+						http.NotFound(w, r)
+						return
+					}
+					if r.URL.Query().Get("watch") != "true" {
+						fmt.Fprintf(w, `{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1"},"items":[]}`, kind+"List", gv)
+						return
+					}
+					if r.URL.Query().Get("sendInitialEvents") == "true" {
+						fmt.Fprintf(w, `{"type":"BOOKMARK","object":{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1","annotations":{%q:"true"}}}}`+"\n",
+							kind, gv, metav1.InitialEventsAnnotationKey)
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+
+			rc := newTestClient(ctx, nil, &rest.Config{Host: server.URL}, nil)
+			rc.builderOverride = nil
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			rc.clock = fakeClock
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			results := make(chan result, 2)
+			recovered := make(chan struct{})
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+				<-recovered
+				_, retryAfter, err = rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			var first result
+			select {
+			case first = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first connection attempt did not return while discovery was stalled")
+			}
+			if first.err == nil {
+				t.Error("the first connection attempt succeeded while discovery was stalled")
+			}
+			if diff := cmp.Diff(new(retryAfter(1)), first.retryAfter); diff != "" {
+				t.Fatalf("unexpected retry interval after the first attempt (-want/+got):\n%s", diff)
+			}
+			if failedAttempts := rc.getFailedConnAttempts(); failedAttempts != 1 {
+				t.Errorf("failedConnAttempts after the first attempt: want 1, got %d", failedAttempts)
+			}
+
+			stalled.Store(false)
+			fakeClock.Step(*first.retryAfter)
+			close(recovered)
+
+			var second result
+			select {
+			case second = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second connection attempt did not return after discovery recovered")
+			}
+			if second.err != nil {
+				t.Errorf("unexpected error from the second connection attempt: %v", second.err)
+			}
+			if !rc.connState.isConnected() {
+				t.Error("the worker is not connected after discovery recovered")
 			}
 		})
 	}
