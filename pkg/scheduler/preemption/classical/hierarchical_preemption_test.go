@@ -114,7 +114,7 @@ func TestClassifyPreemptionVariant(t *testing.T) {
 			ctx:       preemptorCtx(t, 1, never, anyPolicy, nil),
 			candidate: candidateInfo(t, "c", otherCQName, 100),
 			advantage: true,
-			want:      HiearchicalReclaim,
+			want:      HierarchicalReclaim,
 		},
 		"no advantage, borrow forbidden -> without borrowing": {
 			ctx:       preemptorCtx(t, 10, never, anyPolicy, nil),

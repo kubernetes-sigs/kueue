@@ -1274,7 +1274,7 @@ func TestHierarchicalPreemptions(t *testing.T) {
 		//   C(4CPU,4Gi) q_borrowing(0)
 		//  /    \
 		// q(0)   q_same_cohort(0)
-		"hiearchical preemption with multiple resources": {
+		"hierarchical preemption with multiple resources": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("r").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").

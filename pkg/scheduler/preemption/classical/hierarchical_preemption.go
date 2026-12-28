@@ -37,7 +37,7 @@ const (
 	WithinCQ
 	// Preemptor has preferential access to the resources needing preemption
 	// over the candidate, because of its CQ position in the cohort topology.
-	HiearchicalReclaim
+	HierarchicalReclaim
 	// Can only be preempted if preemptor CQ (after all preemptions and the
 	// admission of the incoming workload) would not be borrowing any quota
 	ReclaimWithoutBorrowing
@@ -49,7 +49,7 @@ func (m preemptionVariant) PreemptionReason() string {
 	switch m {
 	case WithinCQ:
 		return kueue.InClusterQueueReason
-	case HiearchicalReclaim:
+	case HierarchicalReclaim:
 		return kueue.InCohortReclamationReason
 	case ReclaimWhileBorrowing:
 		return kueue.InCohortReclaimWhileBorrowingReason
@@ -98,7 +98,7 @@ func classifyPreemptionVariant(ctx *HierarchicalPreemptionCtx, wl *workload.Info
 		return WithinCQ
 	}
 	if haveHierarchicalAdvantage {
-		return HiearchicalReclaim
+		return HierarchicalReclaim
 	}
 	borrowWithinCohortForbidden, borrowWithinCohortThreshold := IsBorrowingWithinCohortForbidden(ctx.Cq)
 	if borrowWithinCohortForbidden {
@@ -210,10 +210,10 @@ func collectSameQueueCandidates(ctx *HierarchicalPreemptionCtx) []*candidateElem
 	return getCandidatesFromCQ(ctx.Cq, nil, ctx, false)
 }
 
-func getCandidatesFromCQ(cq *schdcache.ClusterQueueSnapshot, lca *schdcache.CohortSnapshot, ctx *HierarchicalPreemptionCtx, hasHiearchicalAdvantage bool) []*candidateElem {
+func getCandidatesFromCQ(cq *schdcache.ClusterQueueSnapshot, lca *schdcache.CohortSnapshot, ctx *HierarchicalPreemptionCtx, hasHierarchicalAdvantage bool) []*candidateElem {
 	candidates := []*candidateElem{}
 	for _, candidateWl := range cq.Workloads {
-		preemptionVariant := classifyPreemptionVariant(ctx, candidateWl, hasHiearchicalAdvantage)
+		preemptionVariant := classifyPreemptionVariant(ctx, candidateWl, hasHierarchicalAdvantage)
 		if preemptionVariant == Never {
 			continue
 		}
