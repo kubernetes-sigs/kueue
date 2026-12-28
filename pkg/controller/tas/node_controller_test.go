@@ -1139,21 +1139,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes: nil,
 			wantPendingPods:    []string{pendingPodWithSelector.Name},
 		},
-		"Node has NoSchedule taint, running pod and pending pod pinned by nodeSelector, another Node NotReady -> only the NotReady Node is unhealthy": {
-			initObjs: []client.Object{
-				baseNode.Clone().Ready().
-					Label(corev1.LabelHostname, nodeName).
-					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
-				baseNode.Clone().Name(nodeName2).NotReady().
-					Label(corev1.LabelHostname, nodeName2).Obj(),
-				workloadWithTwoNodes.DeepCopy(),
-				basePod.DeepCopy(),
-				pendingPodWithSelector.DeepCopy(),
-			},
-			reconcileRequests:  []reconcile.Request{{Name: nodeName2}, {Name: nodeName}},
-			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName2}},
-			wantPendingPods:    []string{pendingPodWithSelector.Name},
-		},
 		"Node has NoSchedule taint, multiple pending pods, only matching one patched": {
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{

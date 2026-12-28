@@ -489,8 +489,13 @@ func (r *nodeReconciler) podSetsWithEffectiveTolerationsOnNode(ctx context.Conte
 }
 
 // checkPodsOnNode reports the workload as healthy while any of its pods bound
-// to the node is still progressing, and as unhealthy otherwise. Pending pods
-// pinned to the node are terminated only when the workload is unhealthy.
+// to the node is still progressing. With TASKeepNodeWithSucceededPods, the
+// workload is also healthy if all its pods assigned to the node have succeeded
+// and are never replaced.
+//
+// Pending pods are returned for termination only if the workload is unhealthy.
+// A healthy workload keeps its assignment, so the replacement of a terminated
+// pod would be pinned to the same node.
 func (r *nodeReconciler) checkPodsOnNode(
 	ctx context.Context,
 	node *corev1.Node,
