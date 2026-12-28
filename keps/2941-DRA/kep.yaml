@@ -4,6 +4,7 @@ authors:
   - "@alaypatel07"
   - "@sohankunkerkar"
   - "@thc1006"
+  - "@tomsen02"
 status: implementable
 creation-date: 2025-05-02
 reviewers:
@@ -14,6 +15,8 @@ approvers:
   - "@tenzen-y"
 
 see-also:
+  - "https://github.com/kubernetes/enhancements/issues/5729"
+  - "https://github.com/kubernetes-sigs/kueue/issues/14235"
   - "https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/4381-dra-structured-parameters/README.md"
   - "https://github.com/kubernetes/enhancements/tree/master/keps/sig-scheduling/5004-dra-extended-resource"
   - "https://github.com/kubernetes/enhancements/tree/master/keps/sig-scheduling/4815-dra-partitionable-devices"
@@ -29,7 +32,7 @@ stage: beta
 # The most recent milestone for which work toward delivery of this KEP has been
 # done. This can be the current (upcoming) milestone, if it is being actively
 # worked on.
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 
 # The milestone at which this feature was, or is targeted to be, at each stage.
 milestone:
@@ -49,6 +52,7 @@ feature-gates:
   - name: KueueDRADeviceFeasibility
   - name: KueueDRAIntegrationDeviceTaints
   - name: KueueDRAExcludeDeviceClasses
+  - name: KueueDRAIntegrationSharedClaims
 disable-supported: true
 
 # The following PRR answers are required at beta release
