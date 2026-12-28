@@ -52,6 +52,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -1256,8 +1257,8 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the reconnect did not return")
 			}
-			if !errors.Is(got.err, tc.wantErr) {
-				t.Errorf("unexpected error: want %v, got %v", tc.wantErr, got.err)
+			if diff := cmp.Diff(tc.wantErr, got.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantRetryAfter, got.retryAfter); diff != "" {
 				t.Errorf("unexpected retry interval (-want/+got):\n%s", diff)
@@ -1265,8 +1266,8 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			if connected := rc.connState.isConnected(); connected != tc.wantConnected {
 				t.Errorf("connected: want %v, got %v", tc.wantConnected, connected)
 			}
-			if failedAttempts := rc.getFailedConnAttempts(); failedAttempts != tc.wantFailedAttempts {
-				t.Errorf("failedConnAttempts: want %d, got %d", tc.wantFailedAttempts, failedAttempts)
+			if diff := cmp.Diff(tc.wantFailedAttempts, rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts (-want/+got):\n%s", diff)
 			}
 			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
 				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
@@ -1284,19 +1285,17 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 
 func TestReconnectBoundsStalledDiscovery(t *testing.T) {
 	cases := map[string]struct {
-		capacityProvider bool
+		featureGates map[featuregate.Feature]bool
 	}{
 		"discovery stalls while the client is built": {
-			capacityProvider: true,
+			featureGates: map[featuregate.Feature]bool{features.DQOMultiKueueCapacityProvider: true},
 		},
-		"discovery stalls while the Workload watch is opened": {
-			capacityProvider: false,
-		},
+		"discovery stalls while the Workload watch is opened": {},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, tc.capacityProvider)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			defaultEstablishBackoff, defaultDiscoveryTimeout := establishBackoff, remoteDiscoveryTimeout
 			establishBackoff = utilwait.NewBackoff(2*time.Second, 10*time.Second, 2, 0)
@@ -1384,14 +1383,14 @@ func TestReconnectBoundsStalledDiscovery(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the first connection attempt did not return while discovery was stalled")
 			}
-			if first.err == nil {
-				t.Error("the first connection attempt succeeded while discovery was stalled")
+			if diff := cmp.Diff(context.DeadlineExceeded, first.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the first connection attempt (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(new(retryAfter(1)), first.retryAfter); diff != "" {
 				t.Fatalf("unexpected retry interval after the first attempt (-want/+got):\n%s", diff)
 			}
-			if failedAttempts := rc.getFailedConnAttempts(); failedAttempts != 1 {
-				t.Errorf("failedConnAttempts after the first attempt: want 1, got %d", failedAttempts)
+			if diff := cmp.Diff(uint(1), rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts after the first attempt (-want/+got):\n%s", diff)
 			}
 
 			stalled.Store(false)
@@ -1404,8 +1403,8 @@ func TestReconnectBoundsStalledDiscovery(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the second connection attempt did not return after discovery recovered")
 			}
-			if second.err != nil {
-				t.Errorf("unexpected error from the second connection attempt: %v", second.err)
+			if diff := cmp.Diff(nil, second.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the second connection attempt (-want/+got):\n%s", diff)
 			}
 			if !rc.connState.isConnected() {
 				t.Error("the worker is not connected after discovery recovered")
