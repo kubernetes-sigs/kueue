@@ -490,7 +490,9 @@ the Workload's usage; an existing lower `partialPreemption.retainedCount` is use
 count for simulation. With `waitForPodsReady` enabled, a Workload that has not yet reached PodsReady
 is evicted whole rather than shrunk. In Alpha, a Workload with the
 `kueue.x-k8s.io/multikueue-origin` label, which MultiKueue dispatched to a worker cluster, is evicted
-whole.
+whole. The manager evicts such a candidate whole as well when its ClusterQueue has a MultiKueue
+AdmissionCheck: the manager's own copy of the Workload carries no origin label until a worker reserves
+quota, and the manager cannot learn about a partial release on the worker.
 
 #### Candidate ordering
 
@@ -662,7 +664,7 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
 | `PriorityBoost` | No change: candidate ordering uses the effective priority. |
 | Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim. |
 | Topology-Aware Scheduling | In Alpha, a PodSet with a topology assignment is not eligible, so partial preemption never applies to such a PodSet. |
-| MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion. |
+| MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole, and the manager evicts a candidate whole when its ClusterQueue has a MultiKueue AdmissionCheck (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion. |
 | `ElasticJobsViaWorkloadSlicesForProvisioningRequests` | No change for the shrink. The scale-up slice requests only the increment, as for any scale-up. |
 
 ### Integrations
