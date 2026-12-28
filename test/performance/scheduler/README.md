@@ -83,6 +83,32 @@ Without them, the runner uses the envtest client defaults (QPS 1000, burst 2000)
 
 Setting `SCALABILITY_SCRAPE_INTERVAL` to an interval value (e.g. `1s`) will expose the metrics of `minimalkueue` and have them collected by the scalability runner in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/metricsDump.tgz` every interval.
 
+## Simulate partial preemption
+
+A workload template opts in to partial preemption with `partialPreemption`:
+
+```yaml
+className: source-low
+runtimeMs: 600000
+priority: 0
+request: 50m
+podCount: 4
+partialPreemption:
+  minRetainedCount: 2
+```
+
+`request` is per Pod and `podCount` defaults to one. The runner marks the
+Workload with the partial preemption annotation and sets `minRetainedCount` on
+its PodSet, whose count is `podCount`. It requires
+`0 < minRetainedCount < podCount` and does not support TAS or DRA.
+
+The scheduler chooses the retained count. While the Workload is
+`PartiallyPreempted`, the runner reduces the assignment's `count` and
+`resourceUsage` to that retained count in one update, which gives the quota of
+the removed Pods back. No Pods are created. A whole eviction and the runtime
+expiry still take precedence. The runner logs `Simulated Pod termination` for
+every assignment it shrinks.
+
 ## Run performance-scheduler test
 
 ```bash

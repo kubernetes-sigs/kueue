@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
@@ -641,4 +642,113 @@ func TestLoadAndGenerateNestedCohorts(t *testing.T) {
 		"root-0-child-1",
 	)
 	g.Expect(actualNames).To(gomega.Equal(expectedNames))
+}
+
+func TestGeneratePartialPreemption(t *testing.T) {
+	g := gomega.NewWithT(t)
+	content := `cohorts:
+- className: root
+  count: 1
+  queuesSets:
+  - className: cq
+    count: 1
+    nominalQuota: 10
+    workloadsSets:
+    - count: 1
+      workloads:
+      - className: shrinkable
+        request: 1
+        podCount: 4
+        partialPreemption:
+          minRetainedCount: 2
+      - className: plain
+        request: 1
+`
+	file := filepath.Join(t.TempDir(), "partial-preemption.yaml")
+	if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig(file)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	if err != nil {
+		return
+	}
+
+	cl := utiltesting.NewClientBuilder().Build()
+	g.Expect(Generate(t.Context(), cl, got)).NotTo(gomega.HaveOccurred())
+
+	var wls kueue.WorkloadList
+	g.Expect(cl.List(t.Context(), &wls)).NotTo(gomega.HaveOccurred())
+
+	classes := sets.New[string]()
+	for _, wl := range wls.Items {
+		class := wl.Labels[ClassLabel]
+		classes.Insert(class)
+		g.Expect(wl.Spec.PodSets).To(gomega.HaveLen(1))
+		podSet := wl.Spec.PodSets[0]
+		if class != "shrinkable" {
+			g.Expect(wl.Annotations).NotTo(gomega.HaveKey(constants.PartialPreemptionAnnotation))
+			g.Expect(podSet.PartialPreemption).To(gomega.BeNil())
+			continue
+		}
+		g.Expect(podSet.Count).To(gomega.Equal(int32(4)))
+		g.Expect(wl.Annotations).To(gomega.HaveKeyWithValue(constants.PartialPreemptionAnnotation, "true"))
+		g.Expect(podSet.PartialPreemption).NotTo(gomega.BeNil())
+		g.Expect(podSet.PartialPreemption.MinRetainedCount).To(gomega.HaveValue(gomega.Equal(int32(2))))
+	}
+	g.Expect(classes).To(gomega.Equal(sets.New("shrinkable", "plain")))
+}
+
+func TestLoadConfig_InvalidPartialPreemption(t *testing.T) {
+	cases := map[string]string{
+		"minRetainedCount must be positive": `
+        request: 1
+        podCount: 4
+        partialPreemption:
+          minRetainedCount: 0`,
+		"minRetainedCount below podCount": `
+        request: 1
+        podCount: 4
+        partialPreemption:
+          minRetainedCount: 4`,
+		"podCount defaults to one": `
+        request: 1
+        partialPreemption:
+          minRetainedCount: 1`,
+		"partial preemption with TAS": `
+        request: 1
+        podCount: 4
+        tasLevel: rack
+        partialPreemption:
+          minRetainedCount: 2`,
+		"partial preemption with DRA": `
+        request: 1
+        podCount: 4
+        devices: 2
+        partialPreemption:
+          minRetainedCount: 2`,
+	}
+
+	for name, workload := range cases {
+		t.Run(name, func(t *testing.T) {
+			content := `cohorts:
+- className: root
+  count: 1
+  queuesSets:
+  - className: cq
+    count: 1
+    nominalQuota: 10
+    workloadsSets:
+    - count: 1
+      workloads:
+      - className: wl` + workload + "\n"
+			file := filepath.Join(t.TempDir(), "invalid-partial-preemption.yaml")
+			if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadConfig(file); err == nil {
+				t.Error("LoadConfig() = nil error, want an error for an invalid partialPreemption")
+			}
+		})
+	}
 }
