@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -483,6 +484,10 @@ func TestWorkloadEventFilter(t *testing.T) {
 			gvk: WorkloadsGVK(),
 			obj: makeWorkloadObj("ns-2", wl.Name, "lq-1"),
 		},
+		"another workload in the same namespace": {
+			gvk: WorkloadsGVK(),
+			obj: makeWorkloadObj(wl.Namespace, "wl-2", "lq-1"),
+		},
 		"workload updated with the same UID": {
 			gvk:    WorkloadsGVK(),
 			oldObj: wl,
@@ -556,6 +561,42 @@ func TestWorkloadEventFilter(t *testing.T) {
 	}
 }
 
+func TestWorkloadEventsWebSocketFiltersWorkloadUpdates(t *testing.T) {
+	workloads := newMockInformer()
+	workloads.handlersRegistered = make(chan struct{}, 1)
+	client := newMockClient(map[schema.GroupVersionKind]*mockInformer{
+		EventsGVK():    newMockInformer(),
+		WorkloadsGVK(): workloads,
+	})
+	conn := dialWebSocketRoute(t, New(client, nil, nil), "/ws/workload/ns-1/wl-1/events")
+	readTextMessage(t, conn)
+	select {
+	case <-workloads.handlersRegistered:
+	case <-time.After(testTimeout):
+		t.Fatal("Workload handler was not registered")
+	}
+
+	wl := makeWorkloadObj("ns-1", "wl-1", "lq-1")
+	wl.UID = "original"
+	replacement := wl.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.ResourceVersion = "2"
+	handler := workloads.handlers[0]
+	handler.OnUpdate(wl, replacement)
+	readTextMessage(t, conn)
+
+	updated := replacement.DeepCopy()
+	updated.ResourceVersion = "3"
+	handler.OnUpdate(replacement, updated)
+	if err := conn.SetReadDeadline(time.Now().Add(3 * debounceDelay)); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err := conn.ReadMessage()
+	if netErr, ok := errors.AsType[net.Error](err); !ok || !netErr.Timeout() {
+		t.Fatalf("expected no refresh for a same-UID update, got message %q and error %v", msg, err)
+	}
+}
+
 func TestWorkloadEventsWithoutWorkloadWatch(t *testing.T) {
 	old := makeWorkloadObj("ns-1", "wl-1", "lq-1")
 	old.UID = "previous"
@@ -617,6 +658,9 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	jobEvent.Name = "wl-1.222"
 	jobEvent.InvolvedObject.Kind = "Job"
 	jobEvent.InvolvedObject.UID = "job-uid"
+	otherNamespace := event.DeepCopy()
+	otherNamespace.Namespace = "ns-2"
+	otherNamespace.InvolvedObject.Namespace = "ns-2"
 
 	errGet := errors.New("get workload")
 	errList := errors.New("list events")
@@ -629,6 +673,10 @@ func TestFetchWorkloadEvents(t *testing.T) {
 		"only events for the current workload": {
 			objs: []ctrlclient.Object{wl, &event, previous, jobEvent},
 			want: []corev1.Event{event},
+		},
+		"event in another namespace with the same involved object UID": {
+			objs: []ctrlclient.Object{wl, otherNamespace},
+			want: []corev1.Event{},
 		},
 		"recreated workload has no events yet": {
 			objs: []ctrlclient.Object{wl, previous},
@@ -647,12 +695,8 @@ func TestFetchWorkloadEvents(t *testing.T) {
 			wantErr: errGet,
 		},
 		"list error is returned": {
-			objs: []ctrlclient.Object{wl},
-			funcs: &interceptor.Funcs{
-				List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
-					return errList
-				},
-			},
+			objs:    []ctrlclient.Object{wl},
+			funcs:   listErrorFuncs(errList),
 			wantErr: errList,
 		},
 	}
