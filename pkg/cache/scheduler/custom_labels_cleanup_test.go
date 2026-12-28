@@ -206,7 +206,9 @@ func TestDeleteClusterQueueClearsCustomLabelledSeries(t *testing.T) {
 		}
 	}
 	// kueue_reserving_active_workloads, kueue_admitted_active_workloads and kueue_pods_ready_active_workloads split per distinct workload label value.
-	expectGaugeCount(t, metrics.ReservingActiveWorkloads, 2, cqSeries)
+	if got := testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries); len(got) != 2 {
+		t.Fatalf("Expected 2 kueue_reserving_active_workloads series before the deletion, got %v", got)
+	}
 	if got := testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries); len(got) != 2 {
 		t.Fatalf("Expected 2 kueue_admitted_active_workloads series before the deletion, got %v", got)
 	}
@@ -227,13 +229,28 @@ func TestReservingActiveWorkloadsWithWorkloadLabels(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now()
 	cache, customLabels := customLabelsCleanupCache(t)
-	cq := makeCleanupClusterQueue("cq")
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Label("team", "platform").
+		Obj()
 	customLabels.CQStore("cq", cq.Labels, cq.Annotations)
 	if err := cache.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("Failed to add ClusterQueue: %v", err)
 	}
-	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl1", "training", "cq", now).Obj())
-	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl2", "inference", "cq", now).Obj())
+	cache.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("wl1", "ns").
+		Label("kind", "training").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq", "default", now).
+		AdmittedAt(true, now).
+		PodsReadyAt(true, now).
+		Obj())
+	cache.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("wl2", "ns").
+		Label("kind", "inference").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq", "default", now).
+		AdmittedAt(true, now).
+		PodsReadyAt(true, now).
+		Obj())
 	waiting := utiltestingapi.MakeWorkload("waiting", "ns").Label("kind", "training").
 		Request(corev1.ResourceCPU, "1").SimpleReserveQuota("cq", "default", now).
 		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending})
@@ -366,13 +383,28 @@ func TestReservingActiveWorkloadsWithCustomMetricLabelsDisabled(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, false)
 	ctx, log := utiltesting.ContextWithLog(t)
 	cache, _ := customLabelsCleanupCache(t)
-	cq := makeCleanupClusterQueue("cq-disabled")
+	cq := utiltestingapi.MakeClusterQueue("cq-disabled").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Label("team", "platform").
+		Obj()
 	if err := cache.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("Failed to add ClusterQueue: %v", err)
 	}
 	now := time.Now()
-	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl1", "training", "cq-disabled", now).Obj())
-	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl2", "inference", "cq-disabled", now).Obj())
+	cache.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("wl1", "ns").
+		Label("kind", "training").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-disabled", "default", now).
+		AdmittedAt(true, now).
+		PodsReadyAt(true, now).
+		Obj())
+	cache.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("wl2", "ns").
+		Label("kind", "inference").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-disabled", "default", now).
+		AdmittedAt(true, now).
+		PodsReadyAt(true, now).
+		Obj())
 	want := []testingmetrics.MetricDataPoint{{
 		Labels: map[string]string{"cluster_queue": cq.Name, "replica_role": roletracker.RoleStandalone},
 		Value:  2,
