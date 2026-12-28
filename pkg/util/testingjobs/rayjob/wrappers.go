@@ -160,6 +160,11 @@ func (j *JobWrapper) WithEnableAutoscaling(value *bool) *JobWrapper {
 	return j
 }
 
+func (j *JobWrapper) WithAutoscalerOptions(value *rayv1.AutoscalerOptions) *JobWrapper {
+	j.Spec.RayClusterSpec.AutoscalerOptions = value
+	return j
+}
+
 func (j *JobWrapper) WithHistoryServerOptions(value *rayv1.HistoryServerOptions) *JobWrapper {
 	j.Spec.RayClusterSpec.HistoryServerOptions = value
 	return j
@@ -368,6 +373,12 @@ func (j *JobWrapper) EnableInTreeAutoscaling() *JobWrapper {
 
 func (j *JobWrapper) MaxWorkerReplicas(count int32) *JobWrapper {
 	j.Spec.RayClusterSpec.WorkerGroupSpecs[0].MaxReplicas = new(count)
+	return j
+}
+
+// WorkerReplicas sets the replicas of the first worker group.
+func (j *JobWrapper) WorkerReplicas(n int32) *JobWrapper {
+	j.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(n)
 	return j
 }
 
