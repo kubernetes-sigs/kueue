@@ -491,8 +491,9 @@ count for simulation. With `waitForPodsReady` enabled, a Workload that has not y
 is evicted whole rather than shrunk. In Alpha, a Workload with the
 `kueue.x-k8s.io/multikueue-origin` label, which MultiKueue dispatched to a worker cluster, is evicted
 whole. The manager evicts such a candidate whole as well when its ClusterQueue has a MultiKueue
-AdmissionCheck: the manager's own copy of the Workload carries no origin label until a worker reserves
-quota, and the manager cannot learn about a partial release on the worker.
+AdmissionCheck: the manager's own copy of the Workload never carries the origin label, which
+MultiKueue sets only on the worker copy, and it learns the chosen worker from `status.clusterName`
+instead, so a partial release on the worker stays invisible to the manager.
 
 #### Candidate ordering
 
