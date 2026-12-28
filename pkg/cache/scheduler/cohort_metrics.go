@@ -228,34 +228,35 @@ func (c *Cache) recordCQInfo(cq *clusterQueue, parentCohort kueue.CohortReferenc
 	metrics.ReportClusterQueueInfo(cq.Name, parentCohort, rootCohort, cq.DynamicQuotaOrchestrator, customLabels, c.roleTracker)
 }
 
-// updateCohortResourceAndInfoMetrics updates subtree resources then records info metrics.
-func (c *Cache) updateCohortResourceAndInfoMetrics(cohort *cohort, root *cohort) {
-	updateCohortResourceNode(cohort)
-	c.recordTreeInfoMetrics(cohort, root)
-}
-
-// recordTreeInfoMetrics records cohort and cluster queue info metrics for the subtree.
+// recordSubtreeInfoMetrics records cohort and cluster queue info metrics for the subtree.
 // It is a no-op when the MetricsForCohorts feature gate is disabled.
-func (c *Cache) recordTreeInfoMetrics(cohort *cohort, root *cohort) {
+func (c *Cache) recordSubtreeInfoMetrics(cohort *cohort, root *cohort) {
 	if !features.Enabled(features.MetricsForCohorts) {
 		return
 	}
 	c.recordCohortInfo(cohort, root)
 	for _, child := range cohort.ChildCohorts() {
-		c.recordTreeInfoMetrics(child, root)
+		c.recordSubtreeInfoMetrics(child, root)
 	}
 	for _, child := range cohort.ChildCQs() {
 		c.recordCQInfo(child, cohort.GetName(), root.GetName())
 	}
 }
 
-// updateCohortTreeAndInfoMetricsIfNoCycle updates subtree resources and metrics
-// only if there's no cycle.
-func (c *Cache) updateCohortTreeAndInfoMetricsIfNoCycle(cohort *cohort) {
-	if !hierarchy.HasCycle(cohort) {
-		root := cohort.getRootUnsafe()
-		c.updateCohortResourceAndInfoMetrics(root, root)
-		c.reportTreeAdmittedActiveWorkloads(root)
+// recordCyclicSubtreeInfoMetrics updates the info metrics of a subtree that has
+// no root because of a cycle. Like ResyncGaugeMetrics, it reports no Cohorts,
+// and the ClusterQueues without parent and root.
+func (c *Cache) recordCyclicSubtreeInfoMetrics(cohort *cohort, visited sets.Set[kueue.CohortReference]) {
+	if !features.Enabled(features.MetricsForCohorts) || visited.Has(cohort.Name) {
+		return
+	}
+	visited.Insert(cohort.Name)
+	metrics.ClearCohortInfo(cohort.Name)
+	for _, child := range cohort.ChildCohorts() {
+		c.recordCyclicSubtreeInfoMetrics(child, visited)
+	}
+	for _, child := range cohort.ChildCQs() {
+		c.recordCQInfo(child, "", "")
 	}
 }
 

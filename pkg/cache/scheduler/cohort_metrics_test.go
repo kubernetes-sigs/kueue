@@ -1258,6 +1258,24 @@ func TestCohortAdmittedWorkloadsFollowHierarchyChanges(t *testing.T) {
 			want:        map[kueue.CohortReference]int{"x": 5, "y": 0, "z": 2},
 			wantNoGauge: []kueue.CohortReference{"y"},
 		},
+		"cohort below a cycle becomes a root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("x").Parent("y").Obj(),
+				utiltestingapi.MakeCohort("y").Parent("x").Obj(),
+				utiltestingapi.MakeCohort("c").Parent("x").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("c").Obj()},
+			workloads: []*kueue.Workload{
+				cq1Workload.Clone().Name("cq1-wl-0").Obj(),
+				cq1Workload.Clone().Name("cq1-wl-1").Obj(),
+			},
+			change: func(t *testing.T, _ logr.Logger, cache *Cache) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("c").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[kueue.CohortReference]int{"x": 0, "y": 0, "c": 2},
+		},
 		"cohort added with a parent after its cluster queue has workloads": {
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("c").Obj()},
 			workloads: []*kueue.Workload{
@@ -1573,13 +1591,13 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 					Obj(), now).AdmittedAt(true, now).Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
-				// Reconcile the root so reportTreeAdmittedActiveWorkloads runs the
+				// Change the root so reportTreeAdmittedActiveWorkloads runs the
 				// one-pass rebuild instead of the per-ClusterQueue walk.
 				// Clear first so wantValues cannot pass on leftover setup series.
 				for _, name := range []kueue.CohortReference{"child", "root"} {
 					kueuemetrics.ClearCohortSubtreeAdmittedActiveWorkloads(name)
 				}
-				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").Obj()); err != nil {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").FairWeight(resource.MustParse("2")).Obj()); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1628,7 +1646,7 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 				for _, name := range []kueue.CohortReference{"left", "right", "root"} {
 					kueuemetrics.ClearCohortSubtreeAdmittedActiveWorkloads(name)
 				}
-				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").Obj()); err != nil {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").FairWeight(resource.MustParse("2")).Obj()); err != nil {
 					t.Fatal(err)
 				}
 			},

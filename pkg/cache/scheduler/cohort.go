@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"iter"
+	"maps"
 	"slices"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -70,6 +71,17 @@ func (c *cohort) updateCohort(apiCohort *kueue.Cohort, oldParent *cohort) error 
 		updateCohortTreeResourcesIfNoCycle(oldParent)
 	}
 	return updateCohortTreeResources(c)
+}
+
+// isUpToDate returns whether updating the Cohort from apiCohort would change
+// nothing in its tree.
+func (c *cohort) isUpToDate(apiCohort *kueue.Cohort) bool {
+	return c.IsExplicit() &&
+		cohortNameOrEmpty(c.Parent()) == apiCohort.Spec.ParentName &&
+		c.FairWeight == parseFairWeight(apiCohort.Spec.FairSharing) &&
+		c.DynamicQuotaOrchestrator == dqo.EffectiveOrchestrator(apiCohort.Status.EffectiveQuotas, apiCohort.Status.Conditions) &&
+		maps.EqualFunc(c.resourceNode.Quotas, createResourceQuotas(resourcegroups.EffectiveCohortResourceGroups(apiCohort)), ResourceQuota.Equal) &&
+		!hierarchy.HasCycle(c)
 }
 
 func (c *cohort) GetName() kueue.CohortReference {
