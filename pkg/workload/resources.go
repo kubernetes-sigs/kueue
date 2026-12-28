@@ -42,7 +42,7 @@ var (
 	ErrInternal          = errors.New("internal lookup failure")
 	// ErrOutdatedEffectivePodSpecs reports that the Info was built before a
 	// RuntimeClass change, so it has to be rebuilt before it is evaluated.
-	ErrOutdatedEffectivePodSpecs = errors.New("effective PodSpecs predate the RuntimeClass scheduling constraints")
+	ErrOutdatedEffectivePodSpecs = errors.New("effective PodSpecs predate the current RuntimeClass")
 )
 
 const (

@@ -884,6 +884,37 @@ func TestValidateRuntimeClassScheduling(t *testing.T) {
 				Obj(),
 			wantOutdated: true,
 		},
+		"the class gained an overhead when it stopped conflicting with the podSet": {
+			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				Scheduling(map[string]string{"pool": "cpu"}).
+				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}).
+				Obj(),
+			infoClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				Scheduling(map[string]string{"pool": "gpu"}).
+				Obj(),
+			workload: utiltestingapi.MakeWorkload("test", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet("alpha", 1).
+						RuntimeClass("runtime-a").
+						NodeSelector(map[string]string{"pool": "cpu"}).
+						Obj(),
+				).
+				Obj(),
+			wantOutdated: true,
+		},
+		"the podSet carries a larger overhead than the class": {
+			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
+				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}).
+				Obj(),
+			workload: utiltestingapi.MakeWorkload("test", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet("alpha", 1).
+						RuntimeClass("runtime-a").
+						PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}).
+						Obj(),
+				).
+				Obj(),
+		},
 		"a Pod-owned Workload already carries what the class added": {
 			runtimeClass: utiltesting.MakeRuntimeClass("runtime-a", "handler-a").
 				Scheduling(map[string]string{"pool": "gpu"}).

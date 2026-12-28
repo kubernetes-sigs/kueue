@@ -130,8 +130,9 @@ func mergeRuntimeClassScheduling(podSpec *corev1.PodSpec, scheduling *nodev1.Sch
 // reported when the effective view is resolved, not here.
 //
 // It also reports whether wi's effective PodSpecs predate the class's current
-// scheduling constraints. Flavor assignment reads those specs, so assigning
-// against them would ignore the constraints this validation just accepted.
+// scheduling constraints or overhead. Assigning flavors against those specs
+// would ignore the constraints this validation just accepted, or reserve too
+// little for the Pod.
 func ValidateRuntimeClassScheduling(ctx context.Context, c client.Client, wi *Info) (field.ErrorList, bool) {
 	if c == nil || OwnedByPods(wi.Obj) {
 		return nil, false
@@ -156,9 +157,13 @@ func ValidateRuntimeClassScheduling(ctx context.Context, c client.Client, wi *In
 				continue
 			}
 		}
+		if runtimeClass.Overhead != nil {
+			merged.Overhead = resource.MergeResourceListKeepMax(merged.Overhead, runtimeClass.Overhead.PodFixed)
+		}
 		effective := wi.PodSpec(i)
 		if !equality.Semantic.DeepEqual(merged.NodeSelector, effective.NodeSelector) ||
-			!equality.Semantic.DeepEqual(merged.Tolerations, effective.Tolerations) {
+			!equality.Semantic.DeepEqual(merged.Tolerations, effective.Tolerations) ||
+			!equality.Semantic.DeepEqual(merged.Overhead, effective.Overhead) {
 			outdated = true
 		}
 	}
