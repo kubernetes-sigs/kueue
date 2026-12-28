@@ -280,6 +280,10 @@ scaleUpBatching:
 ```
 
 ```golang
+// In Configuration:
+// +optional
+ScaleUpBatching *ScaleUpBatching `json:"scaleUpBatching,omitempty"`
+
 // ScaleUpBatching configures batching of small scale-up requests for elastic jobs.
 // It has no effect unless the ElasticJobsViaWorkloadSlicesWithScaleUpBatching feature gate is enabled.
 type ScaleUpBatching struct {
@@ -290,9 +294,9 @@ type ScaleUpBatching struct {
 	// +optional
 	Timeout metav1.Duration `json:"timeout,omitempty"`
 
-	// SparkBatchPercent is the share of a SparkApplication's pending-Pod limit that forms a
-	// batch: batchSize = pendingLimit * SparkBatchPercent / 100, rounded down, see the Spark
-	// Batch Size section. Unset or 0 leaves SparkApplication unbatched.
+	// SparkBatchPercent is the percentage of a SparkApplication's pending-Pod limit that forms
+	// a scale-up batch: Kueue publishes a scale-up once the executor increase reaches that
+	// share. Unset or 0 leaves SparkApplication unbatched.
 	// +optional
 	SparkBatchPercent int32 `json:"sparkBatchPercent,omitempty"`
 }
@@ -324,7 +328,7 @@ dynamic allocation is enabled, the driver has started, and `sparkBatchPercent` i
 
 ```go
 batchSize = max(1, min(sparkBatchPercent * min(maxPendingPods, 1000) / 100, maxExecutors - granted))
-// maxExecutors unset: no headroom clamp
+// maxExecutors unset: no headroom limit
 ```
 
 `maxPendingPods` is read from `spec.sparkConf["spark.kubernetes.allocation.maxPendingPods"]`; a missing value, or one
@@ -333,10 +337,11 @@ keeps an unset, invalid, or very large value from producing an unreachable batch
 opt out of batching by leaving `maxPendingPods` unset or out of range.
 
 `maxExecutors` is the dynamic allocation limit, read from `spec.dynamicAllocation.maxExecutors` or
-`spark.dynamicAllocation.maxExecutors` in `spec.sparkConf`; when it is unset no clamp applies. `granted` is the executor
-count the active slice was admitted with, the same baseline as the increase Kueue batches, so the clamp uses it: the
-increase never exceeds `maxExecutors - granted`, which keeps the batch size reachable. The floor of 1 applies after the
-clamp, so a small `maxPendingPods` or a headroom of 0 gives a batch size of 1, which publishes every increase
+`spark.dynamicAllocation.maxExecutors` in `spec.sparkConf`. When it is unset, Spark puts no upper bound on the executor
+count, so the batch size is not limited by it. `granted` is the active slice's granted count, the admission count capped
+at its current requested count, the same baseline as the increase Kueue batches: the increase never exceeds
+`maxExecutors - granted`, so limiting the batch size to that headroom keeps it reachable. The floor of 1 applies after
+that limit, so a small `maxPendingPods` or a headroom of 0 gives a batch size of 1, which publishes every increase
 immediately.
 
 When the derivation does not apply, because `sparkBatchPercent` is unset or 0, or because the application is not an
@@ -375,7 +380,10 @@ Batching exists to avoid frequent re-scheduling and the pressure it puts on the 
 previous scheduling round: the granted counts of the active slice. A scale-up probe of partial replica scale-up
 (`ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`, see
 [KEP-12100](../12100-partial-scaleup-for-elasticjob/README.md)) is batched like any other scale-up: it also waits for the
-batch size or the timeout.
+batch size or the timeout. With both gates enabled, batching changes the probe lifecycle of KEP-12100: a probe is created
+once the increase reaches the batch size or the timeout expires, instead of as soon as the desired count increases.
+Partial preemption does not reset the deadline, which stays anchored at the active slice's latest `QuotaReserved=True`
+transition.
 
 #### Scheduling and Preemption
 Kueue’s scheduler and preemptor components will be augmented to support workload slice processing, specifically by enforcing 
@@ -802,7 +810,8 @@ deferral while partial preemption is reclaiming Pods. Spark tests cover valid, m
 `maxPendingPods` values.
 
 SparkApplication integration tests verify that a small executor increase keeps the current slice, reaching the threshold
-creates a replacement, and the deadline creates a replacement without another Job or Pod update.
+creates a replacement, and the deadline creates a replacement without another Job or Pod update. A desired count that
+reaches `maxExecutors` creates a replacement immediately.
 
 ### Graduation Criteria
 <!--
@@ -935,6 +944,9 @@ Scale-up batching is gated separately via `ElasticJobsViaWorkloadSlicesWithScale
 
 * [ ] The feature gate is enabled by default.
 * [ ] More frameworks derive a batch size, or a default batch size is added for all frameworks.
+* [ ] Evaluate batching effectiveness on representative scale-up ramps: replacement slices per ramp with and without
+  batching, against the scale-up latency the timeout adds.
+* [ ] A user-visible signal for deferred scale-ups, such as an event or a metric.
 
 #### GA (Stable)
 
