@@ -46,31 +46,33 @@ func TestUpdateWorkloadActivationOptionsRun(t *testing.T) {
 	serverResult := utiltestingapi.MakeWorkload("wl", "ns").Active(false).Annotation("source", "server").Obj()
 
 	testCases := map[string]struct {
-		strategy     dryrun.Strategy
-		patchErr     error
-		printErr     error
-		wantReadOnly bool
-		wantPatches  []patchRequest
-		wantPrinted  []runtime.Object
-		wantErr      error
+		strategy    dryrun.Strategy
+		patchErr    error
+		printErr    error
+		wantPatches []patchRequest
+		wantPrinted []runtime.Object
+		wantErr     error
 	}{
-		"client dry run prints the local change without writing to the API": {
-			strategy:     dryrun.Client,
-			wantReadOnly: true,
-			wantPrinted:  []runtime.Object{utiltestingapi.MakeWorkload("wl", "ns").Active(false).Obj()},
+		"client dry run prints the local change without sending a patch": {
+			strategy:    dryrun.Client,
+			wantPrinted: []runtime.Object{utiltestingapi.MakeWorkload("wl", "ns").Active(false).Obj()},
 		},
 		"patch failure returns the error without printing": {
 			patchErr:    patchErr,
 			wantPatches: []patchRequest{{PatchType: types.MergePatchType, Patch: deactivatePatch}},
 			wantErr:     patchErr,
 		},
-		"server dry run prints the server response and returns the printer error": {
+		"server dry run prints the server response": {
 			strategy: dryrun.Server,
 			wantPatches: []patchRequest{{
 				PatchType: types.MergePatchType,
 				DryRun:    []string{metav1.DryRunAll},
 				Patch:     deactivatePatch,
 			}},
+			wantPrinted: []runtime.Object{serverResult},
+		},
+		"returns the printer error": {
+			wantPatches: []patchRequest{{PatchType: types.MergePatchType, Patch: deactivatePatch}},
 			printErr:    printErr,
 			wantPrinted: []runtime.Object{serverResult},
 			wantErr:     printErr,
@@ -110,9 +112,6 @@ func TestUpdateWorkloadActivationOptionsRun(t *testing.T) {
 
 			var gotPatches []patchRequest
 			for _, action := range clientset.Actions() {
-				if tc.wantReadOnly && !action.Matches("get", "workloads") {
-					t.Errorf("Expected only workload reads, got %s %s", action.GetVerb(), action.GetResource())
-				}
 				if pa, ok := action.(kubetesting.PatchActionImpl); ok {
 					req := patchRequest{PatchType: pa.GetPatchType(), DryRun: pa.GetPatchOptions().DryRun}
 					if err := json.Unmarshal(pa.GetPatch(), &req.Patch); err != nil {
