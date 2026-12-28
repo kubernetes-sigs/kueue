@@ -91,10 +91,11 @@ const (
 
 // check returns the errors of the first pass or the search, such as a missing
 // DeviceClass or a selector that does not compile. When the claim falls short, it
-// returns the CEL evaluation errors met on devices together with the shortage that
-// takeFirstMatches finds, which the workload controller retries, or the shortage
-// alone when no evaluation failed. It returns nil
-// when the search finds distinct devices for every request, or when it reaches
+// returns the first CEL evaluation error met on devices together with the shortage
+// that takeFirstMatches finds, which the workload controller retries, or the
+// shortage alone when no evaluation failed. Only the first evaluation error is
+// kept, because each device can fail with a different message.
+// It returns nil when the search finds distinct devices for every request, or when it reaches
 // maxCELSearchSteps: kube-scheduler still decides per node, and a retry would stop
 // at the same limit.
 func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
@@ -118,7 +119,10 @@ func (m *celDeviceMatcher) check(ctx context.Context) field.ErrorList {
 			"maxSteps", maxCELSearchSteps, "shortage", shortage.Field)
 		return nil
 	}
-	return append(m.evalErrs, shortage)
+	if len(m.evalErrs) == 0 {
+		return field.ErrorList{shortage}
+	}
+	return field.ErrorList{m.evalErrs[0], shortage}
 }
 
 // takeFirstMatches gives each request in turn its first matching devices. It

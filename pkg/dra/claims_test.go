@@ -2462,6 +2462,35 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
+		"CEL evaluation error: exactly: returns only the first evaluation error with the shortage when many devices fail": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim", "ns1").
+					DeviceRequest("gpu", "test-deviceclass-1", 1).
+					WithCELSelectors(`timestamp(device.attributes["test-driver"].uuid) > timestamp("1970-01-01T00:00:00Z")`).
+					Obj(),
+				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
+				testingdra.MakeResourceSlice("slice-a", "test-driver").
+					Pool("node-a", 1, 1).
+					NodeName("node-a").
+					Devices("dev", 50, "test-driver/uuid", "not-a-timestamp").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("gpu", "claim").
+					Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
+					nil, "",
+				),
+				field.InternalError(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
+					errors.New(""),
+				),
+			},
+		},
 		"CEL evaluation error: firstAvailable: preferred alternative skips a device without the attribute and matches another": {
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			extraObjects: []runtime.Object{
