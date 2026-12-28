@@ -1035,6 +1035,7 @@ func TestPartialPreemption(t *testing.T) {
 								Obj(),
 						).
 						Obj(), now).
+					AdmittedAt(true, now).
 					Obj(),
 			},
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
