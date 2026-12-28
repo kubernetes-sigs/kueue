@@ -398,10 +398,9 @@ owner that the jobframework does not have today; that is out of scope here.
    on the owner object, writing it whenever the annotation is absent or holds a
    different value. The condition's `LastTransitionTime` is stable, so repeated
    reconciles converge on the same value rather than moving the timestamp
-   forward. The stamp is written at the two points in `ReconcileGenericJob`
-   (`pkg/controller/jobframework/reconciler.go`) where a Workload has just been
-   observed finished: the `wl != nil && workloadfinish.IsFinished(wl)` branch,
-   and the block following `job.Finished(ctx)`.
+   forward. The stamp is written at the two points in the reconcile where a
+   finished Workload has just been observed: when the Workload the job already
+   owns is found finished, and when the job itself reports finished.
 
    It is not written inside `finalizeJob`, despite that being reached from
    both. `finalizeJob` has two further callers where stamping would be wrong
@@ -417,9 +416,9 @@ owner that the jobframework does not have today; that is out of scope here.
    is moot for an object already being deleted, and patching its metadata may
    fail.
 
-   The reason check is required rather than incidental. The
-   `wl != nil && workloadfinish.IsFinished(wl)` branch fires for every finish
-   reason — including several that do not mean the job ended:
+   The reason check is required rather than incidental. The finished-Workload
+   branch fires for every finish reason — including several that do not mean the
+   job ended:
 
    - `kueue.WorkloadSliceReplaced` — `normalizeActiveSlices` finishes a
      replaced slice to release quota it still holds, while the job
