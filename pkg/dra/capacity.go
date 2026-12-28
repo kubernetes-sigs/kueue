@@ -189,7 +189,9 @@ func processCapacityCharge(
 // computeCapacityCharge computes the quota charge for a single capacity config.
 // For each matched device with the capacity dimension, it determines the base
 // charge (explicit request, device Default, or full capacity), rounds it against
-// the device's own RequestPolicy, and takes the maximum across all devices.
+// the device's own RequestPolicy, skips devices whose capacity is smaller than
+// that rounded charge, and takes the maximum across the remaining devices.
+// At least count devices must be able to satisfy the request.
 func computeCapacityCharge(
 	log logr.Logger,
 	capCfg *deviceClassCapacityConfig,
@@ -201,6 +203,7 @@ func computeCapacityCharge(
 	var maxRounded resource.Quantity
 	hasDimension := false
 	hasValidCharge := false
+	var satisfying int64
 
 	for i := range matched {
 		dev := &matched[i]
@@ -218,11 +221,18 @@ func computeCapacityCharge(
 				"device", dev.Name, "dimension", capCfg.resourceName, "error", err)
 			continue
 		}
+		if rounded.Cmp(capDim.Value) > 0 {
+			log.V(5).Info("Device capacity cannot satisfy request, skipping",
+				"device", dev.Name, "dimension", capCfg.resourceName,
+				"capacity", capDim.Value.String(), "requested", rounded.String())
+			continue
+		}
 
 		if !hasValidCharge || rounded.Cmp(maxRounded) > 0 {
 			maxRounded = rounded
 		}
 		hasValidCharge = true
+		satisfying++
 	}
 
 	if !hasDimension {
@@ -234,7 +244,13 @@ func computeCapacityCharge(
 	if !hasValidCharge {
 		return nil, field.ErrorList{field.Invalid(
 			reqPath, nil,
-			fmt.Sprintf("capacity request cannot be satisfied by any matched device's RequestPolicy for dimension %q", capCfg.resourceName),
+			fmt.Sprintf("capacity request cannot be satisfied by any matched device for dimension %q", capCfg.resourceName),
+		)}
+	}
+	if satisfying < count {
+		return nil, field.ErrorList{field.Invalid(
+			reqPath, nil,
+			fmt.Sprintf("capacity request cannot be satisfied by enough matched devices for dimension %q: %d device(s) can satisfy the request but %d requested", capCfg.resourceName, satisfying, count),
 		)}
 	}
 

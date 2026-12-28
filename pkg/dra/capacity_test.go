@@ -281,6 +281,40 @@ func TestComputeCapacityCharge(t *testing.T) {
 			explicitRequest: ptrQty("50Gi"),
 			wantErrType:     field.ErrorTypeInvalid,
 		},
+		"explicit request larger than device capacity is rejected": {
+			matched:         []resourcev1.Device{makeDevice("gpu-0", "80Gi", nil)},
+			count:           1,
+			explicitRequest: ptrQty("100Gi"),
+			wantErrType:     field.ErrorTypeInvalid,
+		},
+		"rounded request larger than device capacity is rejected": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "80Gi", &resourcev1.CapacityRequestPolicy{
+					ValidValues: []resource.Quantity{resource.MustParse("40Gi"), resource.MustParse("100Gi")},
+				}),
+			},
+			count:           1,
+			explicitRequest: ptrQty("50Gi"),
+			wantErrType:     field.ErrorTypeInvalid,
+		},
+		"device with enough capacity is used when another is too small": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "40Gi", nil),
+				makeDevice("gpu-1", "80Gi", nil),
+			},
+			count:           1,
+			explicitRequest: ptrQty("60Gi"),
+			wantCharge:      "60Gi",
+		},
+		"fewer devices with enough capacity than requested count is rejected": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "40Gi", nil),
+				makeDevice("gpu-1", "80Gi", nil),
+			},
+			count:           2,
+			explicitRequest: ptrQty("60Gi"),
+			wantErrType:     field.ErrorTypeInvalid,
+		},
 	}
 
 	for name, tc := range tests {
