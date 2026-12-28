@@ -18,12 +18,11 @@ package dryrun
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 )
 
@@ -31,27 +30,29 @@ func TestGetStrategy(t *testing.T) {
 	testCases := map[string]struct {
 		flagValue *string
 		want      Strategy
-		wantErr   bool
+		wantErr   string
 	}{
 		"client strategy": {
-			flagValue: strPtr("client"),
+			flagValue: new("client"),
 			want:      Client,
 		},
 		"server strategy": {
-			flagValue: strPtr("server"),
+			flagValue: new("server"),
 			want:      Server,
 		},
 		"none strategy": {
-			flagValue: strPtr("none"),
+			flagValue: new("none"),
 			want:      None,
 		},
 		"invalid strategy returns error": {
-			flagValue: strPtr("invalid"),
-			wantErr:   true,
+			flagValue: new("invalid"),
+			want:      None,
+			wantErr:   `invalid dry-run value (invalid). Must be "none", "server", or "client"`,
 		},
 		"missing dry-run flag returns error": {
 			flagValue: nil,
-			wantErr:   true,
+			want:      None,
+			wantErr:   `flag "dry-run" does not exist`,
 		},
 	}
 
@@ -63,10 +64,14 @@ func TestGetStrategy(t *testing.T) {
 			}
 
 			got, err := GetStrategy(cmd)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("GetStrategy() error = %v, wantErr %v", err, tc.wantErr)
+			var gotErrStr string
+			if err != nil {
+				gotErrStr = err.Error()
 			}
-			if !tc.wantErr && got != tc.want {
+			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
+				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
+			}
+			if got != tc.want {
 				t.Errorf("GetStrategy() = %v, want %v", got, tc.want)
 			}
 		})
@@ -76,19 +81,19 @@ func TestGetStrategy(t *testing.T) {
 func TestPrintFlagsWithStrategy(t *testing.T) {
 	testCases := map[string]struct {
 		strategy Strategy
-		wantMsg  string
+		wantOut  string
 	}{
 		"none keeps default message": {
 			strategy: None,
-			wantMsg:  "created",
+			wantOut:  "configmap/cm1 created\n",
 		},
 		"client appends client dry run": {
 			strategy: Client,
-			wantMsg:  "created (client dry run)",
+			wantOut:  "configmap/cm1 created (client dry run)\n",
 		},
 		"server appends server dry run": {
 			strategy: Server,
-			wantMsg:  "created (server dry run)",
+			wantOut:  "configmap/cm1 created (server dry run)\n",
 		},
 	}
 
@@ -104,19 +109,16 @@ func TestPrintFlagsWithStrategy(t *testing.T) {
 			}
 			var buf bytes.Buffer
 			obj := &corev1.ConfigMap{
-				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-				ObjectMeta: metav1.ObjectMeta{Name: "cm1"},
+				APIVersion: "v1",
+				Kind:       "ConfigMap",
+				Name:       "cm1",
 			}
 			if err := printer.PrintObj(obj, &buf); err != nil {
 				t.Fatalf("PrintObj() returned unexpected error: %v", err)
 			}
-			if got := strings.TrimSpace(buf.String()); !strings.HasSuffix(got, tc.wantMsg) {
-				t.Errorf("PrintObj() = %q, want suffix %q", got, tc.wantMsg)
+			if diff := cmp.Diff(tc.wantOut, buf.String()); diff != "" {
+				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
 			}
 		})
 	}
-}
-
-func strPtr(s string) *string {
-	return &s
 }
