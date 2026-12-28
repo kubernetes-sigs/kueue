@@ -73,6 +73,7 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -1169,11 +1170,10 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 }
 
 // queueCacheTestClient is a remote client whose ClusterQueue and LocalQueue caches either sync at
-// once or never sync. A cache that never syncs waits until its context is cancelled.
+// once or never sync. A cache that never syncs waits until its context is done.
 type queueCacheTestClient struct {
 	client.WithWatch
-	syncs   bool
-	stopped chan struct{}
+	syncs bool
 }
 
 func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, _ client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
@@ -1181,7 +1181,6 @@ func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, _ clien
 		return nil, nil
 	}
 	<-ctx.Done()
-	close(c.stopped)
 	return nil, ctx.Err()
 }
 
@@ -1192,15 +1191,17 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 		wantRetryAfter     *time.Duration
 		wantConnected      bool
 		wantFailedAttempts uint
+		wantWatchStopped   bool
 	}{
 		"queue caches sync": {
 			cacheSyncs:    true,
 			wantConnected: true,
 		},
 		"queue caches never sync": {
-			wantErr:            errQueueCacheSyncTimeout,
+			wantErr:            context.DeadlineExceeded,
 			wantRetryAfter:     new(retryAfter(1)),
 			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
 		},
 	}
 
@@ -1208,15 +1209,21 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
 			ctx, _ := utiltesting.ContextWithLog(t)
-			fakeClock := testingclock.NewFakeClock(time.Now())
+			defaultEstablishBackoff := establishBackoff
+			establishBackoff = utilwait.NewBackoff(100*time.Millisecond, time.Second, 2, 0)
+			t.Cleanup(func() { establishBackoff = defaultEstablishBackoff })
 
 			rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
-			rc.clock = fakeClock
+			workloadWatch := watch.NewFake()
 			var cacheDone <-chan struct{}
-			cacheStopped := make(chan struct{})
 			rc.builderOverride = func(builderCtx context.Context, _ *clientConfig, _ client.Options) (SelectivelyCachingClient, error) {
 				cacheDone = builderCtx.Done()
-				return &queueCacheTestClient{WithWatch: getClientBuilder(ctx).Build(), syncs: tc.cacheSyncs, stopped: cacheStopped}, nil
+				remoteClient := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+					Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+						return workloadWatch, nil
+					},
+				}).Build()
+				return &queueCacheTestClient{WithWatch: remoteClient, syncs: tc.cacheSyncs}, nil
 			}
 			t.Cleanup(rc.StopWatchers)
 
@@ -1229,15 +1236,6 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
 				resultCh <- result{retryAfter: retryAfter, err: err}
 			}()
-
-			if !tc.cacheSyncs {
-				if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
-					return fakeClock.HasWaiters(), nil
-				}); err != nil {
-					t.Fatalf("the reconnect did not wait for the queue caches: %v", err)
-				}
-				fakeClock.Step(initialEstablishTimeout)
-			}
 
 			var got result
 			select {
@@ -1257,16 +1255,14 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			if failedAttempts := rc.getFailedConnAttempts(); failedAttempts != tc.wantFailedAttempts {
 				t.Errorf("failedConnAttempts: want %d, got %d", tc.wantFailedAttempts, failedAttempts)
 			}
+			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
+				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
+			}
 			if !tc.cacheSyncs {
 				select {
 				case <-cacheDone:
 				default:
 					t.Error("the remote cache was not stopped")
-				}
-				select {
-				case <-cacheStopped:
-				case <-time.After(5 * time.Second):
-					t.Error("the wait for the queue caches did not end")
 				}
 			}
 		})
