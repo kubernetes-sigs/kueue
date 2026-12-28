@@ -909,8 +909,9 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		// the controller recompute them. A matching generation is weaker than it looks
 		// for extended resources, where a DeviceClass change moves the charge with
 		// metadata.generation untouched; the reconcile that follows such a change
-		// re-pushes the workload with the current charges.
-		if features.Enabled(features.KueueDRAIntegration) && info.Obj.Generation != w.Generation {
+		// re-pushes the workload with the current charges. A Workload recreated under
+		// the same name restarts at generation 1, so the UID has to match too.
+		if features.Enabled(features.KueueDRAIntegration) && (info.Obj.UID != w.UID || info.Obj.Generation != w.Generation) {
 			return false, w.DeepCopy()
 		}
 		// AddOrUpdateWorkload updates the LocalQueue's copy even while the
@@ -918,14 +919,19 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		// therefore refresh TotalRequests during the checkout without changing
 		// metadata.generation (for example, after a DeviceClass update). Keep
 		// those newer charges when putting the checked-out Info back in the queue.
-		if queuedInfo := q.items[wlKey]; queuedInfo != nil && queuedInfo != info {
-			draRequestsRefreshed = draRequestsChanged(info, queuedInfo)
-			info.TotalRequests = queuedInfo.TotalRequests
-			info.SchedulingHash = ""
-		} else if features.Enabled(features.KueueDRAIntegration) && podRequestsChanged(info, fresh) {
+		charged := info
+		if queuedInfo := q.items[wlKey]; queuedInfo != nil {
+			charged = queuedInfo
+		}
+		if features.Enabled(features.KueueDRAIntegration) && podRequestsChanged(charged, fresh) {
 			// A RuntimeClass overhead or LimitRange change moved the requests
 			// without a generation bump, and no reconcile has charged them yet.
 			return false, w.DeepCopy()
+		}
+		if charged != info {
+			draRequestsRefreshed = draRequestsChanged(info, charged)
+			info.TotalRequests = charged.TotalRequests
+			info.SchedulingHash = ""
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}

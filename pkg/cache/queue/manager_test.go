@@ -464,6 +464,9 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 		// changeOverhead also gives the RuntimeClass a pod overhead, which moves
 		// the requests the DRA charges were computed from.
 		changeOverhead bool
+		// recreated makes the newest object another Workload of the same name,
+		// with one more PodSet than the inflight one.
+		recreated bool
 	}{
 		"requeues with the charges it holds while the object has not changed": {
 			draIntegration:    true,
@@ -503,6 +506,22 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			changeRuntimeClass: true,
 			changeOverhead:     true,
 			requeueReason:      RequeueReasonNoFit,
+			wantSentGeneration: 1,
+		},
+		"hands the workload to the controller when its requests moved after its charges were refreshed while inflight": {
+			draIntegration:     true,
+			clientGeneration:   1,
+			refreshCharges:     true,
+			changeRuntimeClass: true,
+			changeOverhead:     true,
+			requeueReason:      RequeueReasonGeneric,
+			wantSentGeneration: 1,
+		},
+		"hands the workload to the controller when it was recreated while inflight": {
+			draIntegration:     true,
+			clientGeneration:   1,
+			recreated:          true,
+			requeueReason:      RequeueReasonGeneric,
 			wantSentGeneration: 1,
 		},
 		"hands the workload to the controller once the object has moved on": {
@@ -547,6 +566,10 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 			clientWl := wl.DeepCopy()
 			clientWl.Generation = tc.clientGeneration
 			clientWl.ResourceVersion = "1"
+			if tc.recreated {
+				clientWl.UID = "recreated"
+				clientWl.Spec.PodSets = append(clientWl.Spec.PodSets, *utiltestingapi.MakePodSet("extra", 1).PodSpec(podSpec).Obj())
+			}
 
 			lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
 			kClient := utiltesting.NewClientBuilder().
@@ -650,7 +673,7 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 					t.Errorf("peer TotalRequests (-want,+got):\n%s", diff)
 				}
 			}
-			if tc.refreshCharges && inflight.SchedulingHash == probe {
+			if tc.refreshCharges && tc.wantRequeued && inflight.SchedulingHash == probe {
 				t.Errorf("SchedulingHash retained stale probe %q after refreshed DRA charges were copied", probe)
 			}
 
