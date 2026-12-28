@@ -72,6 +72,7 @@ var (
 
 	// related to minimalkueue
 	minimalKueuePath     = flag.String("minimalKueue", "", "path to minimalkueue, run in the hosts default cluster if empty")
+	featureGates         = flag.String("feature-gates", "", "comma-separated feature gate overrides for minimalkueue; requires --minimalKueue")
 	withCPUProfile       = flag.Bool("withCPUProfile", false, "generate a CPU profile for minimalkueue")
 	withMemProfile       = flag.Bool("withMemProfile", false, "generate a memory profile for minimalkueue")
 	withLogs             = flag.Bool("withLogs", false, "capture minimalkueue logs")
@@ -120,6 +121,10 @@ func main() {
 	}
 	if *refillBudget < -1 || (*refillBudget >= 0 && !*enableFSRefill) {
 		log.Error(nil, "--refillBudget must be -1, or non-negative with --enableFairSharingRefill")
+		os.Exit(1)
+	}
+	if *featureGates != "" && *minimalKueuePath == "" {
+		log.Error(nil, "--feature-gates requires --minimalKueue; configure feature gates on the existing cluster separately")
 		os.Exit(1)
 	}
 
@@ -205,6 +210,7 @@ func run(log logr.Logger) int {
 			workDir:              *outputDir,
 			cmdPath:              *minimalKueuePath,
 			kubeconfig:           "kubeconfig",
+			featureGates:         *featureGates,
 			withCPUProf:          *withCPUProfile,
 			withMemProfile:       *withMemProfile,
 			withLogs:             *withLogs,
@@ -336,7 +342,7 @@ func run(log logr.Logger) int {
 }
 
 type minimalKueueConfig struct {
-	workDir, cmdPath, kubeconfig                                 string
+	workDir, cmdPath, kubeconfig, featureGates                   string
 	withCPUProf, withMemProfile, withLogs, logToFile             bool
 	cpuProfileStartDelay, cpuProfileDuration, cpuProfileInterval time.Duration
 	cpuProfileCount, logLevel                                    int
@@ -349,6 +355,9 @@ func runCommand(ctx context.Context, cfg minimalKueueConfig, errCh chan<- error,
 	log := ctrl.LoggerFrom(ctx).WithName("Run command")
 
 	cmd := exec.CommandContext(ctx, cfg.cmdPath, "--kubeconfig", filepath.Join(cfg.workDir, cfg.kubeconfig))
+	if cfg.featureGates != "" {
+		cmd.Args = append(cmd.Args, "--feature-gates", cfg.featureGates)
+	}
 	cmd.Cancel = func() error {
 		log.Info("Stop the command")
 		return cmd.Process.Signal(syscall.SIGINT)
