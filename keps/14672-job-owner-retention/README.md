@@ -329,13 +329,15 @@ gate off is non-destructive and turning it back on resumes from the original
 finish times.
 
 The `kueue.x-k8s.io/workload-finished-at` annotation is not validated on write,
-since Kueue writes it itself. While the Workload is still present and finished,
-Kueue writes its finish time over any annotation whose value differs, so an
-empty, unparseable or tampered value is repaired on the next reconcile rather
-than persisting. Once the Workload is gone there is nothing left to compare
-against: on read, an empty or unparseable value is ignored — the evaluator logs
-at V(2) and the owner is not collected. No condition, event or metric is exposed
-for this; it indicates a hand-edited annotation rather than a Kueue failure.
+since Kueue writes it itself. While the Workload exists it is the authority:
+Kueue writes its finish time over any annotation whose value differs, and the
+evaluator uses the Workload's own finish time rather than the annotation, so a
+tampered value has no effect while the Workload is present. Once the Workload is
+gone the annotation is all that remains, and it is used only if the owner itself
+reports finished; a value that is empty, unparseable or in the future is ignored
+— the evaluator logs at V(2) and the owner is not collected. No condition, event
+or metric is exposed for this; it indicates a hand-edited annotation rather than
+a Kueue failure.
 
 ### RBAC
 
@@ -455,20 +457,33 @@ owner that the jobframework does not have today; that is out of scope here.
    lookup the slicing package deliberately does not provide, so this is a stated
    limitation rather than a gap closed here.
 
-2. During Kueue's reconciliation loop, an owner carrying this annotation is
-   evaluated against `jobs.afterFinished`: if the retention period has elapsed,
-   Kueue deletes the owner and, once the API accepts the delete, records an
-   event on it (the deletion cascades to its dependent objects via normal 
-   Kubernetes garbage collection); otherwise it is requeued for reconciliation
-   once the remaining duration has passed,mirroring the evaluate-then-delete-or-requeue
-   pattern KEP-1618 established for Workloads. The event uses the same `ReasonDeleted`
-   reason as the deactivation retention path — which emits `Deleted job: deactivation
-   retention period expired` — with a message naming this policy instead, so a
-   user can tell from `kubectl describe` why the owner disappeared.
-3. During Kueue's initial reconciliation loop, owners carrying the annotation
-   are evaluated the same way. Owners without it are skipped, including those
-   whose Workload was deleted before it could be stamped; see
-   [Non-Goals](#non-goals).
+2. During Kueue's reconciliation loop, an owner is evaluated against
+   `jobs.afterFinished` using the finish time the Workload reports while it
+   still exists, and the annotation only once the Workload is gone:
+
+   - Workload present and finished with `Succeeded` or `Failed`: the evaluator
+     uses the `WorkloadFinished` condition's `LastTransitionTime` and ignores
+     the annotation.
+   - Workload present and finished for any other reason, or not finished: the
+     owner is not evaluated.
+   - Workload absent and the owner itself reports finished: the evaluator uses
+     the annotation, ignoring a value that is empty, unparseable or in the
+     future.
+   - Workload absent and the owner not finished: the owner is not evaluated.
+
+   If the retention period has elapsed, Kueue deletes the owner and, once the
+   API accepts the delete, records an event on it (the deletion cascades to its
+   dependent objects via normal Kubernetes garbage collection); otherwise it is
+   requeued for reconciliation once the remaining duration has passed, mirroring
+   the evaluate-then-delete-or-requeue pattern KEP-1618 established for
+   Workloads. The event uses the same `ReasonDeleted` reason as the deactivation
+   retention path — which emits `Deleted job: deactivation retention period
+   expired` — with a message naming this policy instead, so a user can tell from
+   `kubectl describe` why the owner disappeared.
+3. During Kueue's initial reconciliation loop, owners are evaluated the same
+   way. An owner whose Workload is gone and that carries no annotation is
+   skipped, including one whose Workload was deleted before it could be
+   stamped; see [Non-Goals](#non-goals).
 4. `Finish` patches the Workload's status and the stamp is a separate write
    to a different object, so the two cannot be atomic. If the stamp write
    fails, the Workload is Finished and the owner unstamped.
