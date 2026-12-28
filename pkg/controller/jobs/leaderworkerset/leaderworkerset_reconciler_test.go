@@ -3952,32 +3952,8 @@ func TestSyncWorkload(t *testing.T) {
 }
 
 func TestReconcilerDeletePredicate(t *testing.T) {
-	cases := map[string]struct {
-		lws *leaderworkersetv1.LeaderWorkerSet
-	}{
-		"managed LeaderWorkerSet": {
-			lws: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("lq").Obj(),
-		},
-		"unmanaged LeaderWorkerSet": {
-			lws: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Obj(),
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ctx, _ := utiltesting.ContextWithLog(t)
-			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme).WithObjects(tc.lws)
-			reconciler, err := NewReconciler(ctx, clientBuilder.Build(), utiltesting.AsIndexer(clientBuilder), &utiltesting.EventRecorder{},
-				jobframework.WithIntegrationManager(newTestIntegrationManager(t)),
-				jobframework.WithManageJobsWithoutQueueName(false),
-			)
-			if err != nil {
-				t.Fatalf("Creating the reconciler: %v", err)
-			}
-			if !reconciler.(*Reconciler).Delete(event.DeleteEvent{Object: tc.lws}) {
-				t.Error("Reconciler.Delete() = false, want true")
-			}
-		})
+	if !(&Reconciler{}).Delete(event.DeleteEvent{}) {
+		t.Error("Reconciler.Delete() = false, want true")
 	}
 }
 

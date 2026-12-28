@@ -163,7 +163,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if !lws.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	// Workload, Pod, and StatefulSet events bypass the predicate.
+	// Workload, Pod, StatefulSet and WorkloadPriorityClass events bypass the predicate.
 	managed, err := r.isManaged(ctx, lws)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("determining if LeaderWorkerSet is managed: %w", err)
