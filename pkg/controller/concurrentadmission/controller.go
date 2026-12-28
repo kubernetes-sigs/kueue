@@ -740,22 +740,17 @@ func (r *variantReconciler) syncPodsReadyCond(parent, variant *kueue.Workload) b
 	return apimeta.SetStatusCondition(&variant.Status.Conditions, *parentCond)
 }
 
+// syncTopologyAssignments copies the topology assignments of variant to the
+// PodSets of parent that are assigned the same flavors.
 func syncTopologyAssignments(parent, variant *kueue.Workload) bool {
-	if parent.Status.Admission == nil || variant.Status.Admission == nil {
+	if parent.Status.Admission == nil {
 		return false
 	}
-	variantAssignments := variant.Status.Admission.PodSetAssignments
 	updated := false
 	for i := range parent.Status.Admission.PodSetAssignments {
 		p := &parent.Status.Admission.PodSetAssignments[i]
-		// A Variant created before the PodSets of its Parent changed can have
-		// different PodSets, so match them by name.
-		j := slices.IndexFunc(variantAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == p.Name })
-		if j < 0 {
-			continue
-		}
-		v := &variantAssignments[j]
-		if !maps.Equal(p.Flavors, v.Flavors) || equality.Semantic.DeepEqual(p.TopologyAssignment, v.TopologyAssignment) {
+		v := concurrentadmission.FindSameFlavorsAssignment(variant.Status.Admission, p)
+		if v == nil || equality.Semantic.DeepEqual(p.TopologyAssignment, v.TopologyAssignment) {
 			continue
 		}
 		p.TopologyAssignment = v.TopologyAssignment.DeepCopy()
@@ -867,9 +862,15 @@ func (r *variantReconciler) syncAdmissionStatus(
 		}); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		log.V(3).Info("Syncing topology assignments")
+		// During a migration admittedVariant can be the Variant the Job moves to, while the
+		// Parent still has the admission of the Variant it moves from.
+		parentVariant := concurrentadmission.AdmittedVariantForParent(parent, variants)
+		if parentVariant == nil {
+			return nil
+		}
+		log.V(3).Info("Syncing topology assignments", "variant", klog.KObj(parentVariant))
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			return syncTopologyAssignments(wl, admittedVariant), nil
+			return syncTopologyAssignments(wl, parentVariant), nil
 		}); err != nil {
 			return client.IgnoreNotFound(err)
 		}

@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -51,31 +52,6 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 		localQueue   *kueue.LocalQueue
 		nodes        []corev1.Node
 	)
-
-	newNode := func(name, pool string) corev1.Node {
-		return *testingnode.MakeNode(name).
-			Label("pool", pool).
-			Label(corev1.LabelHostname, name).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse("1"),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready().
-			Obj()
-	}
-
-	getAdmittedVariant := func(g gomega.Gomega) *kueue.Workload {
-		workloads := &kueue.WorkloadList{}
-		g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
-		var admittedVariants []*kueue.Workload
-		for i := range workloads.Items {
-			if wl := &workloads.Items[i]; concurrentadmission.IsVariant(wl) && workload.IsAdmitted(wl) {
-				admittedVariants = append(admittedVariants, wl)
-			}
-		}
-		g.Expect(admittedVariants).To(gomega.HaveLen(1))
-		return admittedVariants[0]
-	}
 
 	ginkgo.BeforeAll(func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConcurrentAdmission, true)
@@ -116,7 +92,17 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 			Obj()
 		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
 
-		nodes = []corev1.Node{newNode("a1", "a"), newNode("a2", "a"), newNode("b1", "b")}
+		baseNode := testingnode.MakeNode("").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready()
+		nodes = []corev1.Node{
+			*baseNode.Clone().Name("a1").Label("pool", "a").Label(corev1.LabelHostname, "a1").Obj(),
+			*baseNode.Clone().Name("a2").Label("pool", "a").Label(corev1.LabelHostname, "a2").Obj(),
+			*baseNode.Clone().Name("b1").Label("pool", "b").Label(corev1.LabelHostname, "b1").Obj(),
+		}
 		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
 	})
 
@@ -186,6 +172,21 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("creating a gated Pod of the parent and checking that it is ungated onto the replacement node", func() {
+			pod := testingpod.MakePod("pod", ns.Name).
+				Annotation(kueue.WorkloadAnnotation, parent.Name).
+				Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+				Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+				TopologySchedulingGate().
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, pod)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+				g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(corev1.LabelHostname, replacementNode))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.By("checking that the parent stays admitted and gets the replacement node", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
@@ -194,6 +195,83 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.Equal([]string{replacementNode}))
 				g.Expect(parent.Status.UnhealthyNodes).To(gomega.BeEmpty())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("should evict and requeue the parent when the Variant has no replacement for a failed node", func() {
+		parent := utiltestingapi.MakeWorkload("parent", ns.Name).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			ParentVariant().
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
+				PreferredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, parent)
+
+		variant := &kueue.Workload{}
+		ginkgo.By("waiting for the parent and a Variant to be admitted on both nodes of flavor-a", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
+				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.ConsistOf("a1", "a2"))
+				workloads := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				var admittedVariants []kueue.Workload
+				for _, wl := range workloads.Items {
+					if concurrentadmission.IsVariant(&wl) && workload.IsAdmitted(&wl) {
+						admittedVariants = append(admittedVariants, wl)
+					}
+				}
+				g.Expect(admittedVariants).To(gomega.HaveLen(1))
+				variant = &admittedVariants[0]
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		failedNode := &corev1.Node{}
+		ginkgo.By("failing a1 with no replacement capacity in flavor-a", func() {
+			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "a1"}, failedNode)).To(gomega.Succeed())
+			behavioral.SetNodeCondition(ctx, k8sClient, failedNode, &corev1.NodeCondition{
+				Type:               corev1.NodeReady,
+				Status:             corev1.ConditionFalse,
+				LastTransitionTime: metav1.Now(),
+			})
+		})
+
+		ginkgo.By("checking that the Variant is evicted for the node failure and the parent for the Variant's eviction", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variant), variant)).To(gomega.Succeed())
+				g.Expect(variant.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadEvictedDueToNodeFailures))
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
+				g.Expect(parent.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, "VariantEvicted"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("finishing the eviction and checking that the parent and the Variant release their quota", func() {
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, parent)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(parent)).To(gomega.BeFalse())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variant), variant)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(variant)).To(gomega.BeFalse())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("recovering a1", func() {
+			behavioral.SetNodeCondition(ctx, k8sClient, failedNode, &corev1.NodeCondition{
+				Type:               corev1.NodeReady,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.Now(),
+			})
+		})
+
+		ginkgo.By("checking that the requeued parent is admitted again", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
+				g.Expect(workload.IsEvicted(parent)).To(gomega.BeFalse())
+				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
+				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.ConsistOf("a1", "a2"))
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 
@@ -209,11 +287,22 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, parent)
 
-		ginkgo.By("waiting for the parent to be admitted on both nodes of flavor-a", func() {
+		variant := &kueue.Workload{}
+		ginkgo.By("waiting for the parent and a Variant to be admitted on both nodes of flavor-a", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
 				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.ConsistOf("a1", "a2"))
+				workloads := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				var admittedVariants []kueue.Workload
+				for _, wl := range workloads.Items {
+					if concurrentadmission.IsVariant(&wl) && workload.IsAdmitted(&wl) {
+						admittedVariants = append(admittedVariants, wl)
+					}
+				}
+				g.Expect(admittedVariants).To(gomega.HaveLen(1))
+				variant = &admittedVariants[0]
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -226,7 +315,8 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 				LastTransitionTime: metav1.Now(),
 			})
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(getAdmittedVariant(g).Status.UnhealthyNodes).To(gomega.Equal([]kueue.UnhealthyNode{{Name: "a1"}}))
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variant), variant)).To(gomega.Succeed())
+				g.Expect(variant.Status.UnhealthyNodes).To(gomega.Equal([]kueue.UnhealthyNode{{Name: "a1"}}))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -240,26 +330,29 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 			behavioral.MustCreate(ctx, k8sClient, gatedPod.Clone().Name("pod-2").Obj())
 		})
 
-		ungatedNodes := func(g gomega.Gomega) []string {
-			pods := &corev1.PodList{}
-			g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
-			g.Expect(pods.Items).To(gomega.HaveLen(2))
-			var nodes []string
-			for _, pod := range pods.Items {
-				if len(pod.Spec.SchedulingGates) == 0 {
-					nodes = append(nodes, pod.Spec.NodeSelector[corev1.LabelHostname])
-				}
-			}
-			return nodes
-		}
+		waitingPod := &corev1.Pod{}
 		ginkgo.By("checking that only the Pod for a2 is ungated while a1 is unhealthy", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(ungatedNodes(g)).To(gomega.Equal([]string{"a2"}))
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				var gated, ungated []corev1.Pod
+				for _, pod := range pods.Items {
+					if len(pod.Spec.SchedulingGates) == 0 {
+						ungated = append(ungated, pod)
+					} else {
+						gated = append(gated, pod)
+					}
+				}
+				g.Expect(ungated).To(gomega.HaveLen(1))
+				g.Expect(ungated[0].Spec.NodeSelector).To(gomega.HaveKeyWithValue(corev1.LabelHostname, "a2"))
+				g.Expect(gated).To(gomega.HaveLen(1))
+				waitingPod = &gated[0]
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			// Wait longer than the batch period of Pod events, so that a1 recovers
 			// with no pending reconcile of the parent.
 			gomega.Consistently(func(g gomega.Gomega) {
-				g.Expect(ungatedNodes(g)).To(gomega.Equal([]string{"a2"}))
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(waitingPod), waitingPod)).To(gomega.Succeed())
+				g.Expect(waitingPod.Spec.SchedulingGates).NotTo(gomega.BeEmpty())
 			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
@@ -273,8 +366,11 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 
 		ginkgo.By("checking that the other Pod is ungated onto a1", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(getAdmittedVariant(g).Status.UnhealthyNodes).To(gomega.BeEmpty())
-				g.Expect(ungatedNodes(g)).To(gomega.ConsistOf("a1", "a2"))
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variant), variant)).To(gomega.Succeed())
+				g.Expect(variant.Status.UnhealthyNodes).To(gomega.BeEmpty())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(waitingPod), waitingPod)).To(gomega.Succeed())
+				g.Expect(waitingPod.Spec.SchedulingGates).To(gomega.BeEmpty())
+				g.Expect(waitingPod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(corev1.LabelHostname, "a1"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
@@ -293,11 +389,22 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, parent)
 
-		ginkgo.By("waiting for the parent to be admitted on both nodes of flavor-a", func() {
+		variant := &kueue.Workload{}
+		ginkgo.By("waiting for the parent and a Variant to be admitted on both nodes of flavor-a", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())
 				g.Expect(workload.TASAssignedNodeNames(parent)).To(gomega.ConsistOf("a1", "a2"))
+				workloads := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, workloads, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				var admittedVariants []kueue.Workload
+				for _, wl := range workloads.Items {
+					if concurrentadmission.IsVariant(&wl) && workload.IsAdmitted(&wl) {
+						admittedVariants = append(admittedVariants, wl)
+					}
+				}
+				g.Expect(admittedVariants).To(gomega.HaveLen(1))
+				variant = &admittedVariants[0]
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -322,10 +429,9 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 		})
 
 		survivorDomains := []utiltas.TopologyDomainAssignment{{Values: []string{"a2"}, Count: 1}}
-		variant := &kueue.Workload{}
 		ginkgo.By("checking that the Variant and the parent converge on the surviving node", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				variant = getAdmittedVariant(g)
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variant), variant)).To(gomega.Succeed())
 				g.Expect(utiltas.InternalFrom(variant.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains).To(gomega.Equal(survivorDomains))
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), parent)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(parent)).To(gomega.BeTrue())

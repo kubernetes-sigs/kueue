@@ -330,21 +330,19 @@ func withoutPodsOnUnhealthyNodes(
 // that its admitted Variant no longer has, because the Variant got a
 // replacement that is not copied to the Parent yet.
 func replacedDomains(psa *kueue.PodSetAssignment, admittedVariant *kueue.Workload) sets.Set[utiltas.TopologyDomainID] {
-	if admittedVariant == nil || admittedVariant.Status.Admission == nil {
+	if admittedVariant == nil {
 		return nil
 	}
-	variantAssignments := admittedVariant.Status.Admission.PodSetAssignments
-	i := slices.IndexFunc(variantAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == psa.Name })
-	if i < 0 || !maps.Equal(psa.Flavors, variantAssignments[i].Flavors) || variantAssignments[i].TopologyAssignment == nil {
+	variantAssignment := concurrentadmission.FindSameFlavorsAssignment(admittedVariant.Status.Admission, psa)
+	if variantAssignment == nil || variantAssignment.TopologyAssignment == nil {
 		return nil
 	}
-	variantDomains := sets.New(slices.Collect(utiltas.DomainIDs(variantAssignments[i].TopologyAssignment))...)
+	variantDomains := sets.New(slices.Collect(utiltas.DomainIDs(variantAssignment.TopologyAssignment))...)
 	return sets.New(slices.Collect(utiltas.DomainIDs(psa.TopologyAssignment))...).Difference(variantDomains)
 }
 
-// admittedVariant returns the admitted Variant whose flavors the ConcurrentAdmission
-// Parent wl is admitted with, or nil when wl is not a Parent or no such Variant
-// is admitted. During a migration two Variants can be admitted at the same time.
+// admittedVariant returns the admitted Variant that the ConcurrentAdmission Parent
+// wl copied its admission from, or nil when wl is not a Parent or there is none.
 func (r *topologyUngater) admittedVariant(ctx context.Context, wl *kueue.Workload) (*kueue.Workload, error) {
 	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsParent(wl) {
 		return nil, nil
@@ -354,28 +352,7 @@ func (r *topologyUngater) admittedVariant(ctx context.Context, wl *kueue.Workloa
 		client.MatchingFields{coreindexer.OwnerReferenceUID: string(wl.UID)}); err != nil {
 		return nil, err
 	}
-	for i := range variants.Items {
-		v := &variants.Items[i]
-		if workload.IsAdmitted(v) && sameFlavors(wl.Status.Admission, v.Status.Admission) {
-			return v, nil
-		}
-	}
-	return nil, nil
-}
-
-// sameFlavors reports whether every PodSet of parent is assigned the same
-// flavors in variant.
-func sameFlavors(parent, variant *kueue.Admission) bool {
-	if parent == nil || variant == nil {
-		return false
-	}
-	for _, p := range parent.PodSetAssignments {
-		i := slices.IndexFunc(variant.PodSetAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == p.Name })
-		if i < 0 || !maps.Equal(p.Flavors, variant.PodSetAssignments[i].Flavors) {
-			return false
-		}
-	}
-	return true
+	return concurrentadmission.AdmittedVariantForParent(wl, variants.Items), nil
 }
 
 func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sliceKey types.NamespacedName, allToUngate []podWithUngateInfo) error {
@@ -616,21 +593,19 @@ func shrinkTopologyAssignments(variant *kueue.Workload, original, shrunk []kueue
 	if variant.Status.Admission == nil {
 		return false
 	}
-	variantAssignments := variant.Status.Admission.PodSetAssignments
-	changed := make(map[int]*kueue.TopologyAssignment)
+	changed := make(map[*kueue.PodSetAssignment]*kueue.TopologyAssignment)
 	for i := range shrunk {
 		if equality.Semantic.DeepEqual(original[i].TopologyAssignment, shrunk[i].TopologyAssignment) {
 			continue
 		}
-		j := slices.IndexFunc(variantAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == shrunk[i].Name })
-		if j < 0 || !maps.Equal(variantAssignments[j].Flavors, shrunk[i].Flavors) ||
-			!equality.Semantic.DeepEqual(variantAssignments[j].TopologyAssignment, original[i].TopologyAssignment) {
+		v := concurrentadmission.FindSameFlavorsAssignment(variant.Status.Admission, &shrunk[i])
+		if v == nil || !equality.Semantic.DeepEqual(v.TopologyAssignment, original[i].TopologyAssignment) {
 			return false
 		}
-		changed[j] = shrunk[i].TopologyAssignment
+		changed[v] = shrunk[i].TopologyAssignment
 	}
-	for j, ta := range changed {
-		variantAssignments[j].TopologyAssignment = ta.DeepCopy()
+	for v, ta := range changed {
+		v.TopologyAssignment = ta.DeepCopy()
 	}
 	return len(changed) > 0
 }

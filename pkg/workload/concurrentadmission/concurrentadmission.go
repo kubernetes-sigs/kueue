@@ -17,8 +17,10 @@ limitations under the License.
 package concurrentadmission
 
 import (
+	"maps"
 	"slices"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -81,6 +83,54 @@ func GetParentWorkloadUID(wl *kueue.Workload) types.UID {
 		}
 	}
 	return ""
+}
+
+// AdmittedVariantForParent returns the admitted Variant that parent copied its
+// admission from, or nil when there is none. During a migration two Variants can
+// be admitted at the same time, so the Variant is matched by the parent's flavors.
+func AdmittedVariantForParent(parent *kueue.Workload, variants []kueue.Workload) *kueue.Workload {
+	for i := range variants {
+		v := &variants[i]
+		if apimeta.IsStatusConditionTrue(v.Status.Conditions, kueue.WorkloadAdmitted) && sameFlavors(parent.Status.Admission, v.Status.Admission) {
+			return v
+		}
+	}
+	return nil
+}
+
+// sameFlavors reports whether parent and variant have PodSets in common, and all
+// of them are assigned the same flavors. A Variant created before the PodSets of
+// its parent changed can have different PodSets.
+func sameFlavors(parent, variant *kueue.Admission) bool {
+	if parent == nil || variant == nil {
+		return false
+	}
+	found := false
+	for i := range parent.PodSetAssignments {
+		p := &parent.PodSetAssignments[i]
+		j := slices.IndexFunc(variant.PodSetAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == p.Name })
+		if j < 0 {
+			continue
+		}
+		if !maps.Equal(p.Flavors, variant.PodSetAssignments[j].Flavors) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// FindSameFlavorsAssignment returns the assignment in admission for the PodSet of
+// psa, or nil when the PodSet is missing or is assigned different flavors.
+func FindSameFlavorsAssignment(admission *kueue.Admission, psa *kueue.PodSetAssignment) *kueue.PodSetAssignment {
+	if admission == nil {
+		return nil
+	}
+	i := slices.IndexFunc(admission.PodSetAssignments, func(a kueue.PodSetAssignment) bool { return a.Name == psa.Name })
+	if i < 0 || !maps.Equal(psa.Flavors, admission.PodSetAssignments[i].Flavors) {
+		return nil
+	}
+	return &admission.PodSetAssignments[i]
 }
 
 func IsFlavorAllowedForVariant(wl *kueue.Workload, flavor kueue.ResourceFlavorReference) bool {
