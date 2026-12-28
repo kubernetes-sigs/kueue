@@ -152,6 +152,20 @@ func TestRoundToValidRange(t *testing.T) {
 			step:  "20Gi",
 			want:  "30Gi",
 		},
+		"fractional milli values keep precision": {
+			value: "200m",
+			min:   "100m",
+			max:   "500m",
+			step:  "100m",
+			want:  "200m",
+		},
+		"fractional milli values round up to step": {
+			value: "250m",
+			min:   "100m",
+			max:   "500m",
+			step:  "100m",
+			want:  "300m",
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -285,7 +299,7 @@ func TestComputeCapacityCharge(t *testing.T) {
 			matched:         []resourcev1.Device{makeDevice("gpu-0", "80Gi", nil)},
 			count:           1,
 			explicitRequest: ptrQty("100Gi"),
-			wantErrType:     field.ErrorTypeInvalid,
+			wantErrType:     field.ErrorTypeInternal,
 		},
 		"rounded request larger than device capacity is rejected": {
 			matched: []resourcev1.Device{
@@ -295,7 +309,21 @@ func TestComputeCapacityCharge(t *testing.T) {
 			},
 			count:           1,
 			explicitRequest: ptrQty("50Gi"),
-			wantErrType:     field.ErrorTypeInvalid,
+			wantErrType:     field.ErrorTypeInternal,
+		},
+		"fractional request that fits device capacity is charged": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "500m", &resourcev1.CapacityRequestPolicy{
+					Default: ptrQty("100m"),
+					ValidRange: &resourcev1.CapacityRequestPolicyRange{
+						Min:  ptrQty("100m"),
+						Step: ptrQty("100m"),
+					},
+				}),
+			},
+			count:           1,
+			explicitRequest: ptrQty("200m"),
+			wantCharge:      "200m",
 		},
 		"device with enough capacity is used when another is too small": {
 			matched: []resourcev1.Device{
@@ -313,7 +341,7 @@ func TestComputeCapacityCharge(t *testing.T) {
 			},
 			count:           2,
 			explicitRequest: ptrQty("60Gi"),
-			wantErrType:     field.ErrorTypeInvalid,
+			wantErrType:     field.ErrorTypeInternal,
 		},
 	}
 

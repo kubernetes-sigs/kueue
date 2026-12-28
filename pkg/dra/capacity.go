@@ -203,6 +203,7 @@ func computeCapacityCharge(
 	var maxRounded resource.Quantity
 	hasDimension := false
 	hasValidCharge := false
+	capacityTooSmall := false
 	var satisfying int64
 
 	for i := range matched {
@@ -225,6 +226,7 @@ func computeCapacityCharge(
 			log.V(5).Info("Device capacity cannot satisfy request, skipping",
 				"device", dev.Name, "dimension", capCfg.resourceName,
 				"capacity", capDim.Value.String(), "requested", rounded.String())
+			capacityTooSmall = true
 			continue
 		}
 
@@ -242,20 +244,26 @@ func computeCapacityCharge(
 		)}
 	}
 	if !hasValidCharge {
+		if capacityTooSmall {
+			// Device inventory can change when ResourceSlices update.
+			return nil, field.ErrorList{field.InternalError(
+				reqPath,
+				fmt.Errorf("capacity request cannot be satisfied by any matched device for dimension %q", capCfg.resourceName),
+			)}
+		}
 		return nil, field.ErrorList{field.Invalid(
 			reqPath, nil,
 			fmt.Sprintf("capacity request cannot be satisfied by any matched device for dimension %q", capCfg.resourceName),
 		)}
 	}
 	if satisfying < count {
-		return nil, field.ErrorList{field.Invalid(
-			reqPath, nil,
-			fmt.Sprintf("capacity request cannot be satisfied by enough matched devices for dimension %q: %d device(s) can satisfy the request but %d requested", capCfg.resourceName, satisfying, count),
+		return nil, field.ErrorList{field.InternalError(
+			reqPath,
+			fmt.Errorf("capacity request cannot be satisfied by enough matched devices for dimension %q: %d device(s) can satisfy the request but %d requested", capCfg.resourceName, satisfying, count),
 		)}
 	}
 
-	chargeValue := safeChargeValue(log, maxRounded, capCfg.driver, string(capCfg.resourceName), count)
-	result := resource.NewQuantity(chargeValue, maxRounded.Format)
+	result := chargeQuantity(log, maxRounded, capCfg.driver, string(capCfg.resourceName), count)
 	if explicitRequest != nil && !maxRounded.Equal(*explicitRequest) {
 		if logV := log.V(4); logV.Enabled() {
 			logV.Info("Capacity request rounded up to the device RequestPolicy",
@@ -279,6 +287,24 @@ func chargeForDevice(capDim resourcev1.DeviceCapacity, explicitRequest *resource
 		base = capDim.Value.DeepCopy()
 	}
 	return roundToPolicy(base, capDim.RequestPolicy)
+}
+
+// chargeQuantity converts a per device charge into a total Quantity, keeping
+// fractional values instead of rounding them through integer units.
+func chargeQuantity(log logr.Logger, value resource.Quantity, driver, dimension string, count int64) *resource.Quantity {
+	if value.Sign() < 0 {
+		log.V(1).Info("Unexpected negative device value from driver, clamping to 0",
+			"driver", driver, "dimension", dimension, "value", value.String())
+		return resource.NewQuantity(0, value.Format)
+	}
+	milli := utilmath.SafeMilliValue(value)
+	if count > 1 {
+		milli = utilmath.SaturatingMul(milli, count)
+	}
+	if milli%1000 == 0 {
+		return resource.NewQuantity(milli/1000, value.Format)
+	}
+	return resource.NewMilliQuantity(milli, value.Format)
 }
 
 // roundToPolicy rounds a base charge according to a CapacityRequestPolicy.
@@ -313,19 +339,20 @@ func roundToValidValues(base resource.Quantity, validValues []resource.Quantity)
 // to Min + n*Step if Step is set. Returns an error if the (possibly rounded)
 // value exceeds Max.
 func roundToValidRange(base resource.Quantity, vr *resourcev1.CapacityRequestPolicyRange) (resource.Quantity, error) {
-	val := utilmath.SafeValue(base)
+	// Round in milli units so fractional values such as 200m keep their precision.
+	val := utilmath.SafeMilliValue(base)
 
 	// Clamp to Min.
 	if vr.Min != nil {
-		val = max(val, utilmath.SafeValue(*vr.Min))
+		val = max(val, utilmath.SafeMilliValue(*vr.Min))
 	}
 
 	// Align to Min + n*Step. Skip alignment when Min is nil since the
 	// formula Min + n*Step is undefined without a base.
 	if vr.Step != nil && vr.Min != nil {
-		stepVal := utilmath.SafeValue(*vr.Step)
+		stepVal := utilmath.SafeMilliValue(*vr.Step)
 		if stepVal > 0 {
-			minVal := utilmath.SafeValue(*vr.Min)
+			minVal := utilmath.SafeMilliValue(*vr.Min)
 			offset := utilmath.SaturatingSub(val, minVal)
 			if offset%stepVal != 0 {
 				val = utilmath.SaturatingAdd(minVal, utilmath.SaturatingMul(utilmath.SaturatingAdd(offset/stepVal, 1), stepVal))
@@ -335,11 +362,14 @@ func roundToValidRange(base resource.Quantity, vr *resourcev1.CapacityRequestPol
 
 	// Check Max.
 	if vr.Max != nil {
-		maxVal := utilmath.SafeValue(*vr.Max)
+		maxVal := utilmath.SafeMilliValue(*vr.Max)
 		if val > maxVal {
 			return resource.Quantity{}, fmt.Errorf("rounded value %d exceeds max %d", val, maxVal)
 		}
 	}
 
-	return *resource.NewQuantity(val, base.Format), nil
+	if val%1000 == 0 {
+		return *resource.NewQuantity(val/1000, base.Format), nil
+	}
+	return *resource.NewMilliQuantity(val, base.Format), nil
 }
