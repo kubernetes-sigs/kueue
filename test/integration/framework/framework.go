@@ -338,28 +338,9 @@ func (f *Framework) StartManager(ctx context.Context, cfg *rest.Config, managerS
 			conn.Close()
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		// Wait for the manager to finish starting before returning, so a manager
-		// started and stopped back to back is never canceled while it still waits
-		// for its caches to sync. In controller-runtime v0.25.3 canceling the
-		// manager during that wait leaves runnableGroup.Start spinning without
-		// returning (controller-runtime#3629), so mgr.Start never returns and
-		// StopManager blocks. Elected is closed only after controller-runtime has
-		// started all runnables, which happens after the cache readiness checks
-		// have completed.
-		startTimeout := time.NewTimer(behavioral.Timeout)
-		defer startTimeout.Stop()
-		select {
-		case <-mgr.Elected():
-		case <-done:
-			gomega.Expect(mgr.Elected()).To(gomega.BeClosed(), "manager stopped before it finished starting")
-		case <-ctx.Done():
-			gomega.Expect(ctx.Err()).NotTo(gomega.HaveOccurred(), "context ended before the manager finished starting")
-		case <-startTimeout.C:
-			if ctx.Err() != nil {
-				gomega.Expect(ctx.Err()).NotTo(gomega.HaveOccurred(), "context ended before the manager finished starting")
-			}
-			gomega.Expect(mgr.Elected()).To(gomega.BeClosed(), "manager did not finish starting within %s", behavioral.Timeout)
-		}
+		// Wait until the caches are synced. Stopping the manager before that
+		// can block forever, see controller-runtime#3629.
+		gomega.Eventually(mgr.Elected()).WithContext(ctx).WithTimeout(behavioral.Timeout).Should(gomega.BeClosed(), "manager did not finish starting")
 	})
 }
 
@@ -380,19 +361,13 @@ func (f *Framework) StopManager(ctx context.Context) {
 		}
 
 		f.managerCancel()
-		stopTimeout := time.NewTimer(behavioral.Timeout)
-		defer stopTimeout.Stop()
 		select {
 		case <-f.managerDone:
 			ginkgo.GinkgoLogr.Info("manager stopped")
 		case <-ctx.Done():
 			ginkgo.GinkgoLogr.Info("manager stop canceled")
-		case <-stopTimeout.C:
-			if ctx.Err() != nil {
-				ginkgo.GinkgoLogr.Info("manager stop canceled")
-				return
-			}
-			gomega.Expect(f.managerDone).To(gomega.BeClosed(), "manager did not stop within %s", behavioral.Timeout)
+		case <-time.After(behavioral.LongTimeout):
+			ginkgo.Fail("manager did not stop within " + behavioral.LongTimeout.String())
 		}
 	})
 }
