@@ -22,6 +22,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,7 +33,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -58,7 +58,6 @@ var _ = ginkgo.Describe("CapacityBuffer with the CapacityBuffer API installed af
 			Name: "cb-config",
 			Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{corev1.ResourceCPU}},
 		}
-		behavioral.MustCreate(ctx, k8sClient, cbc)
 		ac := utiltestingapi.MakeAdmissionCheck("ac-capacity-buffer").
 			ControllerName(kueuealpha.CapacityBufferControllerName).
 			Parameters(kueuealpha.SchemeGroupVersion.Group, "CapacityBufferConfig", cbc.Name).
@@ -78,7 +77,7 @@ var _ = ginkgo.Describe("CapacityBuffer with the CapacityBuffer API installed af
 			gomega.Consistently(func(g gomega.Gomega) {
 				got := &kueue.AdmissionCheck{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), got)).To(gomega.Succeed())
-				g.Expect(got.Status.Conditions).NotTo(utiltesting.HaveConditionStatusTrue(kueue.AdmissionCheckActive))
+				g.Expect(apimeta.FindStatusCondition(got.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeNil())
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -100,13 +99,21 @@ var _ = ginkgo.Describe("CapacityBuffer with the CapacityBuffer API installed af
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
 
-		ginkgo.By("Checking that the admission check and the queues become active", func() {
+		ginkgo.By("Checking that the controller marks the admission check inactive while its config is missing", func() {
 			// The controller finds the API on its next poll, which backs off to a few tens of seconds.
 			gomega.Eventually(func(g gomega.Gomega) {
 				readAc := &kueue.AdmissionCheck{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), readAc)).To(gomega.Succeed())
-				g.Expect(readAc.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.AdmissionCheckActive))
+				g.Expect(apimeta.IsStatusConditionFalse(readAc.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeTrue())
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Creating the config after the controller set up its indexes", func() {
+			behavioral.MustCreate(ctx, k8sClient, cbc)
+		})
+
+		ginkgo.By("Checking that the admission check and the queues become active", func() {
+			behavioral.ExpectAdmissionChecksToBeActive(ctx, k8sClient, ac)
 			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
 			behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
 		})

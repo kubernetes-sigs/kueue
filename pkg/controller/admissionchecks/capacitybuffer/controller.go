@@ -139,6 +139,25 @@ func NewController(c client.Client, record events.EventRecorder, roleTracker *ro
 // autoscaler is installed after Kueue starts, it sets up the Ungater and
 // replaces it with the controllers once both APIs are served.
 func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
+	if err := ServerSupportsCapacityBuffer(mgr); err == nil {
+		return setup(ctx, mgr, roleTracker)
+	}
+	// A manager runnable, unlike the bare goroutine used for Job integrations, waits with the
+	// manager context and runs only on the leader, like the controllers it sets up.
+	return mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+		if err := setupWhenLeader(runCtx, mgr, log, roleTracker); err != nil {
+			// A setup error stops the manager, so Kueue restarts and sets up the controller at startup.
+			return fmt.Errorf("could not setup capacity buffer controller: %w", err)
+		}
+		return nil
+	}))
+}
+
+// setupWhenLeader checks the APIs again when the replica becomes the leader. A
+// replica that started before the APIs were served can become the leader after
+// another leader set up the controller. It must not run the Ungater then,
+// because the Ungater would remove the gates of Pods that have CapacityBuffers.
+func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
 	err := ServerSupportsCapacityBuffer(mgr)
 	if err == nil {
 		return setup(ctx, mgr, roleTracker)
@@ -150,29 +169,21 @@ func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, 
 	if err := ungater.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
 	}
-	// A manager runnable, unlike the bare goroutine used for Job integrations, waits with the
-	// manager context and runs only on the leader, like the controllers it sets up.
-	return mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
-		var setupErr error
-		jobframework.WaitForAPI(runCtx, mgr, log, autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer"), func() {
-			if err := ServerSupportsCapacityBuffer(mgr); err != nil {
-				log.Info("The CapacityBuffer API is served, waiting for the CapacityBufferConfig API", "error", err)
-			}
-			jobframework.WaitForAPI(runCtx, mgr, log, configGVK, func() {
-				// Disable the Ungater before the controller starts, so it never removes a gate
-				// that the controller adds.
-				ungater.disable()
-				if setupErr = setup(runCtx, mgr, roleTracker); setupErr == nil {
-					log.Info("Set up the capacity buffer controller as the CapacityBuffer and CapacityBufferConfig APIs are now served")
-				}
-			})
-		})
-		// A setup error stops the manager, so Kueue restarts and sets up the controller at startup.
-		if setupErr != nil {
-			return fmt.Errorf("could not setup capacity buffer controller: %w", setupErr)
+	var setupErr error
+	jobframework.WaitForAPI(ctx, mgr, log, autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer"), func() {
+		if err := ServerSupportsCapacityBuffer(mgr); err != nil {
+			log.Info("The CapacityBuffer API is served, waiting for the CapacityBufferConfig API", "error", err)
 		}
-		return nil
-	}))
+		jobframework.WaitForAPI(ctx, mgr, log, configGVK, func() {
+			// Disable the Ungater before the controller starts, so it never removes a gate
+			// that the controller adds.
+			ungater.disable()
+			if setupErr = setup(ctx, mgr, roleTracker); setupErr == nil {
+				log.Info("Set up the capacity buffer controller as the CapacityBuffer and CapacityBufferConfig APIs are now served")
+			}
+		})
+	})
+	return setupErr
 }
 
 func setup(ctx context.Context, mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) error {
