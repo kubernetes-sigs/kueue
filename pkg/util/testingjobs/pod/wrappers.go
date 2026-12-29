@@ -138,6 +138,12 @@ func (p *PodWrapper) PrebuiltWorkloadAnnotation(name string) *PodWrapper {
 	return p.Annotation(controllerconsts.PrebuiltWorkloadAnnotation, name)
 }
 
+// Priority sets the resolved priority of the Pod.
+func (p *PodWrapper) Priority(priority int32) *PodWrapper {
+	p.Spec.Priority = &priority
+	return p
+}
+
 // PriorityClass updates the priority class name of the Pod
 func (p *PodWrapper) PriorityClass(pc string) *PodWrapper {
 	p.Spec.PriorityClassName = pc
