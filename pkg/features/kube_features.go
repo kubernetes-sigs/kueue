@@ -223,6 +223,15 @@ const (
 	// In TAS, treat node as failed if the node is not ready and the pods assigned to this node terminate.
 	TASReplaceNodeOnPodTermination featuregate.Feature = "TASReplaceNodeOnPodTermination"
 
+	// owner: @Narwhal-fish
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/17379
+	//
+	// In TAS, keep a failed node healthy for a Workload when every Pod index that the
+	// Workload's TopologyAssignment places on the node has succeeded, and the Pods are annotated
+	// with kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep, so no Pod runs in
+	// their place.
+	TASKeepNodeWithSucceededPods featuregate.Feature = "TASKeepNodeWithSucceededPods"
+
 	// owner: @tg123
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
 	//
@@ -1112,6 +1121,13 @@ const (
 	// names it. Disable this gate to leave such objects to the reconcile retry,
 	// which can take up to about 17 minutes.
 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
+
+	// owner: @nataliekung
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/16985
+	//
+	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
+	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
+	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
 )
 
 func init() {
@@ -1273,6 +1289,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	TASReplaceNodeOnPodTermination: {
 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
+	},
+	TASKeepNodeWithSucceededPods: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 	TASReplaceMultipleFailedNodes: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
@@ -1717,6 +1736,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	JobsWatchWorkloadPriorityClasses: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
+
+	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
 }
 
 var featureGatesPath = field.NewPath("featureGates")
@@ -1726,7 +1749,7 @@ var featureGatesPath = field.NewPath("featureGates")
 func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if featureGateCLI != "" && featureGateMap != nil {
-		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
+		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both be specified"))
 		return allErrs
 	}
 

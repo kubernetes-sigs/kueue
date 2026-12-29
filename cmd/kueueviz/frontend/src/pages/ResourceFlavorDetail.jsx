@@ -14,22 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React, { useState, useEffect } from "react";
-import { useParams, Link } from "react-router-dom";
+import React, { useState } from "react";
+import { Link, useParams } from "react-router-dom";
 import {
-  Typography,
+  Box,
+  Chip,
+  CircularProgress,
+  FormControlLabel,
   Paper,
+  Switch,
   Table,
   TableBody,
   TableCell,
   TableContainer,
   TableHead,
   TableRow,
-  CircularProgress,
-  Box,
-  Switch,
-  FormControlLabel,
-  Chip,
+  Typography,
 } from "@mui/material";
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
@@ -41,14 +41,8 @@ const ResourceFlavorDetail = () => {
   const url = `/ws/resource-flavor/${flavorName}`;
   const { data: flavorData, error } = useWebSocket(url);
 
-  const [flavor, setFlavor] = useState(null);
   const [showLabels, setShowLabels] = useState(false);
-
-  useEffect(() => {
-    if (flavorData && flavorData.name) {
-      setFlavor(flavorData);
-    }
-  }, [flavorData]);
+  const flavor = flavorData?.name ? flavorData : null;
 
   if (error) return <ErrorMessage error={error} />;
 
@@ -100,9 +94,9 @@ const ResourceFlavorDetail = () => {
             </Typography>
             {details.nodeTaints?.length ? (
               <Box display="flex" flexWrap="wrap" gap={0.5}>
-                {details.nodeTaints.map((taint, index) => (
+                {details.nodeTaints.map((taint) => (
                   <Chip
-                    key={index}
+                    key={`${taint.key}-${taint.effect}`}
                     label={formatTaint(taint)}
                     size="small"
                     color="warning"
@@ -124,6 +118,9 @@ const ResourceFlavorDetail = () => {
               <Box display="flex" flexWrap="wrap" gap={0.5}>
                 {details.tolerations.map((toleration, index) => (
                   <Chip
+                    // Tolerations have no identity field and may repeat,
+                    // so the index is the only unique key.
+                    // eslint-disable-next-line @eslint-react/no-array-index-key
                     key={index}
                     label={formatToleration(toleration)}
                     size="small"
@@ -170,8 +167,8 @@ const ResourceFlavorDetail = () => {
                       <TableCell>{queue.quota[0].resource}</TableCell>
                       <TableCell>{queue.quota[0].nominalQuota}</TableCell>
                     </TableRow>
-                    {queue.quota.slice(1)?.map((resource, index) => (
-                      <TableRow key={`${queue.queueName}-${resource.resource}-${index}`}>
+                    {queue.quota.slice(1)?.map((resource) => (
+                      <TableRow key={`${queue.queueName}-${resource.resource}`}>
                         <TableCell>{resource.resource}</TableCell>
                         <TableCell>{resource.nominalQuota}</TableCell>
                       </TableRow>
@@ -238,9 +235,9 @@ const ResourceFlavorDetail = () => {
                     <TableCell>
                       {node.taints?.length > 0 ? (
                         <Box display="flex" flexWrap="wrap" gap={0.5}>
-                          {node.taints.map((taint, index) => (
+                          {node.taints.map((taint) => (
                             <Chip
-                              key={index}
+                              key={`${taint.key}-${taint.effect}`}
                               label={formatTaint(taint)}
                               size="small"
                               color="warning"

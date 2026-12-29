@@ -3602,6 +3602,19 @@ func TestSetQuotaReservation(t *testing.T) {
 				).
 				Obj(),
 		},
+		"WorkloadWithResourceRequests": {
+			workload: baseWorkload.Clone().
+				ResourceRequests(kueue.PodSetRequest{
+					Name:      kueue.DefaultPodSetName,
+					Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+				}).
+				Obj(),
+			admission: admission,
+			want: baseWorkload.Clone().
+				Admission(admission).
+				Condition(newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionTrue, quotaReservedReason, quotaReservedMessage, now)).
+				Obj(),
+		},
 		"WorkloadWithInactiveConditions": {
 			workload: baseWorkload.Clone().
 				Conditions(

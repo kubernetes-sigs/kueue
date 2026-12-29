@@ -460,6 +460,9 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 	previousQueueName := wl.Spec.QueueName
 	res := syncWorkload(ctx, lws, wl)
 	if !res.updated {
+		if res.waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
+			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent, res.waitForPodsReadyErr)
+		}
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {
@@ -478,7 +481,7 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 		jobframework.RecordAdmissionGatedByUpdateEvent(r.record, lws)
 	}
 	if res.waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
-		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent)
+		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent, res.waitForPodsReadyErr)
 	}
 
 	return nil
@@ -490,6 +493,7 @@ type workloadSyncResult struct {
 	tolerationsUpdated      bool
 	admissionGatedByUpdated bool
 	waitForPodsReadyEvent   jobframework.WaitForPodsReadyEvent
+	waitForPodsReadyErr     error
 }
 
 func syncWorkload(
@@ -517,7 +521,7 @@ func syncWorkload(
 
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
 		var waitForPodsReadyUpdated bool
-		waitForPodsReadyUpdated, res.waitForPodsReadyEvent = jobframework.SyncWaitForPodsReady(ctx, lws, wl)
+		waitForPodsReadyUpdated, res.waitForPodsReadyEvent, res.waitForPodsReadyErr = jobframework.SyncWaitForPodsReady(ctx, lws, wl)
 		if waitForPodsReadyUpdated {
 			res.updated = true
 		}
@@ -639,9 +643,10 @@ func (r *Reconciler) setDefault(lws *leaderworkersetv1.LeaderWorkerSet, pod *cor
 	queueName := jobframework.QueueNameForObject(lws)
 
 	if _, ok := pod.Labels[constants.ManagedByKueueLabelKey]; ok {
-		// TODO(#13968): Candidate for removal once LeaderWorkerSets admitted before #4932
-		// are gone, no earlier than 0.21. The webhook stamps the queue name on the pod
-		// templates, so it is only missing here on those, which #4932 did not migrate.
+		// LWS created before v0.18 (#4932) and not updated since have pod templates
+		// without queue-name: the webhook sets it only on LWS create/update, and
+		// patching the templates from Kueue would start a rolling update.
+		// So backfill it on the pods instead.
 		// Only gated pods qualify: the pod webhook rejects the change on others.
 		if queueName != "" && utilpod.HasGate(pod, podconstants.SchedulingGateName) &&
 			pod.Labels[controllerconstants.QueueLabel] != string(queueName) {
@@ -663,10 +668,7 @@ func (r *Reconciler) setDefault(lws *leaderworkersetv1.LeaderWorkerSet, pod *cor
 	}
 
 	pod.Labels[constants.ManagedByKueueLabelKey] = constants.ManagedByKueueLabelValue
-	// TODO(#13968): Candidate for removal together with the backfill above, no earlier
-	// than 0.21. Normally the webhook has already stamped the queue name on the pod
-	// template, so this only matters for a LeaderWorkerSet admitted before #4932;
-	// setting it here saves reconciling the pod a second time to backfill it.
+	// Same backfill as above, set here to save a second reconcile of the pod.
 	// Only gated pods qualify: the pod webhook rejects the change on others.
 	if queueName != "" && utilpod.HasGate(pod, podconstants.SchedulingGateName) {
 		pod.Labels[controllerconstants.QueueLabel] = string(queueName)

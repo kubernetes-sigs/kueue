@@ -4,8 +4,8 @@ go 1.27.0
 
 require (
 	github.com/bep/debounce v1.2.1
-	github.com/gin-contrib/cors v1.7.11
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-contrib/cors v1.7.13
+	github.com/gin-gonic/gin v1.13.0
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
@@ -17,7 +17,7 @@ require (
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
 	sigs.k8s.io/controller-runtime v0.25.3
-	sigs.k8s.io/kueue v0.21.1
+	sigs.k8s.io/kueue v0.21.2
 	sigs.k8s.io/yaml v1.6.0
 )
 
@@ -85,13 +85,13 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/arch v0.29.0 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.47.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect

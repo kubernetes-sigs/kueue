@@ -94,3 +94,81 @@ tests:
               secret:
                 name: custom-ca
                 key: ca.crt
+
+  - it: should use bearerTokenFile by default when authorization is not set
+    set:
+      enablePrometheus: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].bearerTokenFile
+          value: /var/run/secrets/kubernetes.io/serviceaccount/token
+      - notExists:
+          path: spec.endpoints[0].authorization
+
+  - it: should render authorization and omit bearerTokenFile when authorization is configured
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          authorization:
+            type: Bearer
+            credentials:
+              name: kueue-metrics-token
+              key: token
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: kueue-metrics-token
+              key: token
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
+
+  - it: should render authorization without type and omit bearerTokenFile
+    set:
+      enablePrometheus: true
+      metrics:
+        serviceMonitor:
+          authorization:
+            credentials:
+              name: kueue-metrics-token
+              key: token
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            credentials:
+              name: kueue-metrics-token
+              key: token
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
+
+  - it: should render authorization alongside cert-manager tlsConfig
+    set:
+      enablePrometheus: true
+      enableCertManager: true
+      metrics:
+        serviceMonitor:
+          authorization:
+            type: Bearer
+            credentials:
+              name: kueue-metrics-token
+              key: token
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: kueue-metrics-token
+              key: token
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
+      - equal:
+          path: spec.endpoints[0].tlsConfig.insecureSkipVerify
+          value: false
+      - equal:
+          path: spec.endpoints[0].tlsConfig.ca.secret.name
+          value: RELEASE-NAME-kueue-metrics-server-cert

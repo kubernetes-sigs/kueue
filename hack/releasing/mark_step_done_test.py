@@ -65,8 +65,9 @@ class MarkStepDoneTest(unittest.TestCase):
 
         commands = set(COMMANDS) & job_commands
         for script in (REPO_ROOT / "hack/releasing").glob("*.sh"):
-            commands.update(re.findall(r'(?:mark_step_done\.py|\$\{MARK_STEP_DONE_PY\})" ([a-z-]+)',
-                                       script.read_text()))
+            text = script.read_text()
+            commands.update(re.findall(r'(?:mark_step_done\.py|\$\{MARK_STEP_DONE_PY\})" ([a-z-]+)', text))
+            commands.update(re.findall(r'update_release_issue "<!-- [^"]+ -->" \S+ ([a-z-]+)', text))
         markers = template_markers()
         self.assertTrue(markers)
         # A marker that matches no command (typo, renamed or removed command)

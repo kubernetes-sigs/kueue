@@ -77,6 +77,7 @@ var _ = ginkgo.Describe("Metrics", ginkgo.Label("area:singlecluster", "feature:m
 		curlPod = testingjobspod.MakePod("curl-metrics-"+ns.Name, kueueNS).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)

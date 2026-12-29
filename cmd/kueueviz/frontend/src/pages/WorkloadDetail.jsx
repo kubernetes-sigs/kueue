@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import {
   Typography,
@@ -69,12 +69,14 @@ const WorkloadDetail = () => {
   const { data: eventData, error: eventError } = useWebSocket(eventsUrl);
 
   const [events, setEvents] = useState([]);
+  const [seenEvents, setSeenEvents] = useState(null);
 
-  useEffect(() => {
-    if (eventData && Array.isArray(eventData)) {
+  if (eventData !== seenEvents) {
+    setSeenEvents(eventData);
+    if (Array.isArray(eventData)) {
       setEvents([...eventData].sort(compareEvents));
     }
-  }, [eventData]);
+  }
 
   if (workloadError) return <ErrorMessage error={workloadError} />;
   if (!workload) return <CircularProgress />;

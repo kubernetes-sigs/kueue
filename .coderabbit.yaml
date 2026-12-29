@@ -54,6 +54,9 @@ reviews:
       This behavior is gated by the <FeatureGate> feature gate.
       Do not state whether the feature gate is enabled or disabled by default,
       as this may differ across release branches and cherry-picks.
+    * For feature gate removals and stage or default changes, follow the
+      "Feature gate removal or change" section of
+      cmd/experimental/skills/kueue-release-notes/SKILL.md instead.
     * Use `NONE` when there is no user-facing change.
     * Use `ACTION REQUIRED:` only when users must take action when upgrading.
 

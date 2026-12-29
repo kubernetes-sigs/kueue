@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -62,6 +63,7 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	"sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -84,7 +86,8 @@ type workloadStatus int
 
 const (
 	// workloadHealthy indicates that the workload does not need to be replaced on the node.
-	// This happens if the node is healthy, or if the workload has permanent tolerations for the node's taints.
+	// This happens if the node is healthy, if the workload has permanent tolerations for the node's taints,
+	// or if all of the workload's pods assigned to the node have succeeded.
 	workloadHealthy workloadStatus = iota
 
 	// workloadUnhealthy indicates that the workload needs to be replaced or evicted from the node,
@@ -175,19 +178,27 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		readyCondition = utiltas.GetNodeCondition(node, corev1.NodeReady)
 	}
 
-	affectedWorkloads, err := r.getWorkloadsOnNodeFromTASAssignment(ctx, req.Name)
+	tasWorkloads, err := r.getWorkloadsOnNodeFromTASAssignment(ctx, req.Name)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	if !nodeExists {
-		log.V(3).Info("Node not found. Marking as failed immediately")
-		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		return ctrl.Result{}, err
+	affectedWorkloads := sets.New[types.NamespacedName]()
+	for i := range tasWorkloads {
+		affectedWorkloads.Insert(client.ObjectKeyFromObject(&tasWorkloads[i]))
 	}
 
-	if readyCondition == nil {
-		log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
+	if !nodeExists || readyCondition == nil {
+		if !nodeExists {
+			log.V(3).Info("Node not found. Marking as failed immediately")
+		} else {
+			log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
+		}
+		if features.Enabled(features.TASReplaceNodeOnPodTermination) && features.Enabled(features.TASKeepNodeWithSucceededPods) {
+			affectedWorkloads, err = r.withoutCompletedWorkloads(ctx, req.Name, tasWorkloads)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
 		return ctrl.Result{}, err
 	}
@@ -326,6 +337,26 @@ func groupPodsByWorkload(pods []corev1.Pod) map[types.NamespacedName][]*corev1.P
 	return result
 }
 
+// withoutCompletedWorkloads returns the keys of the workloads that still need the
+// failed node, leaving out those whose pod indexes assigned to the node have all
+// completed. The Node object is gone or not reporting readiness, so the pods are
+// found by their hostname nodeSelector.
+func (r *nodeReconciler) withoutCompletedWorkloads(ctx context.Context, hostname string, workloads []kueue.Workload) (sets.Set[types.NamespacedName], error) {
+	podsByWorkload, err := r.listPodsAssignedByNodeSelector(ctx, hostname)
+	if err != nil {
+		return nil, err
+	}
+	result := sets.New[types.NamespacedName]()
+	for i := range workloads {
+		wl := &workloads[i]
+		wlKey := client.ObjectKeyFromObject(wl)
+		if !allAssignedPodsSucceeded(wl, hostname, podsByWorkload[wlKey]) {
+			result.Insert(wlKey)
+		}
+	}
+	return result, nil
+}
+
 // getWorkloadsFromPodsOnNode returns the set of workloads that pods on the node belong to.
 // It ignores the workloads that are already in the existingWorkloads set.
 func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
@@ -353,18 +384,12 @@ func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
 }
 
 // getWorkloadsOnNodeFromTASAssignment gets all workloads that have the given node assigned in TAS topology assignment
-func (r *nodeReconciler) getWorkloadsOnNodeFromTASAssignment(ctx context.Context, nodeName string) (sets.Set[types.NamespacedName], error) {
+func (r *nodeReconciler) getWorkloadsOnNodeFromTASAssignment(ctx context.Context, nodeName string) ([]kueue.Workload, error) {
 	var workloadsOnNode kueue.WorkloadList
 	if err := r.client.List(ctx, &workloadsOnNode, client.MatchingFields{indexer.AdmittedWorkloadNodesKey: nodeName}); err != nil {
 		return nil, fmt.Errorf("failed to list workloads: %w", err)
 	}
-	tasWorkloadsOnNode := sets.New[types.NamespacedName]()
-	for i := range workloadsOnNode.Items {
-		wl := &workloadsOnNode.Items[i]
-		tasWorkloadsOnNode.Insert(types.NamespacedName{Name: wl.Name, Namespace: wl.Namespace})
-	}
-
-	return tasWorkloadsOnNode, nil
+	return workloadsOnNode.Items, nil
 }
 
 func (r *nodeReconciler) getWorkloadStatus(
@@ -413,7 +438,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 	}
 	// The node is NotReady or has taints the workload does not tolerate permanently,
 	// so its health depends on whether its pods on the node are still progressing.
-	return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
+	return r.checkPodsOnNode(ctx, node, wl, nodeSelectorAssignedPods)
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -467,19 +492,153 @@ func (r *nodeReconciler) podSetsWithEffectiveTolerationsOnNode(ctx context.Conte
 // to the node is still progressing, and as unhealthy otherwise.
 func (r *nodeReconciler) checkPodsOnNode(
 	ctx context.Context,
-	nodeName string,
+	node *corev1.Node,
 	wl *kueue.Workload,
 	nodeSelectorAssignedPods []*corev1.Pod,
 ) (workloadHealthCheck, error) {
-	hasProgressingPods, err := r.hasProgressingPods(ctx, wl, nodeName)
+	boundPods, err := r.listPodsOnNode(ctx, wl, node.Name)
 	if err != nil {
-		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", nodeName, err)
+		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", node.Name, err)
 	}
 	status := workloadUnhealthy
-	if hasProgressingPods {
+	if hasProgressingPods(boundPods) ||
+		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, utiltas.NodeHostname(node), nodeSelectorAssignedPods)) {
 		status = workloadHealthy
 	}
 	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
+}
+
+// podIndex identifies a pod index within a PodSet of the workload.
+type podIndex struct {
+	podSet   kueue.PodSetReference
+	index    int
+	subGroup int // -1 when the PodSet has no subgroup
+}
+
+// allAssignedPodsSucceeded reports whether every pod index that the workload's
+// TopologyAssignment places on the node has completed, so no pod of the
+// workload needs to run on the node again.
+//
+// Only the job integration or the user knows whether a Pod can still run in the
+// place of a succeeded one, so the Pods must also be annotated with
+// PodSetFailedNodeWithSucceededPodsAnnotation set to Keep. Other workloads keep
+// the node unhealthy.
+//
+// Completion is tracked per pod index rather than per Pod object: an index can
+// have several Pods (for example, a failed Pod and its successful retry, or two
+// Pods created for the same index), and only one success counts. When a Pod's
+// index cannot be determined, the node is conservatively treated as still needed.
+//
+// Only Pods scheduled since the current quota reservation count, together with
+// Pods that Kueue failed since then before they were bound. A Pod that
+// succeeded before the workload was evicted and admitted again does not fill a
+// slot of the current TopologyAssignment, so it must not keep the node.
+//
+// hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment,
+// and pods are the workload's Pods whose nodeSelector assigns them to that hostname.
+func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev1.Pod) bool {
+	if wl.Status.Admission == nil {
+		return false
+	}
+	quotaReserved := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if quotaReserved == nil || quotaReserved.Status != metav1.ConditionTrue {
+		return false
+	}
+	indexes := sets.New[podIndex]()
+	succeeded := sets.New[podIndex]()
+	for _, pod := range pods {
+		// A Pod that is still running needs the node, even when another Pod of the
+		// same index has succeeded.
+		if isProgressingPod(pod) {
+			return false
+		}
+		if !scheduledSince(pod, quotaReserved.LastTransitionTime.Time) &&
+			!terminatedByKueueSince(pod, quotaReserved.LastTransitionTime.Time) {
+			continue
+		}
+		// For example, a JobSet that can restart recreates its Jobs together with
+		// their succeeded Pods, and a serving workload replaces its succeeded Pods.
+		if pod.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] != kueue.PodSetFailedNodeWithSucceededPodsKeep {
+			return false
+		}
+		key, ok := podIndexKey(wl, pod)
+		if !ok {
+			return false
+		}
+		indexes.Insert(key)
+		if pod.Status.Phase == corev1.PodSucceeded {
+			succeeded.Insert(key)
+		}
+	}
+	if !succeeded.Equal(indexes) {
+		return false
+	}
+	completedCount := make(map[kueue.PodSetReference]int32)
+	for key := range succeeded {
+		completedCount[key.podSet]++
+	}
+	for i := range wl.Status.Admission.PodSetAssignments {
+		psa := &wl.Status.Admission.PodSetAssignments[i]
+		// Indexes whose Pods are not created yet still need the node.
+		if completedCount[psa.Name] < utiltas.PodCountOnNodeInPodSetAssignment(psa, hostname) {
+			return false
+		}
+	}
+	return true
+}
+
+// scheduledSince reports whether the Pod was bound to a node at or after t.
+// The API server sets the PodScheduled condition when it binds the Pod, so the
+// time is comparable with the Workload's conditions. Timestamps have a
+// granularity of one second, so a Pod bound in the same second as t counts.
+func scheduledSince(pod *corev1.Pod, t time.Time) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue {
+			return !cond.LastTransitionTime.Time.Before(t)
+		}
+	}
+	return false
+}
+
+// terminatedByKueueSince reports whether Kueue failed the Pod at or after t.
+// Kueue fails a Pod that cannot be scheduled on its assigned node, so the Pod
+// is never bound and scheduledSince does not count it.
+func terminatedByKueueSince(pod *corev1.Pod, t time.Time) bool {
+	for i := range pod.Status.Conditions {
+		cond := &pod.Status.Conditions[i]
+		if cond.Type == podTerminatedByKueueConditionType && cond.Status == corev1.ConditionTrue {
+			return !cond.LastTransitionTime.Time.Before(t)
+		}
+	}
+	return false
+}
+
+// podIndexKey returns the pod index of the pod within its PodSet.
+// It returns false when the index cannot be determined.
+func podIndexKey(wl *kueue.Workload, pod *corev1.Pod) (podIndex, bool) {
+	psName := utilpod.PodSetName(pod)
+	ps := utilpodset.FindPodSetByName(wl.Spec.PodSets, psName)
+	if ps == nil {
+		return podIndex{}, false
+	}
+	key := podIndex{podSet: psName, subGroup: -1}
+	if ps.TopologyRequest == nil || ps.TopologyRequest.PodIndexLabel == nil {
+		// A PodSet of count one can still have several indexes, for example a Job with
+		// parallelism 1 and completions above 1. So pods of a single-pod PodSet are treated
+		// as the same index only when the PodSet declares no index label; a pod that lacks
+		// a declared index label, such as a pod of a NonIndexed Job, has an unknown index.
+		return key, ps.Count == 1
+	}
+	index, subGroupIndex, err := ranks.IndexesForPod(pod, ps.TopologyRequest)
+	if err != nil {
+		return podIndex{}, false
+	}
+	key.index = index
+	if subGroupIndex != nil {
+		key.subGroup = *subGroupIndex
+	}
+	return key, true
 }
 
 // evictWorkloadIfNeeded idempotently evicts the workload when the node has failed.
@@ -716,18 +875,21 @@ func getPodsToTerminate(nodeSelectorAssignedPods []*corev1.Pod) []*corev1.Pod {
 	return podsToTerminate
 }
 
-func (r *nodeReconciler) hasProgressingPods(ctx context.Context, wl *kueue.Workload, nodeName string) (bool, error) {
-	sliceName := workloadslicing.SliceName(wl)
-	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, sliceName, client.MatchingFields{
+// hasProgressingPods reports whether at least one pod is still running or pending (e.g. any scheduled pod to retain).
+func hasProgressingPods(pods []*corev1.Pod) bool {
+	return slices.ContainsFunc(pods, isProgressingPod)
+}
+
+// isProgressingPod reports whether the pod is still running or pending and not being deleted.
+func isProgressingPod(pod *corev1.Pod) bool {
+	return pod.DeletionTimestamp.IsZero() && !utilpod.IsTerminated(pod)
+}
+
+// listPodsOnNode returns the pods of the workload slice that are bound to the node.
+func (r *nodeReconciler) listPodsOnNode(ctx context.Context, wl *kueue.Workload, nodeName string) ([]*corev1.Pod, error) {
+	return workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl), client.MatchingFields{
 		indexer.PodNodeNameKey: nodeName,
 	})
-	if err != nil {
-		return false, err
-	}
-	hasProgressingPods := slices.ContainsFunc(pods, func(pod *corev1.Pod) bool {
-		return pod.DeletionTimestamp.IsZero() && !utilpod.IsTerminated(pod)
-	})
-	return hasProgressingPods, nil
 }
 
 func checkTaintTolerations(logger logr.Logger, taint *corev1.Taint, podSets []kueue.PodSet) taintToleration {

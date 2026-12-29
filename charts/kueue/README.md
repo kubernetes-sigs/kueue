@@ -374,6 +374,7 @@ The following table lists the configurable parameters of the kueue chart and the
 | kueueViz.ingress.tlsSecretName | string | `""` | Path-routed ingress tls secret name |
 | managerConfig | object | `{}` | Manager configuration inputs. Defaults are defined in templates/manager/_config.tpl. |
 | metrics.prometheusNamespace | string | `"monitoring"` | Prometheus namespace |
+| metrics.serviceMonitor.authorization | object | `{}` | ServiceMonitor's authorization config referencing a Secret in the release namespace (for example, `type: Bearer` and `credentials: {name: ..., key: ...}`). When set, the ServiceMonitor renders `authorization` and omits `bearerTokenFile`. When empty, it keeps the default `bearerTokenFile`. |
 | metrics.serviceMonitor.tlsConfig | object | `{}` | ServiceMonitor's tlsConfig. When empty, the chart verifies the metrics certificate issued by cert-manager if `enableCertManager` is true, and skips verification otherwise. When set, it replaces the generated tlsConfig, and `insecureSkipVerify` defaults to true unless set explicitly. |
 | metricsService.annotations | object | `{}` | metricsService's annotations |
 | metricsService.labels | object | `{}` | metricsService's labels |

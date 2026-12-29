@@ -154,18 +154,20 @@ fake_gopherage() {
   esac
 }
 
-# build PREFIX ID STATE TYPE BASE PULLS [TOTAL]: a shard build with prowjob.json
-# and filtered.cov. PREFIX ends with the job name; PULLS is "N:SHA ...".
-# TOTAL is the shard job's UNIT_TOTAL_SHARDS (default 2). "-" omits it.
+# build PREFIX ID STATE TYPE BASE PULLS [TOTAL [NAME]]: a shard build with
+# prowjob.json and filtered.cov. PREFIX ends with the job name; PULLS is
+# "N:SHA ...". TOTAL is the shard job's UNIT_TOTAL_SHARDS (default 2). "-"
+# omits it. NAME is the ProwJob name (metadata.name); empty omits it.
 build() {
-  local prefix=$1 id=$2 state=$3 type=$4 base=$5 pulls="" n total=${7:-2} envjson=""
+  local prefix=$1 id=$2 state=$3 type=$4 base=$5 pulls="" n total=${7:-2} name=${8:-} envjson="" meta=""
   for n in ${6:-}; do pulls+="${pulls:+,}{\"number\":${n%%:*},\"sha\":\"${n#*:}\"}"; done
   if [[ "${total}" != "-" ]]; then
     envjson="{\"name\":\"UNIT_TOTAL_SHARDS\",\"value\":\"${total}\"}"
   fi
+  [[ -z "${name}" ]] || meta="\"metadata\":{\"name\":\"${name}\"},"
   mkdir -p "${FX}/${prefix}/${id}/artifacts"
-  printf '{"spec":{"job":"%s","type":"%s","pod_spec":{"containers":[{"env":[%s]}]},"refs":{"base_sha":"%s","pulls":[%s]}},"status":{"state":"%s"}}\n' \
-    "${prefix##*/}" "${type}" "${envjson}" "${base}" "${pulls}" "${state}" >"${FX}/${prefix}/${id}/prowjob.json"
+  printf '{%s"spec":{"job":"%s","type":"%s","pod_spec":{"containers":[{"env":[%s]}]},"refs":{"base_sha":"%s","pulls":[%s]}},"status":{"state":"%s"}}\n' \
+    "${meta}" "${prefix##*/}" "${type}" "${envjson}" "${base}" "${pulls}" "${state}" >"${FX}/${prefix}/${id}/prowjob.json"
   printf 'mode: atomic\nsigs.k8s.io/kueue/pkg/%s.go:1.1,2.2 1 1\n' "${id}" >"${FX}/${prefix}/${id}/artifacts/filtered.cov"
 }
 
@@ -421,6 +423,47 @@ rc=0
 ids=$(PARTIAL=${tmp}/partial-list list_builds "${PR_LOGS}/23/${SHARD0}/") || rc=$?
 ((rc == 0)) || fail "${name}: exit ${rc}, want 0"
 [[ "${ids}" == 230 ]] || fail "${name}: builds ${ids}, want 230"
+
+# Plank found the pod of pending ProwJob pj-24 missing and started a new pod
+# under build 241. Build 240 keeps its pending prowjob.json forever.
+build "${PR_LOGS}/24/${SHARD0}" 240 pending presubmit "${B0}" "24:${P1}" 2 pj-24
+build "${PR_LOGS}/24/${SHARD0}" 241 success presubmit "${B0}" "24:${P1}" 2 pj-24
+build "${PR_LOGS}/24/${SHARD1}" 240 success presubmit "${B0}" "24:${P1}" 2 pj-24-1
+name="presubmit ignores a pending build that a pod restart superseded"
+out=$(JOB_NAME=pull-kueue-test-unit-coverage-main APPEAR_SECONDS=0 SLEEP_HOOK='' \
+  run "${name}" 0 "$(presubmit 24 "${P1}" "${B0}")")
+check "${name}" "${out}" "
+  .commit == \"${P1}\" and .shards == [\"${PR_LOGS}/24/${SHARD0}/241\", \"${PR_LOGS}/24/${SHARD1}/240\"]"
+
+# The same restart, but the new build failed: fail without waiting on 250.
+build "${PR_LOGS}/25/${SHARD0}" 250 pending presubmit "${B0}" "25:${P1}" 2 pj-25
+build "${PR_LOGS}/25/${SHARD0}" 251 failure presubmit "${B0}" "25:${P1}" 2 pj-25
+name="presubmit fails when the build that superseded a pending one failed"
+out=$(JOB_NAME=pull-kueue-test-unit-coverage-main APPEAR_SECONDS=0 SLEEP_HOOK='' \
+  run "${name}" 1 "$(presubmit 25 "${P1}" "${B0}")")
+grep -q "did not succeed" "${tmp}/log" || fail "${name}: no 'did not succeed' in the log"
+
+# Separate ProwJobs on the same refs: a newer failed rerun does not hide an older success.
+build "${PR_LOGS}/26/${SHARD0}" 260 success presubmit "${B0}" "26:${P1}" 2 pj-26-a
+build "${PR_LOGS}/26/${SHARD0}" 261 failure presubmit "${B0}" "26:${P1}" 2 pj-26-b
+build "${PR_LOGS}/26/${SHARD1}" 260 success presubmit "${B0}" "26:${P1}" 2 pj-26-1
+name="presubmit keeps an older success from a separate ProwJob"
+out=$(JOB_NAME=pull-kueue-test-unit-coverage-main APPEAR_SECONDS=0 SLEEP_HOOK='' \
+  run "${name}" 0 "$(presubmit 26 "${P1}" "${B0}")")
+check "${name}" "${out}" "
+  .commit == \"${P1}\" and .shards == [\"${PR_LOGS}/26/${SHARD0}/260\", \"${PR_LOGS}/26/${SHARD1}/260\"]"
+
+# Separate ProwJobs on the same refs: an older pending build is still waited on.
+build "${PR_LOGS}/27/${SHARD0}" 270 pending presubmit "${B0}" "27:${P1}" 2 pj-27-a
+build "${PR_LOGS}/27/${SHARD0}" 271 success presubmit "${B0}" "27:${P1}" 2 pj-27-b
+build "${PR_LOGS}/27/${SHARD1}" 270 success presubmit "${B0}" "27:${P1}" 2 pj-27-1
+finish_27() { : >"${tmp}/waited-27"; build "${PR_LOGS}/27/${SHARD0}" 270 success presubmit "${B0}" "27:${P1}" 2 pj-27-a; }
+name="presubmit still waits on a pending build from a separate ProwJob"
+out=$(JOB_NAME=pull-kueue-test-unit-coverage-main APPEAR_SECONDS=0 SLEEP_HOOK=finish_27 \
+  run "${name}" 0 "$(presubmit 27 "${P1}" "${B0}")")
+[[ -e "${tmp}/waited-27" ]] || fail "${name}: did not wait on separate pending ProwJob"
+check "${name}" "${out}" "
+  .commit == \"${P1}\" and .shards == [\"${PR_LOGS}/27/${SHARD0}/271\", \"${PR_LOGS}/27/${SHARD1}/270\"]"
 
 # PR 10 adds a new file, so it merges cleanly onto M4. The matching batch ran
 # with UNIT_TOTAL_SHARDS=3. Removed afterwards.

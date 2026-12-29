@@ -321,6 +321,11 @@ metrics:
   # -- Prometheus namespace
   prometheusNamespace: monitoring
   serviceMonitor:
+    # -- ServiceMonitor's authorization config referencing a Secret in the release namespace
+    # (for example, `type: Bearer` and `credentials: {name: ..., key: ...}`).
+    # When set, the ServiceMonitor renders `authorization` and omits `bearerTokenFile`.
+    # When empty, it keeps the default `bearerTokenFile`.
+    authorization: {}
     # -- ServiceMonitor's tlsConfig. When empty, the chart verifies the metrics certificate
     # issued by cert-manager if `enableCertManager` is true, and skips verification otherwise.
     # When set, it replaces the generated tlsConfig, and `insecureSkipVerify` defaults to true

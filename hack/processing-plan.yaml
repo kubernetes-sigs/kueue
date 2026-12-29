@@ -840,6 +840,10 @@ files:
         key: .metadata.namespace
         value: '"{{ .Release.Namespace }}"'
       - type: DELETE
+        key: .spec.endpoints.[].bearerTokenFile
+        onFileCondition: '.kind == "ServiceMonitor"'
+        onItemCondition: '.spec.endpoints.[].path == "/metrics"'
+      - type: DELETE
         key: .spec.endpoints.[].tlsConfig
         onFileCondition: '.kind == "ServiceMonitor"'
         onItemCondition: '.spec.endpoints.[].path == "/metrics"'
@@ -866,8 +870,14 @@ files:
         indentation: 2
         onFileCondition: '.kind == "ServiceMonitor"'
       - type: INSERT_TEXT
-        key: .spec.endpoints.[].bearerTokenFile
+        key: .spec.endpoints.[].scheme
         value: |
+          {{- if .Values.metrics.serviceMonitor.authorization }}
+          authorization:
+          {{- toYaml .Values.metrics.serviceMonitor.authorization | nindent 8 }}
+          {{- else }}
+          bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+          {{- end }}
           tlsConfig:
           {{- if .Values.metrics.serviceMonitor.tlsConfig }}
           {{- toYaml .Values.metrics.serviceMonitor.tlsConfig | nindent 8 }}

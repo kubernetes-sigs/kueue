@@ -68,8 +68,8 @@ You can run the Job with the following command:
 kubectl create -f sample-job.yaml
 ```
 
-Internally, Kueue will create a corresponding [Workload](/docs/concepts/workload)
-for this Job with a matching name.
+Kueue creates a [Workload](/docs/concepts/workload) for the Job.
+List the Workloads in the Job's namespace to find its generated name:
 
 ```shell
 kubectl -n default get workloads.kueue.x-k8s.io
@@ -78,23 +78,25 @@ kubectl -n default get workloads.kueue.x-k8s.io
 The output will be similar to the following:
 
 ```shell
-NAME               QUEUE         RESERVED IN   ADMITTED   AGE
-sample-job-sl4bm   user-queue                             1s
+NAME                         QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-sl4bm-8d56e   user-queue                                         1s
 ```
 
 ## 3. (Optional) Monitor the status of the workload
 
-You can see the Workload status with the following command:
+For the Job `sample-job-sl4bm`, the example Workload is `job-sample-job-sl4bm-8d56e`.
+In the following commands, replace the example names with the Job name from
+`kubectl create` and the Workload name from the `NAME` column above.
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 If the ClusterQueue doesn't have enough quota to run the Workload, the output
 will be similar to the following:
 
 ```shell
-Name:         sample-job-sl4bm
+Name:         job-sample-job-sl4bm-8d56e
 Namespace:    default
 Labels:       <none>
 Annotations:  <none>
@@ -125,14 +127,14 @@ kubectl -n default get workloads.kueue.x-k8s.io
 The output is similar to the following:
 
 ```shell
-NAME               QUEUE         RESERVED IN   ADMITTED   AGE
-sample-job-sl4bm   user-queue    cluster-queue True       1s
+NAME                         QUEUE        RESERVED IN     ADMITTED   FINISHED   AGE
+job-sample-job-sl4bm-8d56e   user-queue   cluster-queue   True                  1s
 ```
 
 To view the event for the Workload admission, run the following command:
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 The output is similar to the following:
@@ -148,7 +150,7 @@ Events:
 To continue monitoring the Workload progress, you can run the following command:
 
 ```shell
-kubectl -n default describe workload sample-job-sl4bm
+kubectl -n default describe workload job-sample-job-sl4bm-8d56e
 ```
 
 Once the Workload has finished running, the output is similar to the following:
@@ -189,7 +191,7 @@ Events:
   Type    Reason            Age   From                  Message
   ----    ------            ----  ----                  -------
   Normal  Suspended         22m   job-controller        Job suspended
-  Normal  CreatedWorkload   22m   kueue-job-controller  Created Workload: default/sample-job-sl4bm
+  Normal  CreatedWorkload   22m   kueue-job-controller  Created Workload: default/job-sample-job-sl4bm-8d56e
   Normal  SuccessfulCreate  19m   job-controller        Created pod: sample-job-sl4bm-7bqld
   Normal  Started           19m   kueue-job-controller  Admitted by clusterQueue cluster-queue
   Normal  SuccessfulCreate  19m   job-controller        Created pod: sample-job-sl4bm-7jw4z

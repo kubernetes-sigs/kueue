@@ -59,7 +59,7 @@ func (b Backoff) WaitTime(iteration int) time.Duration {
 
 // UntilWithBackoff runs f in a loop until context indicates finished. It
 // applies backoff depending on the SpeedSignal f returns.  Backoff increases
-// exponentially, ranging from 1ms to 100ms.
+// exponentially, from initialBackoff up to maxBackoff.
 func UntilWithBackoff(ctx context.Context, f func(context.Context) SpeedSignal) {
 	// create and drain timer, allowing reuse of same timer via timer.Reset
 	timer := clock.RealClock{}.NewTimer(0)

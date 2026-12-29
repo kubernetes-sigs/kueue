@@ -1923,6 +1923,99 @@ func TestValidateKubeconfig(t *testing.T) {
 	}
 }
 
+func TestValidateRestConfig(t *testing.T) {
+	cases := map[string]struct {
+		cfg     *rest.Config
+		wantErr error
+	}{
+		"ipv6 loopback without port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]",
+			},
+		},
+		"ipv6 address without port": {
+			cfg: &rest.Config{
+				Host: "https://[2001:db8::1]",
+			},
+		},
+		"ipv6 with port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]:6443",
+			},
+		},
+		"ipv4 without port": {
+			cfg: &rest.Config{
+				Host: "https://10.10.10.10",
+			},
+		},
+		"ipv4 with port": {
+			cfg: &rest.Config{
+				Host: "https://10.10.10.10:6443",
+			},
+		},
+		"dns hostname without port": {
+			cfg: &rest.Config{
+				Host: "https://api.worker.example.com",
+			},
+		},
+		"dns hostname with port": {
+			cfg: &rest.Config{
+				Host: "https://api.worker.example.com:6443",
+			},
+		},
+		"uppercase dns hostname": {
+			cfg: &rest.Config{
+				Host: "https://API.Worker.Example.COM:6443",
+			},
+		},
+		"malformed ipv6 unclosed bracket": {
+			cfg: &rest.Config{
+				Host: "https://[::1",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"unbracketed ipv6": {
+			cfg: &rest.Config{
+				Host: "https://::1",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"ipv6 with invalid port": {
+			cfg: &rest.Config{
+				Host: "https://[::1]:notaport",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"empty host": {
+			cfg: &rest.Config{
+				Host: "https://",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"empty string": {
+			cfg: &rest.Config{
+				Host: "",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+		"invalid dns hostname": {
+			cfg: &rest.Config{
+				Host: "https://invalid_host.example.com",
+			},
+			wantErr: errUntrustedServerEndpoint,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := validateRestConfig(tc.cfg, validateRestConfigOptions{})
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClustersReconcilerEventFilters(t *testing.T) {
 	baseCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
 		KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).Obj()
@@ -2884,6 +2977,120 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 	}
 }
 
+func TestStopWatchersDuringWatchOpenIsNotAWatchFailure(t *testing.T) {
+	cases := map[string]struct {
+		kind    string
+		watcher jobframework.MultiKueueWatcher
+	}{
+		"Workload watch": {
+			kind:    "Workload.kueue.x-k8s.io",
+			watcher: &workloadKueueWatcher{},
+		},
+		"adapter watch": {
+			kind:    "batch/v1, Kind=Job",
+			watcher: &testMultiKueueWatcher{emptyList: &batchv1.JobList{}},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			watchStarted := make(chan struct{})
+			cluster := utiltestingapi.MakeMultiKueueCluster("worker1").Obj()
+			localClient := getClientBuilder(ctx).WithObjects(cluster).Build()
+			watchEndedCh := make(chan event.GenericEvent, 1)
+			rc := newRemoteClient(localClient, nil, watchEndedCh, nil, defaultOrigin, "worker1", nil)
+			rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+				Watch: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					close(watchStarted)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}).Build())
+			rc.connState.markConnected()
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			rc.setWatchCancel(cancel)
+			t.Cleanup(rc.StopWatchers)
+
+			rc.startWatcher(watchCtx, tc.kind, tc.watcher, nil)()
+			select {
+			case <-watchStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the watch was not opened")
+			}
+			rc.StopWatchers()
+
+			if !rc.connState.isConnected() {
+				t.Error("stopping the watchers while the watch was opening disconnected the worker")
+			}
+			select {
+			case <-watchEndedCh:
+				t.Error("stopping the watchers while the watch was opening queued a reconcile")
+			default:
+			}
+			failures, _ := rc.adapterWatchFailuresOlderThan(0)
+			if diff := cmp.Diff([]adapterWatchFailure(nil), failures, cmp.AllowUnexported(adapterWatchFailure{})); diff != "" {
+				t.Errorf("unexpected failing adapter watches (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFailedReconnectDuringWorkloadWatchOpenIsRetried(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+		KubeConfig(kueue.SecretLocationType, "worker1").
+		Generation(1).
+		Obj()
+	secret := makeTestSecret("worker1", testKubeconfig("invalid"))
+	c := getClientBuilder(ctx).
+		WithObjects(cluster, &secret).
+		WithStatusSubresource(&kueue.MultiKueueCluster{}).
+		Build()
+	reconciler := newClustersReconciler(c, TestNamespace, withEventRecorder(&utiltesting.EventRecorder{}))
+	reconciler.rootContext = ctx
+
+	watchStarted := make(chan struct{})
+	rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+		Watch: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+			close(watchStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}).Build())
+	rc.connState.markConnected()
+	watchLostAt := time.Now().Add(-time.Minute)
+	rc.connState.recordPendingDisconnect(watchLostAt)
+	reconciler.remoteClients["worker1"] = rc
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+	t.Cleanup(rc.StopWatchers)
+	rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, nil)()
+	select {
+	case <-watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch was not opened")
+	}
+
+	gotResult, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"})
+	if err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	if diff := cmp.Diff(reconcile.Result{RequeueAfter: 5 * time.Second}, gotResult); diff != "" {
+		t.Errorf("unexpected reconcile result (-want/+got):\n%s", diff)
+	}
+	if rc.connState.isConnected() {
+		t.Error("the worker is still connected after the reconnect failed")
+	}
+	if diff := cmp.Diff(&watchLostAt, rc.connState.lostSince()); diff != "" {
+		t.Errorf("unexpected time of the connection loss (-want/+got):\n%s", diff)
+	}
+}
+
 func TestClientConfigToRESTConfig(t *testing.T) {
 	testKubeconfigData := []byte(testKubeconfig("worker1"))
 	existingRateLimiter := flowcontrol.NewFakeNeverRateLimiter()
@@ -3213,6 +3420,30 @@ func TestReconnectResync(t *testing.T) {
 			ClusterName("worker1").
 			Condition(finished(kueue.WorkloadSliceReplaced)).
 			Obj(),
+		// Quota reserved and pending on a check whose config lists worker1, but not nominated on it,
+		// for example because worker1 was disconnected when the workload was nominated.
+		*utiltestingapi.MakeWorkload("pending-not-nominated", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			NominatedClusterNames("worker2").
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
+		// Pending on a check whose config lists worker1, but without a quota reservation.
+		*utiltestingapi.MakeWorkload("pending-no-quota", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("ready-check", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStateReady}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-on-other-config", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "other-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-finished", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
+			Obj(),
 	}
 	kubeconfig := testKubeconfig("worker1")
 	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
@@ -3220,8 +3451,18 @@ func TestReconnectResync(t *testing.T) {
 		Generation(1).
 		Obj()
 	secret := makeTestSecret("worker1", kubeconfig)
+	config := utiltestingapi.MakeMultiKueueConfig("config").Clusters("worker1", "worker2").Obj()
+	check := utiltestingapi.MakeAdmissionCheck("mk-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config").
+		Obj()
+	otherConfig := utiltestingapi.MakeMultiKueueConfig("other-config").Clusters("worker2").Obj()
+	otherCheck := utiltestingapi.MakeAdmissionCheck("other-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "other-config").
+		Obj()
 	c := getClientBuilder(ctx).
-		WithObjects(cluster, &secret).
+		WithObjects(cluster, &secret, config, check, otherConfig, otherCheck).
 		WithLists(&kueue.WorkloadList{Items: workloads}).
 		WithStatusSubresource(&kueue.MultiKueueCluster{}).
 		Build()
@@ -3261,10 +3502,14 @@ func TestReconnectResync(t *testing.T) {
 		e := (<-reconciler.wlUpdateCh).Object
 		gotEnqueued = append(gotEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
 	}
-	// Finished workloads are skipped, and the others are requeued at low priority.
+	// Finished workloads are skipped, and the others are requeued at low priority. This includes
+	// the workloads with a quota reservation that are pending on a check using the worker, even
+	// when they are not nominated on it. Workloads pending on a check whose config does not list
+	// the worker, whose check is not pending, or without a quota reservation, are not requeued.
 	wantEnqueued := []enqueued{
 		{name: "finished-deleting", priority: handler.LowPriority},
 		{name: "nominated", priority: handler.LowPriority},
+		{name: "pending-not-nominated", priority: handler.LowPriority},
 		{name: "running", priority: handler.LowPriority},
 	}
 	if diff := cmp.Diff(wantEnqueued, gotEnqueued, cmp.AllowUnexported(enqueued{}),
@@ -3300,5 +3545,40 @@ func TestReconnectResync(t *testing.T) {
 	}
 	if diff := cmp.Diff(enqueued{name: "running", priority: 0}, nextEnqueued(), cmp.AllowUnexported(enqueued{})); diff != "" {
 		t.Errorf("unexpected event for a modified remote workload (-want/+got):\n%s", diff)
+	}
+
+	// Non-AllAtOnce dispatchers (e.g. Incremental) do not nominate reconnected workers on
+	// reconcile, so pending non-nominated workloads must not be requeued.
+	incReconciler := newClustersReconciler(c, TestNamespace,
+		withAdapters(adapters),
+		withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+		withClustersDispatcherName(configapi.MultiKueueDispatcherModeIncremental),
+	)
+	incReconciler.rootContext = ctx
+	incReconciler.builderOverride = fakeClientBuilder(ctx)
+	incRC := newRemoteClient(c, incReconciler.wlUpdateCh, incReconciler.watchEndedCh, incReconciler.cqUpdateCh, defaultOrigin, "worker1", adapters)
+	incRC.dispatcherName = incReconciler.dispatcherName
+	incRC.builderOverride = incReconciler.builderOverride
+	incRC.config = &clientConfig{Kubeconfig: []byte(kubeconfig)}
+	incRC.client = NewNeverCachingClient(getClientBuilder(ctx).Build())
+	incReconciler.remoteClients["worker1"] = incRC
+	t.Cleanup(incRC.StopWatchers)
+
+	if _, err := incReconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"}); err != nil {
+		t.Fatalf("unexpected reconcile error: %v", err)
+	}
+	var gotIncEnqueued []enqueued
+	for len(incReconciler.wlUpdateCh) > 0 {
+		e := (<-incReconciler.wlUpdateCh).Object
+		gotIncEnqueued = append(gotIncEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
+	}
+	wantIncEnqueued := []enqueued{
+		{name: "finished-deleting", priority: handler.LowPriority},
+		{name: "nominated", priority: handler.LowPriority},
+		{name: "running", priority: handler.LowPriority},
+	}
+	if diff := cmp.Diff(wantIncEnqueued, gotIncEnqueued, cmp.AllowUnexported(enqueued{}),
+		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
+		t.Errorf("unexpected enqueued workloads for Incremental dispatcher (-want/+got):\n%s", diff)
 	}
 }

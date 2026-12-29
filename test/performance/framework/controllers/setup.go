@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	utildra "sigs.k8s.io/kueue/pkg/util/dra"
 )
 
@@ -57,7 +58,7 @@ func DRADeviceClassMappings() []configapi.DeviceClassMapping {
 // DRA is wired as cmd/kueue/main.go wires it, but only when the configuration has
 // deviceClassMappings, so the configurations without DRA measure what they did before.
 // The caller supplies the configuration and owns the manager's startup and context lifetime.
-func Setup(ctx context.Context, mgr manager.Manager, cfg *configapi.Configuration, enableTAS bool) error {
+func Setup(ctx context.Context, mgr manager.Manager, cfg *configapi.Configuration, enableTAS bool, schedulerOpts ...scheduler.Option) error {
 	if err := indexer.Setup(ctx, mgr.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("setup core indexers: %w", err)
 	}
@@ -92,6 +93,9 @@ func Setup(ctx context.Context, mgr manager.Manager, cfg *configapi.Configuratio
 		}
 	}
 
+	if cfg.FairSharing != nil {
+		cacheOptions = append(cacheOptions, schdcache.WithFairSharing(fairsharing.Enabled(cfg.FairSharing)))
+	}
 	if cfg.AdmissionFairSharing != nil {
 		queueOptions = append(queueOptions, qcache.WithAdmissionFairSharing(cfg.AdmissionFairSharing))
 		cacheOptions = append(cacheOptions, schdcache.WithAdmissionFairSharing(cfg.AdmissionFairSharing))
@@ -134,13 +138,17 @@ func Setup(ctx context.Context, mgr manager.Manager, cfg *configapi.Configuratio
 		}
 	}
 
+	opts := []scheduler.Option{
+		scheduler.WithPreemptionExpectations(preemptionExpectations),
+		scheduler.WithFairSharing(cfg.FairSharing),
+		scheduler.WithAdmissionFairSharing(cfg.AdmissionFairSharing),
+	}
 	sched := scheduler.New(
 		queues,
 		schedulerCache,
 		mgr.GetClient(),
 		mgr.GetEventRecorder(constants.AdmissionName),
-		scheduler.WithPreemptionExpectations(preemptionExpectations),
-		scheduler.WithAdmissionFairSharing(cfg.AdmissionFairSharing),
+		append(opts, schedulerOpts...)...,
 	)
 	if err := mgr.Add(sched); err != nil {
 		return fmt.Errorf("add scheduler: %w", err)

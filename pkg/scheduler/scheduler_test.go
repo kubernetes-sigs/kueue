@@ -30,6 +30,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -167,6 +168,9 @@ type scheduleTestCase struct {
 	// wantPreemptionTargetRecomputations is a map of (cluster_queue, result) -> expected counter value
 	// for the preemption_target_recomputations_total metric.
 	wantPreemptionTargetRecomputations map[string]map[string]int
+	// wantRefillStops is a map of (cluster_queue, reason) -> expected counter value
+	// for the refill_stops_total metric.
+	wantRefillStops map[string]map[string]int
 
 	// recordedPreemptions are recorded in the PreemptionLimitTracker before the cycle.
 	recordedPreemptions           []recordedPreemption
@@ -232,6 +236,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					features.SetFeatureGatesDuringTest(t, scenario)
 					metrics.AdmissionCyclePreemptionSkips.Reset()
 					metrics.PreemptionTargetRecomputationsTotal.Reset()
+					metrics.RefillStopsTotal.Reset()
 					if len(tc.featureGates) > 0 {
 						features.SetFeatureGatesDuringTest(t, tc.featureGates)
 					}
@@ -502,6 +507,28 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 							}
 							if want != int(val) {
 								t.Errorf("preemption_target_recomputations_total: cq=%q result=%q: got %d, want %d", cqName, result, int(val), want)
+							}
+						}
+					}
+
+					if tc.wantRefillStops != nil {
+						expectedSeries := 0
+						for _, reasonWants := range tc.wantRefillStops {
+							expectedSeries += len(reasonWants)
+						}
+						if gotSeries := promtestutil.CollectAndCount(metrics.RefillStopsTotal); gotSeries != expectedSeries {
+							t.Errorf("refill_stops_total series count: got %d, want %d", gotSeries, expectedSeries)
+						}
+						for cqName, reasonWants := range tc.wantRefillStops {
+							for reason, want := range reasonWants {
+								lvs := []string{cqName, reason, roletracker.RoleStandalone}
+								val, err := testutil.GetCounterMetricValue(metrics.RefillStopsTotal.WithLabelValues(lvs...))
+								if err != nil {
+									t.Fatalf("Couldn't get value for metric refill_stops_total for cq=%q reason=%q: %v", cqName, reason, err)
+								}
+								if want != int(val) {
+									t.Errorf("refill_stops_total: cq=%q reason=%q: got %d, want %d", cqName, reason, int(val), want)
+								}
 							}
 						}
 					}
@@ -11317,6 +11344,50 @@ func TestLastSchedulingContext(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func TestRequeueAndUpdateEventFormatting(t *testing.T) {
+	const message = "insufficient quota for %s"
+	now := time.Now()
+	cases := map[string]struct {
+		wl         *kueue.Workload
+		wantReason string
+	}{
+		"waiting for quota": {
+			wl:         utiltestingapi.MakeWorkload("incoming", "default").Obj(),
+			wantReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+		},
+		"second pass failed": {
+			wl: utiltestingapi.MakeWorkload("incoming", "default").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("main").DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				).Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady}).Obj(),
+			wantReason: "SecondPassFailed",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.wl).WithStatusSubresource(tc.wl).Build()
+			cqCache := schdcache.New(cl)
+			recorder := &utiltesting.EventRecorder{}
+			queues := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithClock(testingclock.NewFakeClock(now)))
+			sched := New(queues, cqCache, cl, recorder)
+			sched.requeueAndUpdate(ctx, entry{
+				Info:                *workload.NewInfo(log, tc.wl),
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				inadmissibleMsg:     message,
+			})
+			want := []utiltesting.EventRecord{{
+				Key: client.ObjectKeyFromObject(tc.wl), EventType: corev1.EventTypeWarning,
+				Reason: tc.wantReason, Message: message,
+			}}
+			if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+				t.Errorf("events (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 

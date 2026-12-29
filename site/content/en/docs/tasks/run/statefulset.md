@@ -69,8 +69,18 @@ spec:
 
 ### c. Scaling
 
-Currently, scaling operations on StatefulSets are not supported.
-This means you cannot perform scale up or scale down operations directly through Kueue.
+You can scale a StatefulSet to zero and back up, even to a different replica count.
+Kueue does not support scaling directly between two nonzero replica counts.
+
+{{% alert title="Warning" color="warning" %}}
+Scaling to zero stops all replicas and releases the Workload's quota.
+When you scale back up, the Pods must wait for Kueue to admit the Workload again.
+{{% /alert %}}
+
+For example, to change a running StatefulSet from 3 replicas to 5, set `spec.replicas` to `0`.
+Wait for all Pods to terminate and for the StatefulSet's `status.replicas` to reach `0`.
+If a Workload exists, wait until its `QuotaReserved` condition is `False` with reason `OnHold`.
+Then set `spec.replicas` to `5`.
 
 ### d. Updating the Pod template
 

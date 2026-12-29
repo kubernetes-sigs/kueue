@@ -80,6 +80,7 @@ var _ = ginkgo.Describe("Metrics", ginkgo.Ordered, func() {
 		curlPod = testingjobspod.MakePod("curl-metrics", kueueNS).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		curlPod.Spec.Volumes = []corev1.Volume{

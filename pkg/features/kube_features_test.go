@@ -580,7 +580,7 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				&field.Error{
 					Type:   field.ErrorTypeInvalid,
 					Field:  "featureGates",
-					Detail: "feature gates for CLI and configuration cannot both specified",
+					Detail: "feature gates for CLI and configuration cannot both be specified",
 				},
 			},
 		},

@@ -201,6 +201,26 @@ Preferred shape:
 
 Include a breaking-change mitigation when users must update their configuration before upgrading.
 
+#### Feature gate removal or change
+
+Removing a feature gate from `pkg/features/kube_features.go`, or changing its
+stage or default, always needs a release note, never `NONE`, even for Alpha.
+
+- Removal: add `ACTION REQUIRED:`, because Kueue fails to start with an
+  unrecognized feature gate. Name the replacement, if any.
+- Stage or default change: state the new default. Add `ACTION REQUIRED:` only
+  if users must change their configuration to keep their current behavior.
+- GA with `LockToDefault: true`: add `ACTION REQUIRED:` for users who set the
+  feature gate to the other value, because Kueue rejects it.
+
+Preferred shape for a removal:
+
+```text
+<Prefix>: Removed the `<FeatureGate>` feature gate. <Replacement, if any.>
+
+ACTION REQUIRED: If you set the `<FeatureGate>` feature gate, remove it before upgrading.
+```
+
 ### 4. Choose a narrow prefix
 
 Start the note with a prefix that narrows the scope.

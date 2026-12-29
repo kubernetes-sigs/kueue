@@ -715,8 +715,11 @@ var _ = ginkgo.Describe("DRA", func() {
 			// The preferred alternative selects gpu-7 and the fallback DeviceClass selects
 			// gpu-6, so a node has one device of each. The allocator takes free devices in
 			// index order, so the highest indexes are the least likely to be in use.
+			// Exclude partitions, which inherit the index of their parent GPU.
 			fallbackDeviceClass = testingdra.MakeDeviceClass(fallbackDeviceClassName).
-				CELSelector("device.driver == '" + e2e.DRAExampleDriverName + "' && device.attributes['" + e2e.DRAExampleDriverName + "'].index == 6").
+				CELSelector("device.driver == '" + e2e.DRAExampleDriverName + "' && " +
+					"device.attributes['" + e2e.DRAExampleDriverName + "'].index == 6 && " +
+					"!('partition' in device.attributes['" + e2e.DRAExampleDriverName + "'])").
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, fallbackDeviceClass)
 
@@ -765,7 +768,8 @@ var _ = ginkgo.Describe("DRA", func() {
 			rct := utiltesting.MakeResourceClaimTemplate("preferred-or-fallback", ns.Name).
 				DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
 					testingdra.MakeDeviceSubRequest("preferred", e2e.DRAExampleDriverName, 1).
-						CELSelector("device.attributes['"+e2e.DRAExampleDriverName+"'].index == 7").
+						CELSelector("device.attributes['"+e2e.DRAExampleDriverName+"'].index == 7 && "+
+							"!('partition' in device.attributes['"+e2e.DRAExampleDriverName+"'])").
 						Obj(),
 					testingdra.MakeDeviceSubRequest("fallback", fallbackDeviceClassName, 1).Obj(),
 				).Obj()).

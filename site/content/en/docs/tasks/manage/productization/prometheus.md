@@ -78,3 +78,19 @@ metrics:
         name: kueue-metrics-server-cert
         key: tls.key
 ```
+
+#### Helm ServiceMonitor Secret-based authorization
+
+By default, the Helm chart configures the ServiceMonitor with `bearerTokenFile`. If your Prometheus instance disables filesystem access through ServiceMonitors (for example, `spec.arbitraryFSAccessThroughSMs.deny: true`), configure `metrics.serviceMonitor.authorization` to reference a Secret in the Kueue release namespace instead:
+
+```yaml
+metrics:
+  serviceMonitor:
+    authorization:
+      type: Bearer
+      credentials:
+        name: kueue-metrics-token
+        key: token
+```
+
+When `metrics.serviceMonitor.authorization` is set, the chart renders `spec.endpoints[0].authorization` and omits `bearerTokenFile`. Create the Secret in the same namespace as the Kueue release and ensure the token's identity is permitted to scrape `GET /metrics` (for example, via a ClusterRoleBinding to the `<release-fullname>-metrics-reader` ClusterRole).

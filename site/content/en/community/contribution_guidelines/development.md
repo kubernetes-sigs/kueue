@@ -10,7 +10,7 @@ type: docs
 ## Prerequisites
 
 - Go (version declared in `go.mod`)
-- Docker (required for shell-lint, npm-depcheck, npm-lint and npm-format-check)
+- Docker (required for shell-lint, npm-depcheck, npm-lint, npm-format-check and npm-typecheck)
 - Node.js (only for npm-lint-fix and npm-format)
 - `kubectl`
 - GNU sed (macOS: `brew install gnu-sed`)
@@ -73,6 +73,11 @@ Check Prettier formatting of the KueueViz frontend and e2e tests (requires Docke
 make npm-format-check
 ```
 
+Type-check the KueueViz frontend with TypeScript (requires Docker):
+```shell
+make npm-typecheck
+```
+
 ## Fixing lint
 
 Auto-fix Go lint issues where possible:
@@ -125,6 +130,7 @@ make shell-lint        # shellcheck (requires Docker)
 make npm-depcheck      # frontend dependency check (requires Docker)
 make npm-lint          # frontend and e2e ESLint (requires Docker)
 make npm-format-check  # frontend and e2e Prettier check (requires Docker)
+make npm-typecheck     # frontend TypeScript type check (requires Docker)
 make gomod-verify      # go.mod / go.sum tidy check
 ```
 
@@ -149,8 +155,8 @@ VERIFY_NPROCS=4 make verify
 ```
 
 {{% alert title="Note" color="primary" %}}
-`make verify` requires Docker for the `shell-lint`, `npm-depcheck`, `npm-lint` and `npm-format-check` steps.
-If Docker is unavailable, run `make verify-checks` and skip those four targets, or run `make ci-lint fmt-verify helm-verify gomod-verify` as a lighter substitute.
+`make verify` requires Docker for the `shell-lint`, `npm-depcheck`, `npm-lint`, `npm-format-check` and `npm-typecheck` steps.
+If Docker is unavailable, run `make verify-checks` and skip those five targets, or run `make ci-lint fmt-verify helm-verify gomod-verify` as a lighter substitute.
 {{% /alert %}}
 
 ## Running tests

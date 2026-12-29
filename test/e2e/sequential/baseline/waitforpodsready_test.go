@@ -104,6 +104,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with tiny Timeout and no RecoveryTimeo
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -264,6 +265,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a tiny Recove
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -501,6 +503,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a long Recove
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)
@@ -666,6 +669,7 @@ var _ = ginkgo.Describe("WaitForPodsReady with a short UnscheduledTimeout", gink
 		curlPod = testingjobspod.MakePod("curl-metrics", e2e.GetKueueNamespace()).
 			ServiceAccountName(serviceAccountName).
 			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			RestrictedSecurityContext().
 			TerminationGracePeriod(1).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, curlPod)

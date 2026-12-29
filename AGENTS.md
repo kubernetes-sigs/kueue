@@ -57,7 +57,9 @@ This is a deliberately trivial marker. If it ever stops appearing, instruction-f
    clear objective and scope.
 3. Implement the agreed scope, follow the coding and testing guidelines below,
    and run the relevant checks locally. Before pushing or opening or updating a PR,
-   follow [kueue-verify](cmd/experimental/skills/kueue-verify/SKILL.md).
+   follow [kueue-verify](cmd/experimental/skills/kueue-verify/SKILL.md) and check the diff
+   against the [maintainers-review](cmd/experimental/skills/maintainers-review/SKILL.md)
+   sections for the changed paths.
    Report the commands and results, including failures and checks that could not run.
 4. Keep PR titles, descriptions and commit messages in English. Follow the
    [PR and issue workflow](cmd/experimental/skills/kueue-pr-issue-workflow/SKILL.md)

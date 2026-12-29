@@ -83,6 +83,9 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Extended resources](#extended-resources-1)
     - [Requeue](#requeue)
     - [Cost](#cost)
+      - [Counting](#counting)
+      - [Caching](#caching)
+      - [Taking](#taking)
     - [The allocator](#the-allocator)
     - [What the check does not decide](#what-the-check-does-not-decide)
     - [Validation](#validation-2)
@@ -1463,7 +1466,7 @@ follows the allocation rather than whichever class the lookup happened to return
    See [Risks and Mitigations](#risks-and-mitigations) for the full breakdown.
 
 3. DeviceClass `extendedResourceName` updated: the DeviceClass event handler triggers the
-   workload controller's Reconcile, and only the pending workloads requesting the affected
+   workload controller's Reconcile, and the pending workloads requesting the affected
    `extendedResourceName` are requeued (resolved via the workload index). The same TOCTOU
    considerations as scenario 2 apply.
 
@@ -1476,10 +1479,10 @@ ClusterQueue only has quota for the DeviceClass-mapped logical name.
 The workload controller watches DeviceClass objects for create, update, and delete events.
 When a DeviceClass changes, the pending workloads requesting the specific
 `extendedResourceName` from that DeviceClass are requeued for re-evaluation. When a
-DeviceClass is created or deleted, every pending workload that uses ResourceClaimTemplates
-is also requeued, so Kueue checks again that the DeviceClasses it names exist. Workloads
-with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu` without
-a corresponding DeviceClass) skip DRA processing entirely.
+DeviceClass is created, deleted, or its spec changes, every pending workload that uses
+ResourceClaimTemplates is also requeued, so Kueue checks the DeviceClasses it names again.
+Workloads with domain-qualified resources that are not DRA-backed (e.g., `example.com/gpu`
+without a corresponding DeviceClass) skip DRA processing entirely.
 
 ### Partitionable Devices
 
@@ -2314,15 +2317,105 @@ and events within a second of each other are merged into one.
 
 #### Cost
 
-On each candidate node, the check allocates once for each Pod that fits and once more for
-the first Pod that does not, up to the PodSet's Pod count. A node with 8 devices for Pods of
-one device each costs at most 9 attempts, however many Pods the PodSet has. A Pod that
-takes no device, as with admin access, costs one attempt. A leader that uses devices adds
-a count next to it. Three things bound the total.
+An attempt is one allocation of one Pod's claims on one node.
+The cost of the check in a scheduling cycle is
 
-- A Pod that neither names a claim nor requests a DRA-backed extended resource skips the
-  allocator and does not build the device state. Extended resources that a device plugin
-  serves do not count.
+```text
+Attempts       = Attempts_count + Attempts_take
+
+A_node         = A_count + A_beside
+
+Attempts_count = sum of A_count + sum of A_beside
+                 over each PodSet check that does not reuse its feasible nodes,
+                 and each candidate node.
+                 A PodSet that does not fit is checked again on the empty
+                 cluster in the same cycle when the Workload has no
+                 unhealthy nodes, so one such PodSet can be checked
+                 twice per flavor.
+                 A Workload with unhealthy nodes, as when it is placed
+                 again after a node failure, is not checked on the empty
+                 cluster.
+                 A cached A_count or A_beside adds 0
+
+Attempts_take  = sum of A_place + sum of A_admit + sum of A_preempt + sum of A_bound
+                 over groups placed in the cycle,
+                 Workloads whose devices are checked or taken in the cycle,
+                 including a preempting or DeferredFit Workload and a failed
+                 device-fit check,
+                 and admitted Workloads whose Pods are not bound yet
+```
+
+A candidate node is a node that reached the device check.
+Recording a take is a separate allocation from counting.
+[Counting](#counting) defines `A_count` and `A_beside`.
+[Caching](#caching) sets a cached `A_count` or `A_beside` to `0`.
+The two counts are cached separately, so one can hit while the other misses.
+[Taking](#taking) defines `A_place`, `A_admit`, `A_preempt`, and `A_bound`.
+The formulas count attempts.
+A slow DeviceClass selector still stretches the cycle, which
+[What the check does not decide](#what-the-check-does-not-decide) leaves unbounded.
+
+##### Counting
+
+For one PodSet on one node, `P` is its Pod count and `F` is how many of those Pods fit
+on the devices still free there, with `0 ≤ F ≤ P`.
+`A_count` is the attempts that find `F`:
+
+| Case | `A_count` |
+|---|---|
+| The Pod names no claim and requests no DRA-backed extended resource | `0` |
+| The first allocation takes no devices, as with admin access | `1` |
+| Otherwise, `F` Pods fit | `min(F + 1, P)` |
+
+The first matching row wins.
+When the first allocation takes no devices, counting stops after that attempt,
+so the last row does not apply.
+On the last row, `F + 1` is one attempt for each Pod that fits and one for the
+first Pod that does not.
+When `F = P` on that row, every Pod fits and `A_count = P`.
+The `0` case skips the allocator and does not build the device state.
+A resource that no DeviceClass backs is the `0` case.
+A DRA-backed extended resource that a node advertises is not allocated on that node.
+On a cache miss the check still allocates the claims that remain, which can be none.
+
+When each Pod takes one whole device, the devices do not share capacity or counters, and
+the node has `M` such devices free, `F ≤ M`, so `A_count ≤ min(M + 1, P)`.
+A shared device can serve more than one Pod, so this bound does not apply.
+The bound is for one PodSet on one node.
+Eight Pods that each take one whole device on an 8-device node take 8 attempts, and any
+larger PodSet on that node takes 9, when the devices do not share capacity or counters.
+If the devices share a counter and each Pod consumes one quarter of it, only four fit
+and the fifth attempt fails.
+
+When `TASLeaderPodSetFeasibility` is on, the default, the workers have claims, the
+leader has claims, and at least one worker fits, the node adds `A_beside`.
+The leader Pod costs one attempt.
+When that attempt fits, `A_beside` is that attempt plus the `A_count` of the workers
+on the devices the leader left.
+When it does not fit, `A_beside = 1`.
+When the gate is off, the group has no leader, the workers name no claim and request
+no DRA-backed extended resource, the leader has no claims, or no worker fits,
+`A_beside = 0`.
+Workers with no claims are not checked beside the leader, even when the leader has
+claims.
+An admin-access leader has claims, so once a worker with claims fits it still costs
+that one attempt plus the workers.
+On one node, `A_node = A_count + A_beside`.
+
+On 100 candidate nodes, with 8 independent devices and one whole device per Pod, no
+cache hit, and no leader, one check adds 800 attempts for a PodSet of 8 and 900 for a
+PodSet of 10,000.
+Other checks in the cycle, such as the empty-cluster check or another PodSet, add their
+own attempts.
+A check that asks only whether one Pod fits costs 100 attempts on those nodes when the
+PodSet count is one.
+A partial admission of one Pod from a larger PodSet still counts up to that PodSet's
+full count.
+
+##### Caching
+
+Two caches turn a repeated count into `0`.
+
 - Kueue keeps each count, per node and set of claim specs, across scheduling cycles. A
   count is reused only if the node's labels, the DeviceClasses, the ResourceSlices in the
   pools the node can use, and the devices and capacity taken in those pools are all as
@@ -2330,22 +2423,77 @@ a count next to it. Three things bound the total.
   DeviceTaintRules. A count expires after a short time, and Kueue keeps a bounded number
   of them across all nodes. Workloads with the same claim specs share these counts, so the
   counts are kept apart from the feasible nodes cached per Workload and PodSet.
-- With `TASCacheNodeMatchResults` on, the default, the feasible nodes for a Workload's
-  PodSet are reused within the cycle until the devices or the simulated Pods change. A
-  PodSet group placed after an earlier group of the same Workload took devices does not
-  reuse them.
+  A cached `A_count` or `A_beside` adds `0`.
+  The worker count and the count beside the leader use different keys, so one can
+  hit while the other misses.
+- With `TASCacheNodeMatchResults` on, the default, the feasible nodes of a Workload's
+  PodSet are reused within the cycle until the devices or the simulated Pods change.
+  A reused PodSet adds no `A_node`.
+  A PodSet group placed after an earlier group of the same Workload took devices counts
+  again.
 
-The allocator computes the counters left in a pool once and keeps them. So on a node whose
-pools use shared counters, as partitionable devices do, Kueue builds a new allocator from
-that node's slices after its devices change.
+The allocator computes the counters left in a pool once and keeps them.
+On a node whose pools use shared counters, as partitionable devices do, Kueue builds a
+new allocator from that node's slices after its devices change.
 
-Taking devices costs one attempt per Pod, because the allocator takes one Pod's claims at
-a time. Kueue takes the devices of a placed PodSet group only when a later group of the same
-Workload follows. When it admits a Workload that preempts nothing, it first checks that the
-devices are still free after the Workloads admitted earlier in the cycle, and then takes
-them, at one attempt per Pod each time. Until its Pods bind, an admitted Workload whose
-assignment names nodes costs one attempt per unbound Pod in each cycle that checks devices,
-to take its devices again.
+##### Taking
+
+A take is one attempt per Pod, because the allocator takes one Pod's claims at a time.
+`P_placed` is the Pods placed in a PodSet group.
+`P_admit` is the Pods of a Workload whose devices are checked or taken in the cycle.
+That includes a Workload that preempts or waits in DeferredFit and is not admitted yet.
+`P_unbound` is the Pods of an admitted Workload that are not bound yet.
+All three count Pods that reach the allocator.
+A Pod that names no claim and requests no DRA-backed extended resource adds nothing.
+A cached count drops the repeated count only.
+Checking or taking that Pod's devices still counts.
+
+| Term | When | Attempts |
+|---|---|---|
+| `A_place` | A later PodSet group of the same Workload follows | `P_placed` |
+| `A_place` | No later group follows | `0` |
+| `A_admit` | No preemption, and the assignment names nodes | up to `4 × P_admit` |
+| `A_preempt` | Preempts or waits in DeferredFit, and the assignment names nodes | up to `4 × P_admit` |
+| `A_bound` | Admitted, the assignment names nodes, Pods not bound yet, each later cycle that runs the check | `P_unbound` |
+
+`A_admit` and `A_preempt` do not both apply to one Workload.
+`A_admit` is two passes when the first device-fit check succeeds, no recomputation
+runs, and the Workload is booked with no preemption.
+One pass checks that the devices are still free after Workloads booked earlier in the
+cycle, and one pass takes them.
+When that check fails and `TASRecomputeAssignmentWithinSchedulingCycle` is on, the
+default, and the assignment is not recomputed for overlapping targets or preemption
+limits, Kueue assigns again, checks the new assignment, and can take its devices.
+Those are three passes.
+`A_preempt` is those passes for a Workload that preempts.
+Victims are removed only while the assignment is in Preempt mode.
+Enabling `ConfigurablePreemptionLimits` alone does not add a pass.
+A successful first check does not stop a limits recomputation.
+That recomputation runs when the gate is on, the targets do not overlap another
+Workload's, and they exceed the remaining preemption limits.
+If the recomputed assignment is Fit, the simulated removals are restored before
+that check, so it keeps the victims' devices.
+If that check fails, the Workload enters DeferredFit.
+If it succeeds, Kueue checks once more.
+When that check also succeeds, it takes the devices with no preemption, so these
+passes are `A_admit`, four in all, and the bound is `4 × P_admit`.
+A Workload already in DeferredFit skips the device-fit check and takes the free
+devices, one pass.
+Checks made before it entered DeferredFit still count.
+On an overlap recomputation, Kueue checks the original assignment, and that check
+counts.
+It changes the recomputed Fit assignment to DeferredFit before the next device-fit
+check, so that check is skipped, and then takes the free devices.
+A Workload with several PodSet groups adds `A_place` for each group that a later group
+follows, and adds `A_admit` or `A_preempt` when its devices are checked or taken.
+
+[Devices taken in the snapshot](#devices-taken-in-the-snapshot) lists the cases that
+leave a take at `0`.
+The scheduler library's assignment planner admits a Workload with `A_place = 0`,
+`A_admit = 0`, and `A_preempt = 0` in that cycle.
+When the Topology does not declare `kubernetes.io/hostname`, the assignment names
+domains, so `A_admit`, `A_preempt`, and `A_bound` are `0`.
+`A_place` still runs between the PodSet groups of one Workload.
 
 #### The allocator
 
@@ -3004,19 +3152,14 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - decide how to keep kube-scheduler from picking other devices than Kueue took for an
   admitted Pod that is not bound yet, for example by nominating the devices on the
   ResourceClaim once Kubernetes supports it
-- reduce the allocations of the check in each scheduling cycle by at least 20% from v0.21,
-  measured with `BenchmarkSchedulerTAS` and the scheduler performance tests, including
-  ResourceSlices with shared counters. In each cycle, Kueue:
+- reduce the allocations of the check in each scheduling cycle by at least 20% from v0.21.
+  The quantity is `Attempts_count` + `Attempts_take` in [Cost](#cost). `BenchmarkSchedulerTAS`
+  times a scheduling cycle and does not report these counts, and neither it nor the
+  scheduler performance tests create ResourceSlices with shared counters. The comparison
+  counts allocator calls during those runs and includes a shared-counter case. In each cycle, Kueue:
   - lists and copies every ResourceSlice, ResourceClaim and DeviceClass, and every
     DeviceTaintRule while `KueueDRAIntegrationDeviceTaints` is on, once a Workload that
     uses devices is checked
-  - allocates once for each Pod that fits on a node, to count them, unless it reuses a
-    cached count ([Cost](#cost))
-  - allocates once for each Pod it places for a PodSet group that a later group follows,
-    and twice for each Pod of a Workload it admits without preemption: once to check and
-    once to take their devices
-  - allocates once for each Pod of an admitted Workload that is not bound yet, to take its
-    devices
 
   Options include keeping these objects and the taken devices across cycles, and counting
   the matching devices directly for requests without constraints or counters

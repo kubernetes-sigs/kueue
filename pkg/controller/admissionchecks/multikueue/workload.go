@@ -1229,6 +1229,12 @@ func isRemoteSpecOutOfSync(local, remote kueue.WorkloadSpec) bool {
 	// so any differences should not be considered as out-of-sync.
 	local.PreemptionGates = nil
 	remote.PreemptionGates = nil
+	// WaitForPodsReady is not updated in place on existing remotes (e.g. after
+	// upgrade migration or post-dispatch edits), so differences should not mark
+	// the remote out of sync.
+	// TODO(#21307): Revisit before Beta removes the annotation fallback.
+	local.WaitForPodsReady = nil
+	remote.WaitForPodsReady = nil
 	return !equality.Semantic.DeepEqual(local, remote)
 }
 
@@ -1682,13 +1688,13 @@ func admissionCheckHandler(c client.Client) handler.EventHandler {
 }
 
 func workloadRequestsForConfig(ctx context.Context, c client.Client, configName string) ([]reconcile.Request, error) {
-	admissionChecks := &kueue.AdmissionCheckList{}
-	if err := c.List(ctx, admissionChecks, client.MatchingFields{mkindexer.AdmissionCheckUsingConfigKey: configName}); err != nil {
+	admissionChecks, err := admissionChecksUsingConfig(ctx, c, configName)
+	if err != nil {
 		return nil, err
 	}
 	var requests []reconcile.Request
 	var errs []error
-	for _, admissionCheck := range admissionChecks.Items {
+	for _, admissionCheck := range admissionChecks {
 		admissionCheckRequests, err := workloadRequestsForAdmissionCheck(ctx, c, admissionCheck.Name)
 		if err != nil {
 			errs = append(errs, err)

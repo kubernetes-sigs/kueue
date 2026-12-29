@@ -12,7 +12,7 @@ export default defineConfig({
     sourcemap: true,
   },
   resolve: {
-    extensions: [".js", ".jsx", ".json"],
+    extensions: [".ts", ".tsx", ".js", ".jsx", ".json"],
     alias: {
       // MUI 9.1.1 imports react-transition-group as a directory which is not
       // supported in ES modules. Redirect to the CJS version for Vitest compatibility.
@@ -26,8 +26,8 @@ export default defineConfig({
     environment: "node",
     coverage: {
       provider: "v8",
-      include: ["src/**/*.{js,jsx}"],
-      exclude: ["src/**/*.test.{js,jsx}", "src/testing/**", "src/index.jsx"],
+      include: ["src/**/*.{js,jsx,ts,tsx}"],
+      exclude: ["src/**/*.test.{js,jsx,ts,tsx}", "src/testing/**", "src/index.jsx"],
       reporter: ["text", "html"],
     },
     server: {

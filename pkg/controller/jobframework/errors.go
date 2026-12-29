@@ -16,12 +16,16 @@ limitations under the License.
 
 package jobframework
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // UnretryableError is an error that doesn't require reconcile retry
 // and will not be returned by the JobReconciler.
-func UnretryableError(msg string) error {
-	return &unretryableError{msg: msg}
+// The message is formatted according to a format specifier, as in fmt.Sprintf.
+func UnretryableError(format string, args ...any) error {
+	return &unretryableError{msg: fmt.Sprintf(format, args...)}
 }
 
 type unretryableError struct {

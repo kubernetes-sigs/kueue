@@ -94,10 +94,8 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
       }
 
       // ESC to close dialog
-      if (event.key === "Escape") {
-        if (open) {
-          handleClose();
-        }
+      if (event.key === "Escape" && open) {
+        onClose();
       }
     };
 
@@ -107,11 +105,7 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
         document.removeEventListener("keydown", handleKeyDown);
       };
     }
-  }, [open]);
-
-  const handleClose = () => {
-    onClose();
-  };
+  }, [open, onClose]);
 
   const getResourceTitle = () => {
     const resourceTypeName = resourceType.charAt(0).toUpperCase() + resourceType.slice(1);
@@ -120,13 +114,13 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
   };
 
   return (
-    <Dialog open={open} onClose={handleClose} maxWidth="lg" fullWidth>
+    <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
       <DialogTitle>
         <Box display="flex" justifyContent="space-between" alignItems="center">
           <Typography variant="h6" sx={{ color: "text.primary" }}>
             {getResourceTitle()}
           </Typography>
-          <IconButton onClick={handleClose} size="small" sx={{ color: "text.primary" }}>
+          <IconButton onClick={onClose} size="small" sx={{ color: "text.primary" }}>
             <CloseIcon />
           </IconButton>
         </Box>

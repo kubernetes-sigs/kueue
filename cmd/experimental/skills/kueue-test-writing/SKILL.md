@@ -26,16 +26,23 @@ point to the pages and skills that already cover them.
    `BeforeEach`/`AfterEach`, suite helpers, wrapper calls, Ginkgo labels, and the
    casing of its `It` text. For a unit test, the neighbor is the existing table
    in the same package.
-3. **Check the diff for fixture builders.** List the functions and closures the
-   diff adds to test files:
+3. **Check the diff for new test helpers.** List the functions, closures, and
+   `func` fields of test cases that the diff adds to test files:
 
    ```shell
-   git diff <base> -- '*_test.go' | grep -nE '^\+(.*:= func\(|func [A-Za-z])' |
+   git diff <base> -- '*_test.go' |
+     grep -nE -e '^\+.*= func\(' -e '^\+.*[[:alnum:]_]: +func\(' \
+       -e '^\+func (\([^)]*\) )?[A-Za-z]' |
      grep -vE ':\+func (Test|Benchmark|Example|Fuzz)'
    ```
 
    Replace each one that builds a test object with wrapper calls, as the
-   guidelines describe.
+   guidelines describe. Move those that hold test steps or assertions back
+   into the specs or cases that use them. The
+   [inline-test-steps](../reviewer/inline-test-steps/SKILL.md) review skill
+   lists the exceptions. The command does not list callbacks passed straight to
+   a shared runner, because they look like Ginkgo and Gomega function literals.
+   Read the diff for those.
 4. **Check and report.** Run [kueue-go-lint](../kueue-go-lint/SKILL.md) and
    [kueue-verify](../kueue-verify/SKILL.md). Run and report the tests as
    [Test intent in Useful notes](../kueue-pr-issue-workflow/SKILL.md#test-intent-in-useful-notes)

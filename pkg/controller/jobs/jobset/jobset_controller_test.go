@@ -17,6 +17,7 @@ limitations under the License.
 package jobset
 
 import (
+	"maps"
 	"testing"
 	"time"
 
@@ -358,6 +359,140 @@ func TestPodSets(t *testing.T) {
 	}
 }
 
+func TestRunWithPodSetsInfoFailedNodeWithSucceededPods(t *testing.T) {
+	keep := map[string]string{
+		kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+	}
+	replace := map[string]string{
+		kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+	}
+	testCases := map[string]struct {
+		gateDisabled       bool
+		notTAS             bool
+		maxRestarts        int32
+		completions        int32
+		templateAnnotation map[string]string
+		wantAnnotations    map[string]string
+	}{
+		"sets Keep when the JobSet never restarts": {
+			wantAnnotations: keep,
+		},
+		"does not set Keep when the JobSet can restart": {
+			maxRestarts: 1,
+		},
+		"does not set Keep when completions exceed parallelism": {
+			completions: 2,
+		},
+		"preserves Replace set by the user": {
+			templateAnnotation: replace,
+			wantAnnotations:    replace,
+		},
+		"preserves Keep set by the user when the JobSet can restart": {
+			maxRestarts:        1,
+			templateAnnotation: keep,
+			wantAnnotations:    keep,
+		},
+		"does not set Keep when the feature gate is disabled": {
+			gateDisabled: true,
+		},
+		"does not set Keep when the PodSet does not use TAS": {
+			notTAS: true,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASKeepNodeWithSucceededPods, !tc.gateDisabled)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+				testingjobset.ReplicatedJobRequirements{
+					Name: "job1", Replicas: 1, Parallelism: 1, Completions: max(tc.completions, 1),
+					PodAnnotations: maps.Clone(tc.templateAnnotation),
+				},
+			).Obj()
+			js.Spec.FailurePolicy = &jobset.FailurePolicy{MaxRestarts: tc.maxRestarts}
+			kJobSet := (*JobSet)(js)
+			podSets, err := kJobSet.PodSets(ctx, nil)
+			if err != nil {
+				t.Fatalf("PodSets() unexpected error: %v", err)
+			}
+			original := podset.FromPodSet(&podSets[0])
+			runInfo := podset.PodSetInfo{Name: "job1"}
+			if !tc.notTAS {
+				runInfo.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}
+			}
+
+			// The second round covers an eviction followed by a re-admission.
+			for range 2 {
+				if err := kJobSet.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{runInfo}); err != nil {
+					t.Fatalf("RunWithPodSetsInfo() unexpected error: %v", err)
+				}
+				template := &js.Spec.ReplicatedJobs[0].Template.Spec.Template
+				if diff := cmp.Diff(tc.wantAnnotations, template.Annotations, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected annotations after start (-want,+got):\n%s", diff)
+				}
+				kJobSet.RestorePodSetsInfo(ctx, []podset.PodSetInfo{original})
+				if diff := cmp.Diff(tc.templateAnnotation, template.Annotations, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected annotations after stop (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestNeverRestarts(t *testing.T) {
+	testCases := map[string]struct {
+		failurePolicy *jobset.FailurePolicy
+		want          bool
+	}{
+		"no failurePolicy": {
+			want: true,
+		},
+		"maxRestarts 0": {
+			failurePolicy: &jobset.FailurePolicy{},
+			want:          true,
+		},
+		"maxRestarts 0 with restart actions that count toward maxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "restart-jobset", Action: jobset.RestartJobSet},
+					{Name: "restart-job", Action: jobset.RestartJob},
+				},
+			},
+			want: true,
+		},
+		"maxRestarts above 0": {
+			failurePolicy: &jobset.FailurePolicy{MaxRestarts: 1},
+			want:          false,
+		},
+		"maxRestarts 0 with RestartJobSetAndIgnoreMaxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "fail", Action: jobset.FailJobSet},
+					{Name: "restart", Action: jobset.RestartJobSetAndIgnoreMaxRestarts},
+				},
+			},
+			want: false,
+		},
+		"maxRestarts 0 with RestartJobAndIgnoreMaxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "restart", Action: jobset.RestartJobAndIgnoreMaxRestarts},
+				},
+			},
+			want: false,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			js := testingjobset.MakeJobSet("jobset", "ns").Obj()
+			js.Spec.FailurePolicy = tc.failurePolicy
+			if got := (*JobSet)(js).neverRestarts(); got != tc.want {
+				t.Errorf("neverRestarts() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 var (
 	jobCmpOpts = cmp.Options{
 		cmpopts.EquateEmpty(),
@@ -678,10 +813,11 @@ func TestReconciler(t *testing.T) {
 						constants.ClusterQueueLabel: "cq",
 					},
 					PodAnnotations: map[string]string{
-						kueue.PodSetGroupName:                  "g",
-						kueue.PodSetRequiredTopologyAnnotation: "cloud.provider.com/topology-block",
-						kueue.WorkloadAnnotation:               "wl",
-						kueue.PodIndexOffsetAnnotation:         "0",
+						kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+						kueue.PodSetGroupName:                             "g",
+						kueue.PodSetRequiredTopologyAnnotation:            "cloud.provider.com/topology-block",
+						kueue.WorkloadAnnotation:                          "wl",
+						kueue.PodIndexOffsetAnnotation:                    "0",
 					},
 					NodeSelector:    map[string]string{"pool": "a"},
 					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
@@ -694,8 +830,9 @@ func TestReconciler(t *testing.T) {
 						constants.ClusterQueueLabel: "cq",
 					},
 					PodAnnotations: map[string]string{
-						kueue.WorkloadAnnotation:                    "wl",
-						kueue.PodSetUnconstrainedTopologyAnnotation: "true",
+						kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+						kueue.WorkloadAnnotation:                          "wl",
+						kueue.PodSetUnconstrainedTopologyAnnotation:       "true",
 					},
 					NodeSelector:    map[string]string{"pool": "b"},
 					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
@@ -708,10 +845,11 @@ func TestReconciler(t *testing.T) {
 						constants.ClusterQueueLabel: "cq",
 					},
 					PodAnnotations: map[string]string{
-						kueue.PodSetGroupName:                  "g",
-						kueue.PodSetRequiredTopologyAnnotation: "cloud.provider.com/topology-block",
-						kueue.WorkloadAnnotation:               "wl",
-						kueue.PodIndexOffsetAnnotation:         "0",
+						kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+						kueue.PodSetGroupName:                             "g",
+						kueue.PodSetRequiredTopologyAnnotation:            "cloud.provider.com/topology-block",
+						kueue.WorkloadAnnotation:                          "wl",
+						kueue.PodIndexOffsetAnnotation:                    "0",
 					},
 					NodeSelector:    map[string]string{"pool": "a"},
 					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},

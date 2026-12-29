@@ -519,7 +519,9 @@ var _ = ginkgo.Describe("Workload controller with scheduler", func() {
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, onDemandFlavor, true)
 		})
 
-		ginkgo.It("The transformed resources should be used as request values", framework.SlowSpec, func() {
+		ginkgo.DescribeTable("The transformed resources should be used as request values", framework.SlowSpec, func(useMergePatch bool) {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadRequestUseMergePatch, useMergePatch)
+
 			var wl2 *kueue.Workload
 			ginkgo.By("Create and wait for workload admission", func() {
 				behavioral.MustCreate(ctx, k8sClient, localQueue)
@@ -576,9 +578,9 @@ var _ = ginkgo.Describe("Workload controller with scheduler", func() {
 			})
 
 			ginkgo.By("ResourceRequests are cleared from previously pending workloads when they are admitted", func() {
-				wlRead := kueue.Workload{}
-				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &wlRead)).To(gomega.Succeed())
-				gomega.Expect(wlRead.Status.ResourceRequests).Should(gomega.BeEmpty())
+				wl2Read := kueue.Workload{}
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl2), &wl2Read)).To(gomega.Succeed())
+				gomega.Expect(wl2Read.Status.ResourceRequests).Should(gomega.BeEmpty())
 			})
 
 			ginkgo.By("Check queue resource consumption", func() {
@@ -615,7 +617,10 @@ var _ = ginkgo.Describe("Workload controller with scheduler", func() {
 					}, ignoreCqCondition, ignoreInClusterQueueStatus))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
-		})
+		},
+			ginkgo.Entry("with server-side apply", false),
+			ginkgo.Entry("with merge patch", true),
+		)
 	})
 
 	ginkgo.When("RuntimeClass is defined and change", func() {

@@ -80,7 +80,7 @@ const (
 
 // errIncorrectGroupRoleCount derives its message from jobframework.MaxPodSets
 // so the message stays in sync with the limit.
-var errIncorrectGroupRoleCount = jobframework.UnretryableError(fmt.Sprintf("pod group can't include more than %d roles", jobframework.MaxPodSets))
+var errIncorrectGroupRoleCount = jobframework.UnretryableError("pod group can't include more than %d roles", jobframework.MaxPodSets)
 
 // Event reasons used by the pod controller
 const (
@@ -347,6 +347,11 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		if err := clientutil.Patch(ctx, c, &p.pod, func() (bool, error) {
 			return true, prepare(log, &p.pod, podSetsInfo[0])
 		}); err != nil {
+			if apierrors.IsInvalid(err) {
+				// Composable jobs retry Invalid errors because some members may have started.
+				// A single Pod starts with one atomic patch, so an Invalid error is permanent.
+				return podset.PermanentStartError(err)
+			}
 			return err
 		}
 
@@ -1193,9 +1198,9 @@ func (p *Pod) validatePodGroupMetadata(r events.EventRecorder, activePods []core
 	originalQueue := jobframework.QueueName(p)
 
 	if !p.fastAdmission() && len(activePods) < groupTotalCount {
-		errMsg := fmt.Sprintf("'%s' group has fewer runnable pods than expected", utilpod.GetPodGroupName(&p.pod))
-		r.Eventf(p.Object(), nil, corev1.EventTypeWarning, jobframework.ReasonErrWorkloadCompose, "ErrWorkloadCompose", errMsg)
-		return jobframework.UnretryableError(errMsg)
+		err := jobframework.UnretryableError("'%s' group has fewer runnable pods than expected", utilpod.GetPodGroupName(&p.pod))
+		r.Eventf(p.Object(), nil, corev1.EventTypeWarning, jobframework.ReasonErrWorkloadCompose, "ErrWorkloadCompose", err.Error())
+		return err
 	}
 
 	for _, podInGroup := range p.list.Items {
@@ -1205,9 +1210,9 @@ func (p *Pod) validatePodGroupMetadata(r events.EventRecorder, activePods []core
 		}
 
 		if podInGroupQueue := jobframework.QueueNameForObject(&podInGroup); podInGroupQueue != originalQueue {
-			return jobframework.UnretryableError(fmt.Sprintf("pods '%s' and '%s' has different queue names: %s!=%s",
+			return jobframework.UnretryableError("pods '%s' and '%s' has different queue names: %s!=%s",
 				p.pod.GetName(), podInGroup.GetName(),
-				originalQueue, podInGroupQueue))
+				originalQueue, podInGroupQueue)
 		}
 
 		tc, err := strconv.Atoi(podInGroup.GetAnnotations()[podconstants.GroupTotalCountAnnotation])
@@ -1218,10 +1223,10 @@ func (p *Pod) validatePodGroupMetadata(r events.EventRecorder, activePods []core
 				err)
 		}
 		if tc != groupTotalCount {
-			return jobframework.UnretryableError(fmt.Sprintf("pods '%s' and '%s' has different '%s' values: %d!=%d",
+			return jobframework.UnretryableError("pods '%s' and '%s' has different '%s' values: %d!=%d",
 				p.pod.GetName(), podInGroup.GetName(),
 				podconstants.GroupTotalCountAnnotation,
-				groupTotalCount, tc))
+				groupTotalCount, tc)
 		}
 	}
 

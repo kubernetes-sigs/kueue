@@ -33,6 +33,22 @@ Run the selected skills in parallel, one agent per domain or standalone skill.
 Domain skills and `code-eval` read their own rule files, so do not read those rules
 in advance.
 
+## Attributing skills
+
+So that a maintainer can tell which skill to revisit when a review looks wrong,
+every review names the skills it used:
+
+1. Prefix each finding with the skill that produced it, for example
+   `[buggy-behavior] ...`.
+2. End the review with one line: `Skills used: <skill>, <skill>`. Use the skill
+   directory names from the table below. Add the sub-rule in parentheses when a
+   finding came from one, for example `code-style (imprecise-names)`.
+3. When the menu skipped options, add a line `Skipped: <skill>, <skill>`.
+4. When no skill was used, write `Skills used: none`.
+
+[code-eval](code-eval/SKILL.md) keeps its fixed report format. Its
+`### Skill:` headings are the attribution, so add no tag or line to that report.
+
 ## Skills
 
 | Skill | Triggers on |
@@ -43,7 +59,7 @@ in advance.
 | [inline-test-steps](inline-test-steps/SKILL.md) | new or changed test moves steps or assertions into a local closure, callback, or test-only helper |
 | [test-fixture-wrappers](test-fixture-wrappers/SKILL.md) | new test builds fixture objects with callbacks, closures, or helper constructors instead of wrappers, or changes a shared base object without `Clone()` |
 | [cmp-diff-assertions](cmp-diff-assertions/SKILL.md) | new or changed unit test compares a result with the expected value with `==`, `!=` or `reflect.DeepEqual` instead of `cmp.Diff` |
-| [gomega-error-matchers](gomega-error-matchers/SKILL.md) | new or changed integration or e2e test checks an API error with `apierrors.Is*`, or pairs `BeInvalidError()` with a separate message check |
+| [gomega-error-matchers](gomega-error-matchers/SKILL.md) | new or changed integration or e2e test checks an API error with `apierrors.Is*`, or pairs `BeInvalidError()` or `BeForbiddenError()` with a separate message check |
 | [encapsulate-paired-ops](encapsulate-paired-ops/SKILL.md) | two calls/fields that always appear together but aren't wrapped |
 | [metrics-label-sets](metrics-label-sets/SKILL.md) | new metric adds labels not present on existing ClusterQueue metrics |
 | [metrics-feature-gates](metrics-feature-gates/SKILL.md) | new metric missing feature flag gating that similar metrics have |

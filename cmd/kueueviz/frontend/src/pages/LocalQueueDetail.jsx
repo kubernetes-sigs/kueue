@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { useState, useEffect } from "react";
 import { useParams } from "react-router-dom";
 import {
   Typography,
@@ -40,19 +39,10 @@ const LocalQueueDetail = () => {
   const queueUrl = `/ws/local-queue/${namespace}/${queueName}`;
   const workloadsUrl = `/ws/local-queue/${namespace}/${queueName}/workloads`;
 
-  const { data: queueData, error: queueError } = useWebSocket(queueUrl);
+  const { data: queue, error: queueError } = useWebSocket(queueUrl);
   const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
 
-  const [queue, setQueue] = useState(null);
-  const [workloads, setWorkloads] = useState([]);
-
-  useEffect(() => {
-    if (queueData) setQueue(queueData);
-  }, [queueData]);
-
-  useEffect(() => {
-    if (workloadsData) setWorkloads(workloadsData);
-  }, [workloadsData]);
+  const workloads = workloadsData || [];
 
   if (queueError) return <ErrorMessage error={queueError} />;
   if (workloadsError) return <ErrorMessage error={workloadsError} />;
@@ -113,8 +103,8 @@ const LocalQueueDetail = () => {
             </TableRow>
           </TableHead>
           <TableBody>
-            {queue.status?.conditions?.map((condition, index) => (
-              <TableRow key={index}>
+            {queue.status?.conditions?.map((condition) => (
+              <TableRow key={condition.type}>
                 <TableCell>{condition.type}</TableCell>
                 <TableCell>{condition.status}</TableCell>
                 <TableCell>{condition.reason}</TableCell>

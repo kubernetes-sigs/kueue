@@ -1,1 +1,1 @@
-FROM ghcr.io/stbenjam/skillsaw:0.23.0
+FROM ghcr.io/stbenjam/skillsaw:0.25.0

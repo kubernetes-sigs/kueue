@@ -2698,6 +2698,9 @@ func (h *deviceClassHandler) Create(ctx context.Context, e event.CreateEvent, q 
 // Update leaves the implicit extended resource name alone, since it derives from
 // the DeviceClass name, which cannot change.
 func (h *deviceClassHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+		h.requeuePendingWorkloadsWithClaimTemplates(ctx, q)
+	}
 	if !features.Enabled(features.KueueDRAIntegrationExtendedResource) {
 		return
 	}
@@ -2731,7 +2734,7 @@ func (h *deviceClassHandler) Generic(_ context.Context, _ event.GenericEvent, _ 
 }
 
 // requeuePendingWorkloadsWithClaimTemplates reconciles the pending Workloads that use ResourceClaimTemplates,
-// so that handleDRA checks again whether every DeviceClass their templates name exists.
+// so that handleDRA checks the DeviceClasses their templates name again.
 func (h *deviceClassHandler) requeuePendingWorkloadsWithClaimTemplates(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	log := h.r.logger()
 	lst := kueue.WorkloadList{}

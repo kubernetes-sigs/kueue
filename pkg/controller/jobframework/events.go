@@ -40,4 +40,8 @@ const (
 
 	ReasonWorkloadPriorityClassNotFound = "WorkloadPriorityClassNotFound"
 	ReasonPriorityClassNotFound         = "PriorityClassNotFound"
+
+	// ReasonInvalidWaitForPodsReady is used when an object's WaitForPodsReady annotation is ignored
+	// because it is invalid.
+	ReasonInvalidWaitForPodsReady = "InvalidWaitForPodsReady"
 )

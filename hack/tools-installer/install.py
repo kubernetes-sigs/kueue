@@ -118,6 +118,11 @@ def release(name, version, goos, goarch):
     if name not in TOOLS:
         raise ValueError(f"No upstream binary configured for {name}")
     tool = TOOLS[name]
+    values = template_values(tool, version, goos, goarch)
+    return tool["repository"], tool.get("tag", "{version}").format(**values), tool["asset"].format(**values)
+
+
+def template_values(tool, version, goos, goarch):
     values = {
         "version": version,
         "number": version.removeprefix("v"),
@@ -126,7 +131,12 @@ def release(name, version, goos, goarch):
         "platform": {"darwin": "Darwin", "linux": "Linux"}.get(goos, goos),
         "arch": {"amd64": "x86_64", "arm64": "arm64"}.get(goarch, goarch),
     }
-    return tool["repository"], tool.get("tag", "{version}").format(**values), tool["asset"].format(**values)
+    if "targets" in tool:
+        target = tool["targets"].get(f"{goos}/{goarch}")
+        if target is None:
+            raise NoReleaseBinary(f"No release target for {goos}/{goarch}; supported: {', '.join(tool['targets'])}")
+        values["target"] = target
+    return values
 
 
 def parse_checksums(text, filename=None):
@@ -148,9 +158,7 @@ def release_binary(name, version, goos, goarch):
     repo, tag, filename = release(name, version, goos, goarch)
     LOG.debug("Selected release %s@%s, asset %s", repo, tag, filename)
     base = f"https://github.com/{repo}/releases/download/{quote(tag, safe='')}/"
-    checksum_file = TOOLS[name]["checksum"].format(
-        version=version, number=version.removeprefix("v"), goos=goos, goarch=goarch, asset=filename,
-    )
+    checksum_file = TOOLS[name]["checksum"].format(**template_values(TOOLS[name], version, goos, goarch), asset=filename)
     try:
         checksums = parse_checksums(download(base + checksum_file).decode(), filename)
         if not checksums:
@@ -201,6 +209,8 @@ def install(name, version, destination):
     try:
         binary = release_binary(name, version, goos, goarch)
     except NoReleaseBinary as error:
+        if "module" not in TOOLS[name]:
+            raise NoReleaseBinary(f"{error}; {name} has no Go module to build from") from error
         LOG.info("%s; using a source build", error)
         # Source installation retains its own retries; integrity failures must still fail.
         install_source(name, version, destination)

@@ -1050,6 +1050,15 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 			wantValidationErrs: nil,
 		},
+		"rejects adding an empty job-min-parallelism annotation": {
+			oldJob: testingutil.MakeJob("job", "default").Obj(),
+			newJob: testingutil.MakeJob("job", "default").
+				SetAnnotation(JobMinParallelismAnnotation, "").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(minPodsCountAnnotationsPath, "", `strconv.ParseInt: parsing "": invalid syntax`),
+			},
+		},
 		"validates kueue.x-k8s.io/job-min-parallelism annotation value (bad format)": {
 			oldJob: testingutil.MakeJob("job", "default").
 				Parallelism(4).
@@ -1359,6 +1368,23 @@ func TestValidateUpdate(t *testing.T) {
 				features.PartialPreemption:            true,
 				features.ElasticJobsViaWorkloadSlices: true,
 			},
+		},
+		"rejects adding an empty partial preemption floor": {
+			oldJob: testingutil.MakeJob("job", "default").Queue("queue").Obj(),
+			newJob: testingutil.MakeJob("job", "default").Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "").
+				Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, "", "must be a non-negative integer"),
+			},
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"ignores an empty partial preemption floor when disabled": {
+			oldJob: testingutil.MakeJob("job", "default").Queue("queue").Obj(),
+			newJob: testingutil.MakeJob("job", "default").Queue("queue").
+				PodAnnotation(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
 		},
 		"changing the partial preemption floor to an invalid value is rejected on update": {
 			oldJob: testingutil.MakeJob("job", "default").

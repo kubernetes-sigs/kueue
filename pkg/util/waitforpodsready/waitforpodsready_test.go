@@ -18,6 +18,7 @@ package waitforpodsready
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,6 +293,22 @@ func TestParseWaitForPodsReady(t *testing.T) {
 		"malformed JSON returns an error": {
 			annotation: `{"timeoutSeconds":`,
 			wantErrMsg: "unexpected end of JSON input",
+		},
+		"no timeouts returns an error": {
+			annotation: `{}`,
+			wantErrMsg: "at least one of timeoutSeconds or recoveryTimeoutSeconds must be set",
+		},
+		"zero timeoutSeconds returns an error": {
+			annotation: `{"timeoutSeconds":0}`,
+			wantErrMsg: "timeoutSeconds must be greater than 0",
+		},
+		"every invalid value is listed without the annotation value": {
+			annotation: `{"timeoutSeconds":0,"recoveryTimeoutSeconds":-1,"unknown":"` + strings.Repeat("x", 2048) + `"}`,
+			wantErrMsg: "timeoutSeconds must be greater than 0, recoveryTimeoutSeconds must be greater than 0 seconds",
+		},
+		"timeout above the webhook maximum is not checked": {
+			annotation: `{"timeoutSeconds":999999999}`,
+			want:       &kueue.WaitForPodsReady{TimeoutSeconds: new(int64(999999999))},
 		},
 	}
 	for name, tc := range testCases {

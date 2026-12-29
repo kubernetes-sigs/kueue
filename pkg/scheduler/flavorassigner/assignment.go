@@ -81,6 +81,9 @@ type Assignment struct {
 
 	// NoFitReason contains the reason why the overall assignment failed with NoFit.
 	NoFitReason string
+	// preemptionReason records why the selected plan needed preemption.
+	// It is used only if there are no eligible preemption targets.
+	preemptionReason string
 
 	// ZeroCountFlavorFallback records why zero-count PodSets needed a flavor
 	// assignment without the capacity probe, for a warning after quota reservation.
@@ -438,6 +441,25 @@ func (a *Assignment) findOldPodSetRequest(psName kueue.PodSetReference, resource
 		return oldPS.Requests.ResourceValue(resource)
 	}
 	return resources.Amount{}
+}
+
+// RecordPreemptionReason retains the highest-priority cause reported by the planner.
+func (a *Assignment) RecordPreemptionReason(reason string) {
+	a.preemptionReason = mostSevereReason(a.preemptionReason, reason)
+}
+
+// BlockedPreemptionReason reports why a plan waits when it has no eligible targets.
+func (a *Assignment) BlockedPreemptionReason(cq *schdcache.ClusterQueueSnapshot, wl *kueue.Workload) string {
+	if a.preemptionReason == "" {
+		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
+	// Quota may have been taken by earlier entries. Victims still hold their
+	// quota, and an existing reservation is already in the snapshot.
+	if !workload.HasQuotaReservation(wl) &&
+		cq.Fits(workload.Usage{Quota: a.Usage.Quota}) == schdcache.FitsCheckNoQuota {
+		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
+	return a.preemptionReason
 }
 
 func (a *Assignment) ResolveNoFitReason(cq *schdcache.ClusterQueueSnapshot) {

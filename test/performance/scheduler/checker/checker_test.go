@@ -82,7 +82,18 @@ func TestScalability(t *testing.T) {
 		}
 	})
 
+	t.Run("DroppedWorkloadEvents", func(t *testing.T) {
+		if summary.DroppedWLEvents > 0 {
+			t.Errorf("The recorder dropped %d workload events", summary.DroppedWLEvents)
+		}
+	})
+
 	t.Run("ClusterQueueClasses", func(t *testing.T) {
+		for c := range rangeSpec.ClusterQueueClassesMinUsage {
+			if _, found := summary.ClusterQueueClasses[c]; !found {
+				t.Errorf("Missing class %s", c)
+			}
+		}
 		for c, cqcSummary := range summary.ClusterQueueClasses {
 			t.Run(c, func(t *testing.T) {
 				expected, found := rangeSpec.ClusterQueueClassesMinUsage[c]
@@ -102,6 +113,11 @@ func TestScalability(t *testing.T) {
 	})
 
 	t.Run("WorkloadClasses", func(t *testing.T) {
+		for c := range rangeSpec.WlClassesMaxAvgTimeToAdmissionMs {
+			if _, found := summary.WorkloadClasses[c]; !found {
+				t.Errorf("Missing class %s", c)
+			}
+		}
 		for c, wlcSummary := range summary.WorkloadClasses {
 			t.Run(c, func(t *testing.T) {
 				expected, found := rangeSpec.WlClassesMaxAvgTimeToAdmissionMs[c]

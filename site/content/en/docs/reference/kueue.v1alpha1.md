@@ -233,7 +233,10 @@ so that a CapacityProvider can refer to it.</p>
    <p>managedResources contains the list of resources managed by this check.</p>
 <p>If empty, all resources are considered managed.</p>
 <p>If not empty, CapacityBuffers are created only for the podsets that are
-requesting at least one of them, one CapacityBuffer per podset.</p>
+requesting at least one of them, one CapacityBuffer per podset.
+A podset that gets a device from a DRA ResourceClaimTemplate requests the
+logical resource name that deviceClassMappings in the Kueue Configuration
+maps the device class to.</p>
 <p>If none of the workload's podsets is requesting at least a managed resource,
 the workload is considered ready.</p>
 </td>

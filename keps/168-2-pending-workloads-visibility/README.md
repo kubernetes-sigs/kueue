@@ -115,19 +115,19 @@ In order to expose the API endpoints we introduce a new Extension API server.
 
 As a user of Kueue with LocalQueue visibility only, I would like to know the position in the ClusterQueue of a workload that I've just submitted, no matter how big the queue is. Knowing the position and assuming stable velocity in the ClusterQueue, would allow me to estimate the arrival time of my workload.
 
-Provided by the [LocalQueue endpoint](#list-all-pending-workloads-in-localqueue).
+Provided by the [LocalQueue endpoint](#list-pending-workloads-in-localqueue).
 
 #### Story 2 
 
 As an administrator of Kueue with ClusterQueue visibility, I would like to be able to check directly and compare the positions of pending workloads in the queue, no matter the size of it. It is important that data across all LocalQueue is consistent, and no two workloads have the same position in ClusterQueue. This will help me answer users' questions about their workloads.
 
-Provided by the [ClusterQueue endpoint](#list-all-pending-workloads-in-clusterqueue).
+Provided by the [ClusterQueue endpoint](#list-pending-workloads-in-clusterqueue).
 
 #### Story 3 
 
 As a developer who uses Kueue, I would like to be able to monitor the state of my ClusterQueue/LocalQueue using dashboards. I need a mechanism that allows me to easily build it.
 
-Provided by the [ClusterQueue endpoint](#list-all-pending-workloads-in-clusterqueue) and the [LocalQueue endpoint](#list-all-pending-workloads-in-localqueue).
+Provided by the [ClusterQueue endpoint](#list-pending-workloads-in-clusterqueue) and the [LocalQueue endpoint](#list-pending-workloads-in-localqueue).
 
 #### Story 4 
 
