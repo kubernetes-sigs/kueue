@@ -1068,6 +1068,9 @@ func (m *Manager) CleanUpOnContext(ctx context.Context) {
 type Head struct {
 	workload.Info
 	IsPreemptor bool
+	// SuccessorQueued indicates whether another workload remained available to
+	// pop after this one was popped. Set only when FairSharingRefill is enabled.
+	SuccessorQueued bool
 }
 
 func newHead(wInfo workload.Info, cq *ClusterQueue) Head {
@@ -1130,6 +1133,9 @@ func (m *Manager) takePopped(cq *ClusterQueue, wl *workload.Info) *Head {
 		return nil
 	}
 	head := newHead(*wl, cq)
+	if features.Enabled(features.FairSharingRefill) {
+		head.SuccessorQueued = cq.hasQueuedWorkloads()
+	}
 	wlKey := workload.Key(wl.Obj)
 	if q := m.localQueues[m.workloadAssignedQueues[wlKey]]; q != nil {
 		q.delete(wlKey)
@@ -1149,16 +1155,6 @@ func (m *Manager) PopFrom(cqName kueue.ClusterQueueReference) *Head {
 		return nil
 	}
 	return m.takePopped(cq, cq.PopMidCycle())
-}
-
-// HasQueuedWorkloads reports whether the ClusterQueue can still hand the running
-// cycle another workload. Unlike the pending counts, it ignores workloads that
-// are already checked out or waiting as inadmissible.
-func (m *Manager) HasQueuedWorkloads(cqName kueue.ClusterQueueReference) bool {
-	m.RLock()
-	defer m.RUnlock()
-	cq := m.activeCQByName(cqName)
-	return cq != nil && cq.hasQueuedWorkloads()
 }
 
 // activeCQByName finds a ClusterQueue that may still contribute workloads to a
