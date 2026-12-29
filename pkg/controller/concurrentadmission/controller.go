@@ -242,17 +242,12 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
-	proceed, err := r.createVariants(ctx, parent, variants, cqFlavors)
-	if err != nil {
+	if err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil {
 		return ctrl.Result{}, err
 	}
-	// Removed flavors can still be cleaned up when the parent or its owner is unavailable.
-	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder, proceed)
+	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("deleting stale variants: %w", err)
-	}
-	if !proceed {
-		return ctrl.Result{}, nil
 	}
 
 	log.V(5).Info("Syncing variants if needed")
@@ -380,8 +375,7 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 	return cq, nil
 }
 
-// createVariants reports whether reconciliation can proceed for the parent.
-func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) (bool, error) {
+func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) error {
 	var missingFlavors []kueue.ResourceFlavorReference
 	for _, flavor := range resourceFlavors {
 		if !r.hasVariantWithFlavor(ctx, variants, flavor.Name) {
@@ -389,18 +383,18 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 		}
 	}
 	if len(missingFlavors) == 0 {
-		return true, nil
+		return nil
 	}
 
 	// A reconcile can outlive the parent or its owner. Check once before creating variants.
 	available, err := r.parentAvailableForVariant(ctx, parent)
 	if err != nil {
-		return false, fmt.Errorf("checking parent for variant creation: %w", err)
+		return fmt.Errorf("checking parent for variant creation: %w", err)
 	}
 	log := ctrl.LoggerFrom(ctx)
 	if !available {
 		log.V(3).Info("Skipping variant creation because the parent or its owner is unavailable")
-		return false, nil
+		return nil
 	}
 
 	for _, flavor := range missingFlavors {
@@ -409,7 +403,7 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {
 			err = fmt.Errorf("setting owner reference on variant %s: %w", klog.KObj(variant), err)
-			return false, utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
+			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
 		if err := r.client.Create(ctx, variant); err != nil {
 			if apierrors.IsAlreadyExists(err) {
@@ -417,12 +411,12 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 				continue
 			}
 			err = fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
-			return false, utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
+			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
 		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavor)
 		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonCreatedVariant, ReasonCreatedVariant, "Variant Workload %q created", klog.KObj(variant))
 	}
-	return true, nil
+	return nil
 }
 
 func (r *variantReconciler) parentAvailableForVariant(ctx context.Context, parent *kueue.Workload) (bool, error) {
@@ -457,13 +451,7 @@ func (r *variantReconciler) parentAvailableForVariant(ctx context.Context, paren
 	return ownerMetadata.UID == owner.UID && ownerMetadata.DeletionTimestamp.IsZero(), nil
 }
 
-func (r *variantReconciler) deleteStaleVariants(
-	ctx context.Context,
-	parent *kueue.Workload,
-	variants []kueue.Workload,
-	flavorOrder map[kueue.ResourceFlavorReference]int,
-	checkReservations bool,
-) ([]kueue.Workload, error) {
+func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) ([]kueue.Workload, error) {
 	freshVariants := make([]kueue.Workload, 0, len(variants))
 	for i := range variants {
 		v := &variants[i]
@@ -473,7 +461,7 @@ func (r *variantReconciler) deleteStaleVariants(
 		if flavorExists && !v.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if flavorExists && checkReservations && !workload.HasQuotaReservation(parent) && workload.HasQuotaReservation(v) && !sameResourceRequest(parent, v) {
+		if flavorExists && !workload.HasQuotaReservation(parent) && workload.HasQuotaReservation(v) && !sameResourceRequest(parent, v) {
 			// Replace the stale reservation instead of mutating reserved demand.
 			// Re-creation also discards the old admission checks.
 			if err := workload.RemoveFinalizer(ctx, r.client, v); err != nil {

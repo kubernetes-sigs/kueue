@@ -3526,8 +3526,9 @@ func TestCreateVariantsAlreadyExists(t *testing.T) {
 	r := &variantReconciler{client: cl, apiReader: cl, recorder: &utiltesting.EventRecorder{}}
 
 	// Empty variants slice so hasVariantWithFlavor is false and Create is attempted.
-	if proceed, err := r.createVariants(t.Context(), parent, nil, []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("spot").Obj()}); err != nil || !proceed {
-		t.Fatalf("createVariants() with a pre-existing variant = (%t, %v), want (true, nil)", proceed, err)
+	err := r.createVariants(t.Context(), parent, nil, []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("spot").Obj()})
+	if err != nil {
+		t.Fatalf("createVariants() with a pre-existing variant should be a no-op, got error: %v", err)
 	}
 
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(existing), &kueue.Workload{}); err != nil {
@@ -3572,6 +3573,12 @@ func TestReconcileVariantCreation(t *testing.T) {
 	// A different request would normally trigger replacement of the reserved variant.
 	reserved := variant.Clone().Name(onDemand.Name).AllowedFlavors("on-demand").
 		Request(corev1.ResourceCPU, "2").SimpleReserveQuota("cq", "on-demand", deletedAt).Obj()
+	evicted := metav1.Condition{
+		Type:    kueue.WorkloadEvicted,
+		Status:  metav1.ConditionTrue,
+		Reason:  kueue.WorkloadEvictedByPreemption,
+		Message: "Evicted by preemption",
+	}
 	bothVariants := []kueue.Workload{*onDemand, *spot}
 
 	// Use a separate reader to simulate changes since the cached snapshot and count live reads.
@@ -3652,13 +3659,47 @@ func TestReconcileVariantCreation(t *testing.T) {
 			wantParentReads: 1,
 			wantOwnerReads:  1,
 		},
-		"flavor replaced while owning Job is deleting only removes the retired variant": {
-			parentSnapshot:       jobParent,
-			existingVariants:     []kueue.Workload{*reserved, *retired},
-			liveObjects:          []client.Object{jobParent, deletingJob},
-			wantParentReads:      1,
-			wantOwnerReads:       1,
-			wantVariantWorkloads: []kueue.Workload{*reserved},
+		"owning Job is deleting; remove retired flavor and stale reservation without creating a variant": {
+			parentSnapshot:   jobParent,
+			existingVariants: []kueue.Workload{*reserved, *retired},
+			liveObjects:      []client.Object{jobParent, deletingJob},
+			wantParentReads:  1,
+			wantOwnerReads:   1,
+		},
+		"owning Job is deleting; release evicted variant quota without creating the missing variant": {
+			parentSnapshot: jobParent,
+			existingVariants: []kueue.Workload{
+				*variant.Clone().Name(onDemand.Name).AllowedFlavors("on-demand").
+					SimpleReserveQuota("cq", "on-demand", deletedAt).AdmittedAt(true, deletedAt).
+					Condition(evicted).Obj(),
+			},
+			liveObjects: []client.Object{jobParent, deletingJob},
+			// The fake client's seeded admission has no SSA field owner.
+			featureGates:    map[featuregate.Feature]bool{features.WorkloadRequestUseMergePatch: true},
+			wantParentReads: 1,
+			wantOwnerReads:  1,
+			wantVariantWorkloads: []kueue.Workload{
+				*variant.Clone().Name(onDemand.Name).AllowedFlavors("on-demand").
+					Condition(evicted).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadQuotaReserved,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+						Message: "Evicted by preemption",
+					}).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadAdmitted,
+						Status:  metav1.ConditionFalse,
+						Reason:  "NoReservation",
+						Message: "The workload has no reservation",
+					}).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadRequeued,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadEvictedByPreemption,
+						Message: "Evicted by preemption",
+					}).Obj(),
+			},
 		},
 		"owning Job replaced under the same name": {
 			parentSnapshot:  jobParent,
