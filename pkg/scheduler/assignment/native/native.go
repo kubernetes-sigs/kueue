@@ -100,19 +100,25 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 			return p.preemptor.GetTargetsWithStrategy(ctx, strategies)
 		}
 		faPreemptionTargets := getTargets()
-		if len(faPreemptionTargets) == 0 && !simulatedUnmanagedPodPreemption && len(p.placeableTASRequests(ctx, cq, asgn)) > 0 {
-			// The topology may fit only after both Kueue and kube-scheduler preempt,
-			// for example when a Workload that cannot be preempted holds the rest of
-			// the domain.
+		if !simulatedUnmanagedPodPreemption && p.canSimulateUnmanagedTASPodPreemption(opts.Client) && len(p.placeableTASRequests(ctx, cq, asgn)) > 0 {
 			if revert, ok := p.simulateUnmanagedTASPodPreemption(ctx, asgn, opts.Client); ok {
-				// As above, waiting for residual Pods comes before more evictions.
+				// As in the residual Pod check above, waiting comes before more
+				// evictions, even if another Workload could be evicted instead.
 				if p.deferForResidualTASPods(ctx, asgn, preTASMode) {
 					defer revert()
 					asgn.NeedsUnmanagedPodPreemption = true
 					return assignment.Plan{Assignment: asgn}
 				}
-				if faPreemptionTargets = getTargets(); len(faPreemptionTargets) > 0 {
+				var simulatedTargets []*preemption.Target
+				if len(faPreemptionTargets) == 0 {
+					// The topology may fit only after both Kueue and kube-scheduler
+					// preempt, for example when a Workload that cannot be preempted
+					// holds the rest of the domain.
+					simulatedTargets = getTargets()
+				}
+				if len(simulatedTargets) > 0 {
 					defer revert()
+					faPreemptionTargets = simulatedTargets
 					simulatedUnmanagedPodPreemption = true
 				} else {
 					// Reserve capacity as if the unmanaged Pods stay.
