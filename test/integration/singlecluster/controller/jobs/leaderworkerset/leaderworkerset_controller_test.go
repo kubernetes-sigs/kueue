@@ -741,14 +741,14 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			leaderPodUID := leaderPod.UID
 			workerPodUID := workerPod.UID
 
-			ginkgo.By("Deleting the worker StatefulSet and clearing the worker Pod OwnerReferences to simulate GC orphan deletion", func() {
-				gomega.Expect(k8sClient.Delete(ctx, workerSTS)).To(gomega.Succeed())
+			ginkgo.By("Clearing the worker Pod OwnerReferences and deleting the worker StatefulSet to simulate GC orphan deletion", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					gotWorker := &corev1.Pod{}
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(workerPod), gotWorker)).To(gomega.Succeed())
 					gotWorker.OwnerReferences = nil
 					g.Expect(k8sClient.Update(ctx, gotWorker)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(k8sClient.Delete(ctx, workerSTS)).To(gomega.Succeed())
 			})
 
 			ginkgo.By("Verifying adopted Pods are not deleted and remain gated", func() {
