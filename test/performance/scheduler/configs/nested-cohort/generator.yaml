@@ -1,0 +1,46 @@
+# Scheduler Performance Test Configuration - Nested Cohorts
+#
+# One root Cohort, 5 child Cohorts, 100 ClusterQueues per child (500 total).
+# Workloads: 18 per ClusterQueue x 500 = 9,000 total, submitted at about 125/s.
+# Each class starts at a different offset so the bursts do not overlap.
+# The nominal quota of the tree is 500 x 25 = 12,500 CPU, above the largest
+# burst, so admission is not limited by capacity and the run measures the cost
+# of updating a nested Cohort tree.
+
+cohorts:
+  - className: root
+    count: 1
+    children:
+    - className: child
+      count: 5
+      queuesSets:
+      - className: cq
+        count: 100
+        nominalQuota: 25
+        borrowingLimit: 100
+        reclaimWithinCohort: Any
+        withinClusterQueue: LowerPriority
+        workloadsSets:
+        - count: 12
+          creationIntervalMs: 5000
+          workloads:
+          - className: small
+            runtimeMs: 1000
+            priority: 50
+            request: 1
+        - count: 4
+          creationIntervalMs: 15000
+          initialDelayMs: 2500
+          workloads:
+          - className: medium
+            runtimeMs: 2000
+            priority: 100
+            request: 5
+        - count: 2
+          creationIntervalMs: 30000
+          initialDelayMs: 12000
+          workloads:
+          - className: large
+            runtimeMs: 4000
+            priority: 200
+            request: 20

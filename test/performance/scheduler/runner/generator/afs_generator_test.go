@@ -203,7 +203,8 @@ func TestCheckedInConfigsLoad(t *testing.T) {
 			},
 			DeviceClassSelector: "device.driver == 'gpu.perf.example.com' && device.attributes['gpu.perf.example.com'].type == 'gpu'",
 		}},
-		"afs": {wantAFS: true},
+		"afs":           {wantAFS: true},
+		"nested-cohort": {},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {

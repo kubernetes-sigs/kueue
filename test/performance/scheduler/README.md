@@ -272,3 +272,16 @@ SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
   SCALABILITY_TAS_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/tas-contended/generator.yaml \
   SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-tas-performance-scheduler
 ```
+
+## Nested Cohort scenario
+
+The nested-cohort config (`configs/nested-cohort/generator.yaml`) places 1 root Cohort above 5 child
+Cohorts of 100 ClusterQueues each (500 total), with 18 workloads per ClusterQueue (9,000 total).
+Small, medium and large workloads start at offsets so their bursts do not overlap, and the nominal
+quota of the tree (12,500 CPU) exceeds the largest burst (10,000 CPU), so capacity does not dominate.
+It has no `rangespec.yaml` and no make target of its own; run it through `SCALABILITY_GENERATOR_CONFIG`:
+
+```bash
+SCALABILITY_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/nested-cohort/generator.yaml \
+  SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-performance-scheduler
+```
