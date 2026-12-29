@@ -210,6 +210,12 @@ func validatePodSet(ps, oldPs *kueue.PodSet, path *field.Path) field.ErrorList {
 		allErrs = append(allErrs, validateResourceList(ps.Template.Spec.Resources.Limits, oldLimits, resPath.Child("limits"))...)
 	}
 	allErrs = append(allErrs, validateTASSliceSize(ps.TopologyRequest, path.Child("topologyRequest"))...)
+	var oldTR *kueue.PodSetTopologyRequest
+	if oldPs != nil {
+		oldTR = oldPs.TopologyRequest
+	}
+	allErrs = append(allErrs, validateTASGroupedPodSetSlicing(ps.TopologyRequest, oldTR, path.Child("topologyRequest"))...)
+
 	if features.Enabled(features.TASRejectFalseUnconstrainedTopology) &&
 		ps.TopologyRequest != nil && ps.TopologyRequest.Unconstrained != nil && !*ps.TopologyRequest.Unconstrained {
 		allErrs = append(allErrs, field.Invalid(path.Child("topologyRequest", "unconstrained"), false, "must be true"))
@@ -726,4 +732,24 @@ func validateTASSliceSize(tr *kueue.PodSetTopologyRequest, path *field.Path) fie
 		}
 	}
 	return allErrs
+}
+
+// validateTASGroupedPodSetSlicing enforces the gate for direct Workload writes.
+// Preserve unchanged grouping and slicing fields on update so disabling the gate
+// does not prevent existing Workloads from updating status or removing finalizers.
+func validateTASGroupedPodSetSlicing(tr, oldTR *kueue.PodSetTopologyRequest, path *field.Path) field.ErrorList {
+	if features.Enabled(features.TASGroupedPodSetSlicing) || tr == nil || tr.PodSetGroupName == nil {
+		return nil
+	}
+	if tr.PodSetSliceRequiredTopology == nil && tr.PodSetSliceSize == nil && len(tr.PodsetSliceRequiredTopologyConstraints) == 0 {
+		return nil
+	}
+	if oldTR != nil && ptr.Equal(tr.PodSetGroupName, oldTR.PodSetGroupName) &&
+		ptr.Equal(tr.PodSetSliceRequiredTopology, oldTR.PodSetSliceRequiredTopology) &&
+		ptr.Equal(tr.PodSetSliceSize, oldTR.PodSetSliceSize) &&
+		slices.Equal(tr.PodsetSliceRequiredTopologyConstraints, oldTR.PodsetSliceRequiredTopologyConstraints) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(path.Child("podSetGroupName"),
+		fmt.Sprintf("may not be set with PodSet slicing unless the %s feature gate is enabled", features.TASGroupedPodSetSlicing))}
 }

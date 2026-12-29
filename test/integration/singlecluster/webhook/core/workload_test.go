@@ -2178,6 +2178,73 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 	})
 })
 
+var _ = ginkgo.Describe("Workload grouped PodSet slicing validation", func() {
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup)
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-grouped-slicing-")
+	})
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("Should reject directly-created grouped legacy slicing when the gate is disabled", func() {
+		wl := utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
+			*utiltestingapi.MakePodSet("main", 4).RequiredTopologyRequest("cloud.com/block").PodSetGroup("group").SliceRequiredTopologyRequest("kubernetes.io/hostname").SliceSizeTopologyRequest(2).Obj(),
+		).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+	})
+
+	ginkgo.It("Should reject directly-created grouped multi-layer slicing when the gate is disabled", func() {
+		wl := utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
+			*utiltestingapi.MakePodSet("main", 4).RequiredTopologyRequest("cloud.com/block").PodSetGroup("group").SliceRequiredTopologyConstraints(kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 2}).Obj(),
+		).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+	})
+
+	ginkgo.It("Should reject adding slicing to an existing group when the gate is disabled", func() {
+		wl := utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
+			*utiltestingapi.MakePodSet("main", 4).RequiredTopologyRequest("cloud.com/block").PodSetGroup("group").Obj(),
+		).Obj()
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+			updated := utiltestingapi.MakePodSet("main", 4).
+				RequiredTopologyRequest("cloud.com/block").
+				PodSetGroup("group").
+				SliceRequiredTopologyRequest("kubernetes.io/hostname").
+				SliceSizeTopologyRequest(2).
+				Obj()
+			wl.Spec.PodSets = []kueue.PodSet{*updated}
+			g.Expect(k8sClient.Update(ctx, wl)).To(integration.BeForbiddenErrorWithMessage("spec.podSets[0].topologyRequest.podSetGroupName"))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should allow status updates and finalizer removal after disabling grouped slicing", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, true)
+		wl := utiltestingapi.MakeWorkload("wl", ns.Name).Finalizers(kueue.ResourceInUseFinalizerName).PodSets(
+			*utiltestingapi.MakePodSet("main", 4).RequiredTopologyRequest("cloud.com/block").PodSetGroup("group").SliceRequiredTopologyRequest("kubernetes.io/hostname").SliceSizeTopologyRequest(2).Obj(),
+		).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASGroupedPodSetSlicing, false)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+			apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
+				Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: "Succeeded", Message: "Finished", ObservedGeneration: wl.Generation,
+			})
+			g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+			wl.Finalizers = nil
+			g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+})
+
 func validSliceFor(levels []string, suffix int) kueue.TopologyAssignmentSlice {
 	res := kueue.TopologyAssignmentSlice{
 		DomainCount: int32(1),
