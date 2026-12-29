@@ -5212,25 +5212,27 @@ func TestCandidatesOrdering(t *testing.T) {
 		}}
 
 	for name, tc := range cases {
-		features.SetFeatureGatesDuringTest(t, tc.featureGates)
-		var gotLQUsageLog bool
-		orderingLog := funcr.New(func(_, args string) {
-			if strings.Contains(args, "Comparing workloads by LocalQueue fair sharing usage") {
-				gotLQUsageLog = true
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			var gotLQUsageLog bool
+			orderingLog := funcr.New(func(_, args string) {
+				if strings.Contains(args, "Comparing workloads by LocalQueue fair sharing usage") {
+					gotLQUsageLog = true
+				}
+			}, funcr.Options{Verbosity: 5})
+			slices.SortFunc(tc.candidates, func(a, b workload.Info) int {
+				return policy.CandidatesOrdering(orderingLog, features.Enabled(features.AdmissionFairSharing), &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
+			})
+			got := utilslices.Map(tc.candidates, func(c *workload.Info) workload.Reference {
+				return workload.Reference(c.Obj.Name)
+			})
+			if diff := cmp.Diff(tc.wantCandidates, got); diff != "" {
+				t.Errorf("Sorted with wrong order (-want,+got):\n%s", diff)
 			}
-		}, funcr.Options{Verbosity: 5})
-		slices.SortFunc(tc.candidates, func(a, b workload.Info) int {
-			return policy.CandidatesOrdering(orderingLog, features.Enabled(features.AdmissionFairSharing), &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
+			if gotLQUsageLog != tc.wantLQUsageLog {
+				t.Errorf("Logged LQ fair sharing usage comparison = %v, want %v", gotLQUsageLog, tc.wantLQUsageLog)
+			}
 		})
-		got := utilslices.Map(tc.candidates, func(c *workload.Info) workload.Reference {
-			return workload.Reference(c.Obj.Name)
-		})
-		if diff := cmp.Diff(tc.wantCandidates, got); diff != "" {
-			t.Errorf("Case %q sorted with wrong order (-want,+got):\n%s", name, diff)
-		}
-		if gotLQUsageLog != tc.wantLQUsageLog {
-			t.Errorf("Case %q logged LQ fair sharing usage comparison = %v, want %v", name, gotLQUsageLog, tc.wantLQUsageLog)
-		}
 	}
 }
 
