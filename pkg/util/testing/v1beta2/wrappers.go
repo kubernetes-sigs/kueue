@@ -1647,6 +1647,12 @@ func (p *PodSetAssignmentWrapper) Count(count int32) *PodSetAssignmentWrapper {
 	return p
 }
 
+// NoCount clears the count, which the API allows to be missing.
+func (p *PodSetAssignmentWrapper) NoCount() *PodSetAssignmentWrapper {
+	p.PodSetAssignment.Count = nil
+	return p
+}
+
 func (p *PodSetAssignmentWrapper) PartialPreemptionRetainedCount(count int32) *PodSetAssignmentWrapper {
 	p.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: &count}
 	return p

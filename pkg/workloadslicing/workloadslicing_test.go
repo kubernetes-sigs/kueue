@@ -930,9 +930,6 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		OwnerReference(testJobGVK, testJobObject.Name, "")
 
 	errTest := errors.New("test error")
-	// admissionWithoutCount has no assignment count, as for a workload admitted before the field was added.
-	admissionWithoutCount := utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "3").Obj()).Obj()
-	admissionWithoutCount.PodSetAssignments[0].Count = nil
 
 	tests := map[string]struct {
 		clnt                  client.Client
@@ -1008,7 +1005,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 						ResourceVersion("1").
 						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(admissionWithoutCount.DeepCopy(), now).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "3").NoCount().Obj()).Obj(), now).
 						AdmittedAt(true, now).
 						Obj()).
 					Build(),
@@ -1022,7 +1019,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-					ReserveQuotaAt(admissionWithoutCount.DeepCopy(), now).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "3").NoCount().Obj()).Obj(), now).
 					AdmittedAt(true, now).
 					Obj(),
 			},
