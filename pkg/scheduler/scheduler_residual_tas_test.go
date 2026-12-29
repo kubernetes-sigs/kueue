@@ -618,7 +618,7 @@ func unmanagedPodRestorationCases() map[string]tasScheduleForTASCase {
 	enabled.wantNewAssignments = map[workload.Reference]kueue.Admission{"default/train": trainAdmission}
 	enabled.wantInadmissibleLeft = map[kueue.ClusterQueueReference][]workload.Reference{"tas-other": {"default/follow-up"}}
 	enabled.wantEvents = append(slices.Clone(trainEvents),
-		utiltesting.MakeEventRecord("default", "follow-up", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj())
+		utiltesting.MakeEventRecord("default", "follow-up", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj())
 
 	disabled := test
 	disabled.featureGates = map[featuregate.Feature]bool{
