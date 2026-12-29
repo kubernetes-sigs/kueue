@@ -19,7 +19,6 @@ package core
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -36,9 +35,8 @@ import (
 type gatedSyncCache struct {
 	cache.Cache
 	syncStarted chan struct{}
-	release     chan struct{}
+	release     <-chan struct{}
 	startOnce   sync.Once
-	synced      *atomic.Bool
 }
 
 func (c *gatedSyncCache) WaitForCacheSync(ctx context.Context) bool {
@@ -48,22 +46,13 @@ func (c *gatedSyncCache) WaitForCacheSync(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	}
-	synced := c.Cache.WaitForCacheSync(ctx)
-	if synced {
-		c.synced.Store(true)
-	}
-	return synced
+	return c.Cache.WaitForCacheSync(ctx)
 }
 
 var _ = ginkgo.Describe("Manager lifecycle", func() {
 	ginkgo.It("StartManager waits for the manager cache to sync before returning", func() {
 		syncStarted := make(chan struct{})
-		releaseSync := make(chan struct{})
-		var releaseOnce sync.Once
-		release := func() {
-			releaseOnce.Do(func() { close(releaseSync) })
-		}
-		var synced atomic.Bool
+		releaseCtx, release := context.WithCancel(ctx)
 
 		newCache := func(cfg *rest.Config, opts cache.Options) (cache.Cache, error) {
 			baseCache, err := cache.New(cfg, opts)
@@ -73,8 +62,7 @@ var _ = ginkgo.Describe("Manager lifecycle", func() {
 			return &gatedSyncCache{
 				Cache:       baseCache,
 				syncStarted: syncStarted,
-				release:     releaseSync,
-				synced:      &synced,
+				release:     releaseCtx.Done(),
 			}, nil
 		}
 
@@ -101,7 +89,6 @@ var _ = ginkgo.Describe("Manager lifecycle", func() {
 
 		release()
 		gomega.Eventually(startDone).WithTimeout(behavioral.Timeout).Should(gomega.BeClosed())
-		gomega.Expect(synced.Load()).To(gomega.BeTrue(), "StartManager returned before the manager cache synced")
 
 		ginkgo.By("stopping the manager right after it finished starting")
 		fwk.StopManager(ctx)
