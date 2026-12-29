@@ -24,6 +24,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -212,7 +213,7 @@ func TestNoRealCandidate(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got, _ := noRealCandidate(ctx, tc.classes); got != tc.want {
+			if got, _ := noRealCandidate(ctx, tc.classes, features.Enabled(features.PartialPreemption)); got != tc.want {
 				t.Errorf("noRealCandidate() = %v, want %v", got, tc.want)
 			}
 		})
