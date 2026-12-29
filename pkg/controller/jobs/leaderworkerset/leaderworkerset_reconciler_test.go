@@ -24,7 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -39,9 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/component-base/featuregate"
-	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -3504,6 +3501,122 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
+		"should keep adopted pods gated if leaderworkerset is deleted": {
+			leaderWorkerSet: nil,
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod-adopted", testNS).
+					OwnerReference(testSTS, stsGVK).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(workloadName).
+					PrebuiltWorkloadAnnotation(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+				*testingjobspod.MakePod("pod-unadopted", testNS).
+					OwnerReference(testSTS, stsGVK).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod-adopted", testNS).
+					OwnerReference(testSTS, stsGVK).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(workloadName).
+					PrebuiltWorkloadAnnotation(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+				*testingjobspod.MakePod("pod-unadopted", testNS).
+					OwnerReference(testSTS, stsGVK).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Obj(),
+			},
+		},
+		"should keep adopted pods gated if statefulSet is deleted": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			statefulSets:    nil,
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(workloadName, testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
+							Obj()).
+					Priority(0).
+					Obj(),
+			},
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod-adopted", testNS).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(workloadName).
+					PrebuiltWorkloadAnnotation(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+				*testingjobspod.MakePod("pod-unadopted", testNS).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(workloadName, testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
+							Obj()).
+					Priority(0).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod-adopted", testNS).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(workloadName).
+					PrebuiltWorkloadAnnotation(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Gate(podconstants.SchedulingGateName, kueue.TopologySchedulingGate).
+					Obj(),
+				*testingjobspod.MakePod("pod-unadopted", testNS).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Obj(),
+			},
+		},
 		"should only ungate pods with matching suspended-by-parent annotation when leaderworkerset is deleted": {
 			leaderWorkerSet: nil,
 			pods: []corev1.Pod{
@@ -3954,102 +4067,5 @@ func TestSyncWorkload(t *testing.T) {
 func TestReconcilerDeletePredicate(t *testing.T) {
 	if !(&Reconciler{}).Delete(event.DeleteEvent{}) {
 		t.Error("Reconciler.Delete() = false, want true")
-	}
-}
-
-func TestStatefulSetHandler(t *testing.T) {
-	cases := map[string]struct {
-		ev           any
-		wantRequests []reconcile.Request
-	}{
-		"delete StatefulSet with LeaderWorkerSet label enqueues after batch period": {
-			ev: event.TypedDeleteEvent[*appsv1.StatefulSet]{
-				Object: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-			},
-			wantRequests: []reconcile.Request{{Namespace: testNS, Name: testLWS}},
-		},
-		"delete StatefulSet without LeaderWorkerSet label is ignored": {
-			ev: event.TypedDeleteEvent[*appsv1.StatefulSet]{
-				Object: statefulset.MakeStatefulSet(testSTS, testNS).Obj(),
-			},
-		},
-		"delete StatefulSet with empty LeaderWorkerSet label is ignored": {
-			ev: event.TypedDeleteEvent[*appsv1.StatefulSet]{
-				Object: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, "").
-					Obj(),
-			},
-		},
-		"create StatefulSet is ignored": {
-			ev: event.TypedCreateEvent[*appsv1.StatefulSet]{
-				Object: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-			},
-		},
-		"update StatefulSet is ignored": {
-			ev: event.TypedUpdateEvent[*appsv1.StatefulSet]{
-				ObjectOld: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-				ObjectNew: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-			},
-		},
-		"generic StatefulSet event is ignored": {
-			ev: event.TypedGenericEvent[*appsv1.StatefulSet]{
-				Object: statefulset.MakeStatefulSet(testSTS, testNS).
-					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
-					Obj(),
-			},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, _ := utiltesting.ContextWithLog(t)
-				clock := testingclock.NewFakeClock(time.Now())
-				q := workqueue.NewTypedRateLimitingQueueWithConfig(
-					workqueue.DefaultTypedControllerRateLimiter[reconcile.Request](),
-					workqueue.TypedRateLimitingQueueConfig[reconcile.Request]{Clock: clock},
-				)
-				defer q.ShutDown()
-
-				h := &lwsStatefulSetHandler{}
-				switch e := tc.ev.(type) {
-				case event.TypedCreateEvent[*appsv1.StatefulSet]:
-					h.Create(ctx, e, q)
-				case event.TypedUpdateEvent[*appsv1.StatefulSet]:
-					h.Update(ctx, e, q)
-				case event.TypedDeleteEvent[*appsv1.StatefulSet]:
-					h.Delete(ctx, e, q)
-				case event.TypedGenericEvent[*appsv1.StatefulSet]:
-					h.Generic(ctx, e, q)
-				default:
-					t.Fatalf("unexpected event type %T", tc.ev)
-				}
-				synctest.Wait()
-				if diff := cmp.Diff(0, q.Len()); diff != "" {
-					t.Fatalf("StatefulSet event was not batched (-want,+got):\n%s", diff)
-				}
-
-				clock.Step(kueueconstants.UpdatesBatchPeriod)
-				synctest.Wait()
-
-				var got []reconcile.Request
-				for q.Len() > 0 {
-					req, _ := q.Get()
-					got = append(got, req)
-					q.Done(req)
-				}
-				if diff := cmp.Diff(tc.wantRequests, got, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected reconcile requests (-want,+got):\n%s", diff)
-				}
-			})
-		})
 	}
 }

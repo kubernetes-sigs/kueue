@@ -46,7 +46,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -129,19 +128,17 @@ var _ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up LeaderWorkerSet reconciler")
 
-	b := builder.TypedControllerManagedBy[reconcile.Request](mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&leaderworkersetv1.LeaderWorkerSet{}, builder.WithPredicates(r)).
 		Named(controllerName).
 		Watches(&kueue.Workload{}, &lwsWorkloadHandler{}).
 		Watches(&corev1.Pod{}, &lwsPodHandler{}).
-		WatchesRawSource(source.TypedKind(mgr.GetCache(), &appsv1.StatefulSet{}, &lwsStatefulSetHandler{})).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "leaderworkerset-reconciler"),
 		})
 	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets/status,verbs=get;patch;update
 
@@ -163,7 +160,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if !lws.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	// Workload, Pod, StatefulSet and WorkloadPriorityClass events bypass the predicate.
+	// Workload, Pod and WorkloadPriorityClass events bypass the predicate.
 	managed, err := r.isManaged(ctx, lws)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("determining if LeaderWorkerSet is managed: %w", err)
@@ -621,8 +618,13 @@ func (r *Reconciler) reconcilePod(ctx context.Context, lws *leaderworkersetv1.Le
 	}
 	log.V(5).Info("Reconcile LeaderWorkerSet Pod")
 
-	// Kueue stops managing the Pods of a deleted LeaderWorkerSet or StatefulSet, so it releases them.
+	// Kueue stops managing unadopted Pods of a deleted LeaderWorkerSet or StatefulSet, so it releases them.
+	// Adopted Pods belong to a pod group managed by the pod controller and stay queued for their Workload.
 	if lws == nil || sts == nil {
+		if pod.Labels[constants.ManagedByKueueLabelKey] == constants.ManagedByKueueLabelValue {
+			log.V(5).Info("Skipped ungating adopted LeaderWorkerSet Pod")
+			return nil
+		}
 		var ungated bool
 		err := clientutil.Patch(ctx, r.client, pod, func() (bool, error) {
 			ungated = utilstatefulset.UngatePod(pod)
@@ -723,7 +725,7 @@ func (r *Reconciler) Update(e event.UpdateEvent) bool {
 	return r.handle(e.ObjectNew)
 }
 
-// Delete requeues a deleted LeaderWorkerSet, so that the Pods it leaves
+// Delete requeues a deleted LeaderWorkerSet so that unadopted Pods it leaves
 // behind, for example after a delete with --cascade=orphan, are released.
 func (r *Reconciler) Delete(event.DeleteEvent) bool {
 	return true
@@ -846,40 +848,6 @@ func (h *lwsPodHandler) enqueue(ctx context.Context, obj client.Object, q workqu
 	q.AddAfter(
 		reconcile.Request{
 			Namespace: pod.Namespace,
-			Name:      lwsName,
-		},
-		constants.UpdatesBatchPeriod,
-	)
-}
-
-// lwsStatefulSetHandler watches for StatefulSet delete events and triggers
-// reconciliation of the owning LeaderWorkerSet so orphaned gated Pods are released.
-type lwsStatefulSetHandler struct{}
-
-var _ handler.TypedEventHandler[*appsv1.StatefulSet, reconcile.Request] = (*lwsStatefulSetHandler)(nil)
-
-func (h *lwsStatefulSetHandler) Create(_ context.Context, _ event.TypedCreateEvent[*appsv1.StatefulSet], _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-}
-
-func (h *lwsStatefulSetHandler) Update(_ context.Context, _ event.TypedUpdateEvent[*appsv1.StatefulSet], _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-}
-
-func (h *lwsStatefulSetHandler) Generic(_ context.Context, _ event.TypedGenericEvent[*appsv1.StatefulSet], _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-}
-
-func (h *lwsStatefulSetHandler) Delete(ctx context.Context, e event.TypedDeleteEvent[*appsv1.StatefulSet], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	lwsName := e.Object.Labels[leaderworkersetv1.SetNameLabelKey]
-	if lwsName == "" {
-		return
-	}
-
-	ctrl.LoggerFrom(ctx).V(4).Info("Queueing reconcile for owning LeaderWorkerSet of deleted StatefulSet",
-		"statefulSet", klog.KObj(e.Object),
-		"leaderWorkerSet", klog.KRef(e.Object.Namespace, lwsName),
-	)
-	q.AddAfter(
-		reconcile.Request{
-			Namespace: e.Object.Namespace,
 			Name:      lwsName,
 		},
 		constants.UpdatesBatchPeriod,
