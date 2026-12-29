@@ -1181,6 +1181,23 @@ var _ = ginkgo.Describe("MultiKueue Job connection loss and restart", ginkgo.Lab
 
 	ginkgo.It("Should retry an admitted workload when the MultiKueueCluster of the admitting worker is deleted but still listed in the MultiKueueConfig", framework.SlowSpec, func() {
 		keys := admitJobsAndAgeAdmissionCheck(f.managerNs.Name, f.managerLq.Name, f.managerCq.Name, f.multiKueueAC.Name, 1)
+		jobKey := types.NamespacedName{Name: "job-0", Namespace: f.managerNs.Name}
+
+		ginkgo.By("marking the worker2 Job active and waiting for the status to be copied to the manager Job", func() {
+			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteJob := &batchv1.Job{}
+				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, jobKey, remoteJob)).To(gomega.Succeed())
+				remoteJob.Status.StartTime = &startTime
+				remoteJob.Status.Active = 1
+				g.Expect(worker2TestCluster.client.Status().Update(worker2TestCluster.ctx, remoteJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerJob := &batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, managerJob)).To(gomega.Succeed())
+				g.Expect(managerJob.Status.Active).To(gomega.Equal(int32(1)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
 
 		baseRetryCounts := admissionCheckRetryCounts(keys, f.multiKueueAC.Name)
 
@@ -1188,8 +1205,16 @@ var _ = ginkgo.Describe("MultiKueue Job connection loss and restart", ginkgo.Lab
 			behavioral.ExpectObjectToBeDeleted(managerTestCluster.ctx, managerTestCluster.client, f.workerCluster2, true)
 		})
 
-		ginkgo.By("the workload is retried so it can be dispatched again", func() {
+		ginkgo.By("the workload is retried, resets the manager Job status, and releases its quota", func() {
 			expectEventuallyRetriedSince(baseRetryCounts, f.multiKueueAC.Name, testingWorkerLostTimeout*4)
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerJob := &batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, managerJob)).To(gomega.Succeed())
+				g.Expect(managerJob.Status.Active).To(gomega.BeZero())
+				wl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, keys[0], wl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeFalse())
+			}, testingWorkerLostTimeout*4, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 
