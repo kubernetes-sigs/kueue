@@ -665,74 +665,106 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 			})
 		})
 
-		ginkgo.When("Admission check status is written with server-side apply", func() {
-			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadRequestUseMergePatch, false)
-			})
+		ginkgo.It("Should clear PodSetUpdates when a ready check retries after a topology timeout", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadRequestUseMergePatch, false)
+			ginkgo.By("Setting the quota reservation and making the buffer fit")
+			admission.PodSetAssignments[0].DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStatePending)
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			setCapacityBufferFitsExistingCapacity(bufferKey)
 
-			ginkgo.It("Should clear PodSetUpdates when a ready check retries after a topology timeout", func() {
-				admission.PodSetAssignments[0].DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStatePending)
-				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
-				setCapacityBufferFitsExistingCapacity(bufferKey)
+			ginkgo.By("Checking the ready admission check has PodSetUpdates")
+			readyWl := &kueue.Workload{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, readyWl)).To(gomega.Succeed())
+				g.Expect(workload.HasTopologyAssignmentsPending(readyWl)).To(gomega.BeTrue())
+				admitted := apimeta.FindStatusCondition(readyWl.Status.Conditions, kueue.WorkloadAdmitted)
+				g.Expect(admitted).NotTo(gomega.BeNil())
+				g.Expect(admitted.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(admitted.Reason).To(gomega.Equal(kueue.WorkloadAdmittedReasonPendingDelayedTopologyRequests))
+				g.Expect(readyWl.Status.AdmissionChecks).To(gomega.HaveLen(1))
+				check := readyWl.Status.AdmissionChecks[0]
+				g.Expect(check.Name).To(gomega.Equal(kueue.AdmissionCheckReference(ac.Name)))
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
+				g.Expect(check.PodSetUpdates).To(gomega.Equal([]kueue.PodSetUpdate{{
+					Name:        "trainer",
+					Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
+				}}))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				readyWl := &kueue.Workload{}
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, wlKey, readyWl)).To(gomega.Succeed())
-					g.Expect(workload.HasTopologyAssignmentsPending(readyWl)).To(gomega.BeTrue())
-					admitted := apimeta.FindStatusCondition(readyWl.Status.Conditions, kueue.WorkloadAdmitted)
-					g.Expect(admitted).NotTo(gomega.BeNil())
-					g.Expect(admitted.Status).To(gomega.Equal(metav1.ConditionFalse))
-					g.Expect(admitted.Reason).To(gomega.Equal(kueue.WorkloadAdmittedReasonPendingDelayedTopologyRequests))
-					g.Expect(readyWl.Status.AdmissionChecks).To(gomega.HaveLen(1))
-					check := readyWl.Status.AdmissionChecks[0]
-					g.Expect(check.Name).To(gomega.Equal(kueue.AdmissionCheckReference(ac.Name)))
-					g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
-					g.Expect(check.PodSetUpdates).To(gomega.Equal([]kueue.PodSetUpdate{{
-						Name:        "trainer",
-						Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
-					}}))
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			ginkgo.By("Shortening the topology timeout and observing Retry")
+			// Observe Retry before the workload controller resets it to Pending.
+			watchClient, ok := k8sClient.(client.WithWatch)
+			gomega.Expect(ok).To(gomega.BeTrue(), "k8sClient must implement client.WithWatch")
+			watcher, err := watchClient.Watch(ctx, &kueue.WorkloadList{},
+				client.InNamespace(wlKey.Namespace),
+				client.MatchingFields{"metadata.name": wlKey.Name},
+				&client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: readyWl.ResourceVersion}},
+			)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			defer watcher.Stop()
 
-				// Observe Retry before the workload controller resets it to Pending.
-				watchClient, ok := k8sClient.(client.WithWatch)
-				gomega.Expect(ok).To(gomega.BeTrue(), "k8sClient must implement client.WithWatch")
-				watcher, err := watchClient.Watch(ctx, &kueue.WorkloadList{},
-					client.InNamespace(wlKey.Namespace),
-					client.MatchingFields{"metadata.name": wlKey.Name},
-					&client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: readyWl.ResourceVersion}},
-				)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				defer watcher.Stop()
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cbc), cbc)).To(gomega.Succeed())
+				cbc.Spec.TimeoutSeconds = new(int32(1))
+				g.Expect(k8sClient.Update(ctx, cbc)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cbc), cbc)).To(gomega.Succeed())
-					cbc.Spec.TimeoutSeconds = new(int32(1))
-					g.Expect(k8sClient.Update(ctx, cbc)).To(gomega.Succeed())
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-				timer := time.NewTimer(behavioral.Timeout)
-				defer timer.Stop()
-				for {
-					select {
-					case event, open := <-watcher.ResultChan():
-						gomega.Expect(open).To(gomega.BeTrue(), "workload watch closed before Retry")
-						gomega.Expect(event.Type).NotTo(gomega.Equal(watch.Error), "workload watch error: %v", event.Object)
-						updatedWl, ok := event.Object.(*kueue.Workload)
-						if !ok {
-							continue
-						}
-						for _, check := range updatedWl.Status.AdmissionChecks {
-							if check.Name == kueue.AdmissionCheckReference(ac.Name) && check.State == kueue.CheckStateRetry {
-								gomega.Expect(check.Message).To(gomega.Equal("the topology was not assigned within 1s after the check became Ready"))
-								gomega.Expect(check.PodSetUpdates).To(gomega.BeEmpty())
-								return
-							}
-						}
-					case <-timer.C:
-						ginkgo.Fail("CapacityBuffer admission check did not transition from Ready to Retry")
+			timer := time.NewTimer(behavioral.Timeout)
+			defer timer.Stop()
+			for {
+				select {
+				case event, open := <-watcher.ResultChan():
+					gomega.Expect(open).To(gomega.BeTrue(), "workload watch closed before Retry")
+					gomega.Expect(event.Type).NotTo(gomega.Equal(watch.Error), "workload watch error: %v", event.Object)
+					updatedWl, ok := event.Object.(*kueue.Workload)
+					if !ok {
+						continue
 					}
+					for _, check := range updatedWl.Status.AdmissionChecks {
+						if check.Name == kueue.AdmissionCheckReference(ac.Name) && check.State == kueue.CheckStateRetry {
+							gomega.Expect(check.Message).To(gomega.Equal("the topology was not assigned within 1s after the check became Ready"))
+							gomega.Expect(check.PodSetUpdates).To(gomega.BeEmpty())
+							return
+						}
+					}
+				case <-timer.C:
+					ginkgo.Fail("CapacityBuffer admission check did not transition from Ready to Retry")
 				}
-			})
+			}
+		})
+
+		ginkgo.It("Should clear PodSetUpdates when a ready CapacityBuffer check is evicted", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadRequestUseMergePatch, false)
+			ginkgo.By("Setting the quota reservation and making the buffer fit")
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			setCapacityBufferFitsExistingCapacity(bufferKey)
+
+			ginkgo.By("Checking the ready admission check has PodSetUpdates")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				g.Expect(wl.Status.AdmissionChecks).To(gomega.HaveLen(1))
+				check := wl.Status.AdmissionChecks[0]
+				g.Expect(check.Name).To(gomega.Equal(kueue.AdmissionCheckReference(ac.Name)))
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
+				g.Expect(check.PodSetUpdates).NotTo(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Deactivating the workload")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				wl.Spec.Active = new(false)
+				g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that eviction resets the check without PodSetUpdates")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				g.Expect(wl.Status.AdmissionChecks).To(gomega.HaveLen(1))
+				check := wl.Status.AdmissionChecks[0]
+				g.Expect(check.Name).To(gomega.Equal(kueue.AdmissionCheckReference(ac.Name)))
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+				g.Expect(check.PodSetUpdates).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.When("The config has a timeout", func() {

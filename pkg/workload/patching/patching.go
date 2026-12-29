@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -182,7 +181,6 @@ type patchStatusOptions struct {
 	StrictApply             bool
 	RetryOnConflictForPatch bool
 	ForceApply              bool
-	ClearPodSetUpdates      []kueue.AdmissionCheckReference
 }
 
 // defaultPatchStatusOptions returns a new patchStatusOptions instance configured with default settings.
@@ -246,14 +244,6 @@ func WithForceApply() PatchStatusOption {
 	}
 }
 
-// WithClearPodSetUpdatesOnApply explicitly clears PodSetUpdates for the listed
-// checks when the apply patch omits an empty list. Merge patches are unchanged.
-func WithClearPodSetUpdatesOnApply(checks ...kueue.AdmissionCheckReference) PatchStatusOption {
-	return func(o *patchStatusOptions) {
-		o.ClearPodSetUpdates = append(o.ClearPodSetUpdates, checks...)
-	}
-}
-
 func convertPatchStatusOptions(options []PatchStatusOption) *patchStatusOptions {
 	opts := defaultPatchStatusOptions()
 	for _, opt := range options {
@@ -265,7 +255,7 @@ func convertPatchStatusOptions(options []PatchStatusOption) *patchStatusOptions 
 // applyWorkloadStatus applies the status carried by wlPatch with Server-Side Apply and refreshes
 // wl with the object returned by the API server. That response is decoded on top of wlPatch, so
 // that fields the API server leaves out keep the value the update function set.
-func applyWorkloadStatus(ctx context.Context, c client.Client, wlPatch, wl *kueue.Workload, owner client.FieldOwner, clearUpdates []kueue.AdmissionCheckReference) error {
+func applyWorkloadStatus(ctx context.Context, c client.Client, wlPatch, wl *kueue.Workload, owner client.FieldOwner) error {
 	request, err := json.Marshal(wlPatch)
 	if err != nil {
 		return fmt.Errorf("failed to marshal workload status: %w", err)
@@ -274,26 +264,28 @@ func applyWorkloadStatus(ctx context.Context, c client.Client, wlPatch, wl *kueu
 	if err := json.Unmarshal(request, wlPatchContent); err != nil {
 		return fmt.Errorf("failed to unmarshal workload status: %w", err)
 	}
-	if len(clearUpdates) > 0 {
-		// An omitted field remains in the API server if another manager still
-		// owns it. Emit an empty list only for checks explicitly being cleared.
-		checks, found, err := unstructured.NestedSlice(wlPatchContent.Object, "status", "admissionChecks")
-		if err != nil {
-			return err
-		}
-		changed := false
+	// An omitted field remains in the API server if another manager still owns it.
+	// Emit an empty list for transmitted checks whose updates were cleared.
+	checks, found, err := unstructured.NestedSlice(wlPatchContent.Object, "status", "admissionChecks")
+	if err != nil {
+		return err
+	}
+	if found {
+		cleared := false
 		for _, rawCheck := range checks {
 			check, ok := rawCheck.(map[string]any)
 			if !ok {
 				continue
 			}
 			name, _ := check["name"].(string)
-			if _, hasUpdates := check["podSetUpdates"]; !hasUpdates && slices.Contains(clearUpdates, kueue.AdmissionCheckReference(name)) {
+			desired := admissioncheck.FindAdmissionCheck(wlPatch.Status.AdmissionChecks, kueue.AdmissionCheckReference(name))
+			old := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, kueue.AdmissionCheckReference(name))
+			if desired != nil && len(desired.PodSetUpdates) == 0 && old != nil && len(old.PodSetUpdates) > 0 {
 				check["podSetUpdates"] = []any{}
-				changed = true
+				cleared = true
 			}
 		}
-		if found && changed {
+		if cleared {
 			if err := unstructured.SetNestedSlice(wlPatchContent.Object, checks, "status", "admissionChecks"); err != nil {
 				return err
 			}
@@ -338,7 +330,7 @@ func patchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner
 	if updated, err := update(wlCopy); err != nil || !updated {
 		return err
 	}
-	return applyWorkloadStatus(ctx, c, wlCopy, wl, owner, opts.ClearPodSetUpdates)
+	return applyWorkloadStatus(ctx, c, wlCopy, wl, owner)
 }
 
 func PatchStatus(ctx context.Context, c client.Client, wl *kueue.Workload, owner client.FieldOwner, update UpdateFunc, options ...PatchStatusOption) error {

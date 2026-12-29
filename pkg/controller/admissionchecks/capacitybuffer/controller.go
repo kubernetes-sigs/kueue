@@ -316,7 +316,6 @@ func (c *Controller) syncPendingCheck(
 
 func (c *Controller) syncCheckStates(ctx context.Context, wl *kueue.Workload, current map[kueue.AdmissionCheckReference]*kueue.AdmissionCheckState, newStates []kueue.AdmissionCheckState) error {
 	changed := make([]kueue.AdmissionCheckState, 0, len(newStates))
-	var clearUpdates []kueue.AdmissionCheckReference
 	for _, s := range newStates {
 		old := current[s.Name]
 		if old.State != s.State {
@@ -326,9 +325,6 @@ func (c *Controller) syncCheckStates(ctx context.Context, wl *kueue.Workload, cu
 		}
 		if old.State != s.State || old.Message != s.Message {
 			changed = append(changed, s)
-			if len(old.PodSetUpdates) > 0 && len(s.PodSetUpdates) == 0 {
-				clearUpdates = append(clearUpdates, s.Name)
-			}
 		}
 	}
 	if len(changed) == 0 {
@@ -346,7 +342,7 @@ func (c *Controller) syncCheckStates(ctx context.Context, wl *kueue.Workload, cu
 			workloadpatching.SetAdmissionCheckState(&wlPatch.Status.AdmissionChecks, s, c.clock)
 		}
 		return true, nil
-	}, workloadpatching.WithClearPodSetUpdatesOnApply(clearUpdates...))
+	})
 	if err != nil {
 		return err
 	}

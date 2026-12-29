@@ -273,7 +273,6 @@ func TestPatchStatus(t *testing.T) {
 				wl.Status.AdmissionChecks = []kueue.AdmissionCheckState{clearedCheck, keepCheck}
 				return true, nil
 			},
-			opts:   []PatchStatusOption{WithClearPodSetUpdatesOnApply(clearCheck.Name)},
 			wantWl: baseWl.Clone().ResourceVersion("3").AdmissionChecks(clearedCheck, keepCheck).Obj(),
 		},
 		"update returns true": {
