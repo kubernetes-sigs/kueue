@@ -356,6 +356,12 @@ func replacementTarget(wl *kueue.Workload) *workload.Reference {
 //   - When no non-evicted admitted workload exists, the newest non-evicted
 //     workload is kept
 //   - Evicted workloads are always finished (they hold quota that must be released)
+//
+// Do not use it for prebuilt Workloads, as on MultiKueue workers. Their slices
+// mirror the manager's, so replacements can be pending in a chain (A <- B <- C).
+// While A holds quota and is not evicted, this function finishes C, the newest
+// one, as OutOfSync, and the manager then finishes its own C while the job
+// still runs. FinishReplacedWorkloadSlices is the narrower path for them.
 func normalizeActiveSlices(
 	ctx context.Context,
 	clnt client.Client,
