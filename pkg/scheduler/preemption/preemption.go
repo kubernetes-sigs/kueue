@@ -184,7 +184,22 @@ func (ps *PreemptionStrategy) UnpreemptWorkload(wlKey workload.Reference) {
 }
 
 func (ps *PreemptionStrategy) MayFit() bool {
-	return workloadQuotaFits(ps.pCtx, ps.allowBorrowing)
+	if !workloadQuotaFits(ps.pCtx, ps.allowBorrowing) {
+		return false
+	}
+	if ps.fillBackVerify == nil {
+		return true
+	}
+	// The deep integration planner decides which targets to reprieve with
+	// MayFit, so check the currently preempted targets here as well.
+	var targets []*Target
+	for wlKey, t := range ps.targetsByKey {
+		if _, inSnapshot := t.WorkloadCq.Workloads[wlKey]; !inSnapshot {
+			targets = append(targets, t)
+		}
+	}
+	valid, _ := ps.fillBackVerify(targets)
+	return valid
 }
 
 // Reset restores any workloads still preempted in the strategy back to the snapshot.

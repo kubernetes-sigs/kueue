@@ -269,7 +269,7 @@ The values you can put in the `preemptionStrategies` list are:
   As a result, the strategy chooses to first preempt workloads with the lowest priority and
   newest start time within the target ClusterQueue.
 - `ReclaimOnly`: Only preempt a Workload to reclaim nominal quota (rule S1 in
-  [KEP-1714](https://sigs.k8s.io/kueue/keps/1714-fair-sharing#choosing-workloads-from-clusterqueues-for-preemption)).
+  [KEP-1714](https://sigs.k8s.io/kueue/keps/1714-fair-sharing#choosing-clusterqueues-to-preempt-from)).
   A Workload in another ClusterQueue is only preempted if AlmostLCA(preemptor, target), with the
   preemptor Workload admitted, stays within its nominal quota, and every cohort and ClusterQueue on
   the path from AlmostLCA(target, preemptor) down to the target's ClusterQueue is borrowing; a

@@ -1296,6 +1296,8 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 	now := time.Now()
 	cases := map[string]struct {
 		enableFairSharing bool
+		reclaimOnly       bool
+		cohorts           []*kueue.Cohort
 		// featureGates overrides the gates this test sets for the case.
 		featureGates          map[featuregate.Feature]bool
 		cqs                   []*kueue.ClusterQueue
@@ -1533,6 +1535,77 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			wantPreemptionTargets: nil,
 			wantMode:              flavorassigner.Preempt,
 		},
+		// Preempting t1 alone would free enough quota, but the preemptor's
+		// cohort would still be borrowing. s1 must stay preempted to make
+		// preempting t1 valid.
+		"ReclaimOnly: keeps the closer target that makes preempting a farther one valid": {
+			enableFairSharing: true,
+			reclaimOnly:       true,
+			featureGates: map[featuregate.Feature]bool{
+				features.FairSharingReclaimOnly: true,
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+					Cohort("cohort-c").
+					Preemption(kueue.ClusterQueuePreemption{
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
+						Resource(corev1.ResourceCPU, "10").
+						Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("s").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+					Cohort("cohort-c").
+					Preemption(kueue.ClusterQueuePreemption{
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
+						Resource(corev1.ResourceCPU, "0").
+						Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+					Cohort("root").
+					Preemption(kueue.ClusterQueuePreemption{
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
+						Resource(corev1.ResourceCPU, "2").
+						Obj()).
+					Obj(),
+			},
+			admittedWorkloads: []*kueue.Workload{
+				makeAdmittedWorkload("s1", "s", 10, "4", testNode1, now),
+				makeAdmittedWorkload("t1", "t", 10, "6", testNode2, now),
+			},
+			incomingCPU: "8",
+			simulationSteps: []simulationStep{
+				{
+					podPlacements: simulator.PodPlacements{
+						podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
+					},
+				},
+			},
+			wantCalls: []scheduleWorkloadCall{
+				{
+					consumedCandidates: []workload.Reference{
+						workload.NewReference(testNamespace, "s1"),
+						workload.NewReference(testNamespace, "t1"),
+					},
+				},
+			},
+			wantPreemptionTargets: []workload.Reference{
+				workload.NewReference(testNamespace, "s1"),
+				workload.NewReference(testNamespace, "t1"),
+			},
+			wantMode: flavorassigner.Preempt,
+		},
 	}
 
 	for name, tc := range cases {
@@ -1565,6 +1638,11 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 					}).
 					Ready().
 					Obj())
+			}
+			for _, cohort := range tc.cohorts {
+				if err := cache.AddOrUpdateCohort(cohort); err != nil {
+					t.Fatalf("adding Cohort %q: %v", cohort.Name, err)
+				}
 			}
 			for _, cq := range tc.cqs {
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
@@ -1601,6 +1679,9 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			if tc.enableFairSharing {
 				fsConfig = &configapi.FairSharing{}
 			}
+			if tc.reclaimOnly {
+				fsConfig.PreemptionStrategies = []configapi.PreemptionStrategy{configapi.ReclaimOnly}
+			}
 			preemptor := preemption.New(
 				utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, fsConfig, false,
 				clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil,
@@ -1610,6 +1691,9 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 				preemption.NewOracle(preemptor, snapshot), nil,
 				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
 			)
+			if tc.reclaimOnly {
+				assigner.WithFairSharingReclaimOnly(true)
+			}
 			initialAssignment := assigner.AssignFlavors(ctx, log, nil)
 			if gotMode := initialAssignment.RepresentativeMode(); gotMode != flavorassigner.Preempt {
 				t.Fatalf("AssignFlavors() mode = %v, want %v", gotMode, flavorassigner.Preempt)
