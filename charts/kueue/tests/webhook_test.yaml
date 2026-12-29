@@ -117,6 +117,21 @@ tests:
           path: webhooks[?(@.name == "vpod.kb.io")].namespaceSelector
         documentIndex: 1
 
+  - it: should not set the objectSelector on the StatefulSet scale webhook
+    set:
+      integrationWebhooks:
+        objectSelector:
+          matchExpressions:
+            - key: kueue.x-k8s.io/queue-name
+              operator: Exists
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "vstatefulsetscale.kb.io")].objectSelector
+        documentIndex: 1
+      - exists:
+          path: webhooks[?(@.name == "vstatefulsetscale.kb.io")].namespaceSelector
+        documentIndex: 1
+
   - it: should render without an objectSelector when integrationWebhooks is null
     set:
       integrationWebhooks: null

@@ -1432,10 +1432,6 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
-    objectSelector:
-      {{- toYaml . | nindent 6 }}
-    {{- end }}
     rules:
       - apiGroups:
           - apps

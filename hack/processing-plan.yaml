@@ -316,7 +316,7 @@ files:
             {{- toYaml . | nindent 6 }}
           {{- end }}
         onFileCondition: '.kind == "ValidatingWebhookConfiguration" or .kind == "MutatingWebhookConfiguration"'
-        onItemCondition: '.rules[0].apiGroups[0] != "kueue.x-k8s.io" and .rules[0].resources[0] != "pods"'
+        onItemCondition: '.rules[0].apiGroups[0] != "kueue.x-k8s.io" and .rules[0].resources[0] != "pods" and .rules[0].resources[0] != "statefulsets/scale"'
       - type: INSERT_TEXT
         key: .webhooks.[].name
         value: |
