@@ -868,11 +868,15 @@ func (r *variantReconciler) syncAdmissionStatus(
 		if parentVariant == nil {
 			return nil
 		}
-		log.V(3).Info("Syncing topology assignments", "variant", klog.KObj(parentVariant))
+		var updated bool
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			return syncTopologyAssignments(wl, parentVariant), nil
+			updated = syncTopologyAssignments(wl, parentVariant)
+			return updated, nil
 		}); err != nil {
 			return client.IgnoreNotFound(err)
+		}
+		if updated {
+			log.V(3).Info("Synced topology assignments to the parent", "variant", klog.KObj(parentVariant))
 		}
 
 	case admittedVariant == nil && !workload.IsAdmitted(parent):

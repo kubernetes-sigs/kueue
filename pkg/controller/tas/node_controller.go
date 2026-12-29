@@ -51,6 +51,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/core"
+	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -338,6 +339,17 @@ func groupPodsByWorkload(pods []corev1.Pod) map[types.NamespacedName][]*corev1.P
 	return result
 }
 
+// podOwnerKey returns the key of the workload that the pods of wl are annotated with.
+// The pods of a ConcurrentAdmission Variant are annotated with its parent.
+func podOwnerKey(wl *kueue.Workload) types.NamespacedName {
+	if features.Enabled(features.ConcurrentAdmission) {
+		if parent := concurrentadmission.GetParentWorkloadName(wl); parent != "" {
+			return types.NamespacedName{Namespace: wl.Namespace, Name: parent}
+		}
+	}
+	return client.ObjectKeyFromObject(wl)
+}
+
 // withoutCompletedWorkloads returns the keys of the workloads that still need the
 // failed node, leaving out those whose pod indexes assigned to the node have all
 // completed. The Node object is gone or not reporting readiness, so the pods are
@@ -351,7 +363,7 @@ func (r *nodeReconciler) withoutCompletedWorkloads(ctx context.Context, hostname
 	for i := range workloads {
 		wl := &workloads[i]
 		wlKey := client.ObjectKeyFromObject(wl)
-		if !allAssignedPodsSucceeded(wl, hostname, podsByWorkload[wlKey]) {
+		if !allAssignedPodsSucceeded(wl, hostname, podsByWorkload[podOwnerKey(wl)]) {
 			result.Insert(wlKey)
 		}
 	}
@@ -399,7 +411,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 	node *corev1.Node,
 	wlKey types.NamespacedName,
 	wl *kueue.Workload,
-	nodeSelectorAssignedPods []*corev1.Pod,
+	nodeSelectorPodsByWorkload map[types.NamespacedName][]*corev1.Pod,
 ) (workloadHealthCheck, error) {
 	if err := r.client.Get(ctx, wlKey, wl); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -415,7 +427,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 	case !hasTASAssignment:
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
 		// of the topology assignment, catch and fail the stray pod.
-		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
+		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorPodsByWorkload[wlKey])}, nil
 	case !ready:
 		if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
@@ -439,7 +451,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 	}
 	// The node is NotReady or has taints the workload does not tolerate permanently,
 	// so its health depends on whether its pods on the node are still progressing.
-	return r.checkPodsOnNode(ctx, node, wl, nodeSelectorAssignedPods)
+	return r.checkPodsOnNode(ctx, node, wl, nodeSelectorPodsByWorkload)
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -495,7 +507,7 @@ func (r *nodeReconciler) checkPodsOnNode(
 	ctx context.Context,
 	node *corev1.Node,
 	wl *kueue.Workload,
-	nodeSelectorAssignedPods []*corev1.Pod,
+	nodeSelectorPodsByWorkload map[types.NamespacedName][]*corev1.Pod,
 ) (workloadHealthCheck, error) {
 	boundPods, err := r.listPodsOnNode(ctx, wl, node.Name)
 	if err != nil {
@@ -503,10 +515,12 @@ func (r *nodeReconciler) checkPodsOnNode(
 	}
 	status := workloadUnhealthy
 	if hasProgressingPods(boundPods) ||
-		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, utiltas.NodeHostname(node), nodeSelectorAssignedPods)) {
+		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, utiltas.NodeHostname(node), nodeSelectorPodsByWorkload[podOwnerKey(wl)])) {
 		status = workloadHealthy
 	}
-	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
+	// The pods of a ConcurrentAdmission Variant are terminated through its parent only.
+	podsToTerminate := getPodsToTerminate(nodeSelectorPodsByWorkload[client.ObjectKeyFromObject(wl)])
+	return workloadHealthCheck{status: status, podsToTerminate: podsToTerminate}, nil
 }
 
 // podIndex identifies a pod index within a PodSet of the workload.
@@ -705,6 +719,9 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 		// not held in the scheduler cache, so it cannot get a replacement in the second pass.
 		if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsParent(&wl) {
 			wlLog.V(3).Info("Skipping the ConcurrentAdmission parent; the node is replaced through its admitted Variant")
+			if workload.IsEvicted(&wl) {
+				evictedWorkloads.Insert(wlKey)
+			}
 			continue
 		}
 		// evict workload when workload already has a different node marked for replacement
@@ -714,7 +731,9 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			continue
 		}
 		if evictedNow || workload.IsEvicted(&wl) {
-			evictedWorkloads.Insert(wlKey)
+			// The parent of an evicted Variant is evicted by the concurrent-admission
+			// controller, so its pods must be left alone too.
+			evictedWorkloads.Insert(wlKey, podOwnerKey(&wl))
 			continue
 		}
 		if err := r.addUnhealthyNode(ctx, &wl, nodeName); err != nil {
@@ -746,13 +765,19 @@ func (r *nodeReconciler) reconcileWorkloadsOnNode(
 
 	for wlKey := range allTASWorkloads {
 		var wl kueue.Workload
-		result, err := r.getWorkloadStatus(ctx, nodeName, node, wlKey, &wl, nodeSelectorPodsByWorkload[wlKey])
+		result, err := r.getWorkloadStatus(ctx, nodeName, node, wlKey, &wl, nodeSelectorPodsByWorkload)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 
 		if len(result.podsToTerminate) > 0 {
-			podsToTerminateMap[wlKey] = result.podsToTerminate
+			evicting, err := r.isEvictedThroughVariant(ctx, &wl)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if !evicting {
+				podsToTerminateMap[wlKey] = result.podsToTerminate
+			}
 		}
 
 		switch result.status {
@@ -788,6 +813,22 @@ func (r *nodeReconciler) reconcileWorkloadsOnNode(
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// isEvictedThroughVariant reports whether wl is a ConcurrentAdmission parent that is about
+// to be evicted, because its Variant is evicted and still holds the quota reservation.
+func (r *nodeReconciler) isEvictedThroughVariant(ctx context.Context, wl *kueue.Workload) (bool, error) {
+	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsParent(wl) {
+		return false, nil
+	}
+	var variants kueue.WorkloadList
+	if err := r.client.List(ctx, &variants, client.InNamespace(wl.Namespace),
+		client.MatchingFields{coreindexer.OwnerReferenceUID: string(wl.UID)}); err != nil {
+		return false, fmt.Errorf("listing variants of workload %s: %w", klog.KObj(wl), err)
+	}
+	return slices.ContainsFunc(variants.Items, func(v kueue.Workload) bool {
+		return workload.IsEvicted(&v) && workload.HasQuotaReservation(&v)
+	}), nil
 }
 
 func (r *nodeReconciler) markPodsFailed(ctx context.Context, pods []*corev1.Pod) error {
