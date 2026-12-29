@@ -276,6 +276,12 @@ func (j *JobWrapper) SuccessPolicy(policy *batchv1.SuccessPolicy) *JobWrapper {
 	return j
 }
 
+// PodFailurePolicy sets the podFailurePolicy
+func (j *JobWrapper) PodFailurePolicy(policy *batchv1.PodFailurePolicy) *JobWrapper {
+	j.Spec.PodFailurePolicy = policy
+	return j
+}
+
 // Scheduling sets the workload-aware scheduling configuration
 func (j *JobWrapper) Scheduling(scheduling *batchv1.JobSchedulingConfiguration) *JobWrapper {
 	j.Spec.Scheduling = scheduling

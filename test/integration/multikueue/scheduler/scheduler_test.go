@@ -372,16 +372,16 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			SetAnnotation(apiconstants.ElasticJobAnnotation, "true").
 			SetAnnotation(apiconstants.PartialPreemptionAnnotation, "true").
 			PodAnnotation(apiconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
-			Obj()
-		victimJob.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{
-			Rules: []batchv1.PodFailurePolicyRule{{
-				Action: batchv1.PodFailurePolicyActionIgnore,
-				OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
-					Type:   corev1.DisruptionTarget,
-					Status: corev1.ConditionTrue,
+			PodFailurePolicy(&batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{{
+					Action: batchv1.PodFailurePolicyActionIgnore,
+					OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
+						Type:   corev1.DisruptionTarget,
+						Status: corev1.ConditionTrue,
+					}},
 				}},
-			}},
-		}
+			}).
+			Obj()
 		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, victimJob)
 
 		createdVictim := &batchv1.Job{}
@@ -479,16 +479,16 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			SetAnnotation(apiconstants.ElasticJobAnnotation, "true").
 			SetAnnotation(apiconstants.PartialPreemptionAnnotation, "true").
 			PodAnnotation(apiconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
-			Obj()
-		victimJob.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{
-			Rules: []batchv1.PodFailurePolicyRule{{
-				Action: batchv1.PodFailurePolicyActionIgnore,
-				OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
-					Type:   corev1.DisruptionTarget,
-					Status: corev1.ConditionTrue,
+			PodFailurePolicy(&batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{{
+					Action: batchv1.PodFailurePolicyActionIgnore,
+					OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
+						Type:   corev1.DisruptionTarget,
+						Status: corev1.ConditionTrue,
+					}},
 				}},
-			}},
-		}
+			}).
+			Obj()
 		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, victimJob)
 
 		createdVictim := &batchv1.Job{}
