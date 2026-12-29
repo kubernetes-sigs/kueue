@@ -484,13 +484,15 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	var startWatcherCallbacks []func()
 
 	// Nothing reads the opened watches before markConnected, and a watch delivers its first event only
-	// to a reader or a Stop call. Stop them if the attempt fails, so that they do not stay open.
+	// to a reader or a Stop call. If the attempt fails, stop them and the remote cache, so that their
+	// requests do not stay open until the next attempt.
 	var openedWatches []watch.Interface
 	attemptSucceeded := false
 	defer func() {
 		if attemptSucceeded {
 			return
 		}
+		rc.StopWatchers()
 		for _, w := range openedWatches {
 			w.Stop()
 		}
@@ -537,8 +539,6 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	}
 	if features.Enabled(features.DQOMultiKueueCapacityProvider) {
 		if err := rc.startQueueWatchers(watchCtx, rc.establishTimeout()); err != nil {
-			// Stop the remote cache now, so that its requests do not stay open until the next attempt.
-			rc.StopWatchers()
 			return false, rc.increaseFailedConnAttempt(), err
 		}
 	}

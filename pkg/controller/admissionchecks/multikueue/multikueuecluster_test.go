@@ -1190,13 +1190,16 @@ func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, obj cli
 }
 
 func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
+	errWorkloadWatch := errors.New("workload watch failed")
 	cases := map[string]struct {
 		neverSyncs         client.Object
+		workloadWatchErr   error
 		wantErr            error
 		wantRetryAfter     *time.Duration
 		wantConnected      bool
 		wantFailedAttempts uint
 		wantWatchStopped   bool
+		wantCacheStopped   bool
 	}{
 		"queue caches sync": {
 			wantConnected: true,
@@ -1207,6 +1210,7 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			wantRetryAfter:     new(retryAfter(1)),
 			wantFailedAttempts: 1,
 			wantWatchStopped:   true,
+			wantCacheStopped:   true,
 		},
 		"LocalQueue cache never syncs": {
 			neverSyncs:         &kueue.LocalQueue{},
@@ -1214,6 +1218,14 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			wantRetryAfter:     new(retryAfter(1)),
 			wantFailedAttempts: 1,
 			wantWatchStopped:   true,
+			wantCacheStopped:   true,
+		},
+		"Workload watch fails": {
+			workloadWatchErr:   errWorkloadWatch,
+			wantErr:            errWorkloadWatch,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantCacheStopped:   true,
 		},
 	}
 
@@ -1232,6 +1244,9 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 				cacheDone = builderCtx.Done()
 				remoteClient := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
 					Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+						if tc.workloadWatchErr != nil {
+							return nil, tc.workloadWatchErr
+						}
 						return workloadWatch, nil
 					},
 				}).Build()
@@ -1270,12 +1285,14 @@ func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
 			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
 				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
 			}
-			if tc.neverSyncs != nil {
-				select {
-				case <-cacheDone:
-				default:
-					t.Error("the remote cache was not stopped")
-				}
+			cacheStopped := false
+			select {
+			case <-cacheDone:
+				cacheStopped = true
+			default:
+			}
+			if cacheStopped != tc.wantCacheStopped {
+				t.Errorf("remote cache stopped: want %v, got %v", tc.wantCacheStopped, cacheStopped)
 			}
 		})
 	}
