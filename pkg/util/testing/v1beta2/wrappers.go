@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	capacitybufferv1beta1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	inventoryv1alpha2 "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -2018,6 +2019,54 @@ func (pr *ProvisioningRequestWrapper) WithParameter(key string, value autoscalin
 	}
 	pr.Spec.Parameters[key] = value
 	return pr
+}
+
+// CapacityBufferWrapper wraps a CapacityBuffer.
+type CapacityBufferWrapper struct {
+	capacitybufferv1beta1.CapacityBuffer
+}
+
+// MakeCapacityBuffer creates a wrapper for a CapacityBuffer.
+func MakeCapacityBuffer(name, ns string) *CapacityBufferWrapper {
+	return &CapacityBufferWrapper{capacitybufferv1beta1.CapacityBuffer{
+		Name:      name,
+		Namespace: ns,
+	}}
+}
+
+func (cb *CapacityBufferWrapper) Label(k, v string) *CapacityBufferWrapper {
+	if cb.Labels == nil {
+		cb.Labels = make(map[string]string)
+	}
+	cb.Labels[k] = v
+	return cb
+}
+
+func (cb *CapacityBufferWrapper) Annotation(k, v string) *CapacityBufferWrapper {
+	if cb.Annotations == nil {
+		cb.Annotations = make(map[string]string)
+	}
+	cb.Annotations[k] = v
+	return cb
+}
+
+func (cb *CapacityBufferWrapper) OwnerReference(gvk schema.GroupVersionKind, name, uid string) *CapacityBufferWrapper {
+	AppendOwnerReference(&cb.CapacityBuffer, gvk, name, uid, new(true), new(true))
+	return cb
+}
+
+func (cb *CapacityBufferWrapper) Condition(condition metav1.Condition) *CapacityBufferWrapper {
+	cb.Status.Conditions = append(cb.Status.Conditions, condition)
+	return cb
+}
+
+func (cb *CapacityBufferWrapper) Creation(t time.Time) *CapacityBufferWrapper {
+	cb.CreationTimestamp = metav1.NewTime(t)
+	return cb
+}
+
+func (cb *CapacityBufferWrapper) Obj() *capacitybufferv1beta1.CapacityBuffer {
+	return &cb.CapacityBuffer
 }
 
 type ClusterProfileWrapper struct {
