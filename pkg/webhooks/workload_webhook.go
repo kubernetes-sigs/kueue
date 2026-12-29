@@ -738,7 +738,8 @@ func validateTASSliceSize(tr *kueue.PodSetTopologyRequest, path *field.Path) fie
 // Preserve unchanged grouping and slicing fields on update so disabling the gate
 // does not prevent existing Workloads from updating status or removing finalizers.
 func validateTASGroupedPodSetSlicing(tr, oldTR *kueue.PodSetTopologyRequest, path *field.Path) field.ErrorList {
-	if features.Enabled(features.TASGroupedPodSetSlicing) || tr == nil || tr.PodSetGroupName == nil {
+	if !features.Enabled(features.TopologyAwareScheduling) || features.Enabled(features.TASGroupedPodSetSlicing) ||
+		tr == nil || tr.PodSetGroupName == nil {
 		return nil
 	}
 	if tr.PodSetSliceRequiredTopology == nil && tr.PodSetSliceSize == nil && len(tr.PodsetSliceRequiredTopologyConstraints) == 0 {
