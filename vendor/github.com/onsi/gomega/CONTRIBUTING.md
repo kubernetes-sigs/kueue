@@ -5,7 +5,7 @@ Your contributions to Gomega are essential for its long-term maintenance and imp
 - Please **open an issue first** - describe what problem you are trying to solve and give the community a forum for input and feedback ahead of investing time in writing code!
 - Ensure adequate test coverage:
     - Make sure to add appropriate unit tests
-    - Please run all tests locally (`make test` runs the suites as two concurrent `ginkgo` lanes sharing a budget of `TEST_PROCS` procs - lower it with `make test TEST_PROCS=8` - and `make test-race` runs them all with `--race`) and make sure they go green before submitting the PR
+    - Please run all tests locally (`make test` runs the suites as the `test` plan in `.ginkgo/plans.jsonc`, scaled to your machine - set the total procs with `make test TEST_PROCS=8` - and `make test-race` runs the `race` plan) and make sure they go green before submitting the PR
     - Please run following linter locally `go vet ./...` and make sure output does not contain any warnings
 - Update the documentation.  In addition to standard `godoc` comments Gomega has extensive documentation on the `gh-pages` branch.  If relevant, please submit a docs PR to that branch alongside your code PR.
 
