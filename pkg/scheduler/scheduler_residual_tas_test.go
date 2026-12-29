@@ -23,11 +23,14 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/component-base/featuregate"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -35,7 +38,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
-	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -409,10 +411,9 @@ func TestMultiVictimPreemptionWithResidualTASPods(t *testing.T) {
 	}
 }
 
-func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
+func unmanagedPodPreemptionCases() map[string]tasScheduleForTASCase {
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	const rack = "example.com/rack"
-	features.SetFeatureGateDuringTest(t, features.PartialAdmission, true)
 	type testCase struct {
 		priority                  int32
 		workloadName              string
@@ -424,7 +425,8 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 		resolvedPriority          *int32
 		priorityClass             *schedulingv1.PriorityClass
 		disableResidualAccounting bool
-		wantNodeCounts            map[string]int32
+		otherAssignment           *utiltestingapi.PodSetAssignmentWrapper
+		wantPendingReason         string
 	}
 	namedClass := utiltesting.MakePriorityClass("training").PriorityValue(100).Obj()
 	nonPreemptingClass := namedClass.DeepCopy()
@@ -435,122 +437,115 @@ func TestTASAdmissionWithUnmanagedPodPreemption(t *testing.T) {
 		"pod with a workload reference":           {priority: -50, workloadName: "old", count: 2, quota: "8"},
 		"preemption disabled":                     {priority: -50, policy: new(corev1.PreemptNever), count: 2, quota: "8"},
 		"cannot place entire job":                 {priority: -50, count: 3, quota: "12"},
-		"insufficient quota":                      {priority: -50, count: 2, quota: "4"},
+		"insufficient quota":                      {priority: -50, count: 2, quota: "4", wantPendingReason: kueue.WorkloadQuotaReservedReasonExceedsMaxQuota},
 		"named priority class allows preemption":  {count: 2, quota: "8", priorityClass: namedClass, wantFit: true},
 		"named priority class forbids preemption": {count: 2, quota: "8", priorityClass: nonPreemptingClass},
 	}
 	cases["same priority unmanaged pod with residual accounting disabled"] = testCase{
 		count: 2, quota: "8", wantFit: true, disableResidualAccounting: true,
-		wantNodeCounts: map[string]int32{"a": 1, "b": 1},
 	}
 	zeroCount := utiltestingapi.MakePodSet("empty", 0).Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
 	zeroCount.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
-	cases["zero-count PodSet cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: zeroCount}
+	cases["zero-count PodSet cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: zeroCount,
+		otherAssignment: utiltestingapi.MakePodSetAssignment("empty").Count(0).Assignment(gpu, "unmanaged-preemption-gpu", "0"),
+	}
 	reducible := utiltestingapi.MakePodSet("reducible", 1).SetMinimumCount(0).Request(corev1.ResourceCPU, "2").Obj()
 	reducible.Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
-	cases["PodSet reduced to zero cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: reducible}
+	cases["PodSet reduced to zero cannot veto preemption"] = testCase{priority: -50, count: 2, quota: "8", wantFit: true, otherPodSet: reducible,
+		otherAssignment: utiltestingapi.MakePodSetAssignment("reducible").Count(0).Assignment(corev1.ResourceCPU, "cpu", "0"),
+	}
 	cases["non-TAS launcher needs no topology assignment"] = testCase{
 		priority: -50, count: 2, quota: "8", wantFit: true,
-		otherPodSet: utiltestingapi.MakePodSet("launcher", 1).Request(corev1.ResourceCPU, "1").Obj(),
+		otherPodSet:     utiltestingapi.MakePodSet("launcher", 1).Request(corev1.ResourceCPU, "1").Obj(),
+		otherAssignment: utiltestingapi.MakePodSetAssignment("launcher").Assignment(corev1.ResourceCPU, "cpu", "1"),
 	}
 	cases["resolved Pod priority takes precedence over the current default"] = testCase{
 		priority: 0, count: 2, quota: "8", resolvedPriority: new(int32(0)),
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, !tc.disableResidualAccounting)
-			ctx, log := utiltesting.ContextWithLog(t)
-			cl := utiltesting.NewFakeClient()
-			switch {
-			case tc.priorityClass != nil:
-				cl = utiltesting.NewFakeClient(tc.priorityClass)
-			case tc.resolvedPriority != nil:
-				pc := utiltesting.MakePriorityClass("default").PriorityValue(100).Obj()
-				pc.GlobalDefault = true
-				cl = utiltesting.NewFakeClient(pc)
-			}
-			cache := schdcache.New(cl)
-			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("cpu").Obj())
-			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(rack, corev1.LabelHostname).Obj())
-			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").TopologyName("topology").Obj())
-			for _, node := range []string{"a", "b"} {
-				cache.TASCache().SyncNode(testingnode.MakeNode(node).
-					Label(rack, "rack-1").Label(corev1.LabelHostname, node).
-					StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).
-					Ready().Obj())
-			}
-			cq := utiltestingapi.MakeClusterQueue("cq").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(gpu, tc.quota).Obj()).
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("cpu").Resource(corev1.ResourceCPU, "1").Obj()).Obj()
-			if err := cache.AddClusterQueue(ctx, cq); err != nil {
-				t.Fatalf("adding ClusterQueue: %v", err)
-			}
-			pod := testingpod.MakePod("verify", "outside").
-				NodeName("a").Request(gpu, "4").Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj()
-			pod.Spec.Priority = &tc.priority
-			if tc.workloadName != "" {
-				pod.Annotations[kueue.WorkloadAnnotation] = tc.workloadName
-			}
-			cache.TASCache().UpdateTASPodUsage(pod, log)
-
-			podSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
-				Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
-			podSet.Template.Spec.PreemptionPolicy = tc.policy
-			podSet.Template.Spec.Priority = tc.resolvedPriority
-			if tc.priorityClass != nil {
-				podSet.Template.Spec.PriorityClassName = tc.priorityClass.Name
-			}
-			podSets := []kueue.PodSet{*podSet}
-			if tc.otherPodSet != nil {
-				podSets = append(podSets, *tc.otherPodSet)
-			}
-			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("train", "ns").PodSets(podSets...).Obj())
-			wl.ClusterQueue = "cq"
-			snap, err := cache.Snapshot(ctx)
-			if err != nil {
-				t.Fatalf("snapshot: %v", err)
-			}
-			s := New(nil, cache, cl, &utiltesting.EventRecorder{})
-			plan, err := s.computeAssignmentPlan(ctx, log, wl, snap)
-			if err != nil {
-				t.Fatalf("assignment plan: %v", err)
-			}
-			if got := plan.CanFit(); got != tc.wantFit {
-				t.Fatalf("CanFit() = %t, want %t: %s", got, tc.wantFit, plan.Assignment.Message())
-			}
-			if want := tc.wantFit && !tc.disableResidualAccounting; plan.Assignment.NeedsUnmanagedPodPreemption != want {
-				t.Errorf("NeedsUnmanagedPodPreemption = %t, want %t", plan.Assignment.NeedsUnmanagedPodPreemption, want)
-			}
-			if tc.wantNodeCounts != nil {
-				placement := plan.Assignment.PodSetAssignmentByName(podSet.Name).TopologyAssignment
-				if diff := cmp.Diff(tc.wantNodeCounts, utiltas.NodePodCounts(placement)); diff != "" {
-					t.Errorf("Pod counts by node (-want,+got):\n%s", diff)
-				}
-			}
-			if len(plan.PreemptionTargets) != 0 {
-				t.Errorf("expected no Kueue preemption targets, got %v", plan.PreemptionTargets)
-			}
-			if tc.wantFit {
-				cqSnapshot := snap.ClusterQueue(wl.ClusterQueue)
-				e := entry{Info: *wl, assignment: *plan.Assignment, clusterQueueSnapshot: cqSnapshot}
-				fits, err := s.updateAssignmentIfNeeded(ctx, log, &e, snap, cqSnapshot, preemption.PreemptedWorkloads{})
-				if err != nil || !fits {
-					t.Fatalf("admission recheck: fits=%t, error=%v", fits, err)
-				}
-				// With residual accounting enabled, the next check must still
-				// see the unmanaged Pod's usage after the simulation.
-				blocked := wl.Obj.DeepCopy()
-				blocked.Spec.PodSets[0].Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
-				blockedInfo := workload.NewInfo(log, blocked)
-				blockedInfo.ClusterQueue = wl.ClusterQueue
-				next, err := s.computeAssignmentPlan(ctx, log, blockedInfo, snap)
-				if err != nil {
-					t.Fatalf("assignment after simulation: %v", err)
-				}
-				if got := next.CanFit(); got != tc.disableResidualAccounting {
-					t.Errorf("CanFit() with PreemptNever = %t, want %t", got, tc.disableResidualAccounting)
-				}
-			}
-		})
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("a").Label(rack, "rack-1").Label(corev1.LabelHostname, "a").
+			StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
+		*testingnode.MakeNode("b").Label(rack, "rack-1").Label(corev1.LabelHostname, "b").
+			StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj(),
 	}
+	levels := []string{rack, corev1.LabelHostname}
+	topology := utiltestingapi.MakeTopology("unmanaged-preemption").Levels(levels...).Obj()
+	gpuFlavor := utiltestingapi.MakeResourceFlavor("unmanaged-preemption-gpu").TopologyName(topology.Name).Obj()
+	cpuFlavor := utiltestingapi.MakeResourceFlavor("cpu").Obj()
+	result := make(map[string]tasScheduleForTASCase, len(cases))
+	for name, tc := range cases {
+		pod := testingpod.MakePod("verify", "default").UID("verify").
+			NodeName("a").Request(gpu, "4").StatusPhase(corev1.PodRunning).
+			Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj()
+		pod.Spec.Priority = &tc.priority
+		if tc.workloadName != "" {
+			pod.Annotations[kueue.WorkloadAnnotation] = tc.workloadName
+		}
+		podSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
+			Request(gpu, "4").RequiredTopologyRequest(rack).Obj()
+		podSet.Template.Spec.PreemptionPolicy = tc.policy
+		podSet.Template.Spec.Priority = tc.resolvedPriority
+		var objects []client.Object
+		switch {
+		case tc.priorityClass != nil:
+			podSet.Template.Spec.PriorityClassName = tc.priorityClass.Name
+			objects = append(objects, tc.priorityClass)
+		case tc.resolvedPriority != nil:
+			pc := utiltesting.MakePriorityClass("default").PriorityValue(100).Obj()
+			pc.GlobalDefault = true
+			objects = append(objects, pc)
+		}
+		podSets := []kueue.PodSet{*podSet}
+		if tc.otherPodSet != nil {
+			podSets = append(podSets, *tc.otherPodSet)
+		}
+		test := tasScheduleForTASCase{
+			nodes:           nodes,
+			tasPods:         []corev1.Pod{*pod},
+			topologies:      []kueue.Topology{*topology},
+			resourceFlavors: []kueue.ResourceFlavor{*gpuFlavor, *cpuFlavor},
+			clusterQueues: []kueue.ClusterQueue{*utiltestingapi.MakeClusterQueue("tas-main").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(gpuFlavor.Name).Resource(gpu, tc.quota).Obj()).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(cpuFlavor.Name).Resource(corev1.ResourceCPU, "1").Obj()).Obj()},
+			workloads: []kueue.Workload{*utiltestingapi.MakeWorkload("train", "default").Queue("tas-main").PodSets(podSets...).Obj()},
+			objects:   objects,
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialAdmission:         true,
+				features.TASResidualPodAccounting: !tc.disableResidualAccounting,
+			},
+			eventCmpOpts: cmp.Options{cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")},
+		}
+		if tc.wantFit {
+			assignments := []kueue.PodSetAssignment{utiltestingapi.MakePodSetAssignment(podSet.Name).
+				Count(2).Assignment(gpu, kueue.ResourceFlavorReference(gpuFlavor.Name), "8").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"a"}, 1).Obj()).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b"}, 1).Obj()).Obj()).Obj()}
+			if tc.otherAssignment != nil {
+				assignments = append(assignments, tc.otherAssignment.Obj())
+			}
+			test.wantNewAssignments = map[workload.Reference]kueue.Admission{
+				"default/train": *utiltestingapi.MakeAdmission("tas-main").PodSets(assignments...).Obj(),
+			}
+			test.wantEvents = []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "train", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "train", "Admitted", corev1.EventTypeNormal).Obj(),
+			}
+			if tc.otherAssignment != nil && *tc.otherAssignment.Obj().Count == 0 {
+				test.wantEvents = append(test.wantEvents,
+					utiltesting.MakeEventRecord("default", "train", "ZeroCountFlavorFallback", corev1.EventTypeWarning).Obj())
+			}
+		} else {
+			reason := tc.wantPendingReason
+			if reason == "" {
+				reason = kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed
+			}
+			test.wantInadmissibleLeft = map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/train"}}
+			test.wantEvents = []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "train", reason, corev1.EventTypeWarning).Obj(),
+			}
+		}
+		result["unmanaged Pod preemption: "+name] = test
+	}
+	return result
 }

@@ -1520,6 +1520,34 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 			})
 
+			ginkgo.It("admits a higher-priority workload while a lower-priority unmanaged TAS Pod remains bound", func() {
+				priorityClass := utiltesting.MakePriorityClass("tas-high-priority").PriorityValue(100).Obj()
+				behavioral.MustCreate(ctx, k8sClient, priorityClass)
+				ginkgo.DeferCleanup(func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, priorityClass, true)
+				})
+
+				pod := testingpod.MakePod("unmanaged-pod", ns.Name).
+					NodeName("node1").TerminationGracePeriod(0).Request(corev1.ResourceCPU, "1").
+					Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod)
+				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
+				expectPhysicalNodeCapacity("0", "2")
+
+				wl := utiltestingapi.MakeWorkload("high-priority", ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).Priority(priorityClass.Value).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						PriorityClass(priorityClass.Name).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+				gomega.Expect(pod.Spec.NodeName).To(gomega.Equal("node1"))
+				gomega.Expect(pod.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+				gomega.Expect(pod.DeletionTimestamp).To(gomega.BeNil())
+			})
+
 			ginkgo.It("uses reservation-only accounting when residual Pod accounting is disabled", func() {
 				oldWl := utiltestingapi.MakeWorkload("old-wl", ns.Name).
 					Queue("local-queue").Request(corev1.ResourceCPU, "1").Obj()
