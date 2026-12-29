@@ -209,7 +209,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 			DefaultNamespace().
 			AllNamespaces(o.AllNamespaces).
 			FieldSelectorParam(fmt.Sprintf("metadata.name=%s", o.forName)).
-			ResourceTypeOrNameArgs(true, o.forGVK.Kind).
+			ResourceTypeOrNameArgs(true, fullyQualifiedKind(o.forGVK)).
 			ContinueOnError().
 			Latest().
 			Flatten().

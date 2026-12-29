@@ -227,7 +227,7 @@ func (o *PodOptions) getForObjectInfos(clientGetter clientgetter.ClientGetter) (
 		DefaultNamespace().
 		AllNamespaces(o.AllNamespaces).
 		FieldSelectorParam(fmt.Sprintf("metadata.name=%s", o.ForName)).
-		ResourceTypeOrNameArgs(true, o.ForGVK.Kind).
+		ResourceTypeOrNameArgs(true, fullyQualifiedKind(o.ForGVK)).
 		ContinueOnError().
 		Latest().
 		Flatten().
