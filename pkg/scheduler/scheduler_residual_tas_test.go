@@ -19,6 +19,7 @@ package scheduler
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -547,5 +548,97 @@ func unmanagedPodPreemptionCases() map[string]tasScheduleForTASCase {
 		}
 		result["unmanaged Pod preemption: "+name] = test
 	}
+	maps.Copy(result, unmanagedPodRestorationCases())
 	return result
+}
+
+func unmanagedPodRestorationCases() map[string]tasScheduleForTASCase {
+	const (
+		gpu           = corev1.ResourceName("nvidia.com/gpu")
+		flavor        = "unmanaged-preemption-gpu"
+		trainNodes    = "example.com/train"
+		followUpNodes = "example.com/follow-up"
+		topology      = "unmanaged-preemption"
+	)
+	levels := []string{corev1.LabelHostname}
+	node := testingnode.MakeNode("a").Ready().
+		StatusAllocatable(corev1.ResourceList{gpu: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")})
+	unmanaged := testingpod.MakePod("outside-a", "default").UID("outside-a").NodeName("a").
+		Request(gpu, "4").StatusPhase(corev1.PodRunning).
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true")
+	train := utiltestingapi.MakeWorkload("train", "default").Queue("tas-main").Priority(100).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(gpu, "4").
+			UnconstrainedTopologyRequest().NodeSelector(map[string]string{trainNodes: "true"}).Obj()).Obj()
+	train.Spec.PodSets[0].Template.Spec.Priority = new(int32(100))
+	followUp := utiltestingapi.MakeWorkload("follow-up", "default").Queue("tas-other").Priority(0).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(gpu, "4").
+			UnconstrainedTopologyRequest().NodeSelector(map[string]string{followUpNodes: "true"}).Obj()).Obj()
+	followUp.Spec.PodSets[0].Template.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+
+	test := tasScheduleForTASCase{
+		nodes: []corev1.Node{
+			*node.Clone().Label(corev1.LabelHostname, "a").Label(trainNodes, "true").Obj(),
+			*node.Clone().Name("b").Label(corev1.LabelHostname, "b").Label(followUpNodes, "true").Obj(),
+			*node.Clone().Name("c").Label(corev1.LabelHostname, "c").Label(trainNodes, "true").Label(followUpNodes, "true").Obj(),
+		},
+		tasPods: []corev1.Pod{
+			*unmanaged.Obj(),
+			*unmanaged.Clone().Name("outside-b").UID("outside-b").NodeName("b").Obj(),
+		},
+		topologies:      []kueue.Topology{*utiltestingapi.MakeTopology(topology).Levels(levels...).Obj()},
+		resourceFlavors: []kueue.ResourceFlavor{*utiltestingapi.MakeResourceFlavor(flavor).TopologyName(topology).Obj()},
+		clusterQueues: []kueue.ClusterQueue{
+			*utiltestingapi.MakeClusterQueue("tas-main").ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).Resource(gpu, "8").Obj()).Obj(),
+			*utiltestingapi.MakeClusterQueue("tas-other").ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).Resource(gpu, "4").Obj()).Obj(),
+		},
+		workloads: []kueue.Workload{*train, *followUp},
+		eventCmpOpts: cmp.Options{
+			cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message"),
+			cmpopts.SortSlices(utiltesting.SortEvents),
+		},
+	}
+	trainAdmission := *utiltestingapi.MakeAdmission("tas-main").PodSets(
+		utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Assignment(gpu, flavor, "8").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment(levels).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"a"}, 1).Obj()).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"c"}, 1).Obj()).Obj()).Obj(),
+	).Obj()
+	trainEvents := []utiltesting.EventRecord{
+		utiltesting.MakeEventRecord("default", "train", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+		utiltesting.MakeEventRecord("default", "train", "Admitted", corev1.EventTypeNormal).Obj(),
+	}
+
+	// The follow-up initially fits on c. Once train takes c, it must
+	// recompute against the restored usage on b in the same cycle.
+	enabled := test
+	enabled.featureGates = map[featuregate.Feature]bool{
+		features.TASResidualPodAccounting:                    true,
+		features.TASRecomputeAssignmentWithinSchedulingCycle: true,
+	}
+	enabled.wantNewAssignments = map[workload.Reference]kueue.Admission{"default/train": trainAdmission}
+	enabled.wantInadmissibleLeft = map[kueue.ClusterQueueReference][]workload.Reference{"tas-other": {"default/follow-up"}}
+	enabled.wantEvents = append(slices.Clone(trainEvents),
+		utiltesting.MakeEventRecord("default", "follow-up", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj())
+
+	disabled := test
+	disabled.featureGates = map[featuregate.Feature]bool{
+		features.TASResidualPodAccounting:                    false,
+		features.TASRecomputeAssignmentWithinSchedulingCycle: true,
+	}
+	disabled.wantNewAssignments = map[workload.Reference]kueue.Admission{
+		"default/train": trainAdmission,
+		"default/follow-up": *utiltestingapi.MakeAdmission("tas-other").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(gpu, flavor, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(levels).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b"}, 1).Obj()).Obj()).Obj(),
+		).Obj(),
+	}
+	disabled.wantEvents = append(slices.Clone(trainEvents),
+		utiltesting.MakeEventRecord("default", "follow-up", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+		utiltesting.MakeEventRecord("default", "follow-up", "Admitted", corev1.EventTypeNormal).Obj(),
+	)
+	return map[string]tasScheduleForTASCase{
+		"unmanaged Pod preemption: restores usage before the next workload":       enabled,
+		"unmanaged Pod preemption: ignores usage when residual accounting is off": disabled,
+	}
 }

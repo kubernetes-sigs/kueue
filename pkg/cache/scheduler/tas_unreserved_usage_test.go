@@ -812,9 +812,9 @@ func TestTASPodBecomingAnUnmanagedPreemptionCandidateNotifiesNode(t *testing.T) 
 	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
 	cache := &nonTasUsageCache{}
 	log := logr.Discard()
-	pod := makePod("pod", "ns", "node-a", "1")
-	pod.Annotations = map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"}
-	pod.Labels = map[string]string{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue}
+	pod := testingpod.MakePod("pod", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+		Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).Obj()
 	cache.updateTAS(pod, log)
 
 	delete(pod.Labels, constants.ManagedByKueueLabelKey)
