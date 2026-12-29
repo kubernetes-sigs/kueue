@@ -61,6 +61,21 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 	log := log.FromContext(ctx)
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	preTASMode := asgn.RepresentativeMode()
+	var opts assignment.PlannerOptions
+	for _, option := range options {
+		option(&opts)
+	}
+
+	var simulatedUnmanagedPodPreemption bool
+	if preTASMode == flavorassigner.Preempt {
+		// Keep the simulation for the rest of the plan: the preemption targets,
+		// and the topology assignment that reserves capacity when there are
+		// none, both assume kube-scheduler can preempt these Pods.
+		if revert, ok := p.simulateUnmanagedTASPodPreemptionForQuotaPreemption(ctx, asgn, opts.Client); ok {
+			defer revert()
+			simulatedUnmanagedPodPreemption = true
+		}
+	}
 
 	if asgn.RepresentativeMode() != flavorassigner.NoFit {
 		p.assigner.AssignTopology(ctx, log, asgn, p.topologyOpts()...)
@@ -68,23 +83,46 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 
 	arm := asgn.RepresentativeMode()
 	if arm != flavorassigner.Fit && p.deferForResidualTASPods(ctx, asgn, preTASMode) {
+		asgn.NeedsUnmanagedPodPreemption = simulatedUnmanagedPodPreemption
 		return assignment.Plan{Assignment: asgn}
 	}
 
 	if arm != flavorassigner.Fit && preTASMode == flavorassigner.Fit {
-		var opts assignment.PlannerOptions
-		for _, option := range options {
-			option(&opts)
-		}
-		if opts.Client != nil && p.fitAfterUnmanagedPodPreemption(ctx, asgn, opts.Client) {
+		if opts.Client != nil && (p.fitAfterUnmanagedPodPreemption(ctx, asgn, opts.Client) ||
+			p.deferForResidualAndUnmanagedTASPods(ctx, asgn, opts.Client)) {
 			return assignment.Plan{Assignment: asgn}
 		}
 	}
 
 	if arm == flavorassigner.Preempt {
-		strategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *asgn, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
-		faPreemptionTargets := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
+		getTargets := func() []*preemption.Target {
+			strategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *asgn, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
+			return p.preemptor.GetTargetsWithStrategy(ctx, strategies)
+		}
+		faPreemptionTargets := getTargets()
+		if len(faPreemptionTargets) == 0 && !simulatedUnmanagedPodPreemption && len(p.placeableTASRequests(ctx, cq, asgn)) > 0 {
+			// The topology may fit only after both Kueue and kube-scheduler preempt,
+			// for example when a Workload that cannot be preempted holds the rest of
+			// the domain.
+			if revert, ok := p.simulateUnmanagedTASPodPreemption(ctx, asgn, opts.Client); ok {
+				// As above, waiting for residual Pods comes before more evictions.
+				if p.deferForResidualTASPods(ctx, asgn, preTASMode) {
+					defer revert()
+					asgn.NeedsUnmanagedPodPreemption = true
+					return assignment.Plan{Assignment: asgn}
+				}
+				if faPreemptionTargets = getTargets(); len(faPreemptionTargets) > 0 {
+					defer revert()
+					simulatedUnmanagedPodPreemption = true
+				} else {
+					// Reserve capacity as if the unmanaged Pods stay.
+					revert()
+				}
+			}
+		}
 		if len(faPreemptionTargets) > 0 {
+			// The admission recheck must omit the same unmanaged Pods.
+			asgn.NeedsUnmanagedPodPreemption = simulatedUnmanagedPodPreemption
 			p.updateAssignmentForTAS(ctx, cq, asgn, faPreemptionTargets)
 			return assignment.Plan{Assignment: asgn, PreemptionTargets: faPreemptionTargets}
 		}
@@ -161,6 +199,74 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	return true
 }
 
+// placeableTASRequests returns the Workload's TAS requests, or none when there
+// are none or a PodSet already failed for a reason topology cannot fix.
+func (p *nativePlanner) placeableTASRequests(ctx context.Context, cq *schdcache.ClusterQueueSnapshot, asgn *flavorassigner.Assignment) schdcache.WorkloadTASRequests {
+	for i := range asgn.PodSets {
+		if asgn.PodSets[i].Status.IsError() {
+			return nil
+		}
+	}
+	return asgn.WorkloadsTopologyRequests(log.FromContext(ctx), p.wl, cq)
+}
+
+// canSimulateUnmanagedTASPodPreemption is a cheap check that unmanaged Pods
+// may be omitted at all, before any topology search.
+func (p *nativePlanner) canSimulateUnmanagedTASPodPreemption(cl client.Client) bool {
+	return cl != nil && features.Enabled(features.TASResidualPodAccounting) && features.Enabled(features.TopologyAwareScheduling) &&
+		!workload.HasUnhealthyNodes(p.wl.Obj) && p.snapshot.HasUnmanagedTASPodCandidates()
+}
+
+// simulateUnmanagedTASPodPreemption omits eligible lower-priority unmanaged
+// Pods from the snapshot. The caller must call the returned function to
+// restore the snapshot.
+func (p *nativePlanner) simulateUnmanagedTASPodPreemption(ctx context.Context, asgn *flavorassigner.Assignment, cl client.Client) (func(), bool) {
+	if !p.canSimulateUnmanagedTASPodPreemption(cl) {
+		return nil, false
+	}
+	revert, found := p.snapshot.SimulateUnmanagedTASPodPreemption(ctx, log.FromContext(ctx), p.wl.Obj, asgn.PodSetCounts(), cl)
+	if !found {
+		revert()
+		return nil, false
+	}
+	return revert, true
+}
+
+// simulateUnmanagedTASPodPreemptionForQuotaPreemption omits eligible lower-priority
+// unmanaged Pods from the snapshot when the Workload needs quota preemption and
+// does not fit the topology even if all Workloads were preempted, but would
+// fit without those Pods. The caller must call the returned function to
+// restore the snapshot.
+func (p *nativePlanner) simulateUnmanagedTASPodPreemptionForQuotaPreemption(ctx context.Context, asgn *flavorassigner.Assignment, cl client.Client) (func(), bool) {
+	// Checking for candidates first keeps the extra topology search off the
+	// common path, where no unmanaged Pods hold capacity.
+	if !p.canSimulateUnmanagedTASPodPreemption(cl) {
+		return nil, false
+	}
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	tasRequests := p.placeableTASRequests(ctx, cq, asgn)
+	if len(tasRequests) == 0 {
+		return nil, false
+	}
+	fitsIfAllPreempted := func() bool {
+		result := asgn.FindTopologyAssignments(ctx, cq, tasRequests,
+			p.topologyOpts(schdcache.WithSimulateEmpty(true), schdcache.WithWorkloadInfo(p.wl))...)
+		return result.Failure() == nil
+	}
+	if fitsIfAllPreempted() {
+		return nil, false
+	}
+	revert, ok := p.simulateUnmanagedTASPodPreemption(ctx, asgn, cl)
+	if !ok {
+		return nil, false
+	}
+	if !fitsIfAllPreempted() {
+		revert()
+		return nil, false
+	}
+	return revert, true
+}
+
 // fitAfterUnmanagedPodPreemption leaves actual Pod preemption to kube-scheduler.
 func (p *nativePlanner) fitAfterUnmanagedPodPreemption(ctx context.Context, asgn *flavorassigner.Assignment, cl client.Client) bool {
 	if !features.Enabled(features.TASResidualPodAccounting) || workload.HasUnhealthyNodes(p.wl.Obj) {
@@ -200,6 +306,45 @@ func (p *nativePlanner) fitAfterUnmanagedPodPreemption(ctx context.Context, asgn
 	asgn.NoFitReason = ""
 	asgn.UpdateForTASResult(log, cq, p.wl, result)
 	asgn.SetRepresentativeMode(flavorassigner.Fit)
+	asgn.NeedsUnmanagedPodPreemption = true
+	return true
+}
+
+// deferForResidualAndUnmanagedTASPods keeps the Workload waiting when it fits
+// only once both bound residual Pods are gone and kube-scheduler preempts
+// lower-priority unmanaged Pods. It runs after neither alone was enough.
+func (p *nativePlanner) deferForResidualAndUnmanagedTASPods(ctx context.Context, asgn *flavorassigner.Assignment, cl client.Client) bool {
+	if !p.canSimulateUnmanagedTASPodPreemption(cl) {
+		return false
+	}
+	log := log.FromContext(ctx)
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	tasRequests := p.placeableTASRequests(ctx, cq, asgn)
+	if len(tasRequests) == 0 {
+		return false
+	}
+	restoreResidual, found, onlyDevices := p.snapshot.SimulateResidualTASPodRelease(ctx, log, p.wl)
+	defer restoreResidual()
+	if !found {
+		return false
+	}
+	revert, found := p.snapshot.SimulateUnmanagedTASPodPreemption(ctx, log, p.wl.Obj, asgn.PodSetCounts(), cl)
+	defer revert()
+	if !found {
+		return false
+	}
+	result := asgn.FindTopologyAssignments(ctx, cq, tasRequests, p.topologyOpts(schdcache.WithWorkloadInfo(p.wl))...)
+	if result.Failure() != nil {
+		return false
+	}
+	for i := range asgn.PodSets {
+		asgn.PodSets[i].Status = flavorassigner.Status{}
+	}
+	asgn.NoFitReason = ""
+	asgn.UpdateForTASResult(log, cq, p.wl, result)
+	asgn.SetRepresentativeMode(flavorassigner.DeferredFit)
+	asgn.WaitingForResidualTASPods = true
+	asgn.WaitingForDeallocatingDevices = onlyDevices
 	asgn.NeedsUnmanagedPodPreemption = true
 	return true
 }

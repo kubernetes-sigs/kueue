@@ -773,12 +773,22 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	return revert, found, false
 }
 
+func isUnmanagedTASPodCandidate(pod tasPodUsageValue) bool {
+	return pod.unmanaged && !pod.deleting && !pod.releasing
+}
+
+// HasUnmanagedTASPodCandidates reports whether SimulateUnmanagedTASPodPreemption
+// could omit any Pod, before checking priorities.
+func (s *Snapshot) HasUnmanagedTASPodCandidates() bool {
+	return slices.ContainsFunc(s.residualTASPods, isUnmanagedTASPodCandidate)
+}
+
 // SimulateUnmanagedTASPodPreemption estimates placement if kube-scheduler can
 // preempt lower-priority Pods outside Kueue. The caller must restore the snapshot.
 func (s *Snapshot) SimulateUnmanagedTASPodPreemption(ctx context.Context, log logr.Logger, wl *kueue.Workload, counts workload.PodSetsCounts, cl client.Client) (func(), bool) {
 	var pods []tasPodUsageValue
 	for _, pod := range s.residualTASPods {
-		if pod.unmanaged && !pod.deleting && !pod.releasing {
+		if isUnmanagedTASPodCandidate(pod) {
 			pods = append(pods, pod)
 		}
 	}
