@@ -119,6 +119,11 @@ describe("convertWebSocketToHttp", () => {
 // getBackendHttpUrl
 // ---------------------------------------------------------------------------
 describe("getBackendHttpUrl", () => {
+  it("removes trailing slashes before an auth path is appended", () => {
+    env.REACT_APP_WEBSOCKET_URL = "wss://backend.example///";
+    expect(getBackendHttpUrl() + "/auth/status").toBe("https://backend.example/auth/status");
+  });
+
   it("derives an http URL from the configured ws backend URL", () => {
     env.REACT_APP_WEBSOCKET_URL = "ws://backend:8080";
     expect(getBackendHttpUrl()).toBe("http://backend:8080");
