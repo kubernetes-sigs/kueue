@@ -444,14 +444,7 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			gomega.Eventually(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
-				if !workload.IsEvicted(wl) {
-					retained := int32(-1)
-					if wl.Status.Admission != nil && len(wl.Status.Admission.PodSetAssignments) > 0 && wl.Status.Admission.PodSetAssignments[0].PartialPreemption != nil {
-						retained = ptr.Deref(wl.Status.Admission.PodSetAssignments[0].PartialPreemption.RetainedCount, -1)
-					}
-					g.Expect(false).To(gomega.BeTrue(), "victim not evicted, retained count %d, conditions %v", retained, wl.Status.Conditions)
-					return
-				}
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue(), "victim not evicted: %v", wl.Status.Conditions)
 				evicted := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
 				g.Expect(evicted).To(gomega.Not(gomega.BeNil()))
 				g.Expect(evicted.Reason).To(gomega.Equal(kueue.WorkloadEvictedByPreemption), "evicted for another reason: %v", evicted)
@@ -563,14 +556,7 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 			gomega.Eventually(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, victimWlKey, wl)).To(gomega.Succeed())
-				if !workload.IsEvicted(wl) {
-					retained := int32(-1)
-					if wl.Status.Admission != nil && len(wl.Status.Admission.PodSetAssignments) > 0 && wl.Status.Admission.PodSetAssignments[0].PartialPreemption != nil {
-						retained = ptr.Deref(wl.Status.Admission.PodSetAssignments[0].PartialPreemption.RetainedCount, -1)
-					}
-					g.Expect(false).To(gomega.BeTrue(), "victim not evicted, retained count %d, conditions %v", retained, wl.Status.Conditions)
-					return
-				}
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue(), "victim not evicted: %v", wl.Status.Conditions)
 				evicted := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
 				g.Expect(evicted).To(gomega.Not(gomega.BeNil()))
 				g.Expect(evicted.Reason).To(gomega.Equal(kueue.WorkloadEvictedByPreemption), "evicted for another reason: %v", evicted)
