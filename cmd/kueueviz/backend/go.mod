@@ -4,8 +4,8 @@ go 1.27.0
 
 require (
 	github.com/bep/debounce v1.2.1
-	github.com/gin-contrib/cors v1.7.12
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-contrib/cors v1.7.13
+	github.com/gin-gonic/gin v1.13.0
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
