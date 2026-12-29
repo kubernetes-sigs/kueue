@@ -27,7 +27,6 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -59,9 +58,9 @@ func TestWorkloadPrint(t *testing.T) {
 						ClusterQueue("cq-from-lq").
 						Obj(),
 				},
-				pendingWorkloads: map[workload.Reference]*visibility.PendingWorkload{
-					workload.NewReference("ns1", "wl-pending"): {
-						PositionInLocalQueue: 4,
+				pendingQueues: map[kueue.ClusterQueueReference]map[pendingKey]int32{
+					"cq-from-lq": {
+						{workload.NewReference("ns1", "wl-pending"), "lq1"}: 4,
 					},
 				},
 				apiResourceLists: map[string]*metav1.APIResourceList{
