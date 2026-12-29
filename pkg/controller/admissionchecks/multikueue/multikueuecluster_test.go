@@ -1174,8 +1174,6 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 	}
 }
 
-// queueCacheTestClient is a remote client whose ClusterQueue and LocalQueue caches either sync at
-// once or never sync. A cache that never syncs waits until its context is done.
 // queueCacheTestClient registers cache event handlers at once, except for the type of neverSyncs:
 // that registration waits until its context ends, like a cache that never syncs.
 type queueCacheTestClient struct {
@@ -1597,10 +1595,11 @@ func TestWorkloadWatchRecoveryTracksPendingDisconnect(t *testing.T) {
 			t.Cleanup(rc.StopWatchers)
 			t.Cleanup(func() { releaseReplacementOnce.Do(func() { close(releaseReplacement) }) })
 
-			startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+			workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 			if err != nil {
 				t.Fatalf("establishing workload watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 			startWatcher()
 			firstWatcher.Stop()
 
@@ -1670,10 +1669,11 @@ func TestWorkloadWatchEndDisconnectsExecCredentialsWorker(t *testing.T) {
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("establishing workload watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -1754,10 +1754,11 @@ func TestWatchReplacementRequeuesWorkerWorkloads(t *testing.T) {
 			watchCtx, cancel := context.WithCancel(ctx)
 			rc.setWatchCancel(cancel)
 			t.Cleanup(rc.StopWatchers)
-			startWatcher, err := rc.establishWatcher(watchCtx, tc.kind, tc.watcher)
+			remoteWatch, err := rc.newWatcher(watchCtx, tc.kind, tc.watcher)
 			if err != nil {
 				t.Fatalf("establishing watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, tc.kind, tc.watcher, remoteWatch)
 			startWatcher()
 			// The fake watch is unbuffered, so this returns once the watcher consumes the first watch.
 			firstWatcher.Action(watch.Bookmark, &kueue.Workload{})
@@ -3086,10 +3087,11 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 			}
 		},
 	}
-	startWatcher, err := rc.establishWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
+	adapterWatch, err := rc.newWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
 	if err != nil {
 		t.Fatalf("unexpected error establishing adapter watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher, adapterWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -3175,10 +3177,11 @@ func TestStopWatchersJoinsParkedWatcher(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 
 	stopped := make(chan struct{})
@@ -3209,12 +3212,13 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
 	// Cancel before the watcher goroutine starts, so it exits before its first loop check.
 	cancel()
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	rc.StopWatchers()
 

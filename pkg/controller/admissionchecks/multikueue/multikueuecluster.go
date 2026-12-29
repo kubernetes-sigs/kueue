@@ -120,7 +120,7 @@ var (
 
 	// remoteDiscoveryTimeout bounds each discovery request sent to a worker. Discovery requests take
 	// no context, so without it a worker that never answers them would hang the connection attempt.
-	// It is below initialEstablishTimeout, so that a stalled discovery fails the attempt with its own error.
+	// It is below initialEstablishTimeout, so that a single stalled request fails the attempt with its own error.
 	remoteDiscoveryTimeout = 30 * time.Second
 )
 
@@ -476,8 +476,8 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 
 	rc.setClient(remoteClient)
 
-	// Open the watches before marking the client connected: each establishWatcher call only opens
-	// the watch and returns a func that begins consuming it. We invoke those funcs only after
+	// Open the watches before marking the client connected: newWatcher only opens the watch, and
+	// startWatcher returns a func that begins consuming it. We invoke those funcs only after
 	// markConnected, so no watch goroutine delivers an event while the client still looks disconnected.
 	// Without exec credentials, an adapter watch that fails to open here is retried in its goroutine
 	// after markConnected.
@@ -659,14 +659,6 @@ func establishWatch(
 		}
 		return nil, errWatchEstablishTimeout
 	}
-}
-
-func (rc *remoteClient) establishWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (func(), error) {
-	newWatcher, err := rc.newWatcher(ctx, kind, w)
-	if err != nil {
-		return nil, err
-	}
-	return rc.startWatcher(ctx, kind, w, newWatcher), nil
 }
 
 func (rc *remoteClient) newWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (watch.Interface, error) {
