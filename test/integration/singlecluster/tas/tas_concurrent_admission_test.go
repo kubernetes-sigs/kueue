@@ -42,7 +42,7 @@ import (
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
-var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", ginkgo.Ordered, func() {
+var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", func() {
 	var (
 		ns           *corev1.Namespace
 		topology     *kueue.Topology
@@ -53,16 +53,9 @@ var _ = ginkgo.Describe("TopologyAwareScheduling with ConcurrentAdmission", gink
 		nodes        []corev1.Node
 	)
 
-	ginkgo.BeforeAll(func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConcurrentAdmission, true)
-		fwk.StartManager(ctx, cfg, managerSetup())
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConcurrentAdmission, true)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup())
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-ca-")
 		topology = utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
 		behavioral.MustCreate(ctx, k8sClient, topology)

@@ -238,7 +238,6 @@ func TestReconcile(t *testing.T) {
 		SimpleReserveQuota("cq-spot-only", "spot", fakeNow)
 
 	deleteConflict := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
-
 	testCases := map[string]struct {
 		interceptors         interceptor.Funcs
 		wantError            error
