@@ -5517,6 +5517,38 @@ func TestClassicalReclaimRequiresBorrowedResource(t *testing.T) {
 			incoming:    utiltestingapi.MakeWorkload("incoming", "").Request(gpu, "1").Request(corev1.ResourceCPU, "1").Obj(),
 			wantTargets: []string{"b-cpu", "b-gpu"},
 		},
+		// b-both borrows CPU in its ClusterQueue and GPU in its Cohort, so no single resource is above nominal at both levels.
+		"a workload is reclaimed when its ClusterQueue and its Cohort borrow different resources": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "1").Resource(corev1.ResourceCPU, "1").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyLowerPriority}).Obj(),
+				utiltestingapi.MakeClusterQueue("b").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "1").Resource(corev1.ResourceCPU, "0").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("b2").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("c").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("all").Obj(),
+				utiltestingapi.MakeCohort("team").Parent("all").Obj(),
+			},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("b-both", "").Request(gpu, "1").Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("b", "default", now.Add(-1*time.Minute)).Obj(),
+				*utiltestingapi.MakeWorkload("b2-gpu", "").Priority(10).Request(gpu, "1").
+					SimpleReserveQuota("b2", "default", now.Add(-2*time.Minute)).Obj(),
+				*utiltestingapi.MakeWorkload("c-cpu", "").Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("c", "default", now.Add(-3*time.Minute)).Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("incoming", "").Priority(5).Request(gpu, "1").Request(corev1.ResourceCPU, "1").Obj(),
+			wantTargets: []string{"b-both"},
+		},
 		"GPU workloads of B with the lowest priority do not hide its CPU workload": {
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("a").Cohort("cohort").
