@@ -279,15 +279,19 @@ func TestReconcile(t *testing.T) {
 	}
 	bothVariants := []kueue.Workload{*onDemand, *spot}
 
-	createdEvent := func(wl *kueue.Workload) utiltesting.EventRecord {
-		return utiltesting.EventRecord{
-			Key:       client.ObjectKeyFromObject(parent.Obj()),
-			EventType: corev1.EventTypeNormal,
-			Reason:    ReasonCreatedVariant,
-			Message:   fmt.Sprintf("Variant Workload %q created", client.ObjectKeyFromObject(wl)),
-		}
+	onDemandCreated := utiltesting.EventRecord{
+		Key:       client.ObjectKeyFromObject(parent.Obj()),
+		EventType: corev1.EventTypeNormal,
+		Reason:    ReasonCreatedVariant,
+		Message:   fmt.Sprintf("Variant Workload %q created", client.ObjectKeyFromObject(onDemand)),
 	}
-	bothCreated := []utiltesting.EventRecord{createdEvent(onDemand), createdEvent(spot)}
+	spotCreated := utiltesting.EventRecord{
+		Key:       client.ObjectKeyFromObject(parent.Obj()),
+		EventType: corev1.EventTypeNormal,
+		Reason:    ReasonCreatedVariant,
+		Message:   fmt.Sprintf("Variant Workload %q created", client.ObjectKeyFromObject(spot)),
+	}
+	bothCreated := []utiltesting.EventRecord{onDemandCreated, spotCreated}
 
 	deleteConflict := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
 	testCases := map[string]struct {
@@ -355,7 +359,7 @@ func TestReconcile(t *testing.T) {
 			wantParentReads:      1,
 			wantOwnerReads:       1,
 			wantVariantWorkloads: bothVariants,
-			wantEvents:           []utiltesting.EventRecord{createdEvent(spot)},
+			wantEvents:           []utiltesting.EventRecord{spotCreated},
 		},
 		"all variants already exist": {
 			parentWorkload:       jobParent,
