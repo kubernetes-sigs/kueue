@@ -21,6 +21,7 @@
   - [Test Plan](#test-plan)
     - [Unit Tests](#unit-tests)
     - [Integration tests](#integration-tests)
+    - [e2e tests](#e2e-tests)
   - [Graduation Criteria](#graduation-criteria)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
@@ -249,9 +250,9 @@ rejected as too restrictive for the common case administrators actually want
   — it can cascade-delete Pods and other objects the user may still want to
   inspect.
   **M**: The feature is opt-in and defaults to disabled, matching KEP-1618.
-  A dedicated feature gate (`JobOwnerRetentionPolicy`) is proposed
-  specifically because of this higher blast radius, separate from
-  `ObjectRetentionPolicies`'s own (already-stable) gate.
+  `ObjectRetentionPolicies` is GA and has no feature gate of its own, so a
+  dedicated gate (`JobOwnerRetentionPolicy`) is proposed for this higher blast
+  radius.
 - **R**: Because retention applies retroactively, enabling the feature in a
   cluster with a backlog of finished Jobs makes all of them eligible for
   deletion at once.
@@ -318,10 +319,9 @@ enabling it.
 ### Validation
 
 `jobs.afterFinished` must be non-negative. Validation mirrors
-`validateObjectRetentionPolicies`, which does not consult its own feature gate
-either, so when `JobOwnerRetentionPolicy` is disabled the field is accepted and
-ignored rather than rejected. That keeps a config valid across enabling and
-disabling the gate.
+`validateObjectRetentionPolicies`, which performs no gate check, so when
+`JobOwnerRetentionPolicy` is disabled the field is accepted and ignored rather
+than rejected. That keeps a config valid across enabling and disabling the gate.
 
 While the gate is disabled, owners already carrying the annotation are neither
 evaluated nor deleted and their annotations are left untouched, so turning the
@@ -575,12 +575,19 @@ necessary to implement this enhancement.
   configured, so the assertion does not depend on controller scheduling
 - default-disabled backward-compatible behavior
 
+#### e2e tests
+
+- A Job admitted through a ClusterQueue runs to completion, and once
+  `jobs.afterFinished` elapses both the Job and the Pods it created are gone.
+  Integration tests cannot cover this: envtest runs no controller-manager, so
+  deleting a Job never exercises the garbage collector's cascade to its Pods —
+  the user-visible consequence this feature's own gate exists to contain.
 
 ### Graduation Criteria
 
 **Alpha (v0.22):**
 - Feature gate `JobOwnerRetentionPolicy` disabled by default.
-- Unit and integration tests as described in the Test Plan, including both
+- Unit, integration, and e2e tests as described in the Test Plan, including both
   stamp-first and delete-first orderings.
 - An event recorded on the owner when the policy deletes it.
 - Documentation of the interaction with `workloads.afterFinished`.
