@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -103,6 +104,9 @@ func TestWlReconcile(t *testing.T) {
 		})
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace).Suspend(false)
 	baseJobManagedByKueueBuilder := baseJobBuilder.Clone().ManagedBy(kueue.MultiKueueControllerName)
+	topologyAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node1"}, 1).Obj()).
+		Obj()
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -142,6 +146,8 @@ func TestWlReconcile(t *testing.T) {
 		wantManagersJobs      []batchv1.Job
 		wantWorker1Workloads  []kueue.Workload
 		wantWorker1Jobs       []batchv1.Job
+
+		wantWorkloadStatusWrites *int
 
 		// second worker
 		wantWorker2Workloads []kueue.Workload
@@ -4398,6 +4404,248 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"wl with Ready delayed topology request, the status is not written": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			worker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkloadStatusWrites: new(0),
+		},
+		"wl without delayed topology request but worker assigns a topology, the status is not written": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.DeepCopy(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			worker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.DeepCopy(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkloadStatusWrites: new(0),
+		},
+		"wl with Pending admission check and delayed topology request, both become Ready in one status write": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).Obj(), now).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			worker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkloadStatusWrites: new(1),
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
+					EventType: "Normal",
+					Reason:    "MultiKueue",
+					Message:   `The workload was admitted on "worker1"`,
+				},
+			},
+		},
+		"wl with Ready and Pending delayed topology requests, the Pending one becomes Ready in one status write": {
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.Clone().
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			worker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseAdmittedManagerWorkloadBuilder.Clone().
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseAdmittedWorkerWorkloadBuilder.Clone().
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").
+							TopologyAssignment(topologyAssignment.DeepCopy()).
+							Obj(),
+					).Obj()).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+			wantWorkloadStatusWrites: new(1),
+		},
 	}
 
 	for name, tc := range cases {
@@ -4408,8 +4656,20 @@ func TestWlReconcile(t *testing.T) {
 
 				ctx, _ := utiltesting.ContextWithLog(t)
 				managerBuilder := getClientBuilder(ctx)
+				var workloadStatusWrites int
 				managerBuilder = managerBuilder.WithInterceptorFuncs(interceptor.Funcs{
-					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+					SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+						if subResourceName == "status" {
+							workloadStatusWrites++
+						}
+						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
+					},
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
+							workloadStatusWrites++
+						}
+						return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+					},
 				})
 
 				var workerClusters []string
@@ -4520,11 +4780,10 @@ func TestWlReconcile(t *testing.T) {
 					t.Errorf("unexpected events (-want/+got):\n%s", diff)
 				}
 
-				// The fake client with patch.Apply cannot reset the Admission field (patch.Merge can).
-				// However, other important Status fields (e.g. Conditions) still reflect the change,
-				// so we deliberately ignore the Admission field here.
-				if features.Enabled(features.WorkloadRequestUseMergePatch) {
-					objCheckOpts = append(objCheckOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "Admission", "ClusterName"))
+				if tc.wantWorkloadStatusWrites != nil {
+					if diff := cmp.Diff(*tc.wantWorkloadStatusWrites, workloadStatusWrites); diff != "" {
+						t.Errorf("unexpected number of workload status writes (-want/+got):\n%s", diff)
+					}
 				}
 
 				gotManagersWorkloads := &kueue.WorkloadList{}
