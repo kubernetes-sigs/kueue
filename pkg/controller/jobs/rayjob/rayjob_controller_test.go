@@ -1221,6 +1221,125 @@ func Test_RayJobFinished(t *testing.T) {
 	}
 }
 
+func Test_RayJobFinishedWithDeletionRules(t *testing.T) {
+	withTTL := func(rule rayv1.DeletionRule, ttlSeconds int32) rayv1.DeletionRule {
+		rule.Condition.TTLSeconds = ttlSeconds
+		return rule
+	}
+	succeeded := func(policy rayv1.DeletionPolicyType, ttlSeconds int32) rayv1.DeletionRule {
+		return withTTL(jobStatusDeletionRule(rayv1.JobStatusSucceeded, policy), ttlSeconds)
+	}
+	makeJob := func(rules ...rayv1.DeletionRule) *testingrayutil.JobWrapper {
+		return testingrayutil.MakeJob("job", "ns").
+			ShutdownAfterJobFinishes(false).
+			DeletionRules(rules...).
+			JobStatus(rayv1.JobStatusSucceeded).
+			JobDeploymentStatus(rayv1.JobDeploymentStatusComplete)
+	}
+
+	// Every job finished one minute ago.
+	testCases := map[string]struct {
+		job                *rayv1.RayJob
+		disableRetainQuota bool
+		expectedFinished   bool
+	}{
+		"RayCluster is retained by a DeleteCluster rule": {
+			job:              makeJob(succeeded(rayv1.DeleteCluster, 600)).Obj(),
+			expectedFinished: false,
+		},
+		"RayCluster is retained by a DeleteSelf rule": {
+			job:              makeJob(succeeded(rayv1.DeleteSelf, 600)).Obj(),
+			expectedFinished: false,
+		},
+		"feature gate disabled": {
+			job:                makeJob(succeeded(rayv1.DeleteCluster, 600)).Obj(),
+			disableRetainQuota: true,
+			expectedFinished:   true,
+		},
+		"rule without TTL": {
+			job:              makeJob(succeeded(rayv1.DeleteCluster, 0)).Obj(),
+			expectedFinished: true,
+		},
+		"past the clock skew cutoff, before the deletion deadline": {
+			job:              makeJob(succeeded(rayv1.DeleteCluster, 70)).Obj(),
+			expectedFinished: true,
+		},
+		"past the deletion deadline, RayJob retained by a DeleteSelf rule": {
+			job:              makeJob(succeeded(rayv1.DeleteSelf, 600), succeeded(rayv1.DeleteCluster, 30)).Obj(),
+			expectedFinished: true,
+		},
+		"DeleteWorkers rule does not release the quota, because the head Pod keeps running": {
+			job:              makeJob(succeeded(rayv1.DeleteWorkers, 0), succeeded(rayv1.DeleteCluster, 600)).Obj(),
+			expectedFinished: false,
+		},
+		"rules for other job statuses are ignored": {
+			job: makeJob(
+				succeeded(rayv1.DeleteCluster, 600),
+				withTTL(jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster), 0),
+				withTTL(jobDeploymentFailedDeletionRule(rayv1.DeleteCluster), 0),
+			).Obj(),
+			expectedFinished: false,
+		},
+		"stopped job": {
+			job: makeJob(withTTL(jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster), 600)).
+				JobStatus(rayv1.JobStatusStopped).Obj(),
+			expectedFinished: false,
+		},
+		"jobDeploymentStatus=Failed without a terminal jobStatus": {
+			job: makeJob(succeeded(rayv1.DeleteCluster, 0), withTTL(jobDeploymentFailedDeletionRule(rayv1.DeleteCluster), 600)).
+				JobStatus(rayv1.JobStatusRunning).
+				JobDeploymentStatus(rayv1.JobDeploymentStatusFailed).Obj(),
+			expectedFinished: false,
+		},
+		"failed job uses the earliest of the jobStatus and jobDeploymentStatus rules": {
+			job: makeJob(
+				withTTL(jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster), 600),
+				withTTL(jobDeploymentFailedDeletionRule(rayv1.DeleteCluster), 30),
+			).
+				JobStatus(rayv1.JobStatusFailed).
+				JobDeploymentStatus(rayv1.JobDeploymentStatusFailed).Obj(),
+			expectedFinished: true,
+		},
+		"MultiKueue manager, DeleteCluster rule": {
+			job: makeJob(succeeded(rayv1.DeleteCluster, 600), succeeded(rayv1.DeleteSelf, 3600)).
+				ManagedBy(kueue.MultiKueueControllerName).Obj(),
+			expectedFinished: false,
+		},
+		"MultiKueue manager, DeleteSelf rule": {
+			job: makeJob(succeeded(rayv1.DeleteSelf, 600)).
+				ManagedBy(kueue.MultiKueueControllerName).Obj(),
+			expectedFinished: true,
+		},
+		"MultiKueue worker, DeleteCluster rule": {
+			job: makeJob(succeeded(rayv1.DeleteCluster, 600), succeeded(rayv1.DeleteSelf, 3600)).
+				Label(kueue.MultiKueueOriginLabel, "origin").Obj(),
+			expectedFinished: false,
+		},
+		"MultiKueue worker, DeleteSelf rule": {
+			job: makeJob(succeeded(rayv1.DeleteSelf, 600)).
+				Label(kueue.MultiKueueOriginLabel, "origin").Obj(),
+			expectedFinished: true,
+		},
+		"MultiKueue worker, KubeRay prefers DeleteSelf when both rules are due": {
+			job: makeJob(succeeded(rayv1.DeleteCluster, 600), succeeded(rayv1.DeleteSelf, 600)).
+				Label(kueue.MultiKueueOriginLabel, "origin").Obj(),
+			expectedFinished: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RayJobRetainQuotaUntilClusterShutdown, !tc.disableRetainQuota)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			tc.job.Status.EndTime = new(metav1.NewTime(time.Now().Add(-time.Minute)))
+
+			if _, _, finished := ((*RayJob)(tc.job)).Finished(ctx); finished != tc.expectedFinished {
+				t.Errorf("unexpected result for 'finished': got %v, want %v", finished, tc.expectedFinished)
+			}
+		})
+	}
+}
+
 func Test_RayJobIsOnHold(t *testing.T) {
 	testCases := map[string]struct {
 		jobDeploymentStatus rayv1.JobDeploymentStatus
