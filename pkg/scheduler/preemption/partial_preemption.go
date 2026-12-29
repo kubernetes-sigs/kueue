@@ -264,6 +264,24 @@ func shrinkablePodSet(candidate *Target) kueue.PodSetReference {
 func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
 	p.fillBack(ctx)
 
+	targets := p.currentTargets()
+	if len(targets) == 0 || !p.strategy.accepts(ctx, targets) {
+		return nil
+	}
+	return targets
+}
+
+func (p *partialPlan) fillBackValid() bool {
+	if p.strategy.fillBackVerify == nil {
+		return true
+	}
+	valid, _ := p.strategy.fillBackVerify(p.currentTargets())
+	return valid
+}
+
+// currentTargets returns the targets for what the plan takes from the victims
+// right now.
+func (p *partialPlan) currentTargets() []*Target {
 	var targets []*Target
 	for _, v := range p.victims {
 		switch v.keep {
@@ -282,9 +300,6 @@ func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
 			targets = append(targets, &target)
 		}
 	}
-	if len(targets) == 0 || !p.strategy.accepts(ctx, targets) {
-		return nil
-	}
 	return targets
 }
 
@@ -300,7 +315,7 @@ func (p *partialPlan) fillBack(ctx context.Context) {
 		}
 		previous := v.keep
 		p.setKeep(v, keep)
-		if p.fits(ctx) {
+		if p.fits(ctx) && p.fillBackValid() {
 			return true
 		}
 		p.setKeep(v, previous)

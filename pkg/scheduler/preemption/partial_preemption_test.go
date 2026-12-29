@@ -112,7 +112,7 @@ type planFixture struct {
 	pristine *schdcache.Snapshot
 }
 
-func newPlanFixture(t *testing.T, fairSharing *config.FairSharing, cqs []*kueue.ClusterQueue, admitted []*kueue.Workload, incoming *kueue.Workload) planFixture {
+func newPlanFixture(t *testing.T, fairSharing *config.FairSharing, cqs []*kueue.ClusterQueue, admitted []*kueue.Workload, incoming *kueue.Workload, cohorts ...*kueue.Cohort) planFixture {
 	t.Helper()
 	ctx, log := utiltesting.ContextWithLog(t)
 	items := make([]kueue.Workload, len(admitted))
@@ -136,6 +136,11 @@ func newPlanFixture(t *testing.T, fairSharing *config.FairSharing, cqs []*kueue.
 		for _, cq := range cqs {
 			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
 				t.Fatalf("Couldn't add ClusterQueue %q to cache: %v", cq.Name, err)
+			}
+		}
+		for _, cohort := range cohorts {
+			if err := cqCache.AddOrUpdateCohort(cohort); err != nil {
+				t.Fatalf("Couldn't add Cohort to cache: %v", err)
 			}
 		}
 		return cqCache
@@ -1492,6 +1497,68 @@ func TestPartialPreemption(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestPartialPreemptionReclaimOnly checks that filling back a partial plan
+// keeps the shrinks that make preempting other targets valid.
+func TestPartialPreemptionReclaimOnly(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.PartialPreemption:      true,
+		features.FairSharingReclaimOnly: true,
+	})
+	cq := func(name, cohort, quota string) *kueue.ClusterQueue {
+		return utiltestingapi.MakeClusterQueue(name).
+			Cohort(kueue.CohortReference(cohort)).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, quota).Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj()
+	}
+	victim := func(name, queue string, count int, cpu string, floor int32) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(name, "").
+			Annotation(constants.PartialPreemptionAnnotation, "true").
+			Priority(0).
+			PodSets(*utiltestingapi.MakePodSet("main", count).
+				Request(corev1.ResourceCPU, cpu).
+				PartialPreemptionMinRetainedCount(floor).
+				Obj()).
+			SimpleReserveQuota(kueue.ClusterQueueReference(queue), "default", now).
+			AdmittedAt(true, now).
+			Obj()
+	}
+	// root
+	// ├── cohort-c
+	// │   ├── a   10 CPU   P: 8 (pending)
+	// │   └── s    0 CPU   S: 4 Pods x 1 CPU, min 2
+	// └── t        4 CPU   T: 3 Pods x 3 CPU, min 1
+	//
+	// Shrinking S to 2 Pods and T to 1 Pod frees 8 CPUs. If S gets all its
+	// Pods back, cohort-c borrows with P admitted, so reclaiming from T is
+	// no longer valid.
+	fixture := newPlanFixture(t,
+		&config.FairSharing{PreemptionStrategies: []config.PreemptionStrategy{config.ReclaimOnly}},
+		[]*kueue.ClusterQueue{
+			cq("a", "cohort-c", "10"),
+			cq("s", "cohort-c", "0"),
+			cq("t", "root", "4"),
+		},
+		[]*kueue.Workload{
+			victim("s1", "s", 4, "1", 2),
+			victim("t1", "t", 3, "3", 1),
+		},
+		utiltestingapi.MakeWorkload("p", "").Priority(10).Request(corev1.ResourceCPU, "8").Obj(),
+		utiltestingapi.MakeCohort("root").Obj(),
+		utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+	)
+	targets := fixture.search(t, fixture.preemptor.getPreemptionStrategyIterator(fixture.ctx, fixture.pCtx))
+	want := []planTarget{shrink("s1", 2), shrink("t1", 1)}
+	if diff := cmp.Diff(want, planTargets(t, targets), planTargetCmpOpts); diff != "" {
+		t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+	}
+	fixture.issue(t, targets)
 }
 
 // strategiesName names the Fair Sharing configuration after its strategies.
