@@ -1024,8 +1024,10 @@ made.</p>
 </td>
 <td>
    <p>fairSharing defines the properties of the ClusterQueue when
-participating in FairSharing.  The values are only relevant
-if FairSharing is enabled in the Kueue configuration.</p>
+participating in FairSharing. The values are relevant only when
+Fair Sharing is enabled for this ClusterQueue. The effective policy
+comes from its root Cohort's mode override, when set, or the global
+Kueue configuration.</p>
 </td>
 </tr>
 <tr><td><code>admissionScope</code><br/>
@@ -1125,7 +1127,8 @@ clusterQueue and haven't finished yet.</p>
 <td>
    <p>fairSharing contains the current state for this ClusterQueue
 when participating in Fair Sharing.
-This is recorded only when Fair Sharing is enabled in the Kueue configuration.</p>
+This is recorded only when Fair Sharing is enabled for this ClusterQueue
+by its root Cohort's mode override, when set, or the global configuration.</p>
 </td>
 </tr>
 <tr><td><code>effectiveQuotas</code><br/>

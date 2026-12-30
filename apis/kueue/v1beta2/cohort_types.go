@@ -21,6 +21,8 @@ import (
 )
 
 // CohortSpec defines the desired state of Cohort
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.fairSharing) || !has(self.fairSharing.mode) || !has(self.parentName) || size(self.parentName) == 0",message="fairSharing.mode may only be set on a root Cohort"
 type CohortSpec struct {
 	// parentName references the name of the Cohort's parent, if
 	// any. It satisfies one of three cases:

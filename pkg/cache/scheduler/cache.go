@@ -1420,6 +1420,26 @@ func (c *Cache) ClusterQueuesInCohortTree(cohortName kueue.CohortReference) []ku
 	return c.clusterQueuesUsingCohort(cohortName)
 }
 
+// CohortDescendants returns the explicit Cohorts below cohortName, including
+// those with no ClusterQueues. PathSelfToRoot bounds traversal in cyclic trees.
+func (c *Cache) CohortDescendants(cohortName kueue.CohortReference) []kueue.CohortReference {
+	c.RLock()
+	defer c.RUnlock()
+	var descendants []kueue.CohortReference
+	for _, cohort := range c.hm.Cohorts() {
+		if !cohort.IsExplicit() || cohort.Name == cohortName {
+			continue
+		}
+		for ancestor := range cohort.PathSelfToRoot() {
+			if ancestor.Name == cohortName {
+				descendants = append(descendants, cohort.Name)
+				break
+			}
+		}
+	}
+	return descendants
+}
+
 func (c *Cache) clusterQueuesUsingCohort(cohortName kueue.CohortReference) []kueue.ClusterQueueReference {
 	var cqs []kueue.ClusterQueueReference
 

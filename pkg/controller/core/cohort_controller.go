@@ -179,7 +179,7 @@ func (r *CohortReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Config
 		WatchesRawSource(r.cache.TrackInitialSync(source.TypedKind(
 			mgr.GetCache(),
 			&kueue.Cohort{},
-			&handler.TypedEnqueueRequestForObject[*kueue.Cohort]{},
+			&cohortEventHandler{cache: r.cache},
 			r,
 		))).
 		WithOptions(controller.Options{
@@ -489,4 +489,37 @@ func (h *cohortCqHandler) ancestors(cq *kueue.ClusterQueue) []kueue.CohortRefere
 		h.reconciler.logger().Error(err, "Failed getting ancestors for cohort", "cohort", klog.KRef("", string(cq.Spec.CohortName)))
 	}
 	return ancestors
+}
+
+// cohortEventHandler queues descendants directly because empty branches have no
+// ClusterQueue events to refresh their inherited policy, status, and metrics.
+type cohortEventHandler struct {
+	handler.TypedEnqueueRequestForObject[*kueue.Cohort]
+	cache *schdcache.Cache
+}
+
+func (h *cohortEventHandler) Create(ctx context.Context, e event.TypedCreateEvent[*kueue.Cohort], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.TypedEnqueueRequestForObject.Create(ctx, e, q)
+	h.enqueueDescendants(e.Object, q)
+}
+
+func (h *cohortEventHandler) Update(ctx context.Context, e event.TypedUpdateEvent[*kueue.Cohort], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.TypedEnqueueRequestForObject.Update(ctx, e, q)
+	if e.ObjectOld != nil && e.ObjectNew != nil && !equality.Semantic.DeepEqual(e.ObjectOld.Spec, e.ObjectNew.Spec) {
+		h.enqueueDescendants(e.ObjectNew, q)
+	}
+}
+
+func (h *cohortEventHandler) Delete(ctx context.Context, e event.TypedDeleteEvent[*kueue.Cohort], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.TypedEnqueueRequestForObject.Delete(ctx, e, q)
+	h.enqueueDescendants(e.Object, q)
+}
+
+func (h *cohortEventHandler) enqueueDescendants(cohort *kueue.Cohort, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if !features.Enabled(features.RootCohortFairSharing) || cohort == nil {
+		return
+	}
+	for _, name := range h.cache.CohortDescendants(kueue.CohortReference(cohort.Name)) {
+		q.Add(reconcile.Request{Name: string(name)})
+	}
 }

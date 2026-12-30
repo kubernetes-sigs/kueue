@@ -276,6 +276,9 @@ spec:
                   type: array
                   x-kubernetes-list-type: atomic
               type: object
+              x-kubernetes-validations:
+                - message: fairSharing.mode may only be set on a root Cohort
+                  rule: '!has(self.fairSharing) || !has(self.fairSharing.mode) || !has(self.parentName) || size(self.parentName) == 0'
             status:
               description: status is the status of the Cohort.
               properties:

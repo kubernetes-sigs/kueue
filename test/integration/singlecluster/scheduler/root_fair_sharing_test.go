@@ -33,6 +33,7 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 	var (
 		root   *kueue.Cohort
 		child  *kueue.Cohort
+		empty  *kueue.Cohort
 		other  *kueue.Cohort
 		flavor *kueue.ResourceFlavor
 		cq     *kueue.ClusterQueue
@@ -46,6 +47,8 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 		behavioral.MustCreate(ctx, k8sClient, root)
 		child = utiltestingapi.MakeCohort("local-fs-child").Parent("local-fs-root").Obj()
 		behavioral.MustCreate(ctx, k8sClient, child)
+		empty = utiltestingapi.MakeCohort("local-fs-empty").Parent("local-fs-root").Obj()
+		behavioral.MustCreate(ctx, k8sClient, empty)
 		other = utiltestingapi.MakeCohort("local-fs-other").FairSharingEnabled(true).Obj()
 		behavioral.MustCreate(ctx, k8sClient, other)
 		flavor = utiltestingapi.MakeResourceFlavor("local-fs-default").Obj()
@@ -58,7 +61,7 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 
 		ginkgo.By("Waiting for the enabled policy to reach descendant status and Cohort metrics")
 		gomega.Eventually(func(g gomega.Gomega) {
-			for _, cohort := range []*kueue.Cohort{root, child} {
+			for _, cohort := range []*kueue.Cohort{root, child, empty} {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), cohort)).To(gomega.Succeed())
 				g.Expect(cohort.Status.FairSharing).To(gomega.BeComparableTo(&kueue.FairSharingStatus{}))
 				g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": cohort.Name})).To(gomega.HaveLen(1))
@@ -74,6 +77,7 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 	ginkgo.AfterEach(func() {
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, empty, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, child, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, root, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, other, true)
@@ -87,9 +91,9 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 
 		ginkgo.By("Observing cleanup in the changed tree while the unrelated root remains enabled")
 		gomega.Eventually(func(g gomega.Gomega) {
-			for _, cohort := range []*kueue.Cohort{root, child} {
+			for _, cohort := range []*kueue.Cohort{root, child, empty} {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), cohort)).To(gomega.Succeed())
-				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil())
+				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil(), "Cohort %s", cohort.Name)
 				g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": cohort.Name})).To(gomega.BeEmpty())
 			}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
@@ -108,9 +112,54 @@ var _ = ginkgo.Describe("Root Cohort Fair Sharing", ginkgo.Label("feature:fairsh
 
 		ginkgo.By("Observing inherited global behavior and cleanup while the unrelated root remains enabled")
 		gomega.Eventually(func(g gomega.Gomega) {
-			for _, cohort := range []*kueue.Cohort{root, child} {
+			for _, cohort := range []*kueue.Cohort{root, child, empty} {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), cohort)).To(gomega.Succeed())
-				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil())
+				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil(), "Cohort %s", cohort.Name)
+				g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": cohort.Name})).To(gomega.BeEmpty())
+			}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			g.Expect(cq.Status.FairSharing).To(gomega.BeNil())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), other)).To(gomega.Succeed())
+			g.Expect(other.Status.FairSharing).To(gomega.BeComparableTo(&kueue.FairSharingStatus{}))
+			g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": other.Name})).To(gomega.HaveLen(1))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("should clear empty descendant status and metrics when the root is deleted", func() {
+		ginkgo.By("Deleting the Enabled root and falling back to the global default")
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, root, true)
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			for _, cohort := range []*kueue.Cohort{child, empty} {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), cohort)).To(gomega.Succeed())
+				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil(), "Cohort %s", cohort.Name)
+				g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": cohort.Name})).To(gomega.BeEmpty())
+			}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+			g.Expect(cq.Status.FairSharing).To(gomega.BeNil())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), other)).To(gomega.Succeed())
+			g.Expect(other.Status.FairSharing).To(gomega.BeComparableTo(&kueue.FairSharingStatus{}))
+			g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": other.Name})).To(gomega.HaveLen(1))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("should refresh empty descendants when their root moves under a Disabled root", func() {
+		disabled := utiltestingapi.MakeCohort("local-fs-disabled").FairSharingEnabled(false).Obj()
+		behavioral.MustCreate(ctx, k8sClient, disabled)
+		ginkgo.DeferCleanup(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, disabled, true)
+		})
+
+		ginkgo.By("Removing the root override while moving the whole subtree")
+		before := root.DeepCopy()
+		root.Spec.ParentName = kueue.CohortReference(disabled.Name)
+		root.Spec.FairSharing.Mode = nil
+		gomega.Expect(k8sClient.Patch(ctx, root, client.MergeFrom(before))).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			for _, cohort := range []*kueue.Cohort{root, child, empty} {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), cohort)).To(gomega.Succeed())
+				g.Expect(cohort.Status.FairSharing).To(gomega.BeNil(), "Cohort %s", cohort.Name)
 				g.Expect(utiltestingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{"cohort": cohort.Name})).To(gomega.BeEmpty())
 			}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())

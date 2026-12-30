@@ -17,52 +17,57 @@ limitations under the License.
 package scheduler
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestRootCohortFairSharing(t *testing.T) {
 	cases := map[string]struct {
-		featureGate   bool
-		globalDefault bool
-		root          *kueue.Cohort
-		wantEnabled   bool
+		featureGate     bool
+		globalDefault   bool
+		root            *kueue.Cohort
+		wantEnabled     bool
+		wantMetricCount int
 	}{
 		"unset mode inherits enabled global default": {
 			featureGate: true, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: true,
+			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 		"unset mode inherits disabled global default": {
 			featureGate: true, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: false,
+			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"Enabled overrides disabled global default": {
 			featureGate: true, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: true,
+			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 		"Disabled overrides enabled global default": {
 			featureGate: true, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: false,
+			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"gate off ignores Enabled override": {
 			featureGate: false, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: false,
+			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"gate off ignores Disabled override": {
 			featureGate: false, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: true,
+			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.featureGate)
-			ctx, _ := utiltesting.ContextWithLog(t)
+			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient(), WithFairSharing(tc.globalDefault))
 			for _, cohort := range []*kueue.Cohort{tc.root, utiltestingapi.MakeCohort("child").Parent("root").Obj(), utiltestingapi.MakeCohort("other").Obj()} {
 				if err := cache.AddOrUpdateCohort(cohort); err != nil {
@@ -70,6 +75,8 @@ func TestRootCohortFairSharing(t *testing.T) {
 				}
 			}
 			cq := utiltestingapi.MakeClusterQueue("cq").Cohort("child").Obj()
+			metrics.ClearClusterQueueResourceMetrics(cq.Name)
+			t.Cleanup(func() { metrics.ClearClusterQueueResourceMetrics(cq.Name) })
 			if err := cache.AddClusterQueue(ctx, cq); err != nil {
 				t.Fatal(err)
 			}
@@ -84,6 +91,11 @@ func TestRootCohortFairSharing(t *testing.T) {
 			otherStats, err := cache.CohortStats(utiltestingapi.MakeCohort("other").Obj())
 			if err != nil {
 				t.Fatal(err)
+			}
+			cache.RecordClusterQueueResourceMetrics(log, "cq")
+			gotMetricCount := len(utiltestingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueWeightedShare, map[string]string{"cluster_queue": cq.Name}))
+			if diff := cmp.Diff(tc.wantMetricCount, gotMetricCount); diff != "" {
+				t.Errorf("weighted-share metric count (-want,+got):\n%s", diff)
 			}
 			want := map[string]bool{"snapshot": tc.wantEnabled, "usage": tc.wantEnabled, "unrelated root": tc.globalDefault}
 			got := map[string]bool{"snapshot": snapshot.ClusterQueue("cq").FairSharingEnabled(tc.globalDefault), "usage": stats.FairSharingEnabled, "unrelated root": otherStats.FairSharingEnabled}
@@ -224,5 +236,40 @@ func TestRootCohortFairSharingSubtreeMove(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("subtree move modes (-want,+got):\n%s", diff)
+	}
+}
+
+func TestCohortDescendants(t *testing.T) {
+	cache := New(utiltesting.NewFakeClient())
+	for _, cohort := range []*kueue.Cohort{
+		utiltestingapi.MakeCohort("root").Obj(),
+		utiltestingapi.MakeCohort("left").Parent("root").Obj(),
+		utiltestingapi.MakeCohort("right").Parent("root").Obj(),
+		utiltestingapi.MakeCohort("grandchild").Parent("left").Obj(),
+		utiltestingapi.MakeCohort("other").Obj(),
+		utiltestingapi.MakeCohort("implicit-child").Parent("implicit").Obj(),
+		utiltestingapi.MakeCohort("cycle-a").Parent("cycle-b").Obj(),
+		utiltestingapi.MakeCohort("cycle-b").Parent("cycle-a").Obj(),
+	} {
+		if err := cache.AddOrUpdateCohort(cohort); err != nil && !errors.Is(err, ErrCohortHasCycle) {
+			t.Fatal(err)
+		}
+	}
+	cases := map[kueue.CohortReference][]kueue.CohortReference{
+		"root":     {"left", "right", "grandchild"},
+		"left":     {"grandchild"},
+		"right":    nil,
+		"other":    nil,
+		"implicit": {"implicit-child"},
+		"cycle-a":  {"cycle-b"},
+		"missing":  nil,
+	}
+	for name, want := range cases {
+		t.Run(string(name), func(t *testing.T) {
+			got := cache.CohortDescendants(name)
+			if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b kueue.CohortReference) bool { return a < b })); diff != "" {
+				t.Errorf("descendants (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
