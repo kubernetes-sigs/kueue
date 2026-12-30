@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -35,21 +36,20 @@ import (
 
 var errDiscoveryTimeout = errors.New("discovery timeout")
 
-// fakeRESTMapper returns the errors in errs from its first RESTMapping calls,
-// then returns alwaysErr, or delegates to RESTMapper when alwaysErr is nil.
+// fakeRESTMapper returns the errors in errs[gk] from its first RESTMapping calls
+// for gk, then returns alwaysErr, or delegates to RESTMapper when alwaysErr is nil.
 type fakeRESTMapper struct {
 	apimeta.RESTMapper
-	errs      []error
+	errs      map[schema.GroupKind][]error
 	alwaysErr error
-	calls     int
+	calls     []schema.GroupKind
 }
 
 func (m *fakeRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*apimeta.RESTMapping, error) {
-	m.calls++
-	if len(m.errs) > 0 {
-		err := m.errs[0]
-		m.errs = m.errs[1:]
-		return nil, err
+	m.calls = append(m.calls, gk)
+	if errs := m.errs[gk]; len(errs) > 0 {
+		m.errs[gk] = errs[1:]
+		return nil, errs[0]
 	}
 	if m.alwaysErr != nil {
 		return nil, m.alwaysErr
@@ -66,30 +66,42 @@ func TestCheckAPIsServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	bufferGVK := autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer")
-	noMatch := &apimeta.NoKindMatchError{GroupKind: bufferGVK.GroupKind(), SearchedVersions: []string{bufferGVK.Version}}
+	buffer := bufferGVK.GroupKind()
+	config := configGVK.GroupKind()
+	bufferNoMatch := &apimeta.NoKindMatchError{GroupKind: buffer, SearchedVersions: []string{bufferGVK.Version}}
+	configNoMatch := &apimeta.NoKindMatchError{GroupKind: config, SearchedVersions: []string{configGVK.Version}}
 
 	cases := map[string]struct {
-		errs      []error
+		errs      map[schema.GroupKind][]error
 		alwaysErr error
 		wantErr   error
-		wantCalls int
+		wantCalls []schema.GroupKind
 	}{
 		"both APIs are served": {
-			wantCalls: 2,
+			wantCalls: []schema.GroupKind{buffer, config},
 		},
-		"an API is not served": {
-			errs:      []error{noMatch},
-			wantErr:   noMatch,
-			wantCalls: 1,
+		"the CapacityBuffer API is not served": {
+			errs:      map[schema.GroupKind][]error{buffer: {bufferNoMatch}},
+			wantErr:   bufferNoMatch,
+			wantCalls: []schema.GroupKind{buffer},
 		},
-		"a temporary error is retried until the APIs are served": {
-			errs:      []error{errDiscoveryTimeout, errDiscoveryTimeout},
-			wantCalls: 4,
+		"the CapacityBufferConfig API is not served": {
+			errs:      map[schema.GroupKind][]error{config: {configNoMatch}},
+			wantErr:   configNoMatch,
+			wantCalls: []schema.GroupKind{buffer, config},
 		},
-		"a temporary error is retried until an API is not served": {
-			errs:      []error{errDiscoveryTimeout, noMatch},
-			wantErr:   noMatch,
-			wantCalls: 2,
+		"a temporary CapacityBuffer error is retried until the APIs are served": {
+			errs:      map[schema.GroupKind][]error{buffer: {errDiscoveryTimeout, errDiscoveryTimeout}},
+			wantCalls: []schema.GroupKind{buffer, buffer, buffer, config},
+		},
+		"a temporary CapacityBufferConfig error is retried until the APIs are served": {
+			errs:      map[schema.GroupKind][]error{config: {errDiscoveryTimeout}},
+			wantCalls: []schema.GroupKind{buffer, config, buffer, config},
+		},
+		"a temporary CapacityBufferConfig error is retried until the API is not served": {
+			errs:      map[schema.GroupKind][]error{config: {errDiscoveryTimeout, configNoMatch}},
+			wantErr:   configNoMatch,
+			wantCalls: []schema.GroupKind{buffer, config, buffer, config},
 		},
 		"a persistent error is retried until the context is done": {
 			alwaysErr: errDiscoveryTimeout,
@@ -111,11 +123,14 @@ func TestCheckAPIsServed(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("Unexpected error, want %v, got %v", tc.wantErr, err)
 			}
-			if tc.wantCalls > 0 && mapper.calls != tc.wantCalls {
-				t.Errorf("Unexpected RESTMapping calls, want %d, got %d", tc.wantCalls, mapper.calls)
+			if tc.alwaysErr != nil {
+				if len(mapper.calls) < 2 {
+					t.Errorf("Expected the persistent error to be retried, got %d RESTMapping calls", len(mapper.calls))
+				}
+				return
 			}
-			if tc.alwaysErr != nil && mapper.calls < 2 {
-				t.Errorf("Expected the persistent error to be retried, got %d RESTMapping calls", mapper.calls)
+			if diff := cmp.Diff(tc.wantCalls, mapper.calls); diff != "" {
+				t.Errorf("Unexpected RESTMapping calls (-want,+got):\n%s", diff)
 			}
 		})
 	}
