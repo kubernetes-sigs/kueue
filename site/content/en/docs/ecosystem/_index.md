@@ -103,6 +103,10 @@ HyperPod GPU clusters through Kueue APIs.
 - [Red Hat OpenShift is joining the Kueue](https://www.redhat.com/en/blog/openshift-joining-kueue) — overview of Red Hat build of Kueue on OpenShift.
 - [Improve GPU utilization with Kueue in OpenShift AI. How IBM achieved 90% GPU allocation in Vela](https://developers.redhat.com/articles/2025/05/22/improve-gpu-utilization-kueue-openshift-ai) — using Kueue in Red Hat OpenShift AI for multi-tenant GPU clusters.
 
+## Runcrate
+
+- [Kueue on Runcrate](https://www.runcrate.ai/docs/integrations/kueue): setup guide for installing Kueue via Helm on Runcrate GPU Kubernetes (k3s) clusters, configuring `ResourceFlavor`, `ClusterQueue`, and `LocalQueue`, and queuing `batch/v1` GPU `Job` workloads with `/shared` storage.
+
 ## Other external docs
 
 **Workload frameworks:**
