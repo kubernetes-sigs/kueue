@@ -15,10 +15,10 @@ see-also:
 
 stage: alpha
 
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 
 milestone:
-  alpha: "v0.21"
+  alpha: "v0.22"
 
 feature-gates:
   - name: DeploymentParentSuspension
