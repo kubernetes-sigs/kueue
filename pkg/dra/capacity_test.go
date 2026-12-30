@@ -166,6 +166,18 @@ func TestRoundToValidRange(t *testing.T) {
 			step:  "100m",
 			want:  "300m",
 		},
+		"large whole numbers round up to step": {
+			value: "9P",
+			min:   "2P",
+			max:   "20P",
+			step:  "2P",
+			want:  "10P",
+		},
+		"large whole numbers above max are rejected": {
+			value:   "20P",
+			max:     "10P",
+			wantErr: true,
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -324,6 +336,30 @@ func TestComputeCapacityCharge(t *testing.T) {
 			count:           1,
 			explicitRequest: ptrQty("200m"),
 			wantCharge:      "200m",
+		},
+		"large whole number request is charged exactly": {
+			matched:         []resourcev1.Device{makeDevice("gpu-0", "20P", nil)},
+			count:           1,
+			explicitRequest: ptrQty("10P"),
+			wantCharge:      "10P",
+		},
+		"fractional request is charged per device": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "500m", nil),
+				makeDevice("gpu-1", "500m", nil),
+			},
+			count:           2,
+			explicitRequest: ptrQty("200m"),
+			wantCharge:      "400m",
+		},
+		"fractional request whose total exceeds milli range uses whole units": {
+			matched: []resourcev1.Device{
+				makeDevice("gpu-0", "6P", nil),
+				makeDevice("gpu-1", "6P", nil),
+			},
+			count:           2,
+			explicitRequest: ptrQty("5000000000000000500m"),
+			wantCharge:      "10000000000000002",
 		},
 		"device with enough capacity is used when another is too small": {
 			matched: []resourcev1.Device{
