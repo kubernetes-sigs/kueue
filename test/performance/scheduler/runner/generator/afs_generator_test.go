@@ -181,8 +181,9 @@ func TestLoadAndGenerateLocalQueues(t *testing.T) {
 
 func TestCheckedInConfigsLoad(t *testing.T) {
 	testCases := map[string]struct {
-		wantAFS bool
-		wantDRA *DRAConfig
+		wantAFS           bool
+		wantNestedCohorts bool
+		wantDRA           *DRAConfig
 	}{
 		"baseline":      {},
 		"large-scale":   {},
@@ -204,7 +205,7 @@ func TestCheckedInConfigsLoad(t *testing.T) {
 			DeviceClassSelector: "device.driver == 'gpu.perf.example.com' && device.attributes['gpu.perf.example.com'].type == 'gpu'",
 		}},
 		"afs":           {wantAFS: true},
-		"nested-cohort": {},
+		"nested-cohort": {wantNestedCohorts: true},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -215,6 +216,18 @@ func TestCheckedInConfigsLoad(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantDRA, config.DRA); diff != "" {
 				t.Errorf("LoadConfig(%s).DRA (-want,+got):\n%s", file, diff)
+			}
+			if tc.wantNestedCohorts {
+				hasNested := false
+				for _, cohort := range config.Cohorts {
+					if len(cohort.Children) > 0 {
+						hasNested = true
+						break
+					}
+				}
+				if !hasNested {
+					t.Errorf("LoadConfig(%s).Cohorts has no cohort with non-empty Children", file)
+				}
 			}
 			if !tc.wantAFS {
 				return

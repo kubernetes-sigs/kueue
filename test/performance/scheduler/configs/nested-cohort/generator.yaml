@@ -5,8 +5,8 @@
 # on average. generateWlSet waits initialDelayMs and then creationIntervalMs
 # before every submission, including the first, so small submits from 5s
 # (every 5s), medium from 17.5s (every 15s) and large from 42s (every 30s).
-# The peak is 21 CPU per ClusterQueue (10,500 CPU for the tree at 45-46s and
-# 75-76s, when a 1 CPU small Workload overlaps a 20 CPU large one), below the
+# The peak is 21 CPU per ClusterQueue (10,500 CPU for the tree at 45-46s,
+# when a 1 CPU small Workload overlaps a 20 CPU large one), below the
 # nominal quota of 500 x 25 = 12,500 CPU, so admission is not limited by
 # capacity and the run measures the cost of updating a nested Cohort tree.
 

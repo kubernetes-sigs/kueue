@@ -287,3 +287,7 @@ It has no `rangespec.yaml` and no make target of its own; run it through `SCALAB
 SCALABILITY_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/nested-cohort/generator.yaml \
   SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-performance-scheduler
 ```
+
+`--qps=1000 --burst=2000` is needed because MinimalKueue's default client limits (QPS 50, burst 100)
+throttle admission to roughly 125 workloads/s before the scheduler is stressed. Without these values
+the run measures client rate limiting instead of scheduler behavior.
