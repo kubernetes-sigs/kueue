@@ -145,7 +145,7 @@ func newCandidateIterator(
 	if enabledAfs {
 		// Only priorityCandidates can be ReclaimWithoutBorrowing: same-CQ
 		// candidates are WithinCQ and hierarchy candidates are
-		// HiearchicalReclaim. The cache-backed iterator skips them before
+		// HierarchicalReclaim. The cache-backed iterator skips them before
 		// comparing the heads of the per-ClusterQueue buckets, so do the same
 		// here, otherwise an ineligible head hides the next eligible candidate
 		// of its ClusterQueue during the merge. Most cycles have no such
