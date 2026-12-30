@@ -47,6 +47,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -3580,5 +3581,545 @@ func TestReconnectResync(t *testing.T) {
 	if diff := cmp.Diff(wantIncEnqueued, gotIncEnqueued, cmp.AllowUnexported(enqueued{}),
 		cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
 		t.Errorf("unexpected enqueued workloads for Incremental dispatcher (-want/+got):\n%s", diff)
+	}
+}
+
+func TestStopAndDisconnectClusterDoNotBlockOtherClusters(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	cases := map[string]struct {
+		includeSlowCluster bool
+		wantSlowPresent    bool
+		wantSlowConnected  bool
+	}{
+		"removing deleted cluster": {
+			includeSlowCluster: false,
+			wantSlowPresent:    false,
+		},
+		"disconnecting cluster on config load failure": {
+			includeSlowCluster: true,
+			wantSlowPresent:    true,
+			wantSlowConnected:  false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			stopRelease := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseStop := func() { releaseOnce.Do(func() { close(stopRelease) }) }
+			t.Cleanup(releaseStop)
+
+			slowWatch := &testWatch{
+				result:  make(chan watch.Event),
+				stopped: make(chan struct{}),
+				onStop:  func() { <-stopRelease },
+			}
+
+			fastCluster := utiltestingapi.MakeMultiKueueCluster("cluster-fast").
+				KubeConfig(kueue.SecretLocationType, "secret-fast").Generation(1).Obj()
+			fastSecret := makeTestSecret("secret-fast", testKubeconfig("fast-user"))
+
+			builder := getClientBuilder(ctx).
+				WithObjects(fastCluster, &fastSecret).
+				WithStatusSubresource(fastCluster)
+			if tc.includeSlowCluster {
+				// Point at a missing Secret so loadClientConfig fails and triggers disconnectCluster.
+				slowCluster := utiltestingapi.MakeMultiKueueCluster("cluster-slow").
+					KubeConfig(kueue.SecretLocationType, "missing-secret").Generation(1).Obj()
+				builder = builder.WithObjects(slowCluster).WithStatusSubresource(slowCluster)
+			}
+			localClient := builder.Build()
+
+			reconciler := newClustersReconciler(localClient, TestNamespace, withEventRecorder(&utiltesting.EventRecorder{}))
+			reconciler.rootContext = ctx
+			reconciler.builderOverride = fakeClientBuilder(ctx)
+
+			slowRC := newTestClient(ctx, []byte(testKubeconfig("slow-user")), nil, nil)
+			slowRC.connState.markConnected()
+			watchCtx, watchCancel := context.WithCancel(ctx)
+			slowRC.setWatchCancel(watchCancel)
+			reconciler.remoteClients["cluster-slow"] = slowRC
+
+			slowRC.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, slowWatch)()
+			t.Cleanup(func() {
+				releaseStop()
+				for _, rc := range reconciler.getRemoteClients() {
+					rc.StopWatchers()
+				}
+				slowRC.StopWatchers()
+			})
+
+			slowDone := make(chan error, 1)
+			go func() {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "cluster-slow"})
+				slowDone <- err
+			}()
+
+			select {
+			case <-slowWatch.stopped:
+			case <-time.After(phaseTimeout):
+				t.Fatal("cluster-slow reconcile did not reach watcher Stop in time")
+			}
+
+			fastDone := make(chan error, 1)
+			go func() {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{Name: "cluster-fast"})
+				fastDone <- err
+			}()
+
+			select {
+			case err := <-fastDone:
+				if err != nil {
+					t.Fatalf("cluster-fast reconcile returned err: %v", err)
+				}
+			case <-time.After(phaseTimeout):
+				t.Fatal("cluster-fast reconcile was blocked while cluster-slow was stopping watchers")
+			}
+
+			releaseStop()
+			select {
+			case err := <-slowDone:
+				if err != nil {
+					t.Fatalf("cluster-slow reconcile returned err: %v", err)
+				}
+			case <-time.After(phaseTimeout):
+				t.Fatal("cluster-slow reconcile did not exit after releasing watcher Stop")
+			}
+
+			gotRC, gotPresent := reconciler.controllerFor("cluster-slow")
+			if gotPresent != tc.wantSlowPresent {
+				t.Fatalf("unexpected cluster-slow presence: got %v, want %v", gotPresent, tc.wantSlowPresent)
+			}
+			if gotPresent && gotRC.connState.isConnected() != tc.wantSlowConnected {
+				t.Fatalf("unexpected cluster-slow connected state: got %v, want %v", gotRC.connState.isConnected(), tc.wantSlowConnected)
+			}
+		})
+	}
+}
+
+func TestStopWatchersReturnsWhenEventChannelIsFull(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	wl := utiltestingapi.MakeWorkload("wl1", TestNamespace).Obj()
+
+	getReached := make(chan struct{})
+	var getOnce sync.Once
+	localClient := getClientBuilder(ctx).
+		WithObjects(wl).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				err := c.Get(ctx, key, obj, opts...)
+				if key.Name == "wl1" {
+					getOnce.Do(func() { close(getReached) })
+				}
+				return err
+			},
+		}).
+		Build()
+
+	// Unbuffered channel with no consumer simulates a full event channel.
+	wlUpdateCh := make(chan event.TypedGenericEvent[workloadEvent])
+	rc := newRemoteClient(localClient, wlUpdateCh, nil, nil, defaultOrigin, "worker1", nil)
+
+	fw := watch.NewFake()
+	t.Cleanup(fw.Stop)
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+
+	rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, fw)()
+	fw.Add(wl.DeepCopy())
+
+	select {
+	case <-getReached:
+	case <-time.After(phaseTimeout):
+		t.Fatal("watcher did not process the event in time")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		rc.StopWatchers()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(phaseTimeout):
+		// Drain the channel on failure so the watcher goroutine can exit cleanly.
+		select {
+		case <-wlUpdateCh:
+		default:
+		}
+		select {
+		case <-stopped:
+		case <-time.After(phaseTimeout):
+		}
+		t.Fatal("StopWatchers blocked on a full wlUpdateCh after cancelling the watch context")
+	}
+}
+
+func TestEventChannelSendsRespectContextCancellation(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		setup        func(t *testing.T, baseCtx context.Context) (run func(context.Context), beforeCancel func(*testing.T), drain func())
+	}{
+		"queueWorkloadEvent active workload": {
+			setup: func(t *testing.T, baseCtx context.Context) (func(context.Context), func(*testing.T), func()) {
+				wl := utiltestingapi.MakeWorkload("wl1", TestNamespace).Obj()
+				localClient := getClientBuilder(baseCtx).WithObjects(wl).Build()
+				wlCh := make(chan event.TypedGenericEvent[workloadEvent])
+				rc := newRemoteClient(localClient, wlCh, nil, nil, defaultOrigin, "worker1", nil)
+				return func(sendCtx context.Context) {
+						rc.queueWorkloadEvent(sendCtx, client.ObjectKeyFromObject(wl), nil)
+					}, nil, func() {
+						select {
+						case <-wlCh:
+						default:
+						}
+					}
+			},
+		},
+		"queueWorkloadEvent replacement slice": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
+			setup: func(t *testing.T, baseCtx context.Context) (func(context.Context), func(*testing.T), func()) {
+				active := utiltestingapi.MakeWorkload("wl-active", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "wl-active").
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadAdmitted,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj()
+				replacement := utiltestingapi.MakeWorkload("wl-replacement", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "wl-active").
+					Obj()
+				localClient := getClientBuilder(baseCtx).WithObjects(active, replacement).Build()
+				// Unbuffered channel with a live context ensures the first (active) send completes
+				// before cancellation, deterministically exercising the second (exact) send's select.
+				wlCh := make(chan event.TypedGenericEvent[workloadEvent])
+				rc := newRemoteClient(localClient, wlCh, nil, nil, defaultOrigin, "worker1", nil)
+				return func(sendCtx context.Context) {
+						rc.queueWorkloadEvent(sendCtx, client.ObjectKeyFromObject(replacement), nil)
+					}, func(t *testing.T) {
+						t.Helper()
+						select {
+						case ev := <-wlCh:
+							if ev.Object.workload.Name != active.Name {
+								t.Fatalf("expected first event for %q, got %q", active.Name, ev.Object.workload.Name)
+							}
+						case <-time.After(phaseTimeout):
+							t.Fatal("did not receive active slice event before cancellation")
+						}
+					}, func() {
+						select {
+						case <-wlCh:
+						default:
+						}
+					}
+			},
+		},
+		"queueWatchEndedEvent": {
+			setup: func(t *testing.T, baseCtx context.Context) (func(context.Context), func(*testing.T), func()) {
+				cluster := utiltestingapi.MakeMultiKueueCluster("worker1").Obj()
+				localClient := getClientBuilder(baseCtx).WithObjects(cluster).Build()
+				watchEndedCh := make(chan event.GenericEvent)
+				rc := newRemoteClient(localClient, nil, watchEndedCh, nil, defaultOrigin, "worker1", nil)
+				return func(sendCtx context.Context) {
+						rc.queueWatchEndedEvent(sendCtx)
+					}, nil, func() {
+						select {
+						case <-watchEndedCh:
+						default:
+						}
+					}
+			},
+		},
+		"queueEventsForLQ": {
+			setup: func(t *testing.T, baseCtx context.Context) (func(context.Context), func(*testing.T), func()) {
+				lq := utiltestingapi.MakeLocalQueue("lq1", TestNamespace).ClusterQueue("cq1").Obj()
+				localClient := getClientBuilder(baseCtx).WithObjects(lq).Build()
+				cqCh := make(chan event.TypedGenericEvent[kueue.ClusterQueueReference])
+				rc := newRemoteClient(localClient, nil, nil, cqCh, defaultOrigin, "worker1", nil)
+				return func(sendCtx context.Context) {
+						rc.queueEventsForLQ(sendCtx, lq)
+					}, nil, func() {
+						select {
+						case <-cqCh:
+						default:
+						}
+					}
+			},
+		},
+		"runGC previous cluster cleanup": {
+			setup: func(t *testing.T, baseCtx context.Context) (func(context.Context), func(*testing.T), func()) {
+				localWl := utiltestingapi.MakeWorkload("wl1", TestNamespace).ClusterName("worker2").Obj()
+				remoteWl := utiltestingapi.MakeWorkload("wl1", TestNamespace).Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj()
+				localClient := getClientBuilder(baseCtx).WithObjects(localWl).Build()
+				remoteCl := NewNeverCachingClient(getClientBuilder(baseCtx).WithObjects(remoteWl).Build())
+				wlCh := make(chan event.TypedGenericEvent[workloadEvent])
+				rc := newRemoteClient(localClient, wlCh, nil, nil, defaultOrigin, "worker1", nil)
+				rc.client = remoteCl
+				rc.connState.markConnected()
+				return func(sendCtx context.Context) {
+						rc.runGC(sendCtx)
+					}, nil, func() {
+						select {
+						case <-wlCh:
+						default:
+						}
+					}
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if len(tc.featureGates) > 0 {
+				features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			}
+			baseCtx, _ := utiltesting.ContextWithLog(t)
+			sendCtx, cancel := context.WithCancel(baseCtx)
+			defer cancel()
+
+			run, beforeCancel, drain := tc.setup(t, baseCtx)
+			if beforeCancel == nil {
+				cancel()
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				run(sendCtx)
+			}()
+
+			if beforeCancel != nil {
+				beforeCancel(t)
+				cancel()
+			}
+
+			select {
+			case <-done:
+			case <-time.After(phaseTimeout):
+				drain()
+				select {
+				case <-done:
+				case <-time.After(phaseTimeout):
+				}
+				t.Fatal("channel send blocked even though ctx was cancelled")
+			}
+		})
+	}
+}
+
+func TestRequeueWorkloadsForClusterStopsOnContextCancellation(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	cases := map[string]struct {
+		workloads       []*kueue.Workload
+		chBuffer        int
+		cancelBefore    bool
+		cancelOnFirstOp bool
+		wantGetCalls    int32
+		wantEnqueued    int
+	}{
+		"cancelled before loop": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl1", TestNamespace).ClusterName("worker1").Obj(),
+				utiltestingapi.MakeWorkload("wl2", TestNamespace).ClusterName("worker1").Obj(),
+			},
+			chBuffer:     2,
+			cancelBefore: true,
+			wantGetCalls: 0,
+			wantEnqueued: 0,
+		},
+		"cancelled during loop": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl1", TestNamespace).ClusterName("worker1").Obj(),
+				utiltestingapi.MakeWorkload("wl2", TestNamespace).ClusterName("worker1").Obj(),
+			},
+			chBuffer:        2,
+			cancelOnFirstOp: true,
+			wantGetCalls:    1,
+			wantEnqueued:    -1, // First workload may or may not enqueue before ctx.Done() wins; loop must not reach wl2.
+		},
+		"cancelled during last send": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl1", TestNamespace).ClusterName("worker1").Obj(),
+			},
+			chBuffer:        0,
+			cancelOnFirstOp: true,
+			wantGetCalls:    1,
+			wantEnqueued:    0,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			baseCtx, _ := utiltesting.ContextWithLog(t)
+			sendCtx, cancel := context.WithCancel(baseCtx)
+			defer cancel()
+
+			if tc.cancelBefore {
+				cancel()
+			}
+
+			var getCalls atomic.Int32
+			objs := make([]client.Object, len(tc.workloads))
+			for i, wl := range tc.workloads {
+				objs[i] = wl.DeepCopy()
+			}
+
+			localClient := getClientBuilder(baseCtx).
+				WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						err := c.Get(ctx, key, obj, opts...)
+						if getCalls.Add(1) == 1 && tc.cancelOnFirstOp {
+							cancel()
+						}
+						return err
+					},
+				}).
+				Build()
+
+			wlCh := make(chan event.TypedGenericEvent[workloadEvent], tc.chBuffer)
+			rc := newRemoteClient(localClient, wlCh, nil, nil, defaultOrigin, "worker1", nil)
+
+			retryAfterCh := make(chan *time.Duration, 1)
+			go func() {
+				retryAfterCh <- rc.requeueWorkloadsForCluster(sendCtx)
+			}()
+
+			var gotRetryAfter *time.Duration
+			select {
+			case gotRetryAfter = <-retryAfterCh:
+			case <-time.After(phaseTimeout):
+				select {
+				case <-wlCh:
+				default:
+				}
+				select {
+				case <-retryAfterCh:
+				case <-time.After(phaseTimeout):
+				}
+				t.Fatal("requeueWorkloadsForCluster blocked after context cancellation")
+			}
+
+			wantRetryAfter := new(resyncRetryInterval)
+			if diff := cmp.Diff(wantRetryAfter, gotRetryAfter); diff != "" {
+				t.Errorf("unexpected retryAfter (-want/+got):\n%s", diff)
+			}
+			if gotCalls := getCalls.Load(); gotCalls != tc.wantGetCalls {
+				t.Errorf("unexpected local Get call count: got %d, want %d", gotCalls, tc.wantGetCalls)
+			}
+			if tc.wantEnqueued >= 0 && len(wlCh) != tc.wantEnqueued {
+				t.Errorf("unexpected enqueued event count: got %d, want %d", len(wlCh), tc.wantEnqueued)
+			}
+		})
+	}
+}
+
+func TestQueueEventsForCQStopsOnContextCancellation(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	cases := map[string]struct {
+		chBuffer        int
+		cancelBefore    bool
+		waitFirstSend   bool
+		wantGetCalls    int32
+		wantEnqueuedMax int
+	}{
+		"cancelled before loop": {
+			chBuffer:        2,
+			cancelBefore:    true,
+			wantGetCalls:    0,
+			wantEnqueuedMax: 0,
+		},
+		"cancelled after first send": {
+			chBuffer:      0,
+			waitFirstSend: true,
+			wantGetCalls:  -1,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			baseCtx, _ := utiltesting.ContextWithLog(t)
+			sendCtx, cancel := context.WithCancel(baseCtx)
+			defer cancel()
+
+			if tc.cancelBefore {
+				cancel()
+			}
+
+			remoteCQ := utiltestingapi.MakeClusterQueue("cq1").Obj()
+			lq1 := utiltestingapi.MakeLocalQueue("lq1", TestNamespace).ClusterQueue("cq1").Obj()
+			lq2 := utiltestingapi.MakeLocalQueue("lq2", TestNamespace).ClusterQueue("cq1").Obj()
+
+			var getCalls atomic.Int32
+			localClient := getClientBuilder(baseCtx).
+				WithObjects(lq1.DeepCopy(), lq2.DeepCopy()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						getCalls.Add(1)
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			remoteCl := NewNeverCachingClient(getClientBuilder(baseCtx).WithObjects(lq1.DeepCopy(), lq2.DeepCopy()).Build())
+
+			cqCh := make(chan event.TypedGenericEvent[kueue.ClusterQueueReference], tc.chBuffer)
+			rc := newRemoteClient(localClient, nil, nil, cqCh, defaultOrigin, "worker1", nil)
+			rc.client = remoteCl
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				rc.queueEventsForCQ(sendCtx, remoteCQ)
+			}()
+
+			if tc.waitFirstSend {
+				select {
+				case ev := <-cqCh:
+					if ev.Object != kueue.ClusterQueueReference("cq1") {
+						t.Fatalf("unexpected ClusterQueueReference: got %q, want %q", ev.Object, "cq1")
+					}
+				case <-time.After(phaseTimeout):
+					t.Fatal("did not receive first ClusterQueue event before cancellation")
+				}
+				cancel()
+			}
+
+			select {
+			case <-done:
+			case <-time.After(phaseTimeout):
+				select {
+				case <-cqCh:
+				default:
+				}
+				select {
+				case <-done:
+				case <-time.After(phaseTimeout):
+				}
+				t.Fatal("queueEventsForCQ blocked after context cancellation")
+			}
+
+			if tc.wantGetCalls >= 0 {
+				if gotCalls := getCalls.Load(); gotCalls != tc.wantGetCalls {
+					t.Errorf("unexpected local Get call count: got %d, want %d", gotCalls, tc.wantGetCalls)
+				}
+			}
+			if tc.chBuffer > 0 && len(cqCh) > tc.wantEnqueuedMax {
+				t.Errorf("unexpected enqueued event count: got %d, want <= %d", len(cqCh), tc.wantEnqueuedMax)
+			}
+		})
 	}
 }

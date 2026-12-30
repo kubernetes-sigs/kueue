@@ -6796,3 +6796,53 @@ func TestReconcileGroup_SyncDeferred_ShortRequeue(t *testing.T) {
 			gotResult.RequeueAfter, syncDeferredRequeueAfter)
 	}
 }
+
+func TestEnqueueComponentWorkloadsRespectsContextCancellation(t *testing.T) {
+	const phaseTimeout = 5 * time.Second
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	ownerGVK := leaderworkersetv1.GroupVersion.WithKind("LeaderWorkerSet")
+	ownerUID := "lws1-uid"
+
+	wl1 := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(constants.JobOwnerGVKAnnotation, ownerGVK.String()).
+		OwnerReference(ownerGVK, "lws1", ownerUID).
+		Obj()
+	wl2 := utiltestingapi.MakeWorkload("wl2", TestNamespace).
+		Annotation(constants.JobOwnerGVKAnnotation, ownerGVK.String()).
+		OwnerReference(ownerGVK, "lws1", ownerUID).
+		Obj()
+
+	managerClient := getClientBuilder(ctx).WithObjects(wl1, wl2).Build()
+	cRec := newClustersReconciler(managerClient, TestNamespace)
+	// Unbuffered channel with no reader simulates a full wlUpdateCh during shutdown.
+	cRec.wlUpdateCh = make(chan event.TypedGenericEvent[workloadEvent])
+
+	wRec := &wlReconciler{
+		client:   managerClient,
+		clusters: cRec,
+	}
+
+	sendCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wRec.enqueueComponentWorkloads(sendCtx, wl1)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(phaseTimeout):
+		select {
+		case <-cRec.wlUpdateCh:
+		default:
+		}
+		select {
+		case <-done:
+		case <-time.After(phaseTimeout):
+		}
+		t.Fatal("enqueueComponentWorkloads blocked on a full wlUpdateCh even though ctx was cancelled")
+	}
+}
