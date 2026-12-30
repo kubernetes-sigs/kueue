@@ -269,6 +269,18 @@ func FindLatestAdmittedWorkload(ctx context.Context, clnt client.Client, wl *kue
 	return FindLatestAdmittedWorkloadForSlice(ctx, clnt, wl.Namespace, SliceName(wl), opts...)
 }
 
+// latestActiveWorkload returns the newest non-evicted workload in workloads
+// that holds a quota reservation, assuming workloads is sorted oldest-first
+// and excludes finished workloads.
+func latestActiveWorkload(workloads []kueue.Workload) *kueue.Workload {
+	for i := range slices.Backward(workloads) {
+		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
+			return &workloads[i]
+		}
+	}
+	return nil
+}
+
 // FindLatestActiveWorkload returns the newest non-finished, non-evicted workload
 // slice owned by the provided job object/gvk that holds a quota reservation, or
 // nil if none qualifies. This is the chain's "active" slice: its granted PodSet
@@ -286,12 +298,7 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 	if err != nil {
 		return nil, err
 	}
-	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
-			return &workloads[i], nil
-		}
-	}
-	return nil, nil
+	return latestActiveWorkload(workloads), nil
 }
 
 // ScaledDown returns true if the new pod sets represent a scale-down operation.
@@ -350,18 +357,27 @@ func replacementTarget(wl *kueue.Workload) *workload.Reference {
 	return key
 }
 
-// normalizeActiveSlices enforces the workload slice invariant:
+// SliceFinish describes a workload slice to mark as Finished.
+type SliceFinish struct {
+	Workload *kueue.Workload
+	Reason   string
+	Message  string
+}
+
+type sliceNormalization struct {
+	selected *kueue.Workload
+	retained *kueue.Workload
+	toDelete []*kueue.Workload
+	toFinish []SliceFinish
+}
+
+// classifyActiveSlices enforces the workload slice invariant without writing:
 //   - One non-evicted admitted workload (latestWithQuotaReservation)
 //   - At most one non-evicted pending replacement that directly replaces it
 //   - When no non-evicted admitted workload exists, the newest non-evicted
 //     workload is kept
-//   - Evicted workloads are always finished (they hold quota that must be released)
-func normalizeActiveSlices(
-	ctx context.Context,
-	clnt client.Client,
-	clk clock.Clock,
-	workloads []kueue.Workload,
-) (*kueue.Workload, error) {
+//   - Evicted workloads are always scheduled to be finished (they hold quota that must be released)
+func classifyActiveSlices(ctx context.Context, workloads []kueue.Workload) sliceNormalization {
 	log := ctrl.LoggerFrom(ctx)
 
 	// Index replacements by the workload they replace. On duplicate claims
@@ -434,29 +450,53 @@ func normalizeActiveSlices(
 		selectedWorkload = latestNonEvicted
 	}
 
+	var toDelete []*kueue.Workload
+	var toFinish []SliceFinish
 	for i := range workloads {
 		wl := &workloads[i]
 		if wl == selectedWorkload || wl == latestWithQuotaReservation {
 			continue
 		}
 		if cancelPendingReplacement && wl == pendingReplacement {
-			log.V(2).Info("Deleting withdrawn scale-up replacement", "workload", workload.Key(wl))
-			if _, err := workload.Delete(ctx, clnt, wl); err != nil {
-				return nil, err
-			}
+			toDelete = append(toDelete, wl)
 			continue
 		}
 		reason, message := kueue.WorkloadFinishedReasonOutOfSync, "The workload slice is out of sync with its parent job"
 		if _, replaced := replacements[workload.Key(wl)]; replaced {
 			reason, message = kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice"
 		}
-		if err := workload.Finish(ctx, clnt, wl, reason, message, clk); err != nil {
-			return nil, err
-		}
-		log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", reason)
+		toFinish = append(toFinish, SliceFinish{
+			Workload: wl,
+			Reason:   reason,
+			Message:  message,
+		})
 	}
 
-	return selectedWorkload, nil
+	return sliceNormalization{
+		selected: selectedWorkload,
+		retained: latestWithQuotaReservation,
+		toDelete: toDelete,
+		toFinish: toFinish,
+	}
+}
+
+// normalizeActiveSlices enforces the workload slice invariant and applies the
+// resulting deletions and finishes.
+func normalizeActiveSlices(
+	ctx context.Context,
+	clnt client.Client,
+	clk clock.Clock,
+	workloads []kueue.Workload,
+) (*kueue.Workload, error) {
+	norm := classifyActiveSlices(ctx, workloads)
+	m := Manager{Client: clnt, Clock: clk}
+	if err := m.ApplyCleanup(ctx, &Decision{
+		ToDelete: norm.toDelete,
+		ToFinish: norm.toFinish,
+	}); err != nil {
+		return nil, err
+	}
+	return norm.selected, nil
 }
 
 // ReplacedWorkloadSlice returns the replacement workload slice for the given workload `wl`

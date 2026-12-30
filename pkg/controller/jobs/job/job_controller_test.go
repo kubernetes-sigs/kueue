@@ -3693,9 +3693,8 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
-		// EnsureWorkloadSlices writes the new counts itself before reporting the
-		// slice compatible, so the priority update is a second write to the same
-		// object in one reconcile.
+		// Both the updated pod set counts and the priority class transition are
+		// written together by syncWorkloadSliceState in a single update.
 		"the workload slice takes both a count and a priority class change": {
 			job: baseJobWrapper.
 				Clone().
