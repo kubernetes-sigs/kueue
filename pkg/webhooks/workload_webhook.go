@@ -131,6 +131,7 @@ func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 	}
 
 	allErrs = append(allErrs, validateTopologySpreading(obj, oldObj)...)
+	allErrs = append(allErrs, validateTASSlicedGroupMembership(obj, oldObj)...)
 
 	// KEP-12100: elastic partial scale-up allows elastic Workloads to use minCount podSets,
 	// so both checks below are skipped for them.
@@ -742,7 +743,7 @@ func validateTASGroupedPodSetSlicing(tr, oldTR *kueue.PodSetTopologyRequest, pat
 		tr == nil || tr.PodSetGroupName == nil {
 		return nil
 	}
-	if tr.PodSetSliceRequiredTopology == nil && tr.PodSetSliceSize == nil && len(tr.PodsetSliceRequiredTopologyConstraints) == 0 {
+	if !podSetRequestsSlicing(tr) {
 		return nil
 	}
 	if oldTR != nil && ptr.Equal(tr.PodSetGroupName, oldTR.PodSetGroupName) &&
@@ -753,4 +754,40 @@ func validateTASGroupedPodSetSlicing(tr, oldTR *kueue.PodSetTopologyRequest, pat
 	}
 	return field.ErrorList{field.Forbidden(path.Child("podSetGroupName"),
 		fmt.Sprintf("may not be set with PodSet slicing unless the %s feature gate is enabled", features.TASGroupedPodSetSlicing))}
+}
+
+func podSetRequestsSlicing(tr *kueue.PodSetTopologyRequest) bool {
+	return tr.PodSetSliceRequiredTopology != nil || tr.PodSetSliceSize != nil || len(tr.PodsetSliceRequiredTopologyConstraints) > 0
+}
+
+// Unsliced members inherit the slicing of their group. On update, they must not
+// join a sliced group while the gate is disabled, even if its sliced members are
+// unchanged. Compare membership by name so reordering and cleanup remain allowed.
+func validateTASSlicedGroupMembership(obj, oldObj *kueue.Workload) field.ErrorList {
+	if oldObj == nil || !features.Enabled(features.TopologyAwareScheduling) || features.Enabled(features.TASGroupedPodSetSlicing) {
+		return nil
+	}
+	slicedGroups := sets.New[string]()
+	for i := range obj.Spec.PodSets {
+		tr := obj.Spec.PodSets[i].TopologyRequest
+		if tr != nil && tr.PodSetGroupName != nil && podSetRequestsSlicing(tr) {
+			slicedGroups.Insert(*tr.PodSetGroupName)
+		}
+	}
+	var allErrs field.ErrorList
+	for i := range obj.Spec.PodSets {
+		ps := &obj.Spec.PodSets[i]
+		tr := ps.TopologyRequest
+		// Members requesting slicing are already checked by validateTASGroupedPodSetSlicing.
+		if tr == nil || tr.PodSetGroupName == nil || podSetRequestsSlicing(tr) || !slicedGroups.Has(*tr.PodSetGroupName) {
+			continue
+		}
+		oldPS := podset.FindPodSetByName(oldObj.Spec.PodSets, ps.Name)
+		if oldPS != nil && oldPS.TopologyRequest != nil && ptr.Equal(tr.PodSetGroupName, oldPS.TopologyRequest.PodSetGroupName) {
+			continue
+		}
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "podSets").Index(i).Child("topologyRequest", "podSetGroupName"),
+			fmt.Sprintf("may not join a sliced PodSet group unless the %s feature gate is enabled", features.TASGroupedPodSetSlicing)))
+	}
+	return allErrs
 }
