@@ -194,7 +194,8 @@ func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, rol
 }
 
 // apiCheckBackoff is the backoff between the API checks that fail with an error
-// other than NoMatch.
+// other than NoMatch. Its cap is lower than the 2 minutes of WaitForAPI, because
+// neither the controller nor the Ungater runs during these retries.
 var apiCheckBackoff = wait.Backoff{Duration: time.Second, Factor: 2, Cap: 30 * time.Second, Steps: math.MaxInt32}
 
 // checkAPIsServed returns nil when the CapacityBuffer and CapacityBufferConfig
