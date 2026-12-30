@@ -131,7 +131,6 @@ func TestPendingDRADevicesCountEachParentOnce(t *testing.T) {
 					if got := cq.pendingDRADevices()["gpu"]; !got.Equal(resources.NewAmount(want)) {
 						t.Errorf("pending GPU devices = %s, want %d", got, want)
 					}
-
 				})
 			}
 		})

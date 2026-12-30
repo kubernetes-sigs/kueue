@@ -1153,7 +1153,11 @@ func TestDRAReservationRecoveryForCoveredSlice(t *testing.T) {
 			if failInitialRecovery {
 				fail = false
 				for _, wl := range []*kueue.Workload{old, replacement} {
-					if result, err := r.reconcileQuotaReserved(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}, wl, true, lq, kueue.ClusterQueueReference(cq.Name)); err != nil || result.RequeueAfter != 0 {
+					if result, err := r.reconcileQuotaReserved(
+						ctx,
+						reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)},
+						wl, true, lq, kueue.ClusterQueueReference(cq.Name),
+					); err != nil || result.RequeueAfter != 0 {
 						t.Fatalf("reconcile %s: %v, %v", wl.Name, result, err)
 					}
 				}
