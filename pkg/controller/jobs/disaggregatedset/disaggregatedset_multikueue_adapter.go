@@ -50,6 +50,10 @@ var errStaleRemote = errors.New("deleted the remote DisaggregatedSet of an earli
 // the remote DisaggregatedSet has no Pods for a Workload.
 var errSliceNotOnWorker = errors.New("the remote DisaggregatedSet does not have the slice of the Workload")
 
+var errNotDisaggregatedSet = errors.New("not a disaggregatedset")
+
+var errMissingOriginUID = errors.New("no origin UID annotation found for disaggregatedset")
+
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
@@ -241,11 +245,11 @@ func (*multiKueueAdapter) NewEmptyLocalJob() client.Object {
 func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedName, error) {
 	ds, ok := o.(*disaggregatedsetv1.DisaggregatedSet)
 	if !ok {
-		return nil, errors.New("not a disaggregatedset")
+		return nil, errNotDisaggregatedSet
 	}
 	originUID, found := ds.Annotations[kueue.MultiKueueOriginUIDAnnotation]
 	if !found {
-		return nil, fmt.Errorf("no origin UID annotation found for disaggregatedset: %s", klog.KObj(ds))
+		return nil, fmt.Errorf("%w: %s", errMissingOriginUID, klog.KObj(ds))
 	}
 	keys := make([]types.NamespacedName, 0, sliceCount(ds))
 	for slice := range sliceCount(ds) {

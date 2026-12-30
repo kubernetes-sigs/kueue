@@ -5550,6 +5550,8 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 
 	cases := map[string]struct {
 		managerWorkloads []kueue.Workload
+		worker1Workloads []kueue.Workload
+		useSecondWorker  bool
 		// wantDispatched maps each reconciled Workload to whether it is created on the worker.
 		wantDispatched map[string]bool
 		// wantRequeueAfter maps a reconciled Workload to its delay, if any.
@@ -5618,6 +5620,26 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 			},
 			wantDispatched: map[string]bool{"wl0": false, "wl1": true},
 		},
+		"a nominated primary keeps its worker candidates when its other check becomes pending": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).NominatedClusterNames("worker1").
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(now)}).Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-30*time.Second)).Obj(),
+			},
+			worker1Workloads: []kueue.Workload{*wl0.Clone().Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj()},
+			useSecondWorker:  true,
+			wantDispatched:   map[string]bool{"wl1": false},
+		},
+		"a sibling that becomes ready cannot replace a nominated primary": {
+			managerWorkloads: []kueue.Workload{
+				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-30*time.Second)).NominatedClusterNames("worker1").Obj(),
+				*wl1.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac2", State: kueue.CheckStateReady, LastTransitionTime: metav1.NewTime(now.Add(-time.Minute))}).Obj(),
+			},
+			worker1Workloads: []kueue.Workload{*wl0.Clone().Label(kueue.MultiKueueOriginLabel, defaultOrigin).Obj()},
+			useSecondWorker:  true,
+			wantDispatched:   map[string]bool{"wl1": false},
+		},
 		"a finished group does not select the worker": {
 			managerWorkloads: []kueue.Workload{
 				*wl0.Clone().ReserveQuotaAt(admission, now.Add(-time.Minute)).Finished().Obj(),
@@ -5629,6 +5651,10 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
+			workerNames := []string{"worker1"}
+			if tc.useSecondWorker {
+				workerNames = append(workerNames, "worker2")
+			}
 			managerClient := getClientBuilder(ctx).
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
@@ -5637,7 +5663,7 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 				WithStatusSubresource(utilslices.Map(tc.managerWorkloads, func(w *kueue.Workload) client.Object { return w })...).
 				WithObjects(
 					testingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).UID("lws1-uid").Replicas(2).Obj(),
-					utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1").Obj(),
+					utiltestingapi.MakeMultiKueueConfig("config1").Clusters(workerNames...).Obj(),
 					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
 						Obj(),
@@ -5646,11 +5672,19 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 
 			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("leaderworkerset.x-k8s.io/leaderworkerset"))
 			cRec := newClustersReconciler(managerClient, TestNamespace, withAdapters(adapters))
-			worker1Client := NewNeverCachingClient(getClientBuilder(ctx).Build())
+			worker1Client := NewNeverCachingClient(getClientBuilder(ctx).WithLists(&kueue.WorkloadList{Items: tc.worker1Workloads}).Build())
 			w1remoteClient := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "worker1", adapters)
 			w1remoteClient.client = worker1Client
 			w1remoteClient.connState.markConnected()
 			cRec.remoteClients["worker1"] = w1remoteClient
+			var worker2Client SelectivelyCachingClient
+			if tc.useSecondWorker {
+				worker2Client = NewNeverCachingClient(getClientBuilder(ctx).Build())
+				w2remoteClient := newRemoteClient(managerClient, nil, nil, nil, defaultOrigin, "worker2", adapters)
+				w2remoteClient.client = worker2Client
+				w2remoteClient.connState.markConnected()
+				cRec.remoteClients["worker2"] = w2remoteClient
+			}
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
 			reconciler := newWlReconciler(managerClient, helper, cRec, defaultOrigin, &utiltesting.EventRecorder{},
@@ -5673,6 +5707,15 @@ func TestSelectWorkerClusterForLeaderWorkerSetGroups(t *testing.T) {
 					t.Fatalf("unexpected get remote workload error for %q: %v", wlName, err)
 				}
 				gotDispatched[wlName] = err == nil
+				if tc.useSecondWorker {
+					err = worker2Client.Get(ctx, key, &kueue.Workload{})
+					if client.IgnoreNotFound(err) != nil {
+						t.Fatalf("unexpected get worker2 workload error for %q: %v", wlName, err)
+					}
+					if err == nil {
+						t.Errorf("unexpected dispatched workload %q on worker2", wlName)
+					}
+				}
 			}
 			if diff := cmp.Diff(tc.wantDispatched, gotDispatched); diff != "" {
 				t.Errorf("unexpected dispatched workloads (-want/+got):\n%s", diff)

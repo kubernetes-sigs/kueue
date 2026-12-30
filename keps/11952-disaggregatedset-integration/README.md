@@ -1149,9 +1149,11 @@ index of each, so the MultiKueue controller waits until every slice Workload exi
 lets the one that became dispatchable first select the worker, and sends the others to
 that worker. A slice is dispatchable when it has quota and its other admission checks are
 `Ready`. The lowest index wins when several slices became dispatchable in the same second.
-A slice that still waits for quota or for another check therefore never blocks a
-dispatchable slice, for example when the ClusterQueue has quota for one slice only. A
-slice that is added or re-admitted later follows the slices that already have a worker.
+A slice that still waits for quota or for another check before nominating workers
+therefore never blocks a dispatchable slice, for example when the ClusterQueue has
+quota for one slice only. After nomination, it remains primary while it holds quota,
+even if another check changes. A slice that is added or re-admitted later follows the
+slices that already have a worker.
 Slices of one DisaggregatedSet never run on different workers.
 
 **Slices on the worker.** The remote DisaggregatedSet has all the slices of the

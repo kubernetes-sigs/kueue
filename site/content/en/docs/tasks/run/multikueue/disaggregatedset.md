@@ -54,6 +54,9 @@ Update the DisaggregatedSet only on the manager cluster:
   again, it is dispatched as a new one, possibly to another worker cluster. Wait until
   the DisaggregatedSet is deleted from the worker cluster before you scale up, or it
   can keep running with the previous `replicas`. This does not depend on the feature gate.
+  If the worker was disconnected during scale-down and `multiKueue.gcInterval` is `0`,
+  enable garbage collection or remove the orphaned worker resources manually after
+  confirming that no slices remain, before scaling up again.
 
 A webhook or the permissions of the worker cluster can reject a change that the manager
 cluster accepted, for example when the worker cluster runs another Kueue version. If the

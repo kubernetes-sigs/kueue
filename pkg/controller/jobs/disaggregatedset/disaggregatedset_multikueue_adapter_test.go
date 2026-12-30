@@ -319,9 +319,9 @@ func TestMultiKueueAdapterWorkloads(t *testing.T) {
 	defaultedSlices.Spec.Slices = nil
 
 	cases := map[string]struct {
-		obj       runtime.Object
-		wantKeys  []types.NamespacedName
-		wantError bool
+		obj      runtime.Object
+		wantKeys []types.NamespacedName
+		wantErr  error
 	}{
 		"one Workload per slice, named after the manager UID": {
 			obj: remoteDS.Clone().Slices(2).Roles(testingds.MakeRole("prefill")).Obj(),
@@ -338,12 +338,12 @@ func TestMultiKueueAdapterWorkloads(t *testing.T) {
 			obj: remoteDS.Clone().Slices(2).Roles(testingds.MakeRole("prefill").Replicas(0)).Obj(),
 		},
 		"no origin UID": {
-			obj:       testingds.MakeDisaggregatedSet(testDS, testNS).Obj(),
-			wantError: true,
+			obj:     testingds.MakeDisaggregatedSet(testDS, testNS).Obj(),
+			wantErr: errMissingOriginUID,
 		},
 		"another kind": {
-			obj:       &kueue.Workload{},
-			wantError: true,
+			obj:     &kueue.Workload{},
+			wantErr: errNotDisaggregatedSet,
 		},
 	}
 	for name, tc := range cases {
@@ -351,13 +351,13 @@ func TestMultiKueueAdapterWorkloads(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			adapter := &multiKueueAdapter{}
 			gotKeys, err := adapter.WorkloadKeysFor(tc.obj)
-			if gotError := err != nil; gotError != tc.wantError {
-				t.Fatalf("Unexpected error: %v", err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Unexpected error (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantKeys, gotKeys, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("Unexpected keys (-want,+got):\n%s", diff)
 			}
-			if tc.wantError {
+			if tc.wantErr != nil {
 				return
 			}
 			c := utiltesting.NewClientBuilder(disaggregatedsetv1.AddToScheme).WithRuntimeObjects(tc.obj).Build()
@@ -365,8 +365,8 @@ func TestMultiKueueAdapterWorkloads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
-			if gotCount != len(tc.wantKeys) {
-				t.Errorf("Unexpected Workload count: want %d, got %d", len(tc.wantKeys), gotCount)
+			if diff := cmp.Diff(len(tc.wantKeys), gotCount); diff != "" {
+				t.Errorf("Unexpected Workload count (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -395,8 +395,8 @@ func TestMultiKueueAdapterGetWorkloadIndex(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := (&multiKueueAdapter{}).GetWorkloadIndex(tc.wl); got != tc.want {
-				t.Errorf("Unexpected index: want %d, got %d", tc.want, got)
+			if diff := cmp.Diff(tc.want, (&multiKueueAdapter{}).GetWorkloadIndex(tc.wl)); diff != "" {
+				t.Errorf("Unexpected index (-want,+got):\n%s", diff)
 			}
 		})
 	}

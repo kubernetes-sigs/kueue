@@ -1318,9 +1318,10 @@ func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, comp
 
 // isPrimaryComponentWorkload reports whether the local workload of the group, wl,
 // selects the worker cluster for all workloads of its job. It is the workload that
-// became dispatchable first, so that a workload that waits for quota or for another
-// admission check does not block the others, and so that a workload that becomes
-// dispatchable later does not replace a primary that is already dispatched.
+// became dispatchable first, unless another workload already nominated workers.
+// A workload that waits for quota or another admission check does not block the
+// others, and a workload that becomes dispatchable later does not replace a
+// primary that is already dispatched.
 // wl must be dispatchable.
 //
 // The times have a precision of one second, and the lower index wins a tie. So while
@@ -1336,6 +1337,18 @@ func (w *wlReconciler) isPrimaryComponentWorkload(group *wlGroup, componentWorkl
 	wl := group.local
 	if multiWorkloadAdapter.GetWorkloadIndex(wl) < 0 {
 		return false, 0
+	}
+
+	// Keep the workload that already nominated workers as primary until it releases
+	// quota. Its other checks can become Pending, or a sibling's check can become
+	// Ready, while its remote workloads are still on those workers.
+	for i := range componentWorkloads.Items {
+		member := &componentWorkloads.Items[i]
+		if multiWorkloadAdapter.GetWorkloadIndex(member) >= 0 &&
+			!workload.IsFinished(member) && workload.HasQuotaReservation(member) &&
+			len(member.Status.NominatedClusterNames) > 0 {
+			return member.Name == wl.Name, 0
+		}
 	}
 
 	readyAt := dispatchableAt(wl, group.acName)
