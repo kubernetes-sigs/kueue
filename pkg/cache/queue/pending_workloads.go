@@ -311,47 +311,51 @@ func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *wor
 	}
 }
 
-func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
-	if key := variantParentKey(wInfo); key != "" {
-		p.variantResources.addPending(p.pendingResourcesTotal, key, wInfo)
-		// Keep a zero series for every known device class after its last
-		// variant is removed, just like for ordinary pending workloads.
-		if features.Enabled(features.KueueDRAIntegration) {
-			if p.pendingDRADevicesTotal == nil {
-				p.pendingDRADevicesTotal = make(map[string]resources.Amount)
-			}
-			for _, req := range wInfo.DRADeviceRequests() {
-				if _, ok := p.pendingDRADevicesTotal[req.DeviceClass]; !ok {
-					p.pendingDRADevicesTotal[req.DeviceClass] = resources.Amount{}
-				}
-			}
-		}
-		return
+func addDRADeviceCounts(total, counts map[string]resources.Amount) {
+	for dc, count := range counts {
+		total[dc] = total[dc].Add(count)
 	}
-	addRequests(p.pendingResourcesTotal, wInfo)
-	if features.Enabled(features.KueueDRAIntegration) {
-		if p.pendingDRADevicesTotal == nil {
-			p.pendingDRADevicesTotal = make(map[string]resources.Amount)
-		}
-		for dc, count := range wInfo.DRADevicePendingCounts() {
-			p.pendingDRADevicesTotal[dc] = p.pendingDRADevicesTotal[dc].Add(count)
+}
+
+func subtractDRADeviceCounts(total, counts map[string]resources.Amount) {
+	for dc, count := range counts {
+		total[dc] = total[dc].Sub(count)
+		if total[dc].Sign() < 0 {
+			total[dc] = resources.Amount{}
 		}
 	}
 }
 
-func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
+func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
+	var draTotal map[string]resources.Amount
+	if features.Enabled(features.KueueDRAIntegration) {
+		if p.pendingDRADevicesTotal == nil {
+			p.pendingDRADevicesTotal = make(map[string]resources.Amount)
+		}
+		draTotal = p.pendingDRADevicesTotal
+	}
 	if key := variantParentKey(wInfo); key != "" {
-		p.variantResources.removePending(p.pendingResourcesTotal, key)
+		p.variantResources.addPending(p.pendingResourcesTotal, draTotal, key, wInfo)
+		return
+	}
+	addRequests(p.pendingResourcesTotal, wInfo)
+	if draTotal != nil {
+		addDRADeviceCounts(draTotal, wInfo.DRADevicePendingCounts())
+	}
+}
+
+func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
+	var draTotal map[string]resources.Amount
+	if features.Enabled(features.KueueDRAIntegration) {
+		draTotal = p.pendingDRADevicesTotal
+	}
+	if key := variantParentKey(wInfo); key != "" {
+		p.variantResources.removePending(p.pendingResourcesTotal, draTotal, key)
 		return
 	}
 	subtractRequests(p.pendingResourcesTotal, wInfo)
-	if features.Enabled(features.KueueDRAIntegration) && p.pendingDRADevicesTotal != nil {
-		for dc, count := range wInfo.DRADevicePendingCounts() {
-			p.pendingDRADevicesTotal[dc] = p.pendingDRADevicesTotal[dc].Sub(count)
-			if p.pendingDRADevicesTotal[dc].Sign() < 0 {
-				p.pendingDRADevicesTotal[dc] = resources.Amount{}
-			}
-		}
+	if draTotal != nil {
+		subtractDRADeviceCounts(draTotal, wInfo.DRADevicePendingCounts())
 	}
 }
 
@@ -424,7 +428,9 @@ func (p *PendingWorkloads) PendingResources() map[corev1.ResourceName]resources.
 			addRequests(result, wl)
 		}
 	}
-	p.variantResources.addInflightParents(result, p.inflight)
+	for parent := range p.variantResources.inflightOnlyParents(p.inflight) {
+		resources.MapRequests(result).Add(parent.requests)
+	}
 	return result
 }
 
@@ -437,18 +443,13 @@ func (p *PendingWorkloads) PendingDRADevices() map[string]resources.Amount {
 	if result == nil {
 		result = make(map[string]resources.Amount)
 	}
-	merge := func(counts map[string]resources.Amount) {
-		for dc, count := range counts {
-			result[dc] = result[dc].Add(count)
-		}
-	}
 	for _, wl := range p.inflight {
 		if variantParentKey(wl) == "" {
-			merge(wl.DRADevicePendingCounts())
+			addDRADeviceCounts(result, wl.DRADevicePendingCounts())
 		}
 	}
-	for _, parent := range p.variantResources.parents {
-		merge(parent.draRequests)
+	for parent := range p.variantResources.inflightOnlyParents(p.inflight) {
+		addDRADeviceCounts(result, parent.draRequests)
 	}
 	return result
 }

@@ -17,6 +17,8 @@ limitations under the License.
 package queue
 
 import (
+	"iter"
+
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -53,7 +55,7 @@ func newVariantPendingResources() *variantPendingResources {
 
 // addPending records a pending Variant of the Parent key and updates total, so
 // that it holds the Parent's requests once, taken from wInfo.
-func (v *variantPendingResources) addPending(total resources.MapRequests, key workload.Reference, wInfo *workload.Info) {
+func (v *variantPendingResources) addPending(total resources.MapRequests, draTotal map[string]resources.Amount, key workload.Reference, wInfo *workload.Info) {
 	parent, ok := v.parents[key]
 	if !ok {
 		parent = &parentPendingResources{}
@@ -63,17 +65,23 @@ func (v *variantPendingResources) addPending(total resources.MapRequests, key wo
 	// update of the Variant's requests is reflected in the total.
 	if parent.variants > 0 {
 		total.Sub(parent.requests)
+		if draTotal != nil {
+			subtractDRADeviceCounts(draTotal, parent.draRequests)
+		}
 	}
 	parent.requests = resources.MapRequests{}
 	addRequests(parent.requests, wInfo)
 	parent.draRequests = wInfo.DRADevicePendingCounts()
 	total.Add(parent.requests)
+	if draTotal != nil {
+		addDRADeviceCounts(draTotal, parent.draRequests)
+	}
 	parent.variants++
 }
 
 // removePending removes a pending Variant of the Parent key, and removes the
 // Parent's requests from total when it was the last pending Variant.
-func (v *variantPendingResources) removePending(total resources.MapRequests, key workload.Reference) {
+func (v *variantPendingResources) removePending(total resources.MapRequests, draTotal map[string]resources.Amount, key workload.Reference) {
 	parent, ok := v.parents[key]
 	if !ok {
 		return
@@ -83,6 +91,9 @@ func (v *variantPendingResources) removePending(total resources.MapRequests, key
 		return
 	}
 	total.Sub(parent.requests)
+	if draTotal != nil {
+		subtractDRADeviceCounts(draTotal, parent.draRequests)
+	}
 	if parent.inflight == 0 {
 		delete(v.parents, key)
 	}
@@ -111,25 +122,28 @@ func (v *variantPendingResources) removeInflight(key workload.Reference) {
 	}
 }
 
-// addInflightParents adds to total, once per Parent, the requests of each
-// Parent whose Variants are all inflight, as they are not in the pending
-// resources total. It looks only at the inflight workloads, which are few,
-// rather than at every tracked Parent.
-func (v *variantPendingResources) addInflightParents(total resources.MapRequests, inflight map[workload.Reference]*workload.Info) {
-	var counted sets.Set[workload.Reference]
-	for _, wl := range inflight {
-		key := variantParentKey(wl)
-		if key == "" || counted.Has(key) {
-			continue
+// inflightOnlyParents yields each Parent whose Variants are all inflight once,
+// as their requests are not included in the pending totals. Look only at the
+// inflight workloads, which are few, rather than at every tracked Parent.
+func (v *variantPendingResources) inflightOnlyParents(inflight map[workload.Reference]*workload.Info) iter.Seq[*parentPendingResources] {
+	return func(yield func(*parentPendingResources) bool) {
+		var counted sets.Set[workload.Reference]
+		for _, wl := range inflight {
+			key := variantParentKey(wl)
+			if key == "" || counted.Has(key) {
+				continue
+			}
+			parent, ok := v.parents[key]
+			if !ok || parent.variants > 0 {
+				continue
+			}
+			if counted == nil {
+				counted = sets.New[workload.Reference]()
+			}
+			counted.Insert(key)
+			if !yield(parent) {
+				return
+			}
 		}
-		parent, ok := v.parents[key]
-		if !ok || parent.variants > 0 {
-			continue
-		}
-		if counted == nil {
-			counted = sets.New[workload.Reference]()
-		}
-		counted.Insert(key)
-		total.Add(parent.requests)
 	}
 }

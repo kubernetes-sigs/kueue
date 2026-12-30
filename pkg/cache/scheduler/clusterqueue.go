@@ -587,6 +587,16 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 	}
 }
 
+// cachedWorkload returns the stored Info, whether its quota is charged or the
+// slice is covered by another reservation.
+func (c *clusterQueue) cachedWorkload(key workload.Reference) (*workload.Info, bool) {
+	wi, found := c.Workloads[key]
+	if !found && features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		return c.sliceTracker.coveredSlice(key)
+	}
+	return wi, found
+}
+
 func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 	w := wi.Obj
 	k := workload.Key(w)
@@ -594,12 +604,16 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		chain   sliceChainKey
 		isSlice bool
 	)
+	old, charged := c.Workloads[k]
 	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		if !charged {
+			old, _ = c.sliceTracker.coveredSlice(k)
+		}
 		c.sliceTracker.forget(k)
 		chain, isSlice = sliceChainOf(wi)
 	}
 	var restoreDeadline time.Time
-	if old, exist := c.Workloads[k]; exist {
+	if old != nil {
 		if old.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0 &&
 			workload.HasResourceClaimTemplates(w) && workload.SameResourceClaimTemplateReferences(old.Obj, w) {
 			if len(old.DRADeviceRequests()) > 0 {
@@ -608,16 +622,20 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 				restoreDeadline = c.draMetricRestoreDeadlines[k]
 			}
 		}
+	}
+	if charged {
 		c.deleteWorkload(log, k)
+	} else {
+		delete(c.draMetricRestoreDeadlines, k)
+	}
+	if !restoreDeadline.IsZero() {
+		c.draMetricRestoreDeadlines[k] = restoreDeadline
 	}
 	if isSlice && c.coveredByChargedSlice(chain, wi) {
 		c.sliceTracker.cover(k, wi)
 		return
 	}
 	c.Workloads[k] = wi
-	if !restoreDeadline.IsZero() {
-		c.draMetricRestoreDeadlines[k] = restoreDeadline
-	}
 	if features.Enabled(features.CustomMetricLabels) {
 		c.customLabels.Store(cfg.SourceKindWorkload, string(k), w.Labels, w.Annotations)
 	}
@@ -646,8 +664,12 @@ func (c *clusterQueue) coveredByChargedSlice(chain sliceChainKey, wi *workload.I
 func (c *clusterQueue) unchargeSlicesCoveredBy(log logr.Logger, chain sliceChainKey, wi *workload.Info) {
 	for k := range c.sliceTracker.charged[chain] {
 		if old := c.Workloads[k]; covers(wi, old) {
+			deadline := c.draMetricRestoreDeadlines[k]
 			c.deleteWorkload(log, k)
 			c.sliceTracker.cover(k, old)
+			if !deadline.IsZero() {
+				c.draMetricRestoreDeadlines[k] = deadline
+			}
 		}
 	}
 }

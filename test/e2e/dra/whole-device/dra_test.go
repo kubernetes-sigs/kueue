@@ -17,6 +17,9 @@ limitations under the License.
 package wholedevice
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
@@ -213,10 +216,17 @@ var _ = ginkgo.Describe("DRA", func() {
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, largeJob)
 
-			ginkgo.By("Checking that DRA pending device metric is exposed")
-			e2e.ExpectMetricsToBeAvailable(ctx, cfg, restClient, curlPod.Name, curlContainerName, [][]string{
-				{"kueue_cluster_queue_dra_devices_pending", clusterQueue.Name, e2e.DRAExampleDriverName},
-			})
+			ginkgo.By("Checking that the pending device metric reports the second Job's request")
+			gomega.Eventually(func(g gomega.Gomega) {
+				output, stderr, err := e2e.GetKueueMetrics(ctx, cfg, restClient, curlPod.Name, curlContainerName)
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "stderr: %s", stderr)
+				g.Expect(strings.Split(output, "\n")).To(gomega.ContainElement(gomega.And(
+					gomega.HavePrefix("kueue_cluster_queue_dra_devices_pending{"),
+					gomega.ContainSubstring(fmt.Sprintf("cluster_queue=%q", clusterQueue.Name)),
+					gomega.ContainSubstring(fmt.Sprintf("device_class=%q", e2e.DRAExampleDriverName)),
+					gomega.HaveSuffix("} 10"),
+				)))
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Cleaning up jobs")
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, largeJob, true)

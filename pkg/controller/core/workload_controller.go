@@ -3137,6 +3137,9 @@ func (r *draRestartReader) Get(ctx context.Context, key client.ObjectKey, obj cl
 		return err
 	}
 	if tmpl.CreationTimestamp.IsZero() || !tmpl.CreationTimestamp.Time.Before(r.before) {
+		if tmpl.CreationTimestamp.Time.Equal(r.before) {
+			ctrl.LoggerFrom(ctx).V(3).Info("Skipping historical DRA metric recovery: template and workload have the same creation timestamp", "template", key, "creationTimestamp", r.before)
+		}
 		r.unknown = true
 		return fmt.Errorf("cannot recover historical DRA counts for template %s", key)
 	}

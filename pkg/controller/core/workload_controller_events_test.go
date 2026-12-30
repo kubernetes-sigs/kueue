@@ -19,11 +19,14 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	resourcev1 "k8s.io/api/resource/v1"
@@ -33,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	testingclock "k8s.io/utils/clock/testing"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -42,6 +46,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/dra"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -374,7 +379,7 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	claimTemplate := utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").
 		DeviceRequest("", "gpu.example.com", 2).
 		Obj()
-	claimTemplate.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+	claimTemplate.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
 
 	deviceClass := testingdra.MakeDeviceClass("gpu.example.com").Obj()
 
@@ -489,6 +494,39 @@ func TestWorkloadEventHandlerInitialSyncDRAAdmittedWorkload(t *testing.T) {
 	earlyWorkload.CreationTimestamp = metav1.NewTime(claimTemplate.CreationTimestamp.Add(-time.Second))
 	if reqs, err := r.getDRADeviceRequests(ctx, earlyWorkload); err != nil || len(reqs) != 0 {
 		t.Fatalf("Expected no recovery from a template newer than its workload, got %v, %v", reqs, err)
+	}
+
+	t.Run("same creation second is reported as ambiguous", func(t *testing.T) {
+		var logs []string
+		logger := funcr.New(func(prefix, args string) { logs = append(logs, args) }, funcr.Options{Verbosity: 3})
+		sameSecond := admittedWL.DeepCopy()
+		sameSecond.CreationTimestamp = claimTemplate.CreationTimestamp
+		if reqs, err := r.getDRADeviceRequests(ctrl.LoggerInto(ctx, logger), sameSecond); err != nil || len(reqs) != 0 {
+			t.Fatalf("Expected ambiguous template recovery to be skipped, got %v, %v", reqs, err)
+		}
+		if !strings.Contains(strings.Join(logs, "\n"), "same creation timestamp") {
+			t.Fatalf("Expected ambiguous recovery to be logged, got %v", logs)
+		}
+	})
+
+	for name, modify := range map[string]func(*kueue.PodSetAssignment){
+		"estimate exceeds reservation": func(a *kueue.PodSetAssignment) {
+			a.ResourceUsage["example.com/gpu"] = resource.MustParse("1")
+		},
+		"resource missing": func(a *kueue.PodSetAssignment) {
+			delete(a.ResourceUsage, "example.com/gpu")
+		},
+		"flavor missing": func(a *kueue.PodSetAssignment) {
+			delete(a.Flavors, "example.com/gpu")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wl := admittedWL.DeepCopy()
+			modify(&wl.Status.Admission.PodSetAssignments[0])
+			if reqs, err := r.getDRADeviceRequests(ctx, wl); err != nil || len(reqs) != 0 {
+				t.Fatalf("Expected incompatible historical estimate to be skipped, got %v, %v", reqs, err)
+			}
+		})
 	}
 
 	retryingWL := admittedWL.DeepCopy()
@@ -1049,5 +1087,100 @@ func TestEarliestDRAWorkloadRecheck(t *testing.T) {
 	}
 	if got := earliestWorkloadRecheck(0, 0, 10*time.Second); got != 10*time.Second {
 		t.Fatalf("DRA retry should run without a workload deadline: %v", got)
+	}
+}
+
+func TestDRAReservationRecoveryForCoveredSlice(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	const logical corev1.ResourceName = "example.com/gpu"
+	const class = "gpu.example.com"
+	for _, failInitialRecovery := range []bool{false, true} {
+		name := "recover during ClusterQueue startup"
+		if failInitialRecovery {
+			name = "retry after template reader recovers"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.ClearClusterQueueDRADevicesReservedMetrics("cq-slices") })
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now().Truncate(time.Second)
+			fakeClock := testingclock.NewFakeClock(now)
+			template := utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").DeviceRequest("gpu", class, 1).Obj()
+			template.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+			cq := utiltestingapi.MakeClusterQueue("cq-slices").ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(logical, "10").Obj()).Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
+			base := utiltestingapi.MakeWorkload("", "ns").Queue("lq").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job", "job-uid").
+				Creation(now)
+			makeSlice := func(name string, count int, usage string) *utiltestingapi.WorkloadWrapper {
+				return base.Clone().Name(name).ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet("main", count).ResourceClaimTemplate("gpu", "gpu-template").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+						PodSets(utiltestingapi.MakePodSetAssignment("main").Count(int32(count)).Assignment(logical, "default", usage).Obj()).Obj(), now).AdmittedAt(true, now)
+			}
+			old := makeSlice("old", 2, "2").UID("old-uid").Obj()
+			replacement := makeSlice("new", 3, "3").UID("new-uid").Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/old").Obj()
+			fail := failInitialRecovery
+			cl := utiltesting.NewClientBuilder().WithObjects(template, testingdra.MakeDeviceClass(class).Obj(), cq, lq, flavor, old, replacement).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*resourcev1.ResourceClaimTemplate); ok && fail {
+						return apierrors.NewServiceUnavailable("template cache not ready")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}).Build()
+			role := roletracker.NewFakeRoleTracker(roletracker.RoleFollower)
+			cache := schdcache.New(cl, schdcache.WithResourceMetrics(true), schdcache.WithRoleTracker(role))
+			cache.AddOrUpdateResourceFlavor(log, flavor)
+			queues := qcache.NewManagerForUnitTests(cl, cache)
+			mapper := dra.NewResourceMapper()
+			if err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{Name: logical, DeviceClassNames: []corev1.ResourceName{class}}}); err != nil {
+				t.Fatal(err)
+			}
+			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{}, WithDRAMapper(mapper), WithWorkloadRoleTracker(role), func(r *WorkloadReconciler) { r.clock = fakeClock })
+			cache.SetDRADeviceRequestLoader(r.getDRADeviceRequests)
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := queues.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := queues.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatal(err)
+			}
+			if failInitialRecovery {
+				fail = false
+				for _, wl := range []*kueue.Workload{old, replacement} {
+					if result, err := r.reconcileQuotaReserved(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}, wl, true, lq, kueue.ClusterQueueReference(cq.Name)); err != nil || result.RequeueAfter != 0 {
+						t.Fatalf("reconcile %s: %v, %v", wl.Name, result, err)
+					}
+				}
+			}
+			labels := map[string]string{"cluster_queue": cq.Name, "device_class": class, "flavor": "default", "replica_role": roletracker.RoleFollower}
+			check := func(want float64, wantWL *kueue.Workload) {
+				t.Helper()
+				if points := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels); len(points) != 1 || points[0].Value != want {
+					t.Errorf("reserved DRA gauge = %v, want %g", points, want)
+				}
+				snapshot, err := cache.Snapshot(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				workloads := snapshot.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Workloads
+				if len(workloads) != 1 || workloads[workload.Key(wantWL)] == nil {
+					t.Fatalf("expected only %s to hold quota, got %v", wantWL.Name, workloads)
+				}
+				if diff := cmp.Diff(wantWL.Status.Admission, workloads[workload.Key(wantWL)].Obj.Status.Admission); diff != "" {
+					t.Errorf("quota reservation changed: %s", diff)
+				}
+			}
+			check(3, replacement)
+			if err := cache.DeleteWorkload(log, workload.Key(replacement)); err != nil {
+				t.Fatal(err)
+			}
+			check(2, old)
+		})
 	}
 }

@@ -1010,10 +1010,7 @@ func (c *Cache) clusterQueueForUnchangedWorkloadWithoutLock(log logr.Logger, w *
 		log.V(3).Info("Skipping cache operation as the assigned ClusterQueue is not cached", "assignedClusterQueue", klog.KRef("", string(cqName)))
 		return nil
 	}
-	cached, found := cq.Workloads[wlKey]
-	if !found && features.Enabled(features.ElasticJobsViaWorkloadSlices) {
-		cached, found = cq.sliceTracker.coveredSlice(wlKey)
-	}
+	cached, found := cq.cachedWorkload(wlKey)
 	if !found {
 		log.V(3).Info("Skipping cache operation as the workload is missing from its ClusterQueue", "assignedClusterQueue", klog.KRef("", string(cqName)))
 		return nil
@@ -1096,8 +1093,8 @@ func (c *Cache) DRADeviceRequestsMissing(log logr.Logger, w *kueue.Workload) boo
 	if cq == nil {
 		return false
 	}
-	wi := cq.Workloads[workload.Key(w)]
-	return wi != nil && wi.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0
+	wi, found := cq.cachedWorkload(workload.Key(w))
+	return found && wi.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0
 }
 
 // draReservationWithoutLock identifies the cached reservation independently of resourceVersion.
@@ -1115,8 +1112,8 @@ func (c *Cache) draReservationWithoutLock(w *kueue.Workload) (*clusterQueue, *wo
 	if cq == nil {
 		return nil, nil
 	}
-	wi := cq.Workloads[key]
-	if wi == nil || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 || !workload.SameResourceClaimTemplateReferences(wi.Obj, w) {
+	wi, found := cq.cachedWorkload(key)
+	if !found || wi.Obj.UID != w.UID || len(wi.DRADeviceRequests()) != 0 || !workload.SameResourceClaimTemplateReferences(wi.Obj, w) {
 		return nil, nil
 	}
 	return cq, wi
@@ -1165,8 +1162,8 @@ func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, req
 		return false
 	}
 	key := workload.Key(w)
-	wi := cq.Workloads[key]
-	if wi == nil || wi.Obj.UID != w.UID {
+	wi, found := cq.cachedWorkload(key)
+	if !found || wi.Obj.UID != w.UID {
 		return false
 	}
 	delete(cq.draMetricRestoreDeadlines, key)
@@ -1176,9 +1173,14 @@ func (c *Cache) RestoreDRADeviceRequests(log logr.Logger, w *kueue.Workload, req
 	// Scheduling snapshots share cached Infos. Publish the restored requests on a copy.
 	updated := *wi
 	updated.SetDRADeviceRequests(reqs)
-	cq.Workloads[key] = &updated
-	cq.updateWorkloadDRAUsage(&updated, add)
-	c.finalizeDRAResourceMetrics(cq)
+	if _, charged := cq.Workloads[key]; charged {
+		cq.Workloads[key] = &updated
+		cq.updateWorkloadDRAUsage(&updated, add)
+		c.finalizeDRAResourceMetrics(cq)
+	} else {
+		// Keep the data for when this covered slice is charged again.
+		cq.sliceTracker.cover(key, &updated)
+	}
 	return true
 }
 
