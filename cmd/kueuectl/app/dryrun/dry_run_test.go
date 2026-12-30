@@ -71,8 +71,8 @@ func TestGetStrategy(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
-			if got != tc.want {
-				t.Errorf("GetStrategy() = %v, want %v", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected strategy (-want/+got)\n%s", diff)
 			}
 		})
 	}
