@@ -3446,14 +3446,6 @@ var _ = ginkgo.Describe("Pod controller interacting with Workload controller whe
 			ginkgo.By("checking that workload was created")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
-				g.Expect(wl.Status.Conditions).To(gomega.ContainElements(
-					gomega.BeComparableTo(metav1.Condition{
-						Type:    kueue.WorkloadPodsReady,
-						Status:  metav1.ConditionFalse,
-						Reason:  kueue.WorkloadWaitForStart,
-						Message: "Not all pods are ready or succeeded",
-					}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
-				))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
@@ -3464,7 +3456,7 @@ var _ = ginkgo.Describe("Pod controller interacting with Workload controller whe
 				Obj()
 
 			ginkgo.By("admit the workload", func() {
-				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 				integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 			})
 
@@ -3516,7 +3508,7 @@ var _ = ginkgo.Describe("Pod controller interacting with Workload controller whe
 			)
 
 			ginkgo.By("re-admit the workload to exceed the backoffLimitCount", func() {
-				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				integration.SetQuotaReservationWithPodsReady(ctx, k8sClient, wlKey, admission)
 				integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
 			})
 

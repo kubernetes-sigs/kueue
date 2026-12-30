@@ -2036,6 +2036,8 @@ var _ = ginkgo.Describe("Preemption", func() {
 
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
+			// No controller tracks PodsReady here, so turn it off in the scheduler too.
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DisableWaitForPodsReady, true)
 
 			aCQ = utiltestingapi.MakeClusterQueue("a-cq").
 				Cohort("all").

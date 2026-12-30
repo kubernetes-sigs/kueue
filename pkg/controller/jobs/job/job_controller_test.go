@@ -1024,7 +1024,7 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
-		"PodsReady is set to False before Workload is Admitted": {
+		"PodsReady is not set before Workload is Admitted": {
 			reconcilerOptions: []jobframework.Option{
 				jobframework.WithWaitForPodsReady(baseWaitForPodsReadyConf),
 			},
@@ -1036,12 +1036,6 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{*baseWorkloadWrapper.Clone().
 				AdmittedAt(false, now).
-				Condition(metav1.Condition{
-					Type:    kueue.WorkloadPodsReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  kueue.WorkloadWaitForStart,
-					Message: "Not all pods are ready or succeeded",
-				}).
 				Obj(),
 			},
 		},

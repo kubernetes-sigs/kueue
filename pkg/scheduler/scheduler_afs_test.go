@@ -1407,6 +1407,7 @@ func TestScheduleForAFS(t *testing.T) {
 					}
 
 					defaultWorkloadCmpOpts := cmp.Options{
+						ignoreInitialPodsReady,
 						cmpopts.EquateEmpty(),
 						cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion"),

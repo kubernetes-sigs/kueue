@@ -1425,6 +1425,9 @@ func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload
 }
 
 func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) {
+	if !features.Enabled(features.DisableWaitForPodsReady) && !workload.HasQuotaReservation(wl) {
+		workload.ResetPodsReadyCondition(wl, s.clock.Now())
+	}
 	workload.SetQuotaReservation(wl, admission, s.clock)
 	if workload.HasAllRequiredChecks(log, wl, cq.AdmissionChecks) {
 		// sync Admitted, ignore the result since an API update is always done.

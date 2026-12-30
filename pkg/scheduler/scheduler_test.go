@@ -427,6 +427,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					sortWorkloadConditions(wantWorkloadUseMergePatch)
 					sortWorkloadConditions(gotWorkloads.Items)
 					workloadCmpOpts := cmp.Options{
+						ignoreInitialPodsReady,
 						cmpEquateEmpty,
 						cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion", "ObjectMeta.CreationTimestamp"),
@@ -11288,6 +11289,7 @@ func TestLastSchedulingContext(t *testing.T) {
 					}
 
 					defaultWorkloadCmpOpts := cmp.Options{
+						ignoreInitialPodsReady,
 						cmpopts.EquateEmpty(),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion"),
 						cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
@@ -12477,6 +12479,7 @@ func TestSchedulerWhenWorkloadModifiedConcurrently(t *testing.T) {
 					}
 
 					opts := cmp.Options{
+						ignoreInitialPodsReady,
 						cmpopts.EquateEmpty(),
 						cmpopts.IgnoreFields(metav1.ObjectMeta{}, "Labels"),
 					}

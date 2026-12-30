@@ -63,6 +63,18 @@ func SetPodsReadyCondition(ctx context.Context, k8sClient client.Client, wlKey c
 
 func SetQuotaReservation(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, admission *kueue.Admission) {
 	ginkgo.GinkgoHelper()
+	setQuotaReservation(ctx, k8sClient, wlKey, admission, false)
+}
+
+// SetQuotaReservationWithPodsReady also sets PodsReady=False, as the scheduler
+// does. Use it when the test depends on that condition.
+func SetQuotaReservationWithPodsReady(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, admission *kueue.Admission) {
+	ginkgo.GinkgoHelper()
+	setQuotaReservation(ctx, k8sClient, wlKey, admission, true)
+}
+
+func setQuotaReservation(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, admission *kueue.Admission, resetPodsReady bool) {
+	ginkgo.GinkgoHelper()
 	clk := testingclock.NewFakeClock(time.Now())
 	updatedWl := &kueue.Workload{}
 	gomega.Eventually(func(g gomega.Gomega) {
@@ -72,6 +84,9 @@ func SetQuotaReservation(ctx context.Context, k8sClient client.Client, wlKey cli
 			if admission == nil {
 				updated = workload.UnsetQuotaReservationWithCondition(wl, "EvictedByTest", "Evicted By Test", clk.Now())
 			} else {
+				if resetPodsReady {
+					workload.ResetPodsReadyCondition(wl, clk.Now())
+				}
 				updated = workload.SetQuotaReservation(wl, admission, clk)
 			}
 			return updated, nil

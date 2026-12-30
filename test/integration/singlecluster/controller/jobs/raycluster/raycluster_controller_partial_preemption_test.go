@@ -81,6 +81,8 @@ var _ = ginkgo.Describe("RayCluster partial preemption", ginkgo.Label("job:ray",
 		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 			features.ElasticJobsViaWorkloadSlices: true,
 			features.PartialPreemption:            true,
+			// No controller tracks PodsReady here, so turn it off in the scheduler too.
+			features.DisableWaitForPodsReady: true,
 		})
 		ginkgo.DeferCleanup(fwk.StopManager, ctx)
 		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
