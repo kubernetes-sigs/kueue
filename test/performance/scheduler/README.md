@@ -277,8 +277,10 @@ SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
 
 The nested-cohort config (`configs/nested-cohort/generator.yaml`) places 1 root Cohort above 5 child
 Cohorts of 100 ClusterQueues each (500 total), with 18 workloads per ClusterQueue (9,000 total).
-Small, medium and large workloads start at offsets so their bursts do not overlap, and the nominal
-quota of the tree (12,500 CPU) exceeds the largest burst (10,000 CPU), so capacity does not dominate.
+Small, medium and large workloads are staggered in time. Because the generator waits `initialDelayMs`
+plus one `creationIntervalMs` before the first submission, medium and large start at about 17.5s and
+42s. The nominal quota of the tree (12,500 CPU) exceeds the peak concurrent usage (10,500 CPU, when
+a small Workload overlaps a large one), so capacity does not dominate.
 It has no `rangespec.yaml` and no make target of its own; run it through `SCALABILITY_GENERATOR_CONFIG`:
 
 ```bash
