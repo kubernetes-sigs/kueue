@@ -14,16 +14,34 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-const sliceDomainCount = (slice) =>
+import type { TopologyAssignment, TopologyAssignmentSlice } from "../types";
+
+export type TopologyAssignmentWindowOptions = {
+  offset?: number;
+  limit?: number;
+};
+
+export type TopologyAssignmentRow = {
+  values: string[];
+  count: number;
+};
+
+export type ExpandedTopologyAssignment = {
+  levels: string[];
+  rows: TopologyAssignmentRow[];
+  totalRows: number;
+};
+
+const sliceDomainCount = (slice: TopologyAssignmentSlice): number =>
   Math.max(0, Number(slice?.domainCount ?? slice?.podCounts?.individual?.length ?? 0) || 0);
 
 // expandTopologyAssignmentWindow decodes only the [offset, offset + limit)
 // window of Kueue's compressed TopologyAssignment slices, skipping out-of-range
 // slices without allocating rows for them.
 export const expandTopologyAssignmentWindow = (
-  topologyAssignment,
-  { offset = 0, limit = Infinity } = {}
-) => {
+  topologyAssignment?: TopologyAssignment | null,
+  { offset = 0, limit = Infinity }: TopologyAssignmentWindowOptions = {}
+): ExpandedTopologyAssignment => {
   const levels = topologyAssignment?.levels || [];
   const slices = topologyAssignment?.slices || [];
   if (levels.length === 0 || slices.length === 0) {
@@ -32,7 +50,7 @@ export const expandTopologyAssignmentWindow = (
 
   const start = Math.max(0, offset);
   const end = limit === Infinity ? Infinity : start + Math.max(0, limit);
-  const rows = [];
+  const rows: TopologyAssignmentRow[] = [];
   let totalRows = 0;
 
   for (const slice of slices) {

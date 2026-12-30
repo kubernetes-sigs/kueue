@@ -52,7 +52,7 @@ const Navbar = () => {
         </Link>
 
         {/* Mobile Navigation Menu */}
-        <Box sx={{ display: { xs: "flex", md: "none" }, ml: "auto" }}>
+        <Box sx={{ display: { xs: "flex", lg: "none" }, ml: "auto" }}>
           <IconButton
             size="large"
             aria-label="menu"
@@ -97,7 +97,7 @@ const Navbar = () => {
         </Box>
 
         {/* Desktop Navigation Buttons */}
-        <Box sx={{ display: { xs: "none", md: "flex" }, gap: 1, ml: 2 }}>
+        <Box sx={{ display: { xs: "none", lg: "flex" }, gap: 1, ml: 2 }}>
           {navItems.map((item) => (
             <Button key={item.label} color="inherit" component={Link} to={item.to}>
               {item.label}
@@ -107,7 +107,7 @@ const Navbar = () => {
 
         {/* Desktop Logout Button */}
         {authMode !== "Disabled" && token && (
-          <Box sx={{ display: { xs: "none", md: "flex" }, ml: "auto" }}>
+          <Box sx={{ display: { xs: "none", lg: "flex" }, ml: "auto" }}>
             <Button color="inherit" onClick={logout}>
               Logout
             </Button>

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from "react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import {
   Typography,
@@ -33,15 +33,16 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
+import type { AdmissionCheck, ConditionStatus } from "../types";
 
-const activeConditionStatus = (check) => {
+const activeConditionStatus = (check: AdmissionCheck): ConditionStatus => {
   const cond = (check.status?.conditions || []).find((c) => c.type === "Active");
   return cond ? cond.status : "Unknown";
 };
 
 const AdmissionChecks = () => {
-  const { data: checksData, error } = useWebSocket("/ws/admission-checks");
-  const checks = React.useMemo(() => {
+  const { data: checksData, error } = useWebSocket<AdmissionCheck[]>("/ws/admission-checks");
+  const checks = useMemo(() => {
     if (!checksData || !Array.isArray(checksData)) return [];
     return [...checksData].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [checksData]);
@@ -54,7 +55,7 @@ const AdmissionChecks = () => {
         Admission Checks
       </Typography>
       {checksData === null ? (
-        <Box display="flex" justifyContent="center" my={4}>
+        <Box sx={{ display: "flex", justifyContent: "center", my: 4 }}>
           <CircularProgress />
         </Box>
       ) : checks.length === 0 ? (
@@ -99,7 +100,7 @@ const AdmissionChecks = () => {
                       />
                     </TableCell>
                     <TableCell align="right">
-                      <Box display="flex" justifyContent="flex-end">
+                      <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
                         <ViewYamlButton resourceType="admissioncheck" resourceName={check.name} />
                       </Box>
                     </TableCell>

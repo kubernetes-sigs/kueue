@@ -20,29 +20,34 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, screen, within } from "@testing-library/react";
 import AdmissionChecks from "./AdmissionChecks";
 import { mockWebSocket, renderWithRouter } from "../testing/helpers";
+import type { AdmissionCheck } from "../types";
 
 vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
 vi.mock("../components/ViewYamlButton", () => ({
-  default: ({ resourceType, resourceName }) => (
+  default: ({ resourceType, resourceName }: { resourceType: string; resourceName: string }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
 }));
 
 afterEach(cleanup);
 
-const render = (response) => {
+type MockResponse = { data: AdmissionCheck[] | null; error: string | null };
+
+const renderPage = (response: MockResponse) => {
   mockWebSocket({ "/ws/admission-checks": response });
   return renderWithRouter(<AdmissionChecks />);
 };
 
 describe("AdmissionChecks", () => {
   it("lists admission checks sorted by name with controller, parameters, and status", () => {
-    render({
+    renderPage({
       data: [
         {
           name: "z-check",
           spec: { controllerName: "kueue.x-k8s.io/multikueue" },
-          status: { conditions: [{ type: "Active", status: "False" }] },
+          status: {
+            conditions: [{ type: "Active", status: "False", reason: "", message: "" }],
+          },
         },
         {
           name: "a-check",
@@ -54,7 +59,9 @@ describe("AdmissionChecks", () => {
               name: "prc-1",
             },
           },
-          status: { conditions: [{ type: "Active", status: "True" }] },
+          status: {
+            conditions: [{ type: "Active", status: "True", reason: "", message: "" }],
+          },
         },
       ],
       error: null,
@@ -62,9 +69,16 @@ describe("AdmissionChecks", () => {
 
     const links = screen.getAllByRole("link");
     expect(links.map((link) => link.textContent)).toEqual(["a-check", "z-check"]);
-    expect(links[0]).toHaveAttribute("href", "/admission-check/a-check");
+    const firstLink = links[0];
+    if (!firstLink) {
+      throw new Error("expected admission check link");
+    }
+    expect(firstLink).toHaveAttribute("href", "/admission-check/a-check");
 
-    const row = links[0].closest("tr");
+    const row = firstLink.closest("tr");
+    if (!row) {
+      throw new Error("expected admission check table row");
+    }
     expect(within(row).getByText("kueue.x-k8s.io/provisioning-request")).toBeInTheDocument();
     expect(
       within(row).getByText("ProvisioningRequestConfig (kueue.x-k8s.io): prc-1")

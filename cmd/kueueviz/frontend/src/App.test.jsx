@@ -135,6 +135,7 @@ describe("App routes with authentication", () => {
     renderAt("/workloads");
 
     expect(await screen.findByText("page:workloads")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Logout" })).toBeInTheDocument();
+    // jsdom defaults to 1024px, below MUI's lg breakpoint (1200px).
+    expect(screen.getByRole("button", { name: "Logout", hidden: true })).toBeInTheDocument();
   });
 });

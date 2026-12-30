@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import React from "react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import {
   Typography,
@@ -32,10 +32,11 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
+import type { Topology } from "../types";
 
 const Topologies = () => {
-  const { data: topologiesData, error } = useWebSocket("/ws/topologies");
-  const topologies = React.useMemo(() => {
+  const { data: topologiesData, error } = useWebSocket<Topology[]>("/ws/topologies");
+  const topologies = useMemo(() => {
     if (!topologiesData || !Array.isArray(topologiesData)) return [];
     return [...topologiesData].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   }, [topologiesData]);
@@ -48,7 +49,7 @@ const Topologies = () => {
         Topologies
       </Typography>
       {topologiesData === null ? (
-        <Box display="flex" justifyContent="center" my={4}>
+        <Box sx={{ display: "flex", justifyContent: "center", my: 4 }}>
           <CircularProgress />
         </Box>
       ) : topologies.length === 0 ? (
@@ -75,7 +76,7 @@ const Topologies = () => {
                       : "None"}
                   </TableCell>
                   <TableCell align="right">
-                    <Box display="flex" justifyContent="flex-end">
+                    <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
                       <ViewYamlButton resourceType="topology" resourceName={topology.name} />
                     </Box>
                   </TableCell>

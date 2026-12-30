@@ -20,17 +20,20 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, screen } from "@testing-library/react";
 import TopologyDetail from "./TopologyDetail";
 import { mockWebSocket, renderAtRoute } from "../testing/helpers";
+import type { TopologyDetail as TopologyDetailData } from "../types";
 
 vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
 vi.mock("../components/ViewYamlButton", () => ({
-  default: ({ resourceType, resourceName }) => (
+  default: ({ resourceType, resourceName }: { resourceType: string; resourceName: string }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
 }));
 
 afterEach(cleanup);
 
-const renderTopology = (response) => {
+type MockResponse = { data: TopologyDetailData | null; error: string | null };
+
+const renderTopology = (response: MockResponse) => {
   mockWebSocket({ "/ws/topology/rack-topology": response });
   return renderAtRoute(<TopologyDetail />, "/topology/:topologyName", "/topology/rack-topology");
 };

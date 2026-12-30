@@ -104,7 +104,8 @@ describe("Navbar", () => {
   it("logs out from the desktop bar", () => {
     renderNavbar({ token: "tok", authMode: "Required" });
 
-    fireEvent.click(screen.getByRole("button", { name: "Logout" }));
+    // jsdom defaults to 1024px, below MUI's lg breakpoint (1200px).
+    fireEvent.click(screen.getByRole("button", { name: "Logout", hidden: true }));
 
     expect(logout).toHaveBeenCalledTimes(1);
   });

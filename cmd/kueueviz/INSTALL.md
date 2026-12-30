@@ -103,7 +103,7 @@ Create the cluster role:
 
 ```
 kubectl create clusterrole kueue-backend-read-access --verb=get,list,watch \
-         --resource=workloads,clusterqueues,localqueues,resourceflavors,pods,workloadpriorityclass,events,nodes
+         --resource=workloads,clusterqueues,localqueues,resourceflavors,topologies,admissionchecks,pods,workloadpriorityclass,events,nodes
 ```
 
 and bind it to the service account `default` in the `kueueviz` namespace:

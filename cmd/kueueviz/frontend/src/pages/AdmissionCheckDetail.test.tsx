@@ -20,17 +20,20 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, screen } from "@testing-library/react";
 import AdmissionCheckDetail from "./AdmissionCheckDetail";
 import { mockWebSocket, renderAtRoute } from "../testing/helpers";
+import type { AdmissionCheckDetail as AdmissionCheckDetailData } from "../types";
 
 vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
 vi.mock("../components/ViewYamlButton", () => ({
-  default: ({ resourceType, resourceName }) => (
+  default: ({ resourceType, resourceName }: { resourceType: string; resourceName: string }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
 }));
 
 afterEach(cleanup);
 
-const renderCheck = (response) => {
+type MockResponse = { data: AdmissionCheckDetailData | null; error: string | null };
+
+const renderCheck = (response: MockResponse) => {
   mockWebSocket({ "/ws/admission-check/prov-check": response });
   return renderAtRoute(
     <AdmissionCheckDetail />,

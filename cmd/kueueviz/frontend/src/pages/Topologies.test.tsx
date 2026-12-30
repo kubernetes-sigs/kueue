@@ -20,38 +20,41 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, screen, within } from "@testing-library/react";
 import Topologies from "./Topologies";
 import { mockWebSocket, renderWithRouter } from "../testing/helpers";
+import type { Topology } from "../types";
 
 vi.mock("../hooks/useWebSocket", () => ({ default: vi.fn() }));
 vi.mock("../components/ViewYamlButton", () => ({
-  default: ({ resourceType, resourceName }) => (
+  default: ({ resourceType, resourceName }: { resourceType: string; resourceName: string }) => (
     <span>{`yaml:${resourceType}/${resourceName}`}</span>
   ),
 }));
 
 afterEach(cleanup);
 
-const render = (response) => {
+type MockResponse = { data: Topology[] | null; error: string | null };
+
+const renderPage = (response: MockResponse) => {
   mockWebSocket({ "/ws/topologies": response });
   return renderWithRouter(<Topologies />);
 };
 
 describe("Topologies", () => {
   it("shows a spinner while loading and handles errors", () => {
-    render({ data: null, error: null });
+    renderPage({ data: null, error: null });
     expect(screen.getByRole("progressbar")).toBeInTheDocument();
 
     cleanup();
-    render({ data: null, error: "boom" });
+    renderPage({ data: null, error: "boom" });
     expect(screen.getByText("boom")).toBeInTheDocument();
   });
 
   it("shows empty message when no topologies exist", () => {
-    render({ data: [], error: null });
+    renderPage({ data: [], error: null });
     expect(screen.getByText("No Topologies found.")).toBeInTheDocument();
   });
 
   it("lists topologies sorted by name with levels and YAML buttons", () => {
-    render({
+    renderPage({
       data: [
         { name: "rack-b", spec: { levels: [{ nodeLabel: "kubernetes.io/hostname" }] } },
         {
@@ -66,9 +69,16 @@ describe("Topologies", () => {
 
     const links = screen.getAllByRole("link");
     expect(links.map((link) => link.textContent)).toEqual(["block-a", "rack-b"]);
-    expect(links[0]).toHaveAttribute("href", "/topology/block-a");
+    const firstLink = links[0];
+    if (!firstLink) {
+      throw new Error("expected topology link");
+    }
+    expect(firstLink).toHaveAttribute("href", "/topology/block-a");
 
-    const row = links[0].closest("tr");
+    const row = firstLink.closest("tr");
+    if (!row) {
+      throw new Error("expected topology table row");
+    }
     expect(within(row).getByText("cloud.com/block → kubernetes.io/hostname")).toBeInTheDocument();
     expect(within(row).getByText("yaml:topology/block-a")).toBeInTheDocument();
   });

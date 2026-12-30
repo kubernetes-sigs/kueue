@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import { describe, it, expect } from "vitest";
+import type { TopologyAssignmentSlice } from "../types";
 import { expandTopologyAssignmentWindow } from "./topologyAssignment";
 
 describe("expandTopologyAssignmentWindow", () => {
@@ -63,15 +64,15 @@ describe("expandTopologyAssignmentWindow", () => {
   });
 
   it("decodes only the requested window across slices without touching skipped slices", () => {
-    const skippedSlice = {
+    const skippedSlice: TopologyAssignmentSlice = {
       domainCount: 100000,
-      get valuesPerLevel() {
+      get valuesPerLevel(): never {
         throw new Error("skipped slice should not be decoded");
       },
       podCounts: { universal: 1 },
     };
 
-    const targetSlice = {
+    const targetSlice: TopologyAssignmentSlice = {
       domainCount: 3,
       valuesPerLevel: [
         { universal: "block-2" },
@@ -99,8 +100,8 @@ describe("expandTopologyAssignmentWindow", () => {
   });
 
   it("decodes only the requested domain indices within a large slice", () => {
-    const accessed = [];
-    const roots = new Proxy([], {
+    const accessed: number[] = [];
+    const roots = new Proxy([] as string[], {
       get(_target, prop) {
         if (typeof prop === "string" && /^\d+$/.test(prop)) {
           accessed.push(Number(prop));

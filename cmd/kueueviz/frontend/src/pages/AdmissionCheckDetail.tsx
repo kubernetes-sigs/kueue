@@ -32,14 +32,17 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
+import type { AdmissionCheckDetail as AdmissionCheckDetailData } from "../types";
 
 const AdmissionCheckDetail = () => {
-  const { admissionCheckName } = useParams();
-  const { data: check, error } = useWebSocket(`/ws/admission-check/${admissionCheckName}`);
+  const { admissionCheckName } = useParams<{ admissionCheckName: string }>();
+  const { data: check, error } = useWebSocket<AdmissionCheckDetailData>(
+    `/ws/admission-check/${admissionCheckName}`
+  );
 
   if (error) return <ErrorMessage error={error} />;
 
-  if (!check || check.name !== admissionCheckName) {
+  if (!check || !admissionCheckName || check.name !== admissionCheckName) {
     return (
       <Paper className="parentContainer">
         <Typography variant="h6">Loading...</Typography>
@@ -57,12 +60,12 @@ const AdmissionCheckDetail = () => {
 
   return (
     <Paper className="parentContainer">
-      <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2 }}>
         <Typography variant="h4">Admission Check Detail: {admissionCheckName}</Typography>
         <ViewYamlButton resourceType="admissioncheck" resourceName={admissionCheckName} />
       </Box>
 
-      <Box mt={2} display="flex" flexDirection="column" gap={1}>
+      <Box sx={{ mt: 2, display: "flex", flexDirection: "column", gap: 1 }}>
         <Typography variant="body1">
           <strong>Controller Name:</strong> {check.spec?.controllerName || "-"}
         </Typography>
@@ -72,7 +75,7 @@ const AdmissionCheckDetail = () => {
         </Typography>
       </Box>
 
-      <Box mt={4} width="100%">
+      <Box sx={{ mt: 4, width: "100%" }}>
         <Typography variant="h5" gutterBottom>
           Conditions
         </Typography>
@@ -104,7 +107,7 @@ const AdmissionCheckDetail = () => {
         )}
       </Box>
 
-      <Box mt={4} width="100%">
+      <Box sx={{ mt: 4, width: "100%" }}>
         <Typography variant="h5" gutterBottom>
           Cluster Queues Using This Admission Check{" "}
           {clusterQueues.length > 0 && (
@@ -133,8 +136,8 @@ const AdmissionCheckDetail = () => {
                       <Link to={`/cluster-queue/${cq.name}`}>{cq.name}</Link>
                     </TableCell>
                     <TableCell>
-                      {cq.onFlavors?.length > 0 ? (
-                        <Box display="flex" flexWrap="wrap" gap={0.5}>
+                      {cq.onFlavors && cq.onFlavors.length > 0 ? (
+                        <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
                           {cq.onFlavors.map((flavor) => (
                             <Chip
                               key={flavor}

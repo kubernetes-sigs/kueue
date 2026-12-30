@@ -32,14 +32,17 @@ import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
 import ViewYamlButton from "../components/ViewYamlButton";
+import type { TopologyDetail as TopologyDetailData } from "../types";
 
 const TopologyDetail = () => {
-  const { topologyName } = useParams();
-  const { data: topology, error } = useWebSocket(`/ws/topology/${topologyName}`);
+  const { topologyName } = useParams<{ topologyName: string }>();
+  const { data: topology, error } = useWebSocket<TopologyDetailData>(
+    `/ws/topology/${topologyName}`
+  );
 
   if (error) return <ErrorMessage error={error} />;
 
-  if (!topology || topology.name !== topologyName) {
+  if (!topology || !topologyName || topology.name !== topologyName) {
     return (
       <Paper className="parentContainer">
         <Typography variant="h6">Loading...</Typography>
@@ -56,12 +59,12 @@ const TopologyDetail = () => {
 
   return (
     <Paper className="parentContainer">
-      <Box display="flex" alignItems="center" justifyContent="space-between" mb={2}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2 }}>
         <Typography variant="h4">Topology Detail: {topologyName}</Typography>
         <ViewYamlButton resourceType="topology" resourceName={topologyName} />
       </Box>
 
-      <Box mt={3} width="100%">
+      <Box sx={{ mt: 3, width: "100%" }}>
         <Typography variant="h5" gutterBottom>
           Topology Levels
         </Typography>
@@ -89,7 +92,7 @@ const TopologyDetail = () => {
         )}
       </Box>
 
-      <Box mt={5} width="100%">
+      <Box sx={{ mt: 5, width: "100%" }}>
         <Typography variant="h5" gutterBottom>
           Resource Flavors Using This Topology{" "}
           {flavors.length > 0 && <Chip label={flavors.length} size="small" sx={{ ml: 1 }} />}
@@ -117,7 +120,7 @@ const TopologyDetail = () => {
                     </TableCell>
                     <TableCell>
                       {flavor.nodeLabels && Object.keys(flavor.nodeLabels).length > 0 ? (
-                        <Box display="flex" flexWrap="wrap" gap={0.5}>
+                        <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
                           {Object.entries(flavor.nodeLabels).map(([key, value]) => (
                             <Chip
                               key={key}
