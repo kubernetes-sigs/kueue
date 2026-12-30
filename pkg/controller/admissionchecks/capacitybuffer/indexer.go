@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -47,12 +49,16 @@ func SetupIndexer(ctx context.Context, indexer client.FieldIndexer) error {
 // the CapacityBufferConfig API, is not served. CapacityBufferConfig is an alpha
 // API, so its CRD is only installed when the alpha APIs are enabled.
 func ServerSupportsCapacityBuffer(mgr manager.Manager) error {
+	return serverSupportsCapacityBuffer(mgr.GetScheme(), mgr.GetRESTMapper())
+}
+
+func serverSupportsCapacityBuffer(scheme *runtime.Scheme, mapper apimeta.RESTMapper) error {
 	for _, obj := range []client.Object{&autoscaling.CapacityBuffer{}, &kueuealpha.CapacityBufferConfig{}} {
-		gvk, err := apiutil.GVKForObject(obj, mgr.GetScheme())
+		gvk, err := apiutil.GVKForObject(obj, scheme)
 		if err != nil {
 			return err
 		}
-		if _, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); err != nil {
+		if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); err != nil {
 			return err
 		}
 	}

@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -29,7 +30,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
@@ -158,9 +161,13 @@ func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, 
 // another leader set up the controller. It must not run the Ungater then,
 // because the Ungater would remove the gates of Pods that have CapacityBuffers.
 func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
-	err := ServerSupportsCapacityBuffer(mgr)
+	err := checkAPIsServed(ctx, mgr.GetScheme(), mgr.GetRESTMapper(), log, apiCheckBackoff)
 	if err == nil {
 		return setup(ctx, mgr, roleTracker)
+	}
+	if !apimeta.IsNoMatchError(err) {
+		// The manager is stopping.
+		return nil
 	}
 	log.Info("Deferring the capacity buffer controller setup until the CapacityBuffer and CapacityBufferConfig APIs are served "+
 		"(Possible cause: missing or unsupported autoscaler, or Kueue alpha APIs not installed)", "error", err)
@@ -184,6 +191,29 @@ func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, rol
 		})
 	})
 	return setupErr
+}
+
+// apiCheckBackoff is the backoff between the API checks that fail with an error
+// other than NoMatch.
+var apiCheckBackoff = wait.Backoff{Duration: time.Second, Factor: 2, Cap: 30 * time.Second, Steps: math.MaxInt32}
+
+// checkAPIsServed returns nil when the CapacityBuffer and CapacityBufferConfig
+// APIs are served, and a NoMatch error when one of them is not served. It retries
+// other errors, such as a discovery timeout, so that a temporary error is not
+// taken for a missing API. It returns the context error when ctx is done.
+func checkAPIsServed(ctx context.Context, scheme *runtime.Scheme, mapper apimeta.RESTMapper, log logr.Logger, backoff wait.Backoff) error {
+	for {
+		err := serverSupportsCapacityBuffer(scheme, mapper)
+		if err == nil || apimeta.IsNoMatchError(err) {
+			return err
+		}
+		log.Error(err, "Failed to check whether the CapacityBuffer and CapacityBufferConfig APIs are served, retrying")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff.Step()):
+		}
+	}
 }
 
 func setup(ctx context.Context, mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) error {
