@@ -289,5 +289,5 @@ SCALABILITY_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/nested-coho
 ```
 
 `--qps=1000 --burst=2000` is needed because MinimalKueue's default client limits (QPS 50, burst 100)
-throttle admission to roughly 125 workloads/s before the scheduler is stressed. Without these values
+throttle admission under the ~125 workloads/s submission rate before the scheduler is stressed. Without these values
 the run measures client rate limiting instead of scheduler behavior.
