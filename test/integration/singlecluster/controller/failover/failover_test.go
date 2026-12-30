@@ -384,7 +384,7 @@ var _ = ginkgo.Describe("PreemptionLimit on a follower", func() {
 				got := &kueuealpha.PreemptionLimit{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(limit), got)).To(gomega.Succeed())
 				g.Expect(got.Status.Window).NotTo(gomega.BeNil())
-				g.Expect(got.Status.Window.LastUpdateTime.After(stopped.Status.Window.LastUpdateTime.Time)).To(gomega.BeTrue())
+				g.Expect(got.Status.Window.LastUpdateTime.Time).To(gomega.BeTemporally(">", stopped.Status.Window.LastUpdateTime.Time))
 			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
