@@ -64,7 +64,7 @@ one removal and one addition. Keep a format string as written in the
 source. When the surrounding webhook or CEL code also changed, say the
 behavior changed with the string.
 
-For an API or CRD change, judge compatibility from the files:
+For an API, CRD, or feature gate change, judge compatibility from the files:
 
 - A removed field, a new required field, a narrower enum, a tighter bound,
   or a changed type means existing manifests or clients break.
@@ -92,8 +92,9 @@ Visible part, in this order:
 3. The changed-rows table. When one surface has many items, keep one
    summary row here. For a large log move, that row counts V-level moves,
    reworded lines, additions, removals, and key renames.
-4. A **Compatibility** table when an API or CRD change can affect existing
-   manifests or clients. Each result is a static finding, or `unverified`.
+4. A **Compatibility** table when an API, CRD, or feature gate change can
+   affect existing manifests, clients, or configs. Each result is a static
+   finding, or `unverified`.
 5. One ACTION REQUIRED line when a Compatibility row shows that existing
    manifests, clients, or configs break, or when
    [kueue-release-notes](../kueue-release-notes/SKILL.md) asks for it, for
