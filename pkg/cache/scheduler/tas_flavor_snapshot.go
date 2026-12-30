@@ -1450,7 +1450,7 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
 	// counts are passed and a domain over its spreading limit isn't excluded.
 	if requiredReplacementDomain == "" {
-		for _, softAnchor := range s.preferredReplacementDomains(tr, existingAssignment, groupAnchor) {
+		for _, softAnchor := range s.preferredReplacementDomains(tr, existingAssignment, groupAnchor, wl.Obj.Status.UnhealthyNodes) {
 			replacementAssignment, _, reason = s.findTopologyAssignment(
 				ctx,
 				trCopy,
@@ -1708,6 +1708,7 @@ func (s *TASFlavorSnapshot) preferredReplacementDomains(
 	tr *TASPodSetRequests,
 	ta *utiltas.TopologyAssignment,
 	groupAnchor []utiltas.TopologyDomainAssignment,
+	unhealthyNodes []kueue.UnhealthyNode,
 ) []utiltas.TopologyDomainID {
 	if !isPreferred(tr.PodSet.TopologyRequest) {
 		return nil
@@ -1720,10 +1721,18 @@ func (s *TASFlavorSnapshot) preferredReplacementDomains(
 		return nil
 	}
 
+	unhealthy := sets.New[string]()
+	for _, n := range unhealthyNodes {
+		unhealthy.Insert(n.Name)
+	}
+
 	nodeLevel := len(s.levelKeys) - 1
 	var domains []*domain
 	collect := func(assignments []utiltas.TopologyDomainAssignment) {
 		for _, assignment := range assignments {
+			if len(assignment.Values) == 0 || unhealthy.Has(assignment.Values[len(assignment.Values)-1]) {
+				continue
+			}
 			d, ok := s.domainsPerLevel[nodeLevel][utiltas.DomainID(assignment.Values)]
 			if !ok {
 				continue
