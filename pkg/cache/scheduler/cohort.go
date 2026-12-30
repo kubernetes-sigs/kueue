@@ -36,7 +36,8 @@ type cohort struct {
 
 	resourceNode resourceNode
 
-	FairWeight float64
+	FairWeight          float64
+	FairSharingOverride *bool
 
 	// admittedWorkloadsCount counts admitted Workloads in the subtree. Workload
 	// events only adjust it along the current path to the root, so it is
@@ -61,7 +62,15 @@ func newCohort(name kueue.CohortReference) *cohort {
 }
 
 func (c *cohort) updateCohort(apiCohort *kueue.Cohort, oldParent *cohort) error {
-	c.FairWeight = parseFairWeight(apiCohort.Spec.FairSharing)
+	c.FairWeight = defaultWeight
+	c.FairSharingOverride = nil
+	if fs := apiCohort.Spec.FairSharing; fs != nil {
+		c.FairWeight = parseFairWeight(&fs.FairSharing)
+		if fs.Mode != nil {
+			enabled := *fs.Mode == kueue.CohortFairSharingEnabled
+			c.FairSharingOverride = &enabled
+		}
+	}
 
 	c.DynamicQuotaOrchestrator = dqo.EffectiveOrchestrator(apiCohort.Status.EffectiveQuotas, apiCohort.Status.Conditions)
 
@@ -193,4 +202,14 @@ func (c *cohort) subtreeHasClusterQueueWithLabels(labelVals []string) bool {
 		}
 	}
 	return false
+}
+
+func (c *cohort) fairSharingEnabled(globalDefault bool) bool {
+	if c == nil {
+		return globalDefault
+	}
+	if hierarchy.HasCycle(c) {
+		return false
+	}
+	return resolveFairSharing(globalDefault, c.getRootUnsafe().FairSharingOverride)
 }

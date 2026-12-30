@@ -43,10 +43,20 @@ spec:
             properties:
               fairSharing:
                 description: |-
-                  fairSharing defines the properties of the Cohort when
-                  participating in FairSharing. The values are only relevant
-                  if FairSharing is enabled in the Kueue configuration.
+                  fairSharing defines the Cohort's weight and, for a root Cohort,
+                  an optional override of the global FairSharing configuration.
                 properties:
+                  mode:
+                    description: |-
+                      mode overrides the global FairSharing configuration for this root Cohort
+                      and all its descendants. When omitted, the global configuration is used.
+                      This field may only be set on a root Cohort. It is alpha-level and requires
+                      the RootCohortFairSharing feature gate. When the gate is disabled, existing
+                      values are ignored.
+                    enum:
+                    - Enabled
+                    - Disabled
+                    type: string
                   weight:
                     anyOf:
                     - type: integer
@@ -498,7 +508,7 @@ spec:
                 description: |-
                   fairSharing contains the current state for this Cohort
                   when participating in Fair Sharing.
-                  The is recorded only when Fair Sharing is enabled in the Kueue configuration.
+                  This is recorded only when Fair Sharing is enabled for this Cohort tree.
                 properties:
                   weightedShare:
                     description: |-

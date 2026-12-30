@@ -1173,6 +1173,57 @@ feature gate is disabled.</p>
 </tbody>
 </table>
 
+## `CohortFairSharing`     {#kueue-x-k8s-io-v1beta2-CohortFairSharing}
+    
+
+**Appears in:**
+
+- [CohortSpec](#kueue-x-k8s-io-v1beta2-CohortSpec)
+
+
+<p>CohortFairSharing configures fair sharing for a Cohort.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>FairSharing</code> <B>[Required]</B><br/>
+<a href="#kueue-x-k8s-io-v1beta2-FairSharing"><code>FairSharing</code></a>
+</td>
+<td>(Members of <code>FairSharing</code> are embedded into this type.)
+   <p>FairSharing contains the weight used by this Cohort.</p>
+</td>
+</tr>
+<tr><td><code>mode</code><br/>
+<a href="#kueue-x-k8s-io-v1beta2-CohortFairSharingMode"><code>CohortFairSharingMode</code></a>
+</td>
+<td>
+   <p>mode overrides the global FairSharing configuration for this root Cohort
+and all its descendants. When omitted, the global configuration is used.
+This field may only be set on a root Cohort. It is alpha-level and requires
+the RootCohortFairSharing feature gate. When the gate is disabled, existing
+values are ignored.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `CohortFairSharingMode`     {#kueue-x-k8s-io-v1beta2-CohortFairSharingMode}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [CohortFairSharing](#kueue-x-k8s-io-v1beta2-CohortFairSharing)
+
+
+<p>CohortFairSharingMode selects the fair sharing policy for a root Cohort.</p>
+
+
+
+
 ## `CohortReference`     {#kueue-x-k8s-io-v1beta2-CohortReference}
     
 (Alias of `string`)
@@ -1250,12 +1301,11 @@ will be rejected by the webhook.</p>
 </td>
 </tr>
 <tr><td><code>fairSharing</code><br/>
-<a href="#kueue-x-k8s-io-v1beta2-FairSharing"><code>FairSharing</code></a>
+<a href="#kueue-x-k8s-io-v1beta2-CohortFairSharing"><code>CohortFairSharing</code></a>
 </td>
 <td>
-   <p>fairSharing defines the properties of the Cohort when
-participating in FairSharing. The values are only relevant
-if FairSharing is enabled in the Kueue configuration.</p>
+   <p>fairSharing defines the Cohort's weight and, for a root Cohort,
+an optional override of the global FairSharing configuration.</p>
 </td>
 </tr>
 </tbody>
@@ -1292,7 +1342,7 @@ conditions are limited to 16 elements.</p>
 <td>
    <p>fairSharing contains the current state for this Cohort
 when participating in Fair Sharing.
-The is recorded only when Fair Sharing is enabled in the Kueue configuration.</p>
+This is recorded only when Fair Sharing is enabled for this Cohort tree.</p>
 </td>
 </tr>
 <tr><td><code>effectiveQuotas</code><br/>
@@ -1545,7 +1595,7 @@ When omitted, the effective quota does not expire.</p>
 
 - [ClusterQueueSpec](#kueue-x-k8s-io-v1beta2-ClusterQueueSpec)
 
-- [CohortSpec](#kueue-x-k8s-io-v1beta2-CohortSpec)
+- [CohortFairSharing](#kueue-x-k8s-io-v1beta2-CohortFairSharing)
 
 - [LocalQueueSpec](#kueue-x-k8s-io-v1beta2-LocalQueueSpec)
 

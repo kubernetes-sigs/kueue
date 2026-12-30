@@ -40,17 +40,25 @@ type fairSharingIterator struct {
 	// cqToEntries holds each ClusterQueue's remaining entries in the cycle
 	// (e.g. its second-pass workloads and its head), in compareEntries order.
 	// Slices are non-empty; the first entry is the nominee.
-	cqToEntries   map[*schdcache.ClusterQueueSnapshot][]*entry
-	entryComparer entryComparer
-	log           logr.Logger
+	cqToEntries       map[*schdcache.ClusterQueueSnapshot][]*entry
+	entryComparer     entryComparer
+	log               logr.Logger
+	globalFairSharing bool
+	classicalEntries  map[*schdcache.CohortSnapshot][]*entry
 }
 
 // makeFairSharingIterator groups the entries by ClusterQueue, keeping every
 // entry, and orders each group with compareEntries.
 func makeFairSharingIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering) *fairSharingIterator {
+	return makeFairSharingIteratorWithDefault(ctx, entries, workloadOrdering, true)
+}
+
+func makeFairSharingIteratorWithDefault(ctx context.Context, entries []entry, workloadOrdering workload.Ordering, globalDefault bool) *fairSharingIterator {
 	log := ctrl.LoggerFrom(ctx)
 	f := fairSharingIterator{
-		cqToEntries: make(map[*schdcache.ClusterQueueSnapshot][]*entry, len(entries)),
+		globalFairSharing: globalDefault,
+		classicalEntries:  make(map[*schdcache.CohortSnapshot][]*entry),
+		cqToEntries:       make(map[*schdcache.ClusterQueueSnapshot][]*entry, len(entries)),
 		entryComparer: entryComparer{
 			log:              log,
 			workloadOrdering: workloadOrdering,
@@ -61,8 +69,18 @@ func makeFairSharingIterator(ctx context.Context, entries []entry, workloadOrder
 		cq := entries[i].clusterQueueSnapshot
 		f.cqToEntries[cq] = append(f.cqToEntries[cq], &entries[i])
 	}
-	for _, cqEntries := range f.cqToEntries {
+	for cq, cqEntries := range f.cqToEntries {
 		slices.SortFunc(cqEntries, func(a, b *entry) int {
+			return compareEntries(log, workloadOrdering, a, b)
+		})
+		if cq.HasParent() && !cq.FairSharingEnabled(globalDefault) {
+			root := cq.Parent().Root()
+			f.classicalEntries[root] = append(f.classicalEntries[root], cqEntries...)
+		}
+	}
+	// Classical trees never refill, so their order stays fixed for this cycle.
+	for _, entries := range f.classicalEntries {
+		slices.SortFunc(entries, func(a, b *entry) int {
 			return compareEntries(log, workloadOrdering, a, b)
 		})
 	}
@@ -115,6 +133,15 @@ func (f *fairSharingIterator) pop() *entry {
 	// CQ is part of a Cohort. We run a tournament, to select the
 	// most fair workload at each level.
 	root := cq.Parent().Root()
+	if entries, classical := f.classicalEntries[root]; classical {
+		best := entries[0]
+		if len(entries) == 1 {
+			delete(f.classicalEntries, root)
+		} else {
+			f.classicalEntries[root] = entries[1:]
+		}
+		return f.popEntryForCq(best.clusterQueueSnapshot)
+	}
 	log := f.log.WithValues("rootCohort", klog.KRef("", string(root.GetName())))
 
 	log.V(5).Info("Computing DominantResourceShare for tournament")

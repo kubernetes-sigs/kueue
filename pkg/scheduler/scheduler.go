@@ -1463,8 +1463,17 @@ type entryIterator interface {
 }
 
 func makeIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering, enableFairSharing bool) entryIterator {
-	if enableFairSharing {
-		return makeFairSharingIterator(ctx, entries, workloadOrdering)
+	useFairIterator := enableFairSharing
+	if !useFairIterator && features.Enabled(features.RootCohortFairSharing) {
+		for i := range entries {
+			if entries[i].clusterQueueSnapshot.FairSharingEnabled(enableFairSharing) {
+				useFairIterator = true
+				break
+			}
+		}
+	}
+	if useFairIterator {
+		return makeFairSharingIteratorWithDefault(ctx, entries, workloadOrdering, enableFairSharing)
 	}
 	return makeClassicalIterator(ctrl.LoggerFrom(ctx), entries, workloadOrdering)
 }
@@ -1937,7 +1946,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 
 	slicePreemptTargets, replaceableWorkloadSlice := workloadslicing.ReplacedWorkloadSlice(wl, snap)
 	flvAssigner := flavorassigner.New(
-		wl, cq, snap.ResourceFlavors, fairsharing.Enabled(s.fairSharing), preemption.NewOracle(s.preemptor, snap),
+		wl, cq, snap.ResourceFlavors, cq.FairSharingEnabled(fairsharing.Enabled(s.fairSharing)), preemption.NewOracle(s.preemptor, snap),
 		replaceableWorkloadSlice, s.quotaCheckStrategy, s.resourceFormatter, s.schedulingCycle,
 	)
 

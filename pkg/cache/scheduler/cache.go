@@ -603,7 +603,7 @@ func (c *Cache) resyncClusterQueueGaugeMetricsLocked(cq *clusterQueue) {
 	// LocalQueue in resyncLocalQueueGaugeMetricsLocked.
 	cq.resyncLocalQueueAdmittedActiveWorkloads(sets.KeySet(cq.localQueues))
 	if c.resourceMetricsEnabled {
-		cq.reportResourceMetrics(c.fairSharingEnabled)
+		cq.reportResourceMetrics(cq.fairSharingEnabled(c.fairSharingEnabled))
 	}
 	for _, lq := range cq.localQueues {
 		c.resyncLocalQueueGaugeMetricsLocked(cq, lq)
@@ -648,7 +648,7 @@ func (c *Cache) ResyncCohortGaugeMetrics(log logr.Logger, cohortName kueue.Cohor
 		return
 	}
 	c.recordCohortInfo(cohort, cohort.getRootUnsafe())
-	if c.fairSharingEnabled {
+	if cohort.fairSharingEnabled(c.fairSharingEnabled) {
 		drs := dominantResourceShare(cohort)
 		var customLabelValues []string
 		if features.Enabled(features.CustomMetricLabels) {
@@ -659,6 +659,8 @@ func (c *Cache) ResyncCohortGaugeMetrics(log logr.Logger, cohortName kueue.Cohor
 			weightedShare = math.NaN()
 		}
 		metrics.ReportCohortWeightedShare(cohort.Name, weightedShare, customLabelValues, c.roleTracker)
+	} else {
+		metrics.ClearCohortWeightedShare(cohort.Name)
 	}
 }
 
@@ -1123,6 +1125,7 @@ func (c *Cache) IsAdded(w workload.Info) bool {
 }
 
 type ClusterQueueUsageStats struct {
+	FairSharingEnabled bool
 	ReservedResources  []kueue.FlavorUsage
 	ReservingWorkloads int
 	AdmittedResources  []kueue.FlavorUsage
@@ -1142,13 +1145,14 @@ func (c *Cache) Usage(cqObj *kueue.ClusterQueue) (*ClusterQueueUsageStats, error
 	}
 
 	stats := &ClusterQueueUsageStats{
+		FairSharingEnabled: cq.fairSharingEnabled(c.fairSharingEnabled),
 		ReservedResources:  c.getUsage(cq.resourceNode.Usage, cq),
 		ReservingWorkloads: len(cq.Workloads),
 		AdmittedResources:  c.getUsage(cq.AdmittedUsage, cq),
 		AdmittedWorkloads:  cq.admittedWorkloadsCount,
 	}
 
-	if c.fairSharingEnabled && (!cq.HasParent() || !hierarchy.HasCycle(cq.Parent())) {
+	if stats.FairSharingEnabled {
 		drs := dominantResourceShare(cq)
 		stats.WeightedShare = drs.PreciseWeightedShare()
 		stats.ZeroWeightBorrows = drs.ZeroWeightBorrows()
@@ -1157,8 +1161,9 @@ func (c *Cache) Usage(cqObj *kueue.ClusterQueue) (*ClusterQueueUsageStats, error
 }
 
 type CohortUsageStats struct {
-	WeightedShare     float64
-	ZeroWeightBorrows bool
+	FairSharingEnabled bool
+	WeightedShare      float64
+	ZeroWeightBorrows  bool
 }
 
 func (c *Cache) CohortStats(cohortObj *kueue.Cohort) (*CohortUsageStats, error) {
@@ -1170,8 +1175,8 @@ func (c *Cache) CohortStats(cohortObj *kueue.Cohort) (*CohortUsageStats, error) 
 		return nil, ErrCohortNotFound
 	}
 
-	stats := &CohortUsageStats{}
-	if c.fairSharingEnabled {
+	stats := &CohortUsageStats{FairSharingEnabled: cohort.fairSharingEnabled(c.fairSharingEnabled)}
+	if stats.FairSharingEnabled {
 		drs := dominantResourceShare(cohort)
 		stats.WeightedShare = drs.PreciseWeightedShare()
 		stats.ZeroWeightBorrows = drs.ZeroWeightBorrows()

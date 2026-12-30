@@ -2151,3 +2151,13 @@ func UntrackWorkload(cl *CustomLabels, tracker *LabelValsTracker, w *kueue.Workl
 		tracker.Decr(EmptyValsSet())
 	}
 }
+
+// ClearClusterQueueWeightedShare removes obsolete shares after a policy change.
+func ClearClusterQueueWeightedShare(cq kueue.ClusterQueueReference) {
+	ClusterQueueWeightedShare.DeletePartialMatch(prometheus.Labels{"cluster_queue": string(cq)})
+}
+
+// ClearCohortWeightedShare removes obsolete shares after a policy change.
+func ClearCohortWeightedShare(cohort kueue.CohortReference) {
+	CohortWeightedShare.DeletePartialMatch(prometheus.Labels{"cohort": string(cohort)})
+}

@@ -791,6 +791,8 @@ func (c *clusterQueue) reportResourceMetrics(fairSharingEnabled bool) {
 	}
 	if fairSharingEnabled {
 		c.reportWeightedShare(cohort)
+	} else {
+		metrics.ClearClusterQueueWeightedShare(c.Name)
 	}
 }
 

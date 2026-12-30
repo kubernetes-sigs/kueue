@@ -276,7 +276,7 @@ func (r *CohortReconciler) Delete(e event.TypedDeleteEvent[*kueue.Cohort]) bool 
 // quota, which, with fair sharing, their weighted shares divided by. Reconcile
 // notifies the tree the Cohort joined.
 func (r *CohortReconciler) notifyTreeLeft(oldParent kueue.CohortReference) {
-	if r.fairSharingEnabled && oldParent != "" {
+	if (r.fairSharingEnabled || features.Enabled(features.RootCohortFairSharing)) && oldParent != "" {
 		r.notifyWatchers(nil, &kueue.Cohort{Name: string(oldParent)})
 	}
 }
@@ -406,7 +406,7 @@ func (r *CohortReconciler) updateCohortStatusIfChanged(ctx context.Context, coho
 		return 0, fmt.Errorf("getting cohort usage from cache: %w", err)
 	}
 
-	if r.fairSharingEnabled {
+	if stats.FairSharingEnabled {
 		weightedShare := stats.WeightedShare
 		if stats.ZeroWeightBorrows {
 			weightedShare = math.NaN()
@@ -417,6 +417,7 @@ func (r *CohortReconciler) updateCohortStatusIfChanged(ctx context.Context, coho
 		}
 		cohort.Status.FairSharing.WeightedShare = WeightedShare(stats.WeightedShare)
 	} else {
+		metrics.ClearCohortWeightedShare(kueue.CohortReference(cohort.Name))
 		cohort.Status.FairSharing = nil
 	}
 	requeueAfter := utildqo.SetActiveCondition(&cohort.Status.Conditions, cohort.Status.EffectiveQuotas, cohort.Generation, r.clock.Now())
@@ -471,7 +472,7 @@ func (h *cohortCqHandler) Generic(_ context.Context, e event.TypedGenericEvent[c
 	if oldCQ != nil && newCQ != nil && oldCQ.Spec.CohortName != newCQ.Spec.CohortName {
 		cqs = append(cqs, oldCQ)
 	}
-	notifyTree := h.reconciler.fairSharingEnabled && (oldCQ == nil || newCQ == nil || clusterQueueSpecOrQuotaUpdated(oldCQ, newCQ))
+	notifyTree := (h.reconciler.fairSharingEnabled || features.Enabled(features.RootCohortFairSharing)) && (oldCQ == nil || newCQ == nil || clusterQueueSpecOrQuotaUpdated(oldCQ, newCQ))
 	for _, cq := range cqs {
 		for _, ancestor := range h.ancestors(cq) {
 			q.Add(reconcile.Request{Name: string(ancestor)})

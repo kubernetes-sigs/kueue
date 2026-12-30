@@ -64,12 +64,36 @@ type CohortSpec struct {
 	// +optional
 	ResourceGroups []ResourceGroup `json:"resourceGroups,omitempty"`
 
-	// fairSharing defines the properties of the Cohort when
-	// participating in FairSharing. The values are only relevant
-	// if FairSharing is enabled in the Kueue configuration.
+	// fairSharing defines the Cohort's weight and, for a root Cohort,
+	// an optional override of the global FairSharing configuration.
 	// +optional
-	FairSharing *FairSharing `json:"fairSharing,omitempty"`
+	FairSharing *CohortFairSharing `json:"fairSharing,omitempty"`
 }
+
+// CohortFairSharing configures fair sharing for a Cohort.
+type CohortFairSharing struct {
+	// FairSharing contains the weight used by this Cohort.
+	FairSharing `json:",inline"`
+
+	// mode overrides the global FairSharing configuration for this root Cohort
+	// and all its descendants. When omitted, the global configuration is used.
+	// This field may only be set on a root Cohort. It is alpha-level and requires
+	// the RootCohortFairSharing feature gate. When the gate is disabled, existing
+	// values are ignored.
+	// +optional
+	Mode *CohortFairSharingMode `json:"mode,omitempty"`
+}
+
+// CohortFairSharingMode selects the fair sharing policy for a root Cohort.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type CohortFairSharingMode string
+
+const (
+	// CohortFairSharingEnabled uses fair ordering and preemption for the whole tree.
+	CohortFairSharingEnabled CohortFairSharingMode = "Enabled"
+	// CohortFairSharingDisabled uses classical ordering and preemption for the whole tree.
+	CohortFairSharingDisabled CohortFairSharingMode = "Disabled"
+)
 
 // CohortStatus defines the observed state of Cohort.
 type CohortStatus struct {
@@ -86,7 +110,7 @@ type CohortStatus struct {
 
 	// fairSharing contains the current state for this Cohort
 	// when participating in Fair Sharing.
-	// The is recorded only when Fair Sharing is enabled in the Kueue configuration.
+	// This is recorded only when Fair Sharing is enabled for this Cohort tree.
 	// +optional
 	FairSharing *FairSharingStatus `json:"fairSharing,omitempty"`
 

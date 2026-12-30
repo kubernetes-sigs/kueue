@@ -19,6 +19,47 @@ A mechanism for ordering admission and choosing preemption targets based on the
 share values of ClusterQueues and Cohorts, so that the tenants of a cohort get an
 equal or weighted share of the borrowable resources.
 
+### Configure Fair Sharing per root Cohort
+
+{{< feature-state state="alpha" for_version="v0.22" >}}
+
+Enable the `RootCohortFairSharing` feature gate to override the global Fair Sharing
+configuration for an individual root Cohort. All descendant Cohorts and
+ClusterQueues use the root's effective mode. The override changes both admission
+ordering and preemption; it does not change Admission Fair Sharing.
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Cohort
+metadata:
+  name: training
+spec:
+  fairSharing:
+    mode: Enabled
+```
+
+When `spec.fairSharing.mode` is omitted, the tree inherits the global
+configuration. Set it to `Enabled` to enable Fair Sharing even when it is globally
+disabled, or `Disabled` to use classical ordering and preemption even when Fair
+Sharing is globally enabled. Locally enabled trees use the globally configured
+Fair Sharing preemption strategies, or the default strategies when no global
+Fair Sharing configuration is provided.
+
+Only root Cohorts may set this field. Remove the override before setting
+`spec.parentName`. Deleting a root Cohort object removes its override, including
+when its children keep an implicit Cohort with the same name.
+
+Policy changes apply to subsequent scheduling snapshots and requeue waiting
+workloads for evaluation. Switching modes does not directly evict running
+workloads or cancel preemption requests already issued. Classical trees retain
+quota borrowing and the preemption permitted by their ClusterQueue policies,
+but do not use FairSharingRefill. Fair Sharing status and weighted-share metric
+series are removed for trees where Fair Sharing is disabled.
+
+When the feature gate is disabled, existing overrides are ignored. They can be
+retained or removed, but cannot be introduced or changed until the gate is
+re-enabled. Cohorts without an override preserve their existing behavior.
+
 ### Proof that two workloads won't preempt each other
 
 Here we present a proof that FairSharing preemption

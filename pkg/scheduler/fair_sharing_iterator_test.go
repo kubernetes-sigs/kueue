@@ -26,6 +26,7 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -290,5 +291,78 @@ func TestFairSharingIteratorPushIntoClusterQueueWithEntries(t *testing.T) {
 	want := []string{"head-old", "pushed", "head-new"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Unexpected pop order (-want,+got):\n%s", diff)
+	}
+}
+
+// Both policies run in the same cycle; cross-root order is deliberately unspecified.
+func TestRootCohortMixedOrdering(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+	for _, cohort := range []*kueue.Cohort{
+		utiltestingapi.MakeCohort("fair").FairSharingEnabled(true).Obj(),
+		utiltestingapi.MakeCohort("classical").FairSharingEnabled(false).Obj(),
+	} {
+		if err := cache.AddOrUpdateCohort(cohort); err != nil {
+			t.Fatal(err)
+		}
+	}
+	quota := *utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()
+	for _, cq := range []*kueue.ClusterQueue{
+		utiltestingapi.MakeClusterQueue("fair-old").Cohort("fair").ResourceGroup(quota).Obj(),
+		utiltestingapi.MakeClusterQueue("fair-new").Cohort("fair").ResourceGroup(quota).Obj(),
+		utiltestingapi.MakeClusterQueue("classical-old").Cohort("classical").ResourceGroup(quota).Obj(),
+		utiltestingapi.MakeClusterQueue("classical-new").Cohort("classical").ResourceGroup(quota).Obj(),
+	} {
+		if err := cache.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	usage := workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+		{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(1000),
+	}}}
+	existingUsage := workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+		{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(3000),
+	}}}
+	snapshot.ClusterQueue("fair-old").AddUsage(existingUsage)
+	snapshot.ClusterQueue("classical-old").AddUsage(existingUsage)
+	entries := []entry{
+		{
+			Info:                 *workload.NewInfo(log, utiltestingapi.MakeWorkload("fair-old", "ns").Creation(now).Obj()),
+			clusterQueueSnapshot: snapshot.ClusterQueue("fair-old"),
+			assignment:           flavorassigner.Assignment{Usage: usage},
+		},
+		{
+			Info:                 *workload.NewInfo(log, utiltestingapi.MakeWorkload("fair-new", "ns").Creation(now.Add(time.Minute)).Obj()),
+			clusterQueueSnapshot: snapshot.ClusterQueue("fair-new"),
+			assignment:           flavorassigner.Assignment{Usage: usage},
+		},
+		{
+			Info:                 *workload.NewInfo(log, utiltestingapi.MakeWorkload("classical-old", "ns").Creation(now).Obj()),
+			clusterQueueSnapshot: snapshot.ClusterQueue("classical-old"),
+			assignment:           flavorassigner.Assignment{Usage: usage},
+		},
+		{
+			Info:                 *workload.NewInfo(log, utiltestingapi.MakeWorkload("classical-new", "ns").Creation(now.Add(time.Minute)).Obj()),
+			clusterQueueSnapshot: snapshot.ClusterQueue("classical-new"),
+			assignment:           flavorassigner.Assignment{Usage: usage},
+		},
+	}
+	iterator := makeIterator(ctx, entries, workload.Ordering{}, false)
+	got := map[string][]string{}
+	for iterator.hasNext() {
+		e := iterator.pop()
+		name := string(e.clusterQueueSnapshot.Parent().Root().Name)
+		got[name] = append(got[name], e.Obj.Name)
+	}
+	want := map[string][]string{"fair": {"fair-new", "fair-old"}, "classical": {"classical-old", "classical-new"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("mixed ordering (-want,+got): %s", diff)
 	}
 }

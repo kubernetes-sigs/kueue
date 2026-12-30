@@ -28,7 +28,8 @@ type CohortSnapshot struct {
 	ResourceNode resourceNode
 	hierarchy.Cohort[*ClusterQueueSnapshot, *CohortSnapshot]
 
-	FairWeight float64
+	FairWeight          float64
+	FairSharingOverride *bool
 }
 
 func (c *CohortSnapshot) GetName() kueue.CohortReference {

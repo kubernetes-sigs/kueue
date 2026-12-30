@@ -783,6 +783,7 @@ func TestCohortReconcilerExpirationTimeOnlyUpdateSkipsClusterQueueNotification(t
 func TestUpdateCohortStatusIfChanged(t *testing.T) {
 	cases := map[string]struct {
 		fairSharingEnabled      bool
+		rootFairSharingGate     bool
 		cohort                  *kueue.Cohort
 		setupCache              func(ctx context.Context, t *testing.T, cache *schdcache.Cache)
 		cohortStatus            kueue.CohortStatus
@@ -791,6 +792,19 @@ func TestUpdateCohortStatusIfChanged(t *testing.T) {
 		wantWeightedShareMetric *float64
 	}{
 		"fair sharing disabled and status unchanged": {},
+		"local opt in reports status with global disabled": {
+			rootFairSharingGate:     true,
+			cohort:                  utiltestingapi.MakeCohort("cohort").FairSharingEnabled(true).Obj(),
+			wantCohortStatus:        kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{}},
+			wantStatusUpdates:       1,
+			wantWeightedShareMetric: new(0.0),
+		},
+		"local opt out clears status with global enabled": {
+			fairSharingEnabled: true, rootFairSharingGate: true,
+			cohort:            utiltestingapi.MakeCohort("cohort").FairSharingEnabled(false).Obj(),
+			cohortStatus:      kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{WeightedShare: 3}},
+			wantStatusUpdates: 1,
+		},
 		"fair sharing disabled clears stale weighted share": {
 			cohortStatus:      kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{WeightedShare: 3}},
 			wantStatusUpdates: 1,
@@ -851,6 +865,7 @@ func TestUpdateCohortStatusIfChanged(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.rootFairSharingGate)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cohort := tc.cohort
 			if cohort == nil {
@@ -885,8 +900,8 @@ func TestUpdateCohortStatusIfChanged(t *testing.T) {
 			if diff := cmp.Diff(tc.wantCohortStatus, cohort.Status); diff != "" {
 				t.Errorf("unexpected CohortStatus (-want,+got):\n%s", diff)
 			}
-			if statusUpdates != tc.wantStatusUpdates {
-				t.Errorf("unexpected number of status updates: want %d, got %d", tc.wantStatusUpdates, statusUpdates)
+			if diff := cmp.Diff(tc.wantStatusUpdates, statusUpdates); diff != "" {
+				t.Errorf("number of status updates (-want,+got):\n%s", diff)
 			}
 			if tc.wantWeightedShareMetric != nil {
 				dps := testingmetrics.CollectFilteredGaugeVec(metrics.CohortWeightedShare, map[string]string{

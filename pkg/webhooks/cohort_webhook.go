@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -49,14 +50,14 @@ var _ admission.Validator[*kueue.Cohort] = &CohortWebhook{}
 func (w *CohortWebhook) ValidateCreate(ctx context.Context, cohort *kueue.Cohort) (admission.Warnings, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("cohort-webhook")
 	log.V(5).Info("Validating Cohort create")
-	return nil, validateCohort(cohort).ToAggregate()
+	return nil, append(validateCohort(cohort), validateCohortFairSharingGate(nil, cohort)...).ToAggregate()
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
-func (w *CohortWebhook) ValidateUpdate(ctx context.Context, _, cohort *kueue.Cohort) (admission.Warnings, error) {
+func (w *CohortWebhook) ValidateUpdate(ctx context.Context, old, cohort *kueue.Cohort) (admission.Warnings, error) {
 	log := ctrl.LoggerFrom(ctx).WithName("cohort-webhook")
 	log.V(5).Info("Validating Cohort update")
-	return nil, validateCohort(cohort).ToAggregate()
+	return nil, append(validateCohort(cohort), validateCohortFairSharingGate(old, cohort)...).ToAggregate()
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type
@@ -72,7 +73,26 @@ func validateCohort(cohort *kueue.Cohort) field.ErrorList {
 	}
 	var allErrs field.ErrorList
 
-	allErrs = append(allErrs, validateFairSharing(cohort.Spec.FairSharing, path.Child("fairSharing"))...)
+	if fs := cohort.Spec.FairSharing; fs != nil {
+		allErrs = append(allErrs, validateFairSharing(&fs.FairSharing, path.Child("fairSharing"))...)
+		if fs.Mode != nil && *fs.Mode != kueue.CohortFairSharingEnabled && *fs.Mode != kueue.CohortFairSharingDisabled {
+			allErrs = append(allErrs, field.NotSupported(path.Child("fairSharing", "mode"), *fs.Mode, []kueue.CohortFairSharingMode{kueue.CohortFairSharingEnabled, kueue.CohortFairSharingDisabled}))
+		}
+		if fs.Mode != nil && config.hasParent {
+			allErrs = append(allErrs, field.Forbidden(path.Child("fairSharing", "mode"), "may only be set on a root Cohort"))
+		}
+	}
 	allErrs = append(allErrs, validateResourceGroups(cohort.Spec.ResourceGroups, config, path.Child("resourceGroups"), true)...)
 	return allErrs
+}
+
+func validateCohortFairSharingGate(old, cohort *kueue.Cohort) field.ErrorList {
+	fs := cohort.Spec.FairSharing
+	if features.Enabled(features.RootCohortFairSharing) || fs == nil || fs.Mode == nil {
+		return nil
+	}
+	if old != nil && old.Spec.FairSharing != nil && old.Spec.FairSharing.Mode != nil && *old.Spec.FairSharing.Mode == *fs.Mode {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(field.NewPath("spec", "fairSharing", "mode"), "requires the RootCohortFairSharing feature gate")}
 }
