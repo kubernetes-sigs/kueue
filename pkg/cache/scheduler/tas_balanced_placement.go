@@ -399,7 +399,7 @@ func (s *TASFlavorSnapshot) pruneDomainNodeBelowThreshold(d *domain, threshold i
 }
 
 func (s *TASFlavorSnapshot) pruneDomainsBelowThreshold(domains []*domain, threshold int32, sliceSize int32, sliceLevelIdx int, level int, sliceSizeAtLevel map[int]int32, leaderRequired bool) {
-	// sliceCount is only computed down to the slice level. Children below it,
+	// sliceCount is only computed down to the outer slice level. Children below it,
 	// such as an injected hostname level or the nodes of a rack when slices are
 	// counted per rack, carry no sliceCount and pruning would clear every one of them.
 	if level < sliceLevelIdx {
