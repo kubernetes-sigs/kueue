@@ -136,11 +136,11 @@ func NewController(c client.Client, record events.EventRecorder, roleTracker *ro
 	}, nil
 }
 
-// SetupWhenAPIServed sets up the indexes and the controllers of the
-// CapacityBuffer admission check. When the CapacityBuffer or
-// CapacityBufferConfig API is not served yet, for example because the
-// autoscaler is installed after Kueue starts, it sets up the Ungater and
-// replaces it with the controllers once both APIs are served.
+// SetupWhenAPIServed sets up the CapacityBuffer admission check even if its
+// APIs become available after Kueue starts.
+//
+// When setup is deferred, the leader rechecks API availability before starting
+// the Ungater to avoid prematurely releasing Pods with existing CapacityBuffers.
 func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
 	if err := ServerSupportsCapacityBuffer(mgr); err == nil {
 		return setup(ctx, mgr, roleTracker)
@@ -156,10 +156,6 @@ func SetupWhenAPIServed(ctx context.Context, mgr ctrl.Manager, log logr.Logger, 
 	}))
 }
 
-// setupWhenLeader checks the APIs again when the replica becomes the leader. A
-// replica that started before the APIs were served can become the leader after
-// another leader set up the controller. It must not run the Ungater then,
-// because the Ungater would remove the gates of Pods that have CapacityBuffers.
 func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, roleTracker *roletracker.RoleTracker) error {
 	err := checkAPIsServed(ctx, mgr.GetScheme(), mgr.GetRESTMapper(), log, apiCheckBackoff)
 	if err == nil {
@@ -169,9 +165,8 @@ func setupWhenLeader(ctx context.Context, mgr ctrl.Manager, log logr.Logger, rol
 		// The manager is stopping.
 		return nil
 	}
-	log.Info("Deferring the capacity buffer controller setup until the CapacityBuffer and CapacityBufferConfig APIs are served "+
+	log.V(1).Info("Deferring the capacity buffer controller setup until the CapacityBuffer and CapacityBufferConfig APIs are served "+
 		"(Possible cause: missing or unsupported autoscaler, or Kueue alpha APIs not installed)", "error", err)
-	// Pods gated while the API was served would otherwise stay gated.
 	ungater := NewUngater(mgr.GetClient(), roleTracker)
 	if err := ungater.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
