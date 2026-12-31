@@ -366,6 +366,66 @@ describe("WorkloadDetail", () => {
     ).toBeVisible();
   });
 
+  it.each([undefined, "NoReservation", "NoReservationUnsatisfiedChecks"])(
+    "shows outstanding checks when quota is reserved and Admitted is absent or stale (%s)",
+    (reason) => {
+      const conditions = [
+        {
+          type: "QuotaReserved",
+          status: "True",
+          reason: "QuotaReserved",
+          message: "Quota reserved.",
+        },
+      ];
+      if (reason)
+        conditions.push({ type: "Admitted", status: "False", reason, message: "No reservation." });
+      renderPage({
+        workloadResponse: {
+          data: workload({
+            status: {
+              conditions,
+              admissionChecks: [
+                { name: "provision", state: "Pending" },
+                { name: "approval", state: "Ready" },
+                { name: "dispatch", state: "Retry" },
+              ],
+            },
+          }),
+        },
+      });
+      const summary = within(screen.getByRole("region", { name: "Workload status" }));
+      expect(summary.getByRole("heading")).toHaveTextContent(
+        "QuotaReserved · UnsatisfiedAdmissionChecks"
+      );
+      expect(
+        summary.getByText("Admission checks not ready: provision (Pending), dispatch (Retry).")
+      ).toBeVisible();
+      expect(summary.queryByText("No reservation.")).not.toBeInTheDocument();
+    }
+  );
+
+  it("shows the reservation when the only admission condition contradicts it and all checks are ready", () => {
+    const conditions = [
+      {
+        type: "QuotaReserved",
+        status: "True",
+        reason: "QuotaReserved",
+        message: "Quota reserved.",
+      },
+      { type: "Admitted", status: "False", reason: "NoReservation", message: "No reservation." },
+    ];
+    renderPage({
+      workloadResponse: {
+        data: workload({
+          status: { conditions, admissionChecks: [{ name: "dispatch", state: "Ready" }] },
+        }),
+      },
+    });
+    const summary = within(screen.getByRole("region", { name: "Workload status" }));
+    expect(summary.getByRole("heading", { name: "QuotaReserved" })).toBeVisible();
+    expect(summary.getByText("Quota reserved.")).toBeVisible();
+  });
+
   it("keeps recorded evictions visible after readmission and completion, without retained events", () => {
     renderPage({
       workloadResponse: {

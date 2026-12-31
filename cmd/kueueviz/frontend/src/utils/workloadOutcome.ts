@@ -38,7 +38,26 @@ export const getOutcomeCondition = (workload: Workload) => {
     return quota ?? evicted ?? find(Type.Admitted, "False");
   }
   if (evicted) return evicted;
-  if (status === Type.QuotaReserved)
-    return find(Type.Admitted, "False") ?? find(Type.QuotaReserved, "True");
+  if (status === Type.QuotaReserved) {
+    const admitted = find(Type.Admitted, "False");
+    if (
+      admitted &&
+      admitted.reason !== "NoReservation" &&
+      admitted.reason !== "NoReservationUnsatisfiedChecks"
+    ) {
+      return admitted;
+    }
+
+    // Without UnadmittedWorkloadsObservability, Admitted can still describe the old reservation state.
+    const blocked = workload.status?.admissionChecks?.filter((check) => check.state !== "Ready");
+    if (blocked?.length) {
+      return {
+        type: Type.Admitted,
+        reason: "UnsatisfiedAdmissionChecks",
+        message: `Admission checks not ready: ${blocked.map(({ name, state }) => `${name} (${state})`).join(", ")}.`,
+      };
+    }
+    return find(Type.QuotaReserved, "True");
+  }
   return find(Type.Admitted, "True");
 };

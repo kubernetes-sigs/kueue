@@ -41,6 +41,10 @@ export type PodSetAssignment = {
 };
 
 export type WorkloadStatus = {
+  admissionChecks?: {
+    name: string;
+    state: "Pending" | "Ready" | "Retry" | "Rejected";
+  }[];
   admission?: {
     clusterQueue?: string;
     podSetAssignments?: PodSetAssignment[];
