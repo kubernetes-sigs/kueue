@@ -118,6 +118,13 @@ func decodeResourceTypeName(mapper apimeta.RESTMapper, s string) (gvk schema.Gro
 	return
 }
 
+// fullyQualifiedKind returns gvk in the KIND.VERSION.GROUP format accepted by
+// the resource builder. A bare kind is ambiguous when several API groups serve
+// it, in which case the builder may pick a group other than the requested one.
+func fullyQualifiedKind(gvk schema.GroupVersionKind) string {
+	return fmt.Sprintf("%s.%s.%s", gvk.Kind, gvk.Version, gvk.Group)
+}
+
 // pagedListPrinter prints the pages of a paginated list. Table output is
 // printed page by page. When an output format such as -o yaml or -o json is
 // set, the pages are merged and printed once as the last page arrives, so that
