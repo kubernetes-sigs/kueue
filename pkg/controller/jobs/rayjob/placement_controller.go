@@ -72,6 +72,15 @@ type placementAttempt struct {
 	held        float64
 	placed      bool
 	done        bool
+	pending     *placementMilestone
+}
+
+// A milestone keeps its observation time while its checkpoint is being retried.
+// A later worker replacement must not turn full binding back into a partial wait.
+type placementMilestone struct {
+	at        time.Time
+	cancelled bool
+	ready     bool
 }
 
 func newPlacementReconciler(ctx context.Context, c client.Client, indexer client.FieldIndexer, _ events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
@@ -136,7 +145,8 @@ func (r *placementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // Start exposes the observers only while the RayJob integration is running on the leader.
 func (r *placementReconciler) Start(ctx context.Context) error {
-	r.leaderSince = r.clock.Now()
+	// Workload condition transition times are serialized to whole seconds.
+	r.leaderSince = r.clock.Now().Truncate(time.Second)
 	if err := ctrlmetrics.Registry.Register(r.metrics); err != nil {
 		return err
 	}
@@ -204,7 +214,7 @@ func (r *placementReconciler) reconcileAdmission(ctx context.Context, job *rayv1
 		r.end(key, "cancelled")
 		a = nil
 	}
-	if a != nil && a.done {
+	if a != nil && a.done && a.pending == nil {
 		return nil
 	}
 	// Key the checkpoint to the Workload and the admission, so a copy or a
@@ -218,6 +228,7 @@ func (r *placementReconciler) reconcileAdmission(ctx context.Context, job *rayv1
 	// when its response is lost, and workers may be replaced before we retry.
 	switch wl.Annotations[placementAnnotation] {
 	case prefix + finishedPhase:
+		a.pending = nil
 		r.markPlaced(a)
 		a.done = true
 		return nil
@@ -228,49 +239,66 @@ func (r *placementReconciler) reconcileAdmission(ctx context.Context, job *rayv1
 	default:
 		// Admission timestamps have second precision. For older admissions
 		// without a checkpoint, replacement is indistinguishable from startup.
-		if restoring && (job.Spec.Suspend || admitted.Before(r.leaderSince.Truncate(time.Second))) {
+		if restoring && (job.Spec.Suspend || admitted.Before(r.leaderSince)) {
 			return nil
 		}
 	}
 
-	if job.Spec.Suspend {
-		if err := r.saveCheckpoint(ctx, wl, prefix+finishedPhase); err != nil {
+	if a.pending != nil {
+		if err := r.checkpointMilestone(ctx, wl, prefix, a); err != nil || a.done {
 			return err
 		}
-		r.finishPlacement(a, "cancelled", r.clock.Now())
-		a.done = true
-		r.attempts[key] = a
-		return nil
 	}
-	s, err := r.readPlacement(ctx, job, admitted)
-	if err != nil {
-		return err
+	var s placement
+	if !job.Spec.Suspend {
+		var err error
+		s, err = r.readPlacement(ctx, job, admitted)
+		if err != nil {
+			return err
+		}
+		if restoring && admitted.Before(r.leaderSince) {
+			// These milestones were already true on the first observation. Their
+			// transition times are unknown; do not emit samples for them.
+			a.placed = a.placed || s.allBound
+			a.done = s.allReady
+		}
 	}
-	if restoring && admitted.Before(r.leaderSince) {
-		// These milestones were already true on the first observation. Their
-		// transition times are unknown; do not emit samples for them.
-		a.placed = a.placed || s.allBound
-		a.done = s.allReady
+	now := r.clock.Now()
+	r.attempts[key] = a
+	if job.Spec.Suspend || s.allBound {
+		r.setHeldGPUs(a, 0)
+		a.pending = &placementMilestone{at: now, cancelled: job.Spec.Suspend, ready: s.allReady}
+		return r.checkpointMilestone(ctx, wl, prefix, a)
 	}
 	phase := trackingPhase
-	switch {
-	case s.allReady:
-		phase = finishedPhase
-	case a.placed || s.allBound:
+	if a.placed {
 		phase = placedPhase
 	}
-	// Held capacity ends at the observed binding, even if persisting the
-	// milestone needs a retry.
-	if s.allBound {
-		r.setHeldGPUs(a, 0)
+	if err := r.saveCheckpoint(ctx, wl, prefix+phase); err != nil {
+		return err
+	}
+	r.observe(a, s, now)
+	return nil
+}
+
+func (r *placementReconciler) checkpointMilestone(ctx context.Context, wl *kueue.Workload, prefix string, a *placementAttempt) error {
+	m := a.pending
+	phase := placedPhase
+	if m.cancelled || m.ready {
+		phase = finishedPhase
 	}
 	// Checkpoint before publishing: losing a leader between the two may miss
 	// one sample, but cannot cause the next leader to publish it again.
 	if err := r.saveCheckpoint(ctx, wl, prefix+phase); err != nil {
 		return err
 	}
-	r.attempts[key] = a
-	r.observe(a, s)
+	a.pending = nil
+	if m.cancelled {
+		r.finishPlacement(a, "cancelled", m.at)
+		a.done = true
+	} else {
+		r.observe(a, placement{anyBound: true, allBound: true, allReady: m.ready}, m.at)
+	}
 	return nil
 }
 
@@ -308,8 +336,7 @@ func (r *placementReconciler) readPlacement(ctx context.Context, job *rayv1.RayJ
 	return workerPlacement(raycluster.WorkerGroupPodCounts(job.Spec.RayClusterSpec), pods.Items, admitted), nil
 }
 
-func (r *placementReconciler) observe(a *placementAttempt, s placement) {
-	now := r.clock.Now()
+func (r *placementReconciler) observe(a *placementAttempt, s placement, now time.Time) {
 	if !a.placed {
 		if s.anyBound && a.firstBound.IsZero() {
 			a.firstBound = now
@@ -328,7 +355,11 @@ func (r *placementReconciler) observe(a *placementAttempt, s placement) {
 
 func (r *placementReconciler) end(key types.NamespacedName, outcome string) {
 	if a := r.attempts[key]; a != nil {
-		r.finishPlacement(a, outcome, r.clock.Now())
+		// An observed milestone already stopped partial placement, even if its
+		// checkpoint never succeeded. Do not report a different outcome here.
+		if a.pending == nil {
+			r.finishPlacement(a, outcome, r.clock.Now())
+		}
 		delete(r.attempts, key)
 	}
 }

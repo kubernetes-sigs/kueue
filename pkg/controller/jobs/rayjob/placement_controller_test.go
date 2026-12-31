@@ -238,16 +238,16 @@ func TestHeldGPUsAcrossConcurrentAttempts(t *testing.T) {
 	cl := testingclock.NewFakeClock(time.Unix(100, 0))
 	r := &placementReconciler{clock: cl, metrics: metrics.NewRayJobMetrics(cl)}
 	first, second := &placementAttempt{admitted: cl.Now()}, &placementAttempt{admitted: cl.Now()}
-	r.observe(first, placement{anyBound: true, gpus: 4})
-	r.observe(second, placement{anyBound: true, gpus: 8})
+	r.observe(first, placement{anyBound: true, gpus: 4}, cl.Now())
+	r.observe(second, placement{anyBound: true, gpus: 8}, cl.Now())
 	cl.Step(10 * time.Second)
 	checkPlacementMetrics(t, r.metrics, placementSamples{Held: 12, Seconds: 120})
 
 	// The first job loses its only bound worker; its placement clock keeps
 	// running, but only the second job still holds GPUs.
-	r.observe(first, placement{})
+	r.observe(first, placement{}, cl.Now())
 	cl.Step(5 * time.Second)
-	r.observe(second, placement{anyBound: true, allBound: true})
+	r.observe(second, placement{anyBound: true, allBound: true}, cl.Now())
 	checkPlacementMetrics(t, r.metrics, placementSamples{Seconds: 160, Placed: sample{1, 15}})
 	r.finishPlacement(first, "cancelled", cl.Now())
 	checkPlacementMetrics(t, r.metrics, placementSamples{Seconds: 160, Placed: sample{1, 15}, Cancelled: sample{1, 15}})
@@ -334,35 +334,103 @@ func TestTakeoverOfPartialPlacement(t *testing.T) {
 	}
 }
 
-func TestReplacementAfterLostCheckpointResponse(t *testing.T) {
+func TestWorkerPlacementInLeadershipStartSecond(t *testing.T) {
+	f := newPlacementFixture(*testingraycluster.MakeWorkerGroup("workers", 1).Obj())
+	f.cl.Step(100 * time.Millisecond)
+	r := newPlacementObserver(f.c, f.cl)
+	startObserver(t, r)
+
+	f.cl.Step(400 * time.Millisecond)
+	f.wl.Conditions().AdmittedAt(true, f.cl.Now())
+	if err := f.c.Status().Update(t.Context(), f.wl.Obj()); err != nil {
+		t.Fatal(err)
+	}
+	f.createWorker(t, r, "worker", "workers", "4", true)
+	f.check(t, r, placementSamples{Placed: sample{Count: 1}, Ready: sample{1, 0.5}})
+}
+
+func TestSuspensionWithRejectedCheckpoint(t *testing.T) {
 	f := newPlacementFixture(*testingraycluster.MakeWorkerGroup("workers", 2).Obj())
 	r := newPlacementObserver(f.c, f.cl)
 	startObserver(t, r)
 	f.createWorker(t, r, "one", "workers", "4", true)
 	f.check(t, r, placementSamples{Held: 4})
 
-	lostResponse := errors.New("lost checkpoint response")
-	r.client = interceptor.NewClient(f.c, interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-			if err := c.Patch(ctx, obj, p, opts...); err != nil {
-				return err
-			}
-			return lostResponse
-		},
-	})
-	last := f.createWorker(t, r, "two", "workers", "4", false)
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.job)}
-	if _, err := r.Reconcile(t.Context(), req); !errors.Is(err, lostResponse) {
-		t.Fatalf("reconcile error = %v; want %v", err, lostResponse)
-	}
-
-	f.cl.Step(time.Minute) // GPU accounting stops even while the patch outcome is unknown.
-	r.client = f.c
-	if err := f.c.Delete(t.Context(), last); err != nil {
+	f.cl.Step(5 * time.Second)
+	f.job.Spec.Suspend = true
+	if err := f.c.Update(t.Context(), f.job); err != nil {
 		t.Fatal(err)
 	}
-	f.check(t, r, placementSamples{})
+	rejected := errors.New("checkpoint rejected")
+	r.client = interceptor.NewClient(f.c, interceptor.Funcs{
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return rejected
+		},
+	})
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.job)}
+	if _, err := r.Reconcile(t.Context(), req); !errors.Is(err, rejected) {
+		t.Fatalf("reconcile error = %v; want %v", err, rejected)
+	}
 	f.cl.Step(time.Minute)
-	f.createWorker(t, r, "replacement", "workers", "4", true)
-	f.check(t, r, placementSamples{Ready: sample{1, 120}})
+	checkPlacementMetrics(t, r.metrics, placementSamples{Seconds: 20})
+
+	r.client = f.c
+	f.job.Spec.Suspend = false
+	if err := f.c.Update(t.Context(), f.job); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, r, placementSamples{Seconds: 20, Cancelled: sample{1, 5}})
+}
+
+func TestReplacementAfterCheckpointError(t *testing.T) {
+	for name, committed := range map[string]bool{"lost response": true, "rejected patch": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newPlacementFixture(*testingraycluster.MakeWorkerGroup("workers", 2).Obj())
+			r := newPlacementObserver(f.c, f.cl)
+			startObserver(t, r)
+			f.createWorker(t, r, "one", "workers", "4", true)
+			f.check(t, r, placementSamples{Held: 4})
+
+			f.cl.Step(5 * time.Second)
+			writeErr := errors.New("checkpoint write error")
+			r.client = interceptor.NewClient(f.c, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+					if committed {
+						if err := c.Patch(ctx, obj, p, opts...); err != nil {
+							return err
+						}
+					}
+					return writeErr
+				},
+			})
+			last := f.createWorker(t, r, "two", "workers", "4", false)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.job)}
+			if _, err := r.Reconcile(t.Context(), req); !errors.Is(err, writeErr) {
+				t.Fatalf("reconcile error = %v; want %v", err, writeErr)
+			}
+
+			f.cl.Step(time.Minute)
+			checkPlacementMetrics(t, r.metrics, placementSamples{Seconds: 20})
+			r.client = f.c
+			if err := f.c.Delete(t.Context(), last); err != nil {
+				t.Fatal(err)
+			}
+			want := placementSamples{Seconds: 20}
+			if !committed {
+				want.Placed = sample{1, 5}
+			}
+			f.check(t, r, want)
+			var wl kueue.Workload
+			if err := f.c.Get(t.Context(), client.ObjectKeyFromObject(f.wl.Obj()), &wl); err != nil {
+				t.Fatal(err)
+			}
+			if got := wl.Annotations[placementAnnotation]; got != "wl/1970-01-01T00:01:40Z/placed" {
+				t.Errorf("checkpoint after worker loss = %q; want placement persisted", got)
+			}
+			f.cl.Step(time.Minute)
+			f.createWorker(t, r, "replacement", "workers", "4", true)
+			want.Ready = sample{1, 125}
+			f.check(t, r, want)
+		})
+	}
 }
