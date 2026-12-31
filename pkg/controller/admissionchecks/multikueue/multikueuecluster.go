@@ -199,6 +199,23 @@ type workloadEvent struct {
 	previousCluster string
 }
 
+type connectionAttempt struct {
+	config *clientConfig
+	cancel context.CancelFunc
+	done   chan struct{}
+	// A superseded attempt can still be cleaning up when its replacement is scheduled.
+	superseded bool
+	// Only the goroutine running the attempt decides its backoff.
+	watchInProgress bool
+}
+
+type connectionResult struct {
+	config       *clientConfig
+	shouldResync bool
+	retryAfter   *time.Duration
+	err          error
+}
+
 type remoteClient struct {
 	clusterName  string
 	localClient  client.Client
@@ -231,6 +248,10 @@ type remoteClient struct {
 	// would stall every other cluster's reconcile via clustersReconciler.lock.
 	// See #11297.
 	updateConfigLock sync.Mutex
+	// Reconcile can replace an attempt while the worker is blocked in discovery or watch setup.
+	attemptMu sync.Mutex
+	attempt   *connectionAttempt
+	outcome   *connectionResult
 	// resyncPending tracks whether a workload resync after reconnect is pending
 	// due to a previous list failure. Protected by updateConfigLock.
 	resyncPending bool
@@ -434,10 +455,21 @@ func (rc *remoteClient) deferConnAttempt(d time.Duration) *time.Duration {
 	return &d
 }
 
+func (rc *remoteClient) connectionFailureBackoff(watchInProgress bool) *time.Duration {
+	if watchInProgress {
+		return rc.deferConnAttempt(retryIncrement)
+	}
+	return rc.increaseFailedConnAttempt()
+}
+
 // updateConfigAndRefreshWatchers - will try to recreate the k8s client and restart watching if the new config is different than
 // the one currently used, a reconnect was requested, or the client was marked as disconnected.
 // Returns whether the watchers were refreshed, a duration to retry after if the error is non-permanent, and any error encountered.
 func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context, config *clientConfig) (bool, *time.Duration, error) {
+	return rc.refreshWatchers(watchCtx, config, nil)
+}
+
+func (rc *remoteClient) refreshWatchers(watchCtx context.Context, config *clientConfig, attempt *connectionAttempt) (bool, *time.Duration, error) {
 	configChanged := !equality.Semantic.DeepEqual(config, rc.config)
 	connected := rc.connState.isConnected()
 	if !configChanged && connected {
@@ -445,6 +477,9 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	}
 
 	rc.StopWatchers()
+	if attempt != nil && watchCtx.Err() != nil {
+		return false, nil, watchCtx.Err()
+	}
 
 	if configChanged {
 		rc.config = config
@@ -462,8 +497,21 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	}
 
 	var watchCancel context.CancelFunc
-	watchCtx, watchCancel = context.WithCancel(watchCtx)
+	if attempt == nil {
+		watchCtx, watchCancel = context.WithCancel(watchCtx)
+	} else {
+		watchCancel = attempt.cancel
+	}
 	rc.setWatchCancel(watchCancel)
+
+	retryDelay := func(watchInProgress bool) *time.Duration {
+		if attempt != nil {
+			// Commit the backoff with the outcome: cancellation can still win during cleanup.
+			attempt.watchInProgress = watchInProgress
+			return nil
+		}
+		return rc.connectionFailureBackoff(watchInProgress)
+	}
 
 	builder := newClientWithWatch
 	if rc.builderOverride != nil {
@@ -471,7 +519,7 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	}
 	remoteClient, err := builder(watchCtx, config, client.Options{Scheme: rc.localClient.Scheme()})
 	if err != nil {
-		return false, rc.increaseFailedConnAttempt(), err
+		return false, retryDelay(false), err
 	}
 
 	rc.setClient(remoteClient)
@@ -501,10 +549,7 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	workloadKind := kueue.SchemeGroupVersion.WithKind("Workload").GroupKind().String()
 	workloadWatch, err := rc.newWatcher(watchCtx, workloadKind, &workloadKueueWatcher{})
 	if err != nil {
-		if errors.Is(err, errWatchEstablishInProgress) {
-			return false, rc.deferConnAttempt(retryIncrement), err
-		}
-		return false, rc.increaseFailedConnAttempt(), err
+		return false, retryDelay(errors.Is(err, errWatchEstablishInProgress)), err
 	}
 	openedWatches = append(openedWatches, workloadWatch)
 	startWatcherCallbacks = append(startWatcherCallbacks, rc.startWatcher(watchCtx, workloadKind, &workloadKueueWatcher{}, workloadWatch))
@@ -539,10 +584,18 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 	}
 	if features.Enabled(features.DQOMultiKueueCapacityProvider) {
 		if err := rc.startQueueWatchers(watchCtx, rc.establishTimeout()); err != nil {
-			return false, rc.increaseFailedConnAttempt(), err
+			return false, retryDelay(false), err
 		}
 	}
 
+	if attempt != nil {
+		// Once cancellation wins, the deferred cleanup owns these watches.
+		rc.attemptMu.Lock()
+		defer rc.attemptMu.Unlock()
+		if err := watchCtx.Err(); err != nil {
+			return false, nil, err
+		}
+	}
 	attemptSucceeded = true
 	rc.connState.markConnected()
 	for _, startWatcher := range startWatcherCallbacks {
@@ -673,7 +726,11 @@ func (rc *remoteClient) establishTimeout() time.Duration {
 // usesExecCredentials reports whether the client gets its credentials from an exec plugin.
 // A Watch call can then ignore cancellation, so establishWatch waits for it to return.
 func (rc *remoteClient) usesExecCredentials() bool {
-	return rc.config != nil && rc.config.RestConfig != nil && rc.config.RestConfig.ExecProvider != nil
+	return rc.config.usesExecCredentials()
+}
+
+func (config *clientConfig) usesExecCredentials() bool {
+	return config != nil && config.RestConfig != nil && config.RestConfig.ExecProvider != nil
 }
 
 func (rc *remoteClient) watchEstablishingFor(kind string) *atomic.Bool {
@@ -1250,8 +1307,7 @@ type clustersReconciler struct {
 	// The list of remote remoteClients, indexed by the cluster name.
 	remoteClients map[string]*remoteClient
 	wlUpdateCh    chan event.TypedGenericEvent[workloadEvent]
-	// watchEndedCh - an event chan used to request the reconciliation of the clusters for which the watch loop
-	// has ended (connection lost).
+	// Watch changes and completed background connection attempts wake the cluster reconciler.
 	watchEndedCh chan event.GenericEvent
 	cqUpdateCh   chan event.TypedGenericEvent[kueue.ClusterQueueReference]
 
@@ -1323,10 +1379,13 @@ func (c *clustersReconciler) Start(ctx context.Context) error {
 	return nil
 }
 
-func (c *clustersReconciler) stopAndRemoveCluster(clusterName string) {
+func (c *clustersReconciler) stopAndRemoveCluster(clusterName string, background bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	if rc, found := c.remoteClients[clusterName]; found {
+		if background {
+			rc.cancelConnectionAttempt()
+		}
 		rc.StopWatchers()
 		delete(c.remoteClients, clusterName)
 	}
@@ -1336,10 +1395,13 @@ func (c *clustersReconciler) stopAndRemoveCluster(clusterName string) {
 // disconnectCluster marks the remoteClient for clusterName as disconnected
 // without removing it from the map. This allows the workload reconciler to
 // detect the disconnection and apply the workerLostTimeout delay.
-func (c *clustersReconciler) disconnectCluster(clusterName string) {
+func (c *clustersReconciler) disconnectCluster(clusterName string, background bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	if rc, found := c.remoteClients[clusterName]; found {
+		if background {
+			rc.cancelConnectionAttempt()
+		}
 		rc.StopWatchers()
 		rc.connState.markDisconnected(rc.clock.Now())
 	}
@@ -1362,39 +1424,152 @@ func (c *clustersReconciler) findOrCreateRemoteClient(clusterName, origin string
 	return client
 }
 
-func (c *clustersReconciler) setRemoteClientConfig(ctx context.Context, clusterName string, config *clientConfig, origin string) (*time.Duration, error) {
-	client := c.findOrCreateRemoteClient(clusterName, origin)
+func (rc *remoteClient) cancelConnectionAttempt() {
+	rc.attemptMu.Lock()
+	defer rc.attemptMu.Unlock()
+	if rc.attempt != nil {
+		rc.attempt.superseded = true
+		rc.attempt.cancel()
+	}
+	rc.outcome = nil
+}
 
-	client.updateConfigLock.Lock()
-	defer client.updateConfigLock.Unlock()
+// backgroundConnection returns nil while a connection attempt owns the next reconciliation.
+func (rc *remoteClient) backgroundConnection(rootCtx context.Context, config *clientConfig) *connectionResult {
+	rc.attemptMu.Lock()
+	defer rc.attemptMu.Unlock()
 
-	//nolint:contextcheck // Watcher logs use the controller lifetime.
-	clientLog := ctrl.LoggerFrom(c.rootContext).WithValues("multiKueueCluster", klog.KRef("", clusterName))
-	clientCtx := ctrl.LoggerInto(c.rootContext, clientLog)
+	outcome := rc.outcome
+	rc.outcome = nil
+	if outcome != nil && equality.Semantic.DeepEqual(outcome.config, config) {
+		if outcome.err != nil {
+			// Queue latency counts toward backoff. A zero RequeueAfter would skip the retry.
+			remaining := rc.getRetryConnNextAttempt().Sub(rc.clock.Now())
+			outcome.retryAfter = new(max(remaining, time.Nanosecond))
+			return outcome
+		}
+		// A watch can disconnect again before the queue delivers the success event.
+		if outcome.retryAfter != nil || rc.connState.isConnected() {
+			return outcome
+		}
+	}
+	previous := rc.attempt
+	if previous != nil {
+		if !previous.superseded && equality.Semantic.DeepEqual(previous.config, config) {
+			return nil
+		}
+		previous.superseded = true
+		previous.cancel()
+	} else {
+		// A completed attempt releases updateConfigLock before clearing itself,
+		// so reading the applied config here cannot wait for a background attempt.
+		rc.updateConfigLock.Lock()
+		configChanged := !equality.Semantic.DeepEqual(config, rc.config)
+		rc.updateConfigLock.Unlock()
+		if !configChanged {
+			if rc.connState.isConnected() {
+				return &connectionResult{}
+			}
+			if delay := rc.getRetryConnNextAttempt().Sub(rc.clock.Now()); delay > 0 {
+				return &connectionResult{retryAfter: &delay}
+			}
+		}
+	}
 
-	hadClientBefore := client.getClient() != nil
+	ctx, cancel := context.WithCancel(rootCtx)
+	attempt := &connectionAttempt{config: config, cancel: cancel, done: make(chan struct{})}
+	rc.attempt = attempt
+	rc.connState.markDisconnected(rc.clock.Now())
+	go rc.runConnectionAttempt(ctx, rootCtx, attempt, previous)
+	return nil
+}
 
-	//nolint:contextcheck // Watchers must outlive this reconciliation.
-	refreshed, retryAfter, err := client.updateConfigAndRefreshWatchers(clientCtx, config)
-	if err != nil {
-		return retryAfter, err
-	} else if retryAfter != nil {
+func (rc *remoteClient) runConnectionAttempt(ctx, rootCtx context.Context, attempt, previous *connectionAttempt) {
+	if previous != nil {
+		<-previous.done
+	}
+	rc.updateConfigLock.Lock()
+	var result *connectionResult
+	if ctx.Err() == nil {
+		hadClientBefore := rc.getClient() != nil
+		refreshed, retryAfter, err := rc.refreshWatchers(ctx, attempt.config, attempt)
+		result = &connectionResult{config: attempt.config, shouldResync: hadClientBefore && refreshed, retryAfter: retryAfter, err: err}
+	}
+	if result == nil || result.err != nil || result.retryAfter != nil {
+		attempt.cancel()
+	}
+	rc.updateConfigLock.Unlock()
+
+	rc.attemptMu.Lock()
+	publish := result != nil && !attempt.superseded && rootCtx.Err() == nil
+	if rc.attempt == attempt {
+		rc.attempt = nil
+	}
+	if publish {
+		if result.err != nil {
+			rc.connectionFailureBackoff(attempt.watchInProgress)
+		}
+		rc.outcome = result
+	}
+	close(attempt.done)
+	rc.attemptMu.Unlock()
+	if publish {
+		rc.queueConnectionAttemptEndedEvent(rootCtx)
+	}
+}
+
+func (rc *remoteClient) queueConnectionAttemptEndedEvent(ctx context.Context) {
+	// Reconcile only needs the name to consume the stored outcome.
+	cluster := &kueue.MultiKueueCluster{Name: rc.clusterName}
+	select {
+	case rc.watchEndedCh <- event.GenericEvent{Object: cluster}:
+	case <-ctx.Done():
+	}
+}
+
+func (rc *remoteClient) setRemoteClientConfig(ctx, rootCtx context.Context, config *clientConfig, background bool) *connectionResult {
+	clientLog := ctrl.LoggerFrom(rootCtx).WithValues("multiKueueCluster", klog.KRef("", rc.clusterName))
+	clientCtx := ctrl.LoggerInto(rootCtx, clientLog)
+
+	var result *connectionResult
+	if background {
+		if !config.usesExecCredentials() {
+			result = rc.backgroundConnection(clientCtx, config)
+			if result == nil {
+				return nil
+			}
+		} else {
+			// TODO(#21609): Connect exec-credential workers in the background once plugin calls can be cancelled.
+			rc.cancelConnectionAttempt()
+		}
+	}
+	rc.updateConfigLock.Lock()
+	defer rc.updateConfigLock.Unlock()
+	if result == nil {
+		hadClientBefore := rc.getClient() != nil
+		refreshed, retryAfter, err := rc.updateConfigAndRefreshWatchers(clientCtx, config)
+		result = &connectionResult{shouldResync: hadClientBefore && refreshed, retryAfter: retryAfter, err: err}
+	}
+	if result.err != nil {
+		return result
+	}
+	if result.retryAfter != nil {
 		if logV := ctrl.LoggerFrom(ctx).V(3); logV.Enabled() {
-			logV.Info("Reconnect deferred, backoff not elapsed", "retryAfter", *retryAfter, "failedAttempts", client.getFailedConnAttempts())
+			logV.Info("Reconnect deferred, backoff not elapsed", "retryAfter", *result.retryAfter, "failedAttempts", rc.getFailedConnAttempts())
 		}
-		return retryAfter, nil
+		return result
 	}
 
-	shouldResync := hadClientBefore && refreshed
-	if shouldResync || client.resyncPending {
-		client.resyncPending = true
-		if retryAfter := client.requeueWorkloadsForCluster(ctx); retryAfter != nil {
-			return retryAfter, nil
+	if result.shouldResync || rc.resyncPending {
+		rc.resyncPending = true
+		result.retryAfter = rc.requeueWorkloadsForCluster(ctx)
+		if result.retryAfter != nil {
+			return result
 		}
-		client.resyncPending = false
+		rc.resyncPending = false
 	}
 
-	return nil, nil
+	return result
 }
 
 func (c *clustersReconciler) controllerFor(acName string) (*remoteClient, bool) {
@@ -1446,19 +1621,20 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 				"Enable the MultiKueueKubeConfigPathValidation feature gate and place kubeconfig files under /etc/multikueue/kubeconfigs/.")
 	}
 
+	background := features.Enabled(features.MultiKueueConnectInBackground)
 	if err != nil || !cluster.DeletionTimestamp.IsZero() {
-		c.stopAndRemoveCluster(req.Name)
+		c.stopAndRemoveCluster(req.Name, background)
 		return reconcile.Result{}, nil //nolint:nilerr // nil is intentional, as either the cluster is deleted, or not found
 	}
 
 	// Add the client before loading its config, so that a cluster whose config fails to load is
 	// tracked as disconnected, e.g. after a restart, and the workerLostTimeout of the workloads
 	// admitted on it can expire.
-	c.findOrCreateRemoteClient(req.Name, c.origin)
+	rc := c.findOrCreateRemoteClient(req.Name, c.origin)
 
 	clientConfig, reason, err := c.loadClientConfig(ctx, cluster)
 	if err != nil {
-		c.disconnectCluster(req.Name)
+		c.disconnectCluster(req.Name, background)
 		if updateErr := c.updateStatus(ctx, cluster, false, reason, fmt.Sprintf("load client config failed: %v", err)); updateErr != nil {
 			return reconcile.Result{}, fmt.Errorf("%w: %w after failing to load client config: %w", errStatusUpdateFailed, updateErr, err)
 		}
@@ -1471,9 +1647,14 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 		return reconcile.Result{}, fmt.Errorf("failed to load client config, reason: %s, error: %w", reason, err)
 	}
 
-	if retryAfter, err := c.setRemoteClientConfig(ctx, cluster.Name, clientConfig, c.origin); err != nil {
+	result := rc.setRemoteClientConfig(ctx, c.rootContext, clientConfig, background)
+	if result == nil {
+		return reconcile.Result{}, nil
+	}
+	retryAfter, err := result.retryAfter, result.err
+	if err != nil {
 		log.Error(err, "Failed to set client config", "retryAfter", ptr.Deref(retryAfter, 0))
-		c.disconnectCluster(req.Name)
+		c.disconnectCluster(req.Name, background)
 		if err := c.updateStatus(ctx, cluster, false, "ClientConnectionFailed", err.Error()); err != nil {
 			return reconcile.Result{}, err
 		} else {

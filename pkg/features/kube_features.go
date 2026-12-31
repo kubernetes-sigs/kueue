@@ -1128,6 +1128,13 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// owner: @prash2512
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/21609
+	//
+	// Connects to MultiKueue workers without exec credentials in the background so that
+	// a slow connection to one worker does not delay reconciliation of other workers.
+	MultiKueueConnectInBackground featuregate.Feature = "MultiKueueConnectInBackground"
 )
 
 func init() {
@@ -1738,6 +1745,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	MultiKueueConnectInBackground: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
