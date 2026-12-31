@@ -47,6 +47,7 @@ type plan struct {
 	maxProcsPos string
 	flags       *flagSpec
 	env         map[string]string
+	buildEnv    map[string]string
 	run         []entry
 	hasRun      bool
 	// panel is nil unless the plan says whether to draw the panel
@@ -57,6 +58,8 @@ type entry struct {
 	pos         string
 	packages    []string
 	packagesPos []string
+	skip        []string
+	skipPos     []string
 	procs       int
 	procsPos    string
 	flags       *flagSpec
@@ -279,7 +282,9 @@ func (p parser) plan(name string, n *node) (*plan, error) {
 		case "flags":
 			c.flags, err = p.flags(m.val, fmt.Sprintf("plan %q", name))
 		case "env":
-			c.env, err = p.env(m.val)
+			c.env, err = p.env(m.val, "env")
+		case "build-env":
+			c.buildEnv, err = p.env(m.val, "build-env")
 		case "run":
 			c.run, err = p.run(m.val, name)
 			c.hasRun = true
@@ -289,7 +294,7 @@ func (p parser) plan(name string, n *node) (*plan, error) {
 			}
 			c.panel = &m.val.boolean
 		default:
-			err = p.errorf(m.keyPos, "unknown key %q in plan %q: expected extends, max-procs, flags, env, run or panel", m.key, name)
+			err = p.errorf(m.keyPos, "unknown key %q in plan %q: expected extends, max-procs, flags, env, build-env, run or panel", m.key, name)
 		}
 		if err != nil {
 			return nil, err
@@ -345,20 +350,21 @@ func (p parser) flags(n *node, where string) (*flagSpec, error) {
 	return spec, nil
 }
 
-func (p parser) env(n *node) (map[string]string, error) {
+// env reads the environment that what names: env or build-env
+func (p parser) env(n *node, what string) (map[string]string, error) {
 	if n.kind != kindObject {
-		return nil, p.errorf(n.pos, "env must be an object of strings, found %s", n.kind)
+		return nil, p.errorf(n.pos, "%s must be an object of strings, found %s", what, n.kind)
 	}
 	env := map[string]string{}
 	for _, m := range n.members {
 		if m.val.kind != kindString {
-			return nil, p.errorf(m.val.pos, "env %q must be a string, found %s", m.key, m.val.kind)
+			return nil, p.errorf(m.val.pos, "%s %q must be a string, found %s", what, m.key, m.val.kind)
 		}
 		if m.key == "" || strings.Contains(m.key, "=") {
-			return nil, p.errorf(m.keyPos, "%q is not a valid environment variable name", m.key)
+			return nil, p.errorf(m.keyPos, "%s cannot set %q: it is not a valid environment variable name", what, m.key)
 		}
 		if name := strings.ToUpper(m.key); name == interrupt_handler.LIFELINE_FD_ENV || name == interrupt_handler.LIFELINE_ID_ENV {
-			return nil, p.errorf(m.keyPos, "env cannot set %q: Ginkgo sets %s and %s itself", m.key, interrupt_handler.LIFELINE_FD_ENV, interrupt_handler.LIFELINE_ID_ENV)
+			return nil, p.errorf(m.keyPos, "%s cannot set %q: Ginkgo sets %s and %s itself", what, m.key, interrupt_handler.LIFELINE_FD_ENV, interrupt_handler.LIFELINE_ID_ENV)
 		}
 		env[m.key] = m.val.str
 	}
@@ -395,20 +401,24 @@ func (p parser) entry(n *node, where string) (entry, error) {
 		switch m.key {
 		case "packages":
 			e.packages, e.packagesPos, err = p.packages(m.val)
+		case "skip":
+			e.skip, e.skipPos, err = p.skip(m.val)
 		case "procs":
 			e.procs, err = p.procs(m.val, "procs")
 			e.procsPos = p.pos(m.val.pos)
 		case "flags":
 			e.flags, err = p.flags(m.val, where)
 		case "env":
-			e.env, err = p.env(m.val)
+			e.env, err = p.env(m.val, "env")
+		case "build-env":
+			err = p.errorf(m.keyPos, "build-env belongs on the plan, not on a run entry: a plan's suites are compiled together")
 		case "alone":
 			if m.val.kind != kindBool {
 				return entry{}, p.errorf(m.val.pos, "alone must be true or false, found %s", m.val.kind)
 			}
 			e.alone = m.val.boolean
 		default:
-			err = p.errorf(m.keyPos, "unknown key %q in a run entry: expected packages, procs, flags, env or alone", m.key)
+			err = p.errorf(m.keyPos, "unknown key %q in a run entry: expected packages, skip, procs, flags, env or alone", m.key)
 		}
 		if err != nil {
 			return entry{}, err
@@ -424,21 +434,35 @@ func (p parser) entry(n *node, where string) (entry, error) {
 }
 
 func (p parser) packages(n *node) ([]string, []string, error) {
+	const message = "packages must be a non-empty array of package paths"
 	if n.kind != kindArray || len(n.elems) == 0 {
-		return nil, nil, p.errorf(n.pos, "packages must be a non-empty array of package paths")
+		return nil, nil, p.errorf(n.pos, "%s", message)
 	}
-	var packages, positions []string
+	return p.packagePaths(n, message)
+}
+
+func (p parser) skip(n *node) ([]string, []string, error) {
+	const message = "skip must be an array of package paths"
+	if n.kind != kindArray {
+		return nil, nil, p.errorf(n.pos, "%s", message)
+	}
+	return p.packagePaths(n, message)
+}
+
+// packagePaths reads the elements of n, and where each is written.  message is the error for an element that is not a path.
+func (p parser) packagePaths(n *node, message string) ([]string, []string, error) {
+	var paths, positions []string
 	for _, elem := range n.elems {
 		if elem.kind != kindString || elem.str == "" {
-			return nil, nil, p.errorf(elem.pos, "packages must be a non-empty array of package paths")
+			return nil, nil, p.errorf(elem.pos, "%s", message)
 		}
 		if strings.HasSuffix(elem.str, ".test") {
 			return nil, nil, p.errorf(elem.pos, "%q is a precompiled test binary: plans run packages, not .test files", elem.str)
 		}
-		packages = append(packages, elem.str)
+		paths = append(paths, elem.str)
 		positions = append(positions, p.pos(elem.pos))
 	}
-	return packages, positions, nil
+	return paths, positions, nil
 }
 
 // Names lists the plans the file defines, sorted
