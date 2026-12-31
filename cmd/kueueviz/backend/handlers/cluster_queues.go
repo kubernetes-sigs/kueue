@@ -19,6 +19,8 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -48,9 +50,14 @@ func (h *Handlers) ClusterQueueDetailsWebSocketHandler() gin.HandlerFunc {
 			secondaryWatch{gvk: ResourceFlavorsGVK(), gvr: ResourceFlavorsGVR()},
 		)
 
-		h.GenericWebSocketHandler(func(ctx context.Context) (any, error) {
+		// Without watch permission, refresh named reads periodically while the queue is idle.
+		var refreshInterval time.Duration
+		if !slices.Contains(gvks, ResourceFlavorsGVK()) {
+			refreshInterval = h.flavorRefreshInterval
+		}
+		h.webSocketHandler(func(ctx context.Context) (any, error) {
 			return h.fetchClusterQueueDetails(ctx, clusterQueueName, identity)
-		}, gvks...)(c)
+		}, refreshInterval, gvks...)(c)
 	}
 }
 
@@ -216,7 +223,8 @@ func (h *Handlers) referencedFlavorPlacement(ctx context.Context, cq *kueue.Clus
 				}
 			}
 			flavor := &kueue.ResourceFlavor{}
-			if err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: name}, flavor); err != nil {
+			// A cached Get could start a cluster-wide ResourceFlavor informer.
+			if err := h.client.GetAPIReader().Get(ctx, ctrlclient.ObjectKey{Name: name}, flavor); err != nil {
 				omitted = true
 				continue
 			}

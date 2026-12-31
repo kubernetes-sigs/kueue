@@ -42,8 +42,8 @@ import UsageBar, {
 } from "../components/UsageBar";
 import { NodeLabelChips, NodeTaintChips } from "../components/FlavorPlacementChips";
 
-const FlavorPlacementCells = ({ details, rowSpan }) => {
-  if (!details) {
+const FlavorPlacementCells = ({ placements, name, rowSpan }) => {
+  if (!placements || !Object.hasOwn(placements, name)) {
     return (
       <TableCell rowSpan={rowSpan} colSpan={2}>
         Flavor details unavailable
@@ -54,10 +54,10 @@ const FlavorPlacementCells = ({ details, rowSpan }) => {
   return (
     <>
       <TableCell rowSpan={rowSpan}>
-        <NodeLabelChips labels={details.nodeLabels} />
+        <NodeLabelChips labels={placements[name].nodeLabels} />
       </TableCell>
       <TableCell rowSpan={rowSpan}>
-        <NodeTaintChips taints={details.nodeTaints} />
+        <NodeTaintChips taints={placements[name].nodeTaints} />
       </TableCell>
     </>
   );
@@ -294,7 +294,8 @@ const ClusterQueueDetail = () => {
                                     </Link>
                                   </TableCell>
                                   <FlavorPlacementCells
-                                    details={clusterQueue.flavorPlacement?.[flavor.name]}
+                                    placements={clusterQueue.flavorPlacement}
+                                    name={flavor.name}
                                     rowSpan={flavor.resources.length}
                                   />
                                 </>

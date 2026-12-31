@@ -73,6 +73,8 @@ func (d *fakeDashboardClient) List(_ context.Context, list ctrlclient.ObjectList
 	return nil
 }
 
+func (d *fakeDashboardClient) GetAPIReader() ctrlclient.Reader { return d }
+
 func (d *fakeDashboardClient) GetInformerForKind(_ context.Context, _ schema.GroupVersionKind, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	return nil, nil
 }

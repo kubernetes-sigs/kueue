@@ -205,6 +205,8 @@ func (m *mockClient) List(_ context.Context, _ ctrlclient.ObjectList, _ ...ctrlc
 	return nil
 }
 
+func (m *mockClient) GetAPIReader() ctrlclient.Reader { return m }
+
 func (m *mockClient) GetInformerForKind(_ context.Context, gvk schema.GroupVersionKind, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

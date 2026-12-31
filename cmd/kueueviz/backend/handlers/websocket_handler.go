@@ -101,6 +101,10 @@ func (h *Handlers) gvksWithAuthorizedSecondaryWatches(c *gin.Context, identity m
 // GenericWebSocketHandler creates a WebSocket endpoint with informer-based real-time updates
 // Accepts one or more GroupVersionKinds to watch for changes
 func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) gin.HandlerFunc {
+	return h.webSocketHandler(dataFetcher, 0, gvks...)
+}
+
+func (h *Handlers) webSocketHandler(dataFetcher func(ctx context.Context) (any, error), refreshInterval time.Duration, gvks ...schema.GroupVersionKind) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		startTime := time.Now()
 		slog.Debug("WebSocket handler started")
@@ -153,7 +157,7 @@ func (h *Handlers) GenericWebSocketHandler(dataFetcher func(ctx context.Context)
 		}
 
 		// Use informer-based updates for real-time streaming
-		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, gvks...)
+		h.handleInformerUpdates(ctx, conn, tokenStr, dataFetcher, refreshInterval, gvks...)
 
 		slog.Debug("WebSocket handler completed", "duration", time.Since(startTime))
 	}
@@ -191,7 +195,7 @@ func (h *Handlers) sendData(ctx context.Context, conn *websocket.Conn, dataFetch
 
 // handleInformerUpdates uses Kubernetes informers to stream real-time changes
 // Supports watching multiple resource types by registering handlers for all provided GVKs
-func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Conn, token string, dataFetcher func(ctx context.Context) (any, error), gvks ...schema.GroupVersionKind) {
+func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Conn, token string, dataFetcher func(ctx context.Context) (any, error), refreshInterval time.Duration, gvks ...schema.GroupVersionKind) {
 	// Channel to signal when debounced update should be sent
 	updateChan := make(chan struct{}, 1)
 
@@ -274,6 +278,14 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 		heartbeatTickerC = heartbeatTicker.C
 	}
 
+	var refreshTimer *time.Timer
+	var refreshC <-chan time.Time
+	if refreshInterval > 0 {
+		refreshTimer = time.NewTimer(refreshInterval)
+		defer refreshTimer.Stop()
+		refreshC = refreshTimer.C
+	}
+
 	// Handle updates from the informers
 	for {
 		select {
@@ -299,12 +311,7 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 				)
 				return
 			}
-		case <-updateChan:
-			if err := h.sendData(ctx, conn, dataFetcher); err != nil {
-				slog.Error("Error sending update", "error", err)
-				return
-			}
-
+			continue
 		case <-heartbeatTickerC:
 			if err := conn.WriteControl(
 				websocket.PingMessage,
@@ -314,6 +321,16 @@ func (h *Handlers) handleInformerUpdates(ctx context.Context, conn *websocket.Co
 				slog.Warn("Failed to send WebSocket heartbeat", "error", err)
 				return
 			}
+			continue
+		case <-updateChan:
+		case <-refreshC:
+		}
+		if err := h.sendData(ctx, conn, dataFetcher); err != nil {
+			slog.Error("Error sending update", "error", err)
+			return
+		}
+		if refreshTimer != nil {
+			refreshTimer.Reset(refreshInterval)
 		}
 	}
 }

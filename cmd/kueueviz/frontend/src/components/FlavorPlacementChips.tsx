@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Box, Chip, Typography } from "@mui/material";
+import { Box, Chip, type ChipProps, Typography } from "@mui/material";
+import type { Taint } from "../types";
 import { formatTaint } from "../utils/taints";
 
-const ChipList = ({ values, color }) => {
+const ChipList = ({ values, color }: { values: string[]; color?: ChipProps["color"] }) => {
   if (!values.length) {
     return (
       <Typography variant="body2" color="text.secondary">
@@ -27,7 +28,7 @@ const ChipList = ({ values, color }) => {
   }
 
   return (
-    <Box display="flex" flexWrap="wrap" gap={0.5}>
+    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
       {values.map((value) => (
         <Chip
           key={value}
@@ -42,7 +43,7 @@ const ChipList = ({ values, color }) => {
   );
 };
 
-export const NodeLabelChips = ({ labels }) => (
+export const NodeLabelChips = ({ labels }: { labels?: Record<string, string> }) => (
   <ChipList
     values={Object.entries(labels ?? {})
       .map(([key, value]) => `${key}: ${value}`)
@@ -50,6 +51,6 @@ export const NodeLabelChips = ({ labels }) => (
   />
 );
 
-export const NodeTaintChips = ({ taints }) => (
+export const NodeTaintChips = ({ taints }: { taints?: Taint[] }) => (
   <ChipList values={(taints ?? []).map(formatTaint).sort()} color="warning" />
 );

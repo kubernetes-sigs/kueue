@@ -253,15 +253,20 @@ describe("ClusterQueueDetail", () => {
     expect(within(quotaRow("gpu")).getByRole("cell", { name: "None" })).toBeVisible();
   });
 
-  it("keeps quotas visible when referenced placement is omitted", () => {
-    render({ data: clusterQueue({ flavorPlacement: {}, omittedPanels: ["flavorPlacement"] }) });
-    const row = within(quotaRow("cpu"));
-    expect(row.getByRole("cell", { name: "Flavor details unavailable" })).toHaveAttribute(
-      "colspan",
-      "2"
-    );
-    expect(row.getByRole("cell", { name: "4" })).toBeVisible();
-  });
+  it.each(["on-demand", "constructor"])(
+    "keeps quotas visible when placement for %s is omitted",
+    (flavor) => {
+      const queue = clusterQueue({ flavorPlacement: {}, omittedPanels: ["flavorPlacement"] });
+      queue.spec.resourceGroups[0].flavors[0].name = flavor;
+      render({ data: queue });
+      const row = within(quotaRow("cpu"));
+      expect(row.getByRole("cell", { name: "Flavor details unavailable" })).toHaveAttribute(
+        "colspan",
+        "2"
+      );
+      expect(row.getByRole("cell", { name: "4" })).toBeVisible();
+    }
+  );
 
   it("shows the reservation column only on request", () => {
     render({ data: clusterQueue(), error: null });

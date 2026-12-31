@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -151,15 +152,24 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 		makeLocalQueue("ns-3", "lq-other", "cq-b"),
 	}
 
+	labels := map[string]string{"pool": "gpu"}
+	taints := []corev1.Taint{{Key: "dedicated", Value: "training", Effect: corev1.TaintEffectNoSchedule}}
+	training := makeResourceFlavor("training", labels)
+	training.Spec.NodeTaints = taints
+	allowGet := authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) { return true, nil })
 	tests := map[string]struct {
-		objs          []ctrlclient.Object
-		funcs         *interceptor.Funcs
-		authorizer    middleware.Authorizer
-		queueName     string
-		wantQueues    []string
-		wantOmitted   []string
-		wantAuthCalls int
-		wantErr       bool
+		objs             []ctrlclient.Object
+		flavorObjs       []ctrlclient.Object
+		funcs            *interceptor.Funcs
+		authorizer       middleware.Authorizer
+		queueName        string
+		wantQueues       []string
+		wantOmitted      []string
+		wantAuthCalls    int
+		wantPlacement    map[string]flavorPlacement
+		wantFlavorChecks []authorizationv1.ResourceAttributes
+		wantFlavorReads  []string
+		wantErr          bool
 	}{
 		"without authorizer lists every local queue of the cluster queue": {
 			objs:        objs,
@@ -193,6 +203,58 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 			wantQueues:  []string{},
 			wantOmitted: []string{},
 		},
+		"read placement only once per referenced flavor": {
+			objs:             []ctrlclient.Object{makeClusterQueue("cq-a", "", "training", "training")},
+			flavorObjs:       []ctrlclient.Object{training, makeResourceFlavor("other", labels)},
+			authorizer:       allowGet,
+			queueName:        "cq-a",
+			wantQueues:       []string{},
+			wantOmitted:      []string{},
+			wantPlacement:    map[string]flavorPlacement{"training": {NodeLabels: labels, NodeTaints: taints}},
+			wantFlavorChecks: []authorizationv1.ResourceAttributes{middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "training")},
+			wantFlavorReads:  []string{"training"},
+		},
+		"denied flavor is not read": {
+			objs:             []ctrlclient.Object{makeClusterQueue("cq-a", "", "training")},
+			flavorObjs:       []ctrlclient.Object{training},
+			authorizer:       authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) { return false, nil }),
+			queueName:        "cq-a",
+			wantQueues:       []string{},
+			wantOmitted:      []string{"flavorPlacement"},
+			wantFlavorChecks: []authorizationv1.ResourceAttributes{middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "training")},
+		},
+		"missing flavor does not hide queue": {
+			objs:             []ctrlclient.Object{makeClusterQueue("cq-a", "", "missing")},
+			authorizer:       allowGet,
+			queueName:        "cq-a",
+			wantQueues:       []string{},
+			wantOmitted:      []string{"flavorPlacement"},
+			wantFlavorChecks: []authorizationv1.ResourceAttributes{middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "missing")},
+			wantFlavorReads:  []string{"missing"},
+		},
+		"flavor authorization error omits placement without reading": {
+			objs:             []ctrlclient.Object{makeClusterQueue("cq-a", "", "training")},
+			flavorObjs:       []ctrlclient.Object{training},
+			authorizer:       authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) { return true, errors.New("SAR failed") }),
+			queueName:        "cq-a",
+			wantQueues:       []string{},
+			wantOmitted:      []string{"flavorPlacement"},
+			wantFlavorChecks: []authorizationv1.ResourceAttributes{middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "training")},
+		},
+		"unavailable flavor does not hide placement of another flavor": {
+			objs:          []ctrlclient.Object{makeClusterQueue("cq-a", "", "missing", "training")},
+			flavorObjs:    []ctrlclient.Object{training},
+			authorizer:    allowGet,
+			queueName:     "cq-a",
+			wantQueues:    []string{},
+			wantOmitted:   []string{"flavorPlacement"},
+			wantPlacement: map[string]flavorPlacement{"training": {NodeLabels: labels, NodeTaints: taints}},
+			wantFlavorChecks: []authorizationv1.ResourceAttributes{
+				middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "missing"),
+				middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "training"),
+			},
+			wantFlavorReads: []string{"missing", "training"},
+		},
 		"missing cluster queue returns error": {
 			queueName: "missing",
 			wantErr:   true,
@@ -208,14 +270,26 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			authCalls := 0
+			var flavorChecks []authorizationv1.ResourceAttributes
 			var authorizer middleware.Authorizer
 			if tc.authorizer != nil {
 				authorizer = authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
-					authCalls++
+					if attrs.Resource == ResourceFlavorsGVR().Resource {
+						flavorChecks = append(flavorChecks, attrs)
+					} else {
+						authCalls++
+					}
 					return tc.authorizer.Authorize(t.Context(), middleware.Identity{}, attrs)
 				})
 			}
-			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, authorizer)
+			var flavorReads []string
+			direct := newFakeClient(t, &interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					flavorReads = append(flavorReads, key.Name)
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}, tc.flavorObjs...)
+			h := New(&client{Reader: newFakeClient(t, tc.funcs, tc.objs...), apiReader: direct}, nil, authorizer)
 
 			got, err := h.fetchClusterQueueDetails(t.Context(), tc.queueName, middleware.Identity{Username: "alice"})
 			if (err != nil) != tc.wantErr {
@@ -236,7 +310,16 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 			if diff := cmp.Diff(tc.wantOmitted, result["omittedPanels"]); diff != "" {
 				t.Errorf("unexpected omittedPanels (-want,+got):\n%s", diff)
 			}
-			// Authorization is cached per namespace.
+			if diff := cmp.Diff(tc.wantPlacement, result["flavorPlacement"], cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("placement (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantFlavorChecks, flavorChecks); diff != "" {
+				t.Errorf("flavor authorization checks (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantFlavorReads, flavorReads); diff != "" {
+				t.Errorf("named API reads (-want,+got):\n%s", diff)
+			}
+			// LocalQueue authorization is cached per namespace.
 			if authCalls != tc.wantAuthCalls {
 				t.Errorf("authorizer called %d times, want %d", authCalls, tc.wantAuthCalls)
 			}
@@ -244,30 +327,37 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 	}
 }
 
-func TestClusterQueueReferencedFlavorPlacement(t *testing.T) {
-	cq := makeClusterQueue("cq", "", "training", "hidden", "missing", "training")
-	labels := map[string]string{"pool": "gpu"}
-	taints := []corev1.Taint{{Key: "dedicated", Value: "training", Effect: corev1.TaintEffectNoSchedule}}
-	training := makeResourceFlavor("training", labels)
-	training.Spec.NodeTaints = taints
-	client := newFakeClient(t, nil, cq, training, makeResourceFlavor("hidden", labels), makeResourceFlavor("other", labels))
-	var checks []string
-	h := New(client, nil, authorizerFunc(func(a authorizationv1.ResourceAttributes) (bool, error) {
-		checks = append(checks, a.Verb+" "+a.Resource+"/"+a.Name)
-		return a.Name != "hidden", nil
+func TestClusterQueueRefreshesFlavorPlacementWithoutWatch(t *testing.T) {
+	flavor := makeResourceFlavor("training", map[string]string{"pool": "old"})
+	cq := makeClusterQueue("cq-a", "", flavor.Name)
+	c := newFakeClient(t, nil, cq, flavor).(fakeReaderClient)
+	h := New(c, nil, authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
+		return attrs.Resource == ClusterQueuesGVR().Resource || attrs == middleware.ResourceAccess("get", ResourceFlavorsGVR(), "", "training"), nil
 	}))
-	got, err := h.fetchClusterQueueDetails(t.Context(), cq.Name, middleware.Identity{})
-	if err != nil {
+	h.flavorRefreshInterval = 50 * time.Millisecond
+	conn := dialWebSocketRoute(t, h, "/ws/cluster-queue/cq-a")
+	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
 		t.Fatal(err)
 	}
-	response := got.(map[string]any)
-	if diff := cmp.Diff(map[string]flavorPlacement{"training": {NodeLabels: labels, NodeTaints: taints}}, response["flavorPlacement"]); diff != "" {
-		t.Errorf("placement (-want,+got):\n%s", diff)
+	var result struct{ FlavorPlacement map[string]flavorPlacement }
+	if err := conn.ReadJSON(&result); err != nil {
+		t.Fatal(err)
 	}
-	if diff := cmp.Diff([]string{"flavorPlacement"}, response["omittedPanels"]); diff != "" {
-		t.Errorf("omitted panels (-want,+got):\n%s", diff)
+	if got := result.FlavorPlacement["training"].NodeLabels["pool"]; got != "old" {
+		t.Fatalf("initial pool = %q, want old", got)
 	}
-	if diff := cmp.Diff([]string{"get resourceflavors/training", "get resourceflavors/hidden", "get resourceflavors/missing"}, checks); diff != "" {
-		t.Errorf("authorization checks (-want,+got):\n%s", diff)
+	writer := c.Reader.(ctrlclient.Client)
+	if err := writer.Get(t.Context(), ctrlclient.ObjectKeyFromObject(flavor), flavor); err != nil {
+		t.Fatal(err)
+	}
+	flavor.Spec.NodeLabels["pool"] = "new"
+	if err := writer.Update(t.Context(), flavor); err != nil {
+		t.Fatal(err)
+	}
+	// The fake client emits no informer events for the edit.
+	for result.FlavorPlacement["training"].NodeLabels["pool"] != "new" {
+		if err := conn.ReadJSON(&result); err != nil {
+			t.Fatalf("waiting for updated placement: %v", err)
+		}
 	}
 }
