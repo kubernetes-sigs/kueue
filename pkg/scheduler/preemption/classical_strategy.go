@@ -101,15 +101,10 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 			}
 			shrinkWalk := func(phase classical.Phase) iter.Seq[*Target] {
 				return func(yieldCandidate func(*Target) bool) {
-					cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, phase, allowBorrowing, yieldCandidate)
-					if cont && features.Enabled(features.ConfigurablePreemptions) {
-						preemptionCtx.configurableEvaluator.FindCandidates(
-							preemptionCtx.snapshot,
-							preemptionCtx.frsNeedPreemption,
-							func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
-							yieldCandidate,
-						)
-					}
+					// The passes of the plan walk the candidates of the iterator only:
+					// a victim of a configurable preemption never shrinks, and the
+					// eviction pass goes over the candidates of the plain search.
+					iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, phase, allowBorrowing, yieldCandidate)
 				}
 			}
 			candidateOrder := candidatesGenerator.Compare

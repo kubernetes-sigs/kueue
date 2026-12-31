@@ -290,10 +290,6 @@ func (p *partialPlan) observe(candidate *Target) *victim {
 		v = &victim{target: candidate, podSet: shrinkablePodSet(candidate)}
 		p.byKey[key] = v
 		p.victims = append(p.victims, v)
-	} else if v.target.Reason == kueue.ConfigurablePreemptionReason && candidate.Reason != kueue.ConfigurablePreemptionReason {
-		// Without this, a candidate that a walk first offered through a
-		// configurable preemption would stay wrongly recorded as unshrinkable.
-		v.target, v.podSet = candidate, shrinkablePodSet(candidate)
 	}
 	v.keep, v.current = keepNone, nil
 	cq := p.strategy.pCtx.snapshot.ClusterQueue(candidate.WorkloadInfo.ClusterQueue)

@@ -25,6 +25,9 @@ import (
 	"testing"
 	"time"
 
+	gocmp "github.com/google/go-cmp/cmp"
+	gocmpopts "github.com/google/go-cmp/cmp/cmpopts"
+
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -330,7 +333,7 @@ func TestEvictedPrefixLen(t *testing.T) {
 	}
 }
 
-func TestBuildCandidateOrderEntryPhases(t *testing.T) {
+func TestGetPhases(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
 	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
 		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).
@@ -346,12 +349,10 @@ func TestBuildCandidateOrderEntryPhases(t *testing.T) {
 		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).Obj())
 
 	cases := map[string]struct {
-		partialPreemption     bool
-		workloads             []*workload.Info
-		wantInProgress        []string
-		wantShrink            []string
-		wantInProgressEvicted int
-		wantShrinkEvicted     int
+		partialPreemption bool
+		workloads         []*workload.Info
+		wantInProgress    PhaseCandidates
+		wantShrink        PhaseCandidates
 	}{
 		"no workload": {
 			partialPreemption: true,
@@ -361,30 +362,26 @@ func TestBuildCandidateOrderEntryPhases(t *testing.T) {
 			workloads:         []*workload.Info{fixed},
 		},
 		"the in-progress candidates are in both phases, the shrinkable ones only in PhaseShrink": {
-			partialPreemption:     true,
-			workloads:             []*workload.Info{evicted, partial, shrinkable, fixed},
-			wantInProgress:        []string{"a-evicted", "b-partial"},
-			wantShrink:            []string{"a-evicted", "b-partial", "b-shrinkable"},
-			wantInProgressEvicted: 1,
-			wantShrinkEvicted:     1,
+			partialPreemption: true,
+			workloads:         []*workload.Info{evicted, partial, shrinkable, fixed},
+			wantInProgress:    PhaseCandidates{Workloads: []*workload.Info{evicted, partial}, EvictedCount: 1},
+			wantShrink:        PhaseCandidates{Workloads: []*workload.Info{evicted, partial, shrinkable}, EvictedCount: 1},
 		},
 		"no phase is built without partial preemption": {
 			workloads: []*workload.Info{evicted, shrinkable, fixed},
 		},
 	}
+	// The phases hold the workloads themselves: compare them by name.
+	byName := gocmpopts.AcyclicTransformer("Info", func(info *workload.Info) string { return info.Obj.Name })
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
-			entry := buildCandidateOrderEntry(cqWith("cq", tc.workloads...), orderCmp)
-			if got := names(entry.inProgress.Workloads); !slices.Equal(got, tc.wantInProgress) {
-				t.Errorf("in-progress candidates = %v, want %v", got, tc.wantInProgress)
+			_, inProgress, shrink := newCandidateOrderCache().Get(cqWith("cq", tc.workloads...), orderCmp)
+			if diff := gocmp.Diff(tc.wantInProgress, inProgress, byName); diff != "" {
+				t.Errorf("in-progress candidates (-want,+got):\n%s", diff)
 			}
-			if got := names(entry.shrink.Workloads); !slices.Equal(got, tc.wantShrink) {
-				t.Errorf("shrink candidates = %v, want %v", got, tc.wantShrink)
-			}
-			if entry.inProgress.EvictedCount != tc.wantInProgressEvicted || entry.shrink.EvictedCount != tc.wantShrinkEvicted {
-				t.Errorf("evicted counts = %d and %d, want %d and %d",
-					entry.inProgress.EvictedCount, entry.shrink.EvictedCount, tc.wantInProgressEvicted, tc.wantShrinkEvicted)
+			if diff := gocmp.Diff(tc.wantShrink, shrink, byName); diff != "" {
+				t.Errorf("shrink candidates (-want,+got):\n%s", diff)
 			}
 		})
 	}
