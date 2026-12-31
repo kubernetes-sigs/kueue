@@ -942,6 +942,52 @@ wl1    rayjob.ray.io   job-test   lq1          cq1            PENDING           
 wl1    rayjob.ray.io   job-test   lq1          cq1            PENDING                                   120m
 `,
 		},
+		"should print workload list with resource filter when another group serves the same kind": {
+			args: []string{"--for", "job.batch.volcano.sh/job-test"},
+			apiResourceLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "batch.volcano.sh/v1alpha1",
+					APIResources: []metav1.APIResource{
+						{
+							SingularName: "job",
+							Kind:         "Job",
+						},
+					},
+				},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					Label(constants.JobUIDLabel, "volcano-job-uid").
+					OwnerReference(schema.GroupVersionKind{Group: "batch.volcano.sh", Version: "v1alpha1", Kind: "Job"}, "job-test", "volcano-job-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-2 * time.Hour).Truncate(time.Second)).
+					Obj(),
+				utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).
+					Label(constants.JobUIDLabel, "batch-job-uid").
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job-test", "batch-job-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-3 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			mapperKinds: []schema.GroupVersionKind{
+				batchv1.SchemeGroupVersion.WithKind("Job"),
+				{Group: "batch.volcano.sh", Version: "v1alpha1", Kind: "Job"},
+			},
+			job: []runtime.Object{
+				&batchv1.Job{
+					Name:      "job-test",
+					Namespace: metav1.NamespaceDefault,
+					UID:       types.UID("volcano-job-uid"),
+				},
+			},
+			wantOut: `NAME   JOB TYPE               JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1    job.batch.volcano.sh   job-test   lq1          cq1            PENDING                                   120m
+`,
+		},
 		"should print workload list with position in queue": {
 			pendingWorkloads: []visibility.PendingWorkload{
 				{
