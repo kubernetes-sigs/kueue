@@ -27,7 +27,7 @@ require (
 	github.com/golangci/golangci-lint/v2 v2.16.0
 	github.com/google/go-cmp v0.7.0
 	github.com/helm-unittest/helm-unittest v1.3.0
-	github.com/itchyny/gojq v0.12.20
+	github.com/itchyny/gojq v0.12.21
 	github.com/kubernetes-sigs/reference-docs/genref v0.28.1-0.20261206214315-748c74eb7b8f
 	github.com/mikefarah/yq/v4 v4.55.1
 	github.com/norwoodj/helm-docs v1.15.1
