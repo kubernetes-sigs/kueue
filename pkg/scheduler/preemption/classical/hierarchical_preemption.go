@@ -126,14 +126,19 @@ func isAboveBorrowingThreshold(candidatePriority, incomingPriority int64, borrow
 // preemptor: which category the CQ falls into and the lca used for pruning. It
 // carries no materialized workloads. The ordered candidates are the CQ's
 // cycle-level sorted slice (owned by the CandidateOrderCache), attached later
-// into sortedWorkloads and consumed lazily.
+// as the phase candidate sets and consumed lazily.
 type classifiedClusterQueue struct {
 	cq                       *schdcache.ClusterQueueSnapshot
 	lca                      *schdcache.CohortSnapshot
 	hasHierarchicalAdvantage bool
 	isSameQueue              bool
-	sortedWorkloads          []*workload.Info
-	evictedCount             int
+	// eviction holds the CQ's workloads ordered by the comparator, with the
+	// length of their evicted prefix.
+	eviction schdcache.PhaseCandidates
+	// inProgress and shrink are the candidates of eviction that the phases of
+	// the shrink pass walk, in that order.
+	inProgress schdcache.PhaseCandidates
+	shrink     schdcache.PhaseCandidates
 }
 
 func collectSameQueueCQ(ctx *HierarchicalPreemptionCtx) []classifiedClusterQueue {

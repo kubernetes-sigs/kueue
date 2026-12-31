@@ -34,14 +34,37 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+// Phase is a run of the iterator over a subset of the candidates. Every phase
+// offers its candidates in the order of the candidates.
+type Phase int
+
+const (
+	// PhaseEviction walks every candidate.
+	PhaseEviction Phase = iota
+	// PhaseInProgress walks the candidates whose eviction or partial
+	// preemption is already in progress.
+	PhaseInProgress
+	// PhaseShrink walks the candidates that the shrink pass may take from: the
+	// candidates of PhaseInProgress, and the candidates that partial preemption
+	// may shrink.
+	PhaseShrink
+	numPhases
+)
+
 // CandidateIterator is the common interface for iterating over preemption
 // candidates. Two implementations exist: the flat-list iterator and the
 // cache-based segment/bucket iterator.
 type CandidateIterator interface {
 	NoCandidateFromOtherQueues() bool
 	NoCandidateForHierarchicalReclaim() bool
-	Reset()
-	Next(borrow bool) (*workload.Info, string)
+	// Reset rewinds the run of the phase.
+	Reset(phase Phase)
+	// Next returns the next candidate of the run of the phase, its eviction
+	// reason, and its rank in the order of the candidates.
+	Next(phase Phase, borrow bool) (*workload.Info, string, int)
+	// Compare orders two candidates that share a rank, the way the iterator
+	// offers them: negative when a comes first.
+	Compare(a, b *workload.Info) int
 }
 
 type candidateIterator struct {
@@ -50,12 +73,24 @@ type candidateIterator struct {
 	// AdmissionFairSharing is enabled. A nil value means the borrowing pass uses
 	// the same order as candidates.
 	borrowCandidates                  []*candidateElem
-	runIndex                          int
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
+	// runs holds the run of every phase: the ranks of the candidates of the
+	// phase in the run over every candidate. PhaseEviction walks every
+	// candidate, the other phases walk their ranks.
+	runs [numPhases]candidateRun
+}
+
+// candidateRun is the state of the run of one phase of a candidateIterator.
+// ranks and borrowRanks are the ranks of the candidates of the phase in the
+// run over every candidate; PhaseEviction leaves them out, it walks them all.
+type candidateRun struct {
+	ranks       []int
+	borrowRanks []int
+	index       int
 }
 
 func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
@@ -84,6 +119,33 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
 		}
 	}
 	return false
+}
+
+// canShrink tells whether partial preemption may shrink the workload: it has
+// more Pods of a shrinkable PodSet than the retention floor.
+func canShrink(wl *workload.Info) bool {
+	_, ok := workload.PartialPreemptionPodSet(wl.Obj, wl.TotalRequests)
+	return ok
+}
+
+// isInProgressCandidate tells whether an eviction or a partial preemption of
+// the workload is already in progress.
+func isInProgressCandidate(wl *workload.Info) bool {
+	return workload.IsPreemptionInProgress(wl.Obj)
+}
+
+// phaseRanks returns the ranks of the candidates of every phase, in one pass
+// over the candidates.
+func phaseRanks(candidates []*candidateElem) (inProgress, shrink []int) {
+	for i, c := range candidates {
+		if isInProgressCandidate(c.wl) {
+			inProgress = append(inProgress, i)
+			shrink = append(shrink, i)
+		} else if canShrink(c.wl) {
+			shrink = append(shrink, i)
+		}
+	}
+	return inProgress, shrink
 }
 
 // assume a prefix of the elements has condition WorkloadEvicted = true
@@ -141,6 +203,15 @@ func newCandidateIterator(
 		sortCandidates(priorityCandidates),
 		sortCandidates(sameQueueCandidates),
 	)
+
+	// One pass over the candidates fills the ranks of every phase. Without
+	// partial preemption only PhaseEviction is walked, so no phase is built.
+	partialPreemption := features.Enabled(features.PartialPreemption)
+	var runs [numPhases]candidateRun
+	if partialPreemption {
+		runs[PhaseInProgress].ranks, runs[PhaseShrink].ranks = phaseRanks(candidates)
+	}
+
 	var borrowCandidates []*candidateElem
 	if enabledAfs {
 		// Only priorityCandidates can be ReclaimWithoutBorrowing: same-CQ
@@ -159,15 +230,18 @@ func newCandidateIterator(
 				sortCandidates(borrowPriorityCandidates),
 				sameQueueCandidates,
 			)
+			if partialPreemption {
+				runs[PhaseInProgress].borrowRanks, runs[PhaseShrink].borrowRanks = phaseRanks(borrowCandidates)
+			}
 		}
 	}
 
 	return &candidateIterator{
-		runIndex:                          0,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
 		candidates:                        candidates,
 		borrowCandidates:                  borrowCandidates,
+		runs:                              runs,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
@@ -227,22 +301,33 @@ func sortPerClusterQueue(candidates []*candidateElem, cmp func(a, b *candidateEl
 	}
 }
 
-// Next allows to iterate over the ordered sequence of candidates, with the reason
-// for eviction returned together with a candidate.
-func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
-	candidates := c.candidates
+// Next returns the next candidate of the run of the phase, with the reason for
+// eviction and its rank in the order of the candidates.
+func (c *candidateIterator) Next(phase Phase, borrow bool) (*workload.Info, string, int) {
+	candidates, ranks := c.candidates, c.runs[phase].ranks
 	if borrow && c.borrowCandidates != nil {
-		candidates = c.borrowCandidates
+		candidates, ranks = c.borrowCandidates, c.runs[phase].borrowRanks
 	}
-	if c.runIndex >= len(candidates) {
-		return nil, ""
+	run := &c.runs[phase]
+	var rank int
+	switch {
+	case phase == PhaseEviction:
+		// The eviction phase walks every candidate.
+		if run.index >= len(candidates) {
+			return nil, "", 0
+		}
+		rank = run.index
+	case run.index < len(ranks):
+		rank = ranks[run.index]
+	default:
+		return nil, "", 0
 	}
-	candidate := candidates[c.runIndex]
-	c.runIndex++
+	candidate := candidates[rank]
+	run.index++
 	if !c.candidateIsValid(candidate, borrow) {
-		return c.Next(borrow)
+		return c.Next(phase, borrow)
 	}
-	return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+	return candidate.wl, candidate.preemptionVariant.PreemptionReason(), rank
 }
 
 // candidateIsValid checks if candidate is valid,
@@ -280,8 +365,14 @@ func isAnyNodeBelowAncestorWithinNominal(cq *schdcache.ClusterQueueSnapshot, anc
 	return false
 }
 
-// Reset moves the candidate iterator back to the starting position.
-// It is required to reset the iterator before each run.
-func (c *candidateIterator) Reset() {
-	c.runIndex = 0
+// Reset rewinds the run of the phase. It is required to reset the iterator
+// before each run.
+func (c *candidateIterator) Reset(phase Phase) {
+	c.runs[phase].index = 0
+}
+
+// Compare orders two candidates that share a rank. This iterator gives every
+// candidate a rank of its own, so no two candidates share one.
+func (c *candidateIterator) Compare(a, b *workload.Info) int {
+	return 0
 }

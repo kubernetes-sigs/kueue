@@ -26,6 +26,8 @@ import (
 	"time"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -92,11 +94,11 @@ func TestBuildCandidateOrderEntry(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			e := buildCandidateOrderEntry(tc.cq, orderCmp)
-			if got := names(e.sortedWorkloads); !slices.Equal(got, tc.wantSortedWorkloads) {
+			if got := names(e.eviction.Workloads); !slices.Equal(got, tc.wantSortedWorkloads) {
 				t.Errorf("sorted names = %v, want %v", got, tc.wantSortedWorkloads)
 			}
-			if e.evictedCount != tc.wantEvicted {
-				t.Errorf("evictedCount = %d, want %d", e.evictedCount, tc.wantEvicted)
+			if e.eviction.EvictedCount != tc.wantEvicted {
+				t.Errorf("evictedCount = %d, want %d", e.eviction.EvictedCount, tc.wantEvicted)
 			}
 		})
 	}
@@ -114,19 +116,19 @@ func TestGetBuildsThenReuses(t *testing.T) {
 
 	var first []*workload.Info
 	t.Run("miss builds and returns sorted order", func(t *testing.T) {
-		var evicted int
-		first, evicted = cache.Get(cq, orderCmp)
+		eviction, _, _ := cache.Get(cq, orderCmp)
+		first = eviction.Workloads
 		if got, want := names(first), []string{"e1", "n1"}; !slices.Equal(got, want) {
 			t.Fatalf("Get names = %v, want %v", got, want)
 		}
-		if evicted != 1 {
-			t.Fatalf("Get evictedCount = %d, want 1", evicted)
+		if eviction.EvictedCount != 1 {
+			t.Fatalf("Get evictedCount = %d, want 1", eviction.EvictedCount)
 		}
 	})
 
 	t.Run("hit reuses cached slice without rebuilding", func(t *testing.T) {
-		second, _ := cache.Get(cq, orderCmp)
-		if &first[0] != &second[0] {
+		second, _, _ := cache.Get(cq, orderCmp)
+		if &first[0] != &second.Workloads[0] {
 			t.Errorf("second Get rebuilt the entry; want the cached slice reused")
 		}
 	})
@@ -140,17 +142,18 @@ func TestGetInvalidatesOnMembershipChange(t *testing.T) {
 	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
 	cq := cqWith("cq", n1)
 
-	if got, _ := cache.Get(cq, orderCmp); !slices.Equal(names(got), []string{"n1"}) {
-		t.Fatalf("initial Get names = %v, want [n1]", names(got))
+	eviction, _, _ := cache.Get(cq, orderCmp)
+	if !slices.Equal(names(eviction.Workloads), []string{"n1"}) {
+		t.Fatalf("initial Get names = %v, want [n1]", names(eviction.Workloads))
 	}
 
 	// Add a workload under the same CQ name: the old entry no longer matches.
 	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 	cq.Workloads[workload.Key(n2.Obj)] = n2
 
-	got, _ := cache.Get(cq, orderCmp)
-	if want := []string{"n1", "n2"}; !slices.Equal(names(got), want) {
-		t.Errorf("Get after membership change = %v, want %v", names(got), want)
+	got, _, _ := cache.Get(cq, orderCmp)
+	if want := []string{"n1", "n2"}; !slices.Equal(names(got.Workloads), want) {
+		t.Errorf("Get after membership change = %v, want %v", names(got.Workloads), want)
 	}
 }
 
@@ -238,7 +241,7 @@ func TestWarm(t *testing.T) {
 		if !okA || !okB {
 			t.Fatalf("Warm did not populate both entries: a=%v b=%v", okA, okB)
 		}
-		if got, want := names(entryA.sortedWorkloads), []string{"e1", "n1"}; !slices.Equal(got, want) {
+		if got, want := names(entryA.eviction.Workloads), []string{"e1", "n1"}; !slices.Equal(got, want) {
 			t.Errorf("warmed a sorted = %v, want %v", got, want)
 		}
 	})
@@ -288,9 +291,9 @@ func TestWarmCancellation(t *testing.T) {
 			}
 			// Get must still work for both completed and skipped entries.
 			for _, cq := range cqs {
-				got, evicted := cache.Get(cq, orderCmp)
-				if !slices.Equal(names(got), []string{"e", "n"}) || evicted != 1 {
-					t.Errorf("Get(%s) = (%v, %d), want ([e n], 1)", cq.Name, names(got), evicted)
+				got, _, _ := cache.Get(cq, orderCmp)
+				if !slices.Equal(names(got.Workloads), []string{"e", "n"}) || got.EvictedCount != 1 {
+					t.Errorf("Get(%s) = (%v, %d), want ([e n], 1)", cq.Name, names(got.Workloads), got.EvictedCount)
 				}
 			}
 		})
@@ -322,6 +325,77 @@ func TestEvictedPrefixLen(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := evictedPrefixLen(tc.in); got != tc.want {
 				t.Errorf("evictedPrefixLen() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// phaseEntryWorkload builds a workload that partial preemption may shrink
+// when shrinkable is true, and whose eviction is already in progress when
+// evicted is true.
+func phaseEntryWorkload(t *testing.T, name string, evicted, shrinkable bool) *workload.Info {
+	t.Helper()
+	_, log := utiltesting.ContextWithLog(t)
+	podSet := utiltestingapi.MakePodSet("main", 2)
+	wl := utiltestingapi.MakeWorkload(name, "ns")
+	if shrinkable {
+		podSet = podSet.PartialPreemptionMinRetainedCount(1)
+		wl = wl.Annotation(constants.PartialPreemptionAnnotation, "true")
+	}
+	wl = wl.PodSets(*podSet.Obj())
+	if evicted {
+		wl = wl.EvictedAt(time.Now())
+	}
+	return workload.NewInfo(log, wl.Obj())
+}
+
+// TestBuildCandidateOrderEntryPhases covers the candidates of the phases of
+// the shrink pass, which the entry computes once per scheduling cycle.
+func TestBuildCandidateOrderEntryPhases(t *testing.T) {
+	evicted := phaseEntryWorkload(t, "a-evicted", true, false)
+	shrinkable := phaseEntryWorkload(t, "b-shrinkable", false, true)
+	fixed := phaseEntryWorkload(t, "c-fixed", false, false)
+
+	cases := map[string]struct {
+		partialPreemption     bool
+		workloads             []*workload.Info
+		wantInProgress        []string
+		wantShrink            []string
+		wantInProgressEvicted int
+		wantShrinkEvicted     int
+	}{
+		"no workload": {
+			partialPreemption: true,
+		},
+		"only candidates that partial preemption may not shrink": {
+			partialPreemption: true,
+			workloads:         []*workload.Info{fixed},
+		},
+		"the candidates of PhaseInProgress are the ones of PhaseShrink": {
+			partialPreemption:     true,
+			workloads:             []*workload.Info{evicted, shrinkable, fixed},
+			wantInProgress:        []string{"a-evicted"},
+			wantShrink:            []string{"a-evicted", "b-shrinkable"},
+			wantInProgressEvicted: 1,
+			wantShrinkEvicted:     1,
+		},
+		"no phase is built without partial preemption": {
+			workloads: []*workload.Info{evicted, shrinkable, fixed},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			entry := buildCandidateOrderEntry(cqWith("cq", tc.workloads...), orderCmp)
+			if got := names(entry.inProgress.Workloads); !slices.Equal(got, tc.wantInProgress) {
+				t.Errorf("in-progress candidates = %v, want %v", got, tc.wantInProgress)
+			}
+			if got := names(entry.shrink.Workloads); !slices.Equal(got, tc.wantShrink) {
+				t.Errorf("shrink candidates = %v, want %v", got, tc.wantShrink)
+			}
+			if entry.inProgress.EvictedCount != tc.wantInProgressEvicted || entry.shrink.EvictedCount != tc.wantShrinkEvicted {
+				t.Errorf("evicted counts = %d and %d, want %d and %d",
+					entry.inProgress.EvictedCount, entry.shrink.EvictedCount, tc.wantInProgressEvicted, tc.wantShrinkEvicted)
 			}
 		})
 	}

@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 
@@ -30,6 +31,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
@@ -120,9 +122,10 @@ func (v *victim) shrunk() int32 {
 // The plan memorizes the victims of both walks, and takes from them in two
 // steps:
 //
-//  1. shrink pass: every victim keeps the least it can without a new eviction: its
-//     floor if it can shrink, and otherwise what an eviction or a shrink that is
-//     already in progress leaves it;
+//  1. shrink pass: it walks the candidates whose eviction or partial preemption
+//     is already in progress, and then the candidates it may take from, until
+//     the workload fits; every candidate it walks keeps the least it can
+//     without a new eviction;
 //  2. eviction pass: if that is not enough, the targets of the search without partial
 //     preemption are evicted on top of the shrinks, in the order in which they
 //     were offered, until the workload fits.
@@ -131,8 +134,8 @@ func (v *victim) shrunk() int32 {
 // disrupts the victims most (fillBack).
 type partialPlan struct {
 	strategy PreemptionStrategy
-	// victims are the memorized candidates, in the order in which the strategy
-	// offered them first.
+	// victims are the memorized candidates, in the order in which the walks
+	// offered them, until the plan sorts them.
 	victims []*victim
 	// byKey indexes the victims by Workload, for a walk to find a victim that
 	// was offered before.
@@ -159,20 +162,68 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 	}
 	defer p.restore()
 	p.strategy.pCtx.shrinkingPlan = p
-	for candidate := range p.strategy.candidates {
-		v := p.observe(candidate)
-		p.setKeep(v, v.shrunk())
-	}
+	fits := p.inProgressPass(ctx) || p.shrinkCandidatesPass(ctx)
 	p.strategy.pCtx.shrinkingPlan = nil
-	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
-		// The search without partial preemption finds the same targets.
-		p.done = true
+
+	if !fits {
+		if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
+			// The search without partial preemption finds the same targets.
+			p.done = true
+		}
 		return nil
 	}
-	if !p.fits(ctx) {
-		return nil
+	// A victim that only the in-progress pass offered was put back with the
+	// snapshot: it keeps what the preemptions in progress leave it.
+	for _, v := range p.victims {
+		if v.keep == keepAll {
+			p.setKeep(v, v.inProgress())
+		}
 	}
 	return p.buildTargets(ctx)
+}
+
+// inProgressPass takes from the candidates whose eviction or partial
+// preemption is already in progress what those preemptions leave them, which
+// costs the plan nothing, before it shrinks any victim further. It reports
+// whether the workload fits. When it does not, it puts every victim back, so
+// that the next pass offers the candidates as the search found them.
+func (p *partialPlan) inProgressPass(ctx context.Context) bool {
+	if p.strategy.shrinkWalk == nil {
+		// The strategy does not order its candidates by phase: it offers no
+		// candidates of this phase.
+		return false
+	}
+	if p.walkCandidates(ctx, p.strategy.shrinkWalk(classical.PhaseInProgress), (*victim).inProgress) {
+		return true
+	}
+	p.restore()
+	return false
+}
+
+// shrinkCandidatesPass takes the least that every candidate it may take from
+// keeps without a new eviction: its floor if it can shrink, and otherwise what
+// an eviction or a shrink that is already in progress leaves it. The
+// candidates of the in-progress pass are among them. It reports whether the
+// workload fits.
+func (p *partialPlan) shrinkCandidatesPass(ctx context.Context) bool {
+	if walk := p.strategy.shrinkWalk; walk != nil {
+		return p.walkCandidates(ctx, walk(classical.PhaseShrink), (*victim).shrunk)
+	}
+	return p.walkCandidates(ctx, p.strategy.candidates, (*victim).shrunk)
+}
+
+// walkCandidates makes every candidate that candidates offers a victim that
+// keeps what keep leaves it, and reports whether the workload fits. It stops
+// as soon as the workload fits.
+func (p *partialPlan) walkCandidates(ctx context.Context, candidates iter.Seq[*Target], keep func(*victim) int32) bool {
+	for candidate := range candidates {
+		v := p.observe(candidate)
+		p.setKeep(v, keep(v))
+		if p.fits(ctx) {
+			return true
+		}
+	}
+	return false
 }
 
 // walkOrder returns a copy of the candidates that the search without partial
@@ -256,12 +307,48 @@ func shrinkablePodSet(candidate *Target) kueue.PodSetReference {
 	return podSet
 }
 
+// sortVictims puts the victims in the order in which the strategy offers the
+// candidates, so that the passes of the plan go over them the way the search
+// without partial preemption does. A strategy that does not order its
+// candidates by rank leaves the victims in the order of the walks.
+func (p *partialPlan) sortVictims() {
+	order := p.strategy.candidateOrder
+	if order == nil {
+		return
+	}
+	configurablePreemptions := features.Enabled(features.ConfigurablePreemptions)
+	// The sort leaves two victims in another order than the iterator offers
+	// them only with AdmissionFairSharing, whose ordering is not transitive
+	// across ClusterQueues.
+	slices.SortStableFunc(p.victims, func(a, b *victim) int {
+		if configurablePreemptions {
+			// The candidates of a configurable preemption are offered after the
+			// ones of the iterator, in the order of the evaluator.
+			aConfigurable := a.target.ConfigurablePreemptionReasonData != nil
+			bConfigurable := b.target.ConfigurablePreemptionReasonData != nil
+			switch {
+			case aConfigurable && bConfigurable:
+				return 0
+			case aConfigurable:
+				return 1
+			case bConfigurable:
+				return -1
+			}
+		}
+		if c := cmp.Compare(a.target.Rank, b.target.Rank); c != 0 {
+			return c
+		}
+		return order(a.info(), b.info())
+	})
+}
+
 // buildTargets fills back what the workload does not need, and returns the targets
 // for what the plan still takes from the victims. It returns nil if there are
 // none, or if the strategy does not accept them: it verifies them like the
 // targets of the search without partial preemption, so Fair Sharing verifies
 // them only with the FairSharingVerifyFinalTargets feature gate.
 func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
+	p.sortVictims()
 	p.fillBack(ctx)
 
 	var targets []*Target

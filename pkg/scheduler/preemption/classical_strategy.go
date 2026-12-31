@@ -29,8 +29,8 @@ import (
 )
 
 type candidateIterator interface {
-	Reset()
-	Next(borrow bool) (candidate *workload.Info, evictReason string)
+	Reset(phase classical.Phase)
+	Next(phase classical.Phase, borrow bool) (candidate *workload.Info, evictReason string, rank int)
 }
 
 // classicalPreemptionStrategy implements a heuristic to find a minimal set of Workloads
@@ -89,7 +89,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		for _, opts := range attemptPossibleOpts {
 			allowBorrowing := opts.borrowing
 			candidateIter := func(yieldCandidate func(*Target) bool) {
-				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, yieldCandidate)
+				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, classical.PhaseEviction, allowBorrowing, yieldCandidate)
 				if cont && features.Enabled(features.ConfigurablePreemptions) {
 					preemptionCtx.configurableEvaluator.FindCandidates(
 						preemptionCtx.snapshot,
@@ -99,7 +99,14 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 					)
 				}
 			}
-			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx)) {
+			shrinkWalk := func(phase classical.Phase) iter.Seq[*Target] {
+				return func(yieldCandidate func(*Target) bool) {
+					iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, phase, allowBorrowing, yieldCandidate)
+				}
+			}
+			candidateOrder := candidatesGenerator.Compare
+			if !yieldStrategy(newPreemptionStrategy(candidateIter, allowBorrowing, preemptionCtx,
+				withShrinkWalk(shrinkWalk), withCandidateOrder(candidateOrder))) {
 				return
 			}
 		}
@@ -110,16 +117,18 @@ func iterateOverCandidates(
 	ctx context.Context,
 	preemptionCtx *preemptionCtx,
 	iterator candidateIterator,
+	phase classical.Phase,
 	allowBorrowing bool,
 	yield func(*Target) bool,
 ) (cont bool) {
 	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
-	iterator.Reset()
-	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
+	iterator.Reset(phase)
+	for candidateWl, reason, rank := iterator.Next(phase, allowBorrowing); candidateWl != nil; candidateWl, reason, rank = iterator.Next(phase, allowBorrowing) {
 		candidate := &Target{
 			WorkloadInfo: candidateWl,
 			Reason:       reason,
 			WorkloadCq:   preemptionCtx.snapshot.ClusterQueue(candidateWl.ClusterQueue),
+			Rank:         rank,
 		}
 		if !yield(candidate) {
 			return

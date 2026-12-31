@@ -54,6 +54,11 @@ type Target struct {
 	// PartialPreemption is set when the victim is asked to scale down a PodSet
 	// rather than be evicted entirely. Nil for a whole-eviction target.
 	PartialPreemption *PartialPreemptionTarget
+
+	// Rank is the rank of the candidate in the order in which the strategy
+	// offers its candidates. A strategy that does not order them by rank
+	// leaves it at zero.
+	Rank int
 }
 
 // PreemptedUsage returns the usage that the target gives up. An evicted target

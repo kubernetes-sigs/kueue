@@ -159,7 +159,7 @@ func TestNoRealCandidate(t *testing.T) {
 	class := func(infos ...*workload.Info) classifiedClusterQueue {
 		cq := makeWorkloadCQ(infos)
 		cq.Name = otherCQName
-		return classifiedClusterQueue{cq: cq, sortedWorkloads: infos}
+		return classifiedClusterQueue{cq: cq, eviction: schdcache.PhaseCandidates{Workloads: infos}}
 	}
 
 	cases := map[string]struct {
@@ -201,8 +201,8 @@ func TestNoRealCandidate(t *testing.T) {
 					reduced.TotalRequests[i].Flavors = nil
 				}
 				cc := classifiedClusterQueue{
-					cq:              makeWorkloadCQ([]*workload.Info{reduced}),
-					sortedWorkloads: []*workload.Info{real1},
+					cq:       makeWorkloadCQ([]*workload.Info{reduced}),
+					eviction: schdcache.PhaseCandidates{Workloads: []*workload.Info{real1}},
 				}
 				cc.cq.Name = otherCQName
 				return []classifiedClusterQueue{cc}

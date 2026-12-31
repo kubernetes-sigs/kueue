@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -39,13 +40,25 @@ type CandidateOrderCache struct {
 	entries map[kueue.ClusterQueueReference]*candidateOrderEntry
 }
 
+// PhaseCandidates holds the candidates of a preemption phase in the cached
+// order, with the length of their evicted prefix.
+type PhaseCandidates struct {
+	Workloads    []*workload.Info
+	EvictedCount int
+}
+
 type candidateOrderEntry struct {
-	// sortedWorkloads holds the CQ's workloads ordered by the comparator.
-	sortedWorkloads []*workload.Info
-	// workloadKeys contains the workload membership used to build sortedWorkloads.
+	// workloadKeys contains the workload membership used to build the entry.
 	workloadKeys sets.Set[workload.Reference]
-	// evictedCount is the length of the evicted prefix of workloads.
-	evictedCount int
+	// eviction holds the CQ's workloads ordered by the comparator, with the
+	// length of their evicted prefix.
+	eviction PhaseCandidates
+	// inProgress holds the candidates of eviction whose eviction or partial
+	// preemption is already in progress.
+	inProgress PhaseCandidates
+	// shrink holds the candidates of eviction that the shrink pass may take
+	// from, which include the in-progress candidates.
+	shrink PhaseCandidates
 }
 
 func newCandidateOrderCache() *CandidateOrderCache {
@@ -54,16 +67,16 @@ func newCandidateOrderCache() *CandidateOrderCache {
 	}
 }
 
-// Get returns the CQ's cached workload ordering together with the length of its
-// evicted prefix, building the entry on first use and reusing it while the
-// current workloads are covered by the cached ordering.
-func (c *CandidateOrderCache) Get(cq *ClusterQueueSnapshot, cmp CandidateOrderComparator) ([]*workload.Info, int) {
-	if e, ok := c.entries[cq.Name]; ok && matches(e, cq) {
-		return e.sortedWorkloads, e.evictedCount
+// Get returns the CQ's cached candidates of the eviction phase and of the
+// phases of the shrink pass, in that order. It builds the entry on first use
+// and reuses it while the current workloads are covered by the cached ordering.
+func (c *CandidateOrderCache) Get(cq *ClusterQueueSnapshot, cmp CandidateOrderComparator) (eviction, inProgress, shrink PhaseCandidates) {
+	e, ok := c.entries[cq.Name]
+	if !ok || !matches(e, cq) {
+		e = buildCandidateOrderEntry(cq, cmp)
+		c.entries[cq.Name] = e
 	}
-	e := buildCandidateOrderEntry(cq, cmp)
-	c.entries[cq.Name] = e
-	return e.sortedWorkloads, e.evictedCount
+	return e.eviction, e.inProgress, e.shrink
 }
 
 // Warm builds the entries for the given ClusterQueues concurrently.
@@ -92,13 +105,29 @@ func (c *CandidateOrderCache) Warm(ctx context.Context, cqs []*ClusterQueueSnaps
 }
 
 func buildCandidateOrderEntry(cq *ClusterQueueSnapshot, cmp CandidateOrderComparator) *candidateOrderEntry {
-	sortedWorkloads := slices.AppendSeq(make([]*workload.Info, 0, len(cq.Workloads)), maps.Values(cq.Workloads))
-	slices.SortFunc(sortedWorkloads, cmp)
-	return &candidateOrderEntry{
-		sortedWorkloads: sortedWorkloads,
-		workloadKeys:    sets.KeySet(cq.Workloads),
-		evictedCount:    evictedPrefixLen(sortedWorkloads),
+	eviction := PhaseCandidates{
+		Workloads: slices.AppendSeq(make([]*workload.Info, 0, len(cq.Workloads)), maps.Values(cq.Workloads)),
 	}
+	slices.SortFunc(eviction.Workloads, cmp)
+	eviction.EvictedCount = evictedPrefixLen(eviction.Workloads)
+	entry := &candidateOrderEntry{
+		workloadKeys: sets.KeySet(cq.Workloads),
+		eviction:     eviction,
+	}
+	// Without partial preemption no phase is walked, so no phase is built.
+	if features.Enabled(features.PartialPreemption) {
+		for _, wl := range eviction.Workloads {
+			if workload.IsPreemptionInProgress(wl.Obj) {
+				entry.inProgress.Workloads = append(entry.inProgress.Workloads, wl)
+				entry.shrink.Workloads = append(entry.shrink.Workloads, wl)
+			} else if _, ok := workload.PartialPreemptionPodSet(wl.Obj, wl.TotalRequests); ok {
+				entry.shrink.Workloads = append(entry.shrink.Workloads, wl)
+			}
+		}
+		entry.inProgress.EvictedCount = evictedPrefixLen(entry.inProgress.Workloads)
+		entry.shrink.EvictedCount = evictedPrefixLen(entry.shrink.Workloads)
+	}
+	return entry
 }
 
 func evictedPrefixLen(sortedWorkloads []*workload.Info) int {
