@@ -45,8 +45,9 @@ type Handlers struct {
 	// heartbeatInterval controls how often a WebSocket ping control frame is sent.
 	// Defaults to 30 s; overridable in tests.
 	heartbeatInterval time.Duration
-	// Fallback when a ClusterQueue viewer cannot watch ResourceFlavors.
+	// Delay between named-flavor refreshes or retries after transient errors.
 	flavorRefreshInterval time.Duration
+	flavorLookupTimeout   time.Duration
 }
 
 func New(client Client, validator TokenValidator, authorizer middleware.Authorizer) *Handlers {
@@ -57,6 +58,7 @@ func New(client Client, validator TokenValidator, authorizer middleware.Authoriz
 		tokenRevalidationInterval: 30 * time.Second,
 		heartbeatInterval:         30 * time.Second,
 		flavorRefreshInterval:     time.Minute,
+		flavorLookupTimeout:       2 * time.Second,
 	}
 }
 
