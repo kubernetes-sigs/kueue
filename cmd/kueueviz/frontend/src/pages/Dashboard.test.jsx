@@ -687,6 +687,62 @@ describe("Dashboard pagination", () => {
     expect(screen.getByText("1–1 of 1")).toBeVisible();
   });
 
+  it("resets expand-all when filters switch to another namespace", () => {
+    renderDashboard(payload({ workloads: [makeWorkload("ns-a", "pod-a")] }), {
+      extra: {
+        [DASHBOARD_URL + "&namespace=ns-b"]: payload({
+          workloads: [makeWorkload("ns-b", "pod-b")],
+        }),
+      },
+    });
+    const toggleAll = within(screen.getAllByRole("columnheader")[0]).getByRole("button");
+    fireEvent.click(toggleAll);
+    expect(screen.getByText("pod-a")).toBeVisible();
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+    fireEvent.click(screen.getByRole("option", { name: "ns-b" }));
+    expect(screen.queryByText("pod-b")).not.toBeInTheDocument();
+    fireEvent.click(toggleAll);
+    expect(screen.getByText("pod-b")).toBeVisible();
+  });
+
+  it.each([
+    ["batch", true],
+    ["other", false],
+  ])(
+    "validates the selected queue against the new namespace's options (%s)",
+    (destinationQueue, keep) => {
+      const source = payload({
+        workloads: [dashWorkload("ns-a", "source", { spec: { queueName: "batch" } })],
+      });
+      source.data.workloads.filterOptions.localQueues = ["batch"];
+      const destination = payload({
+        workloads: [dashWorkload("ns-b", "destination", { spec: { queueName: destinationQueue } })],
+      });
+      destination.data.workloads.filterOptions.localQueues = [destinationQueue];
+      const empty = payload();
+      empty.data.workloads.filterOptions.localQueues = [destinationQueue];
+      renderDashboard(source, {
+        extra: {
+          [DASHBOARD_URL + "&localQueue=batch"]: source,
+          [DASHBOARD_URL + "&namespace=ns-b&localQueue=batch"]: keep ? destination : empty,
+          [DASHBOARD_URL + "&namespace=ns-b"]: destination,
+        },
+      });
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Local queue" }));
+      fireEvent.click(screen.getByRole("option", { name: "batch" }));
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+      fireEvent.click(screen.getByRole("option", { name: "ns-b" }));
+
+      expect(screen.getByRole("link", { name: "destination" })).toBeVisible();
+      expect(screen.getByRole("combobox", { name: "Local queue" })).toHaveTextContent(
+        keep ? "batch" : "All"
+      );
+      expect(useWebSocket).toHaveBeenLastCalledWith(
+        DASHBOARD_URL + "&namespace=ns-b" + (keep ? "&localQueue=batch" : "")
+      );
+    }
+  );
+
   it("resets the page when the namespace changes", () => {
     renderDashboard(payload({ totalCount: 51 }), {
       extra: { "/ws/workloads/dashboard?page=1&pageSize=25": payload({ page: 1, totalCount: 51 }) },

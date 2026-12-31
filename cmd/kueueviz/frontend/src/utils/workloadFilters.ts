@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 import { getWorkloadStatus, hasTrueCondition } from "./workloadStatus";
-import { WorkloadConditionType } from "../types";
+import { type Workload, WorkloadConditionType } from "../types";
 
 export const emptyFilters = {
   namespace: "",
@@ -26,37 +26,45 @@ export const emptyFilters = {
   preempted: false,
 };
 
-export function workloadFilterOptions(items) {
-  const values = (field) => [...new Set(items.map(field).filter(Boolean))].sort();
+export type WorkloadFilterValues = typeof emptyFilters;
+
+export type WorkloadFilterOptions = {
+  localQueues: string[];
+  clusterQueues: string[];
+};
+
+export const workloadFilterOptions = (items: Workload[]): WorkloadFilterOptions => {
+  const values = (field: (w: Workload) => string | undefined) =>
+    [...new Set(items.map(field).filter((value): value is string => !!value))].sort();
   return {
     localQueues: values((w) => w.spec?.queueName),
     clusterQueues: values((w) => w.status?.admission?.clusterQueue),
   };
-}
+};
 
 // Full snapshots (Workloads and older dashboards) can be searched locally.
 // Paginated dashboards perform the same selection before slicing on the server.
-export function selectWorkloads(items, filters) {
+export const selectWorkloads = (items: Workload[], filters: WorkloadFilterValues) => {
   const search = filters.search.trim().toLowerCase();
-  const created = (w) => Date.parse(w.metadata?.creationTimestamp) || 0;
+  const created = (w: Workload) => Date.parse(w.metadata?.creationTimestamp ?? "") || 0;
   return items
     .filter(
       (w) =>
-        (!filters.namespace || w.metadata.namespace === filters.namespace) &&
+        (!filters.namespace || w.metadata?.namespace === filters.namespace) &&
         (!filters.status || getWorkloadStatus(w) === filters.status) &&
         (!filters.localQueue || w.spec?.queueName === filters.localQueue) &&
         (!filters.clusterQueue || w.status?.admission?.clusterQueue === filters.clusterQueue) &&
         (!filters.preempted || hasTrueCondition(w, WorkloadConditionType.Preempted)) &&
         (!search ||
-          w.metadata.name.toLowerCase().includes(search) ||
-          w.metadata.ownerReferences?.some((owner) =>
+          w.metadata?.name.toLowerCase().includes(search) ||
+          w.metadata?.ownerReferences?.some((owner) =>
             `${owner.kind}/${owner.name}`.toLowerCase().includes(search)
           ))
     )
     .sort(
       (a, b) =>
         created(b) - created(a) ||
-        a.metadata.namespace.localeCompare(b.metadata.namespace) ||
-        a.metadata.name.localeCompare(b.metadata.name)
+        (a.metadata?.namespace ?? "").localeCompare(b.metadata?.namespace ?? "") ||
+        (a.metadata?.name ?? "").localeCompare(b.metadata?.name ?? "")
     );
-}
+};

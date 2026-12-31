@@ -44,7 +44,18 @@ func TestDashboardPaginationQuery(t *testing.T) {
 	for i := range 101 {
 		workload := makeDashboardWorkload(fmt.Sprintf("wl-%03d", i), "ns", fmt.Sprintf("uid-%d", i), fmt.Sprintf("job-%d", i))
 		workload.CreationTimestamp = metav1.NewTime(time.Unix(int64(i), 0))
-		if i == 99 || i == 100 {
+		switch i {
+		case 96, 97, 98:
+			workload.Spec.QueueName = "training"
+			workload.Status.Admission = &kueue.Admission{ClusterQueue: "cpu"}
+			workload.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionTrue}}
+			if i >= 97 {
+				workload.Status.Conditions = append(workload.Status.Conditions, metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue})
+			}
+			if i == 98 {
+				workload.Status.Conditions = append(workload.Status.Conditions, metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue})
+			}
+		case 99, 100:
 			workload.OwnerReferences = []metav1.OwnerReference{{Kind: "RayJob", Name: "train"}}
 			workload.Spec.QueueName = "batch"
 			workload.Status.Admission = &kueue.Admission{ClusterQueue: "gpu"}
@@ -68,12 +79,21 @@ func TestDashboardPaginationQuery(t *testing.T) {
 		"default page":    {query: "pageSize=50", want: &dashboardPagination{PageSize: 50, TotalCount: 101}},
 		"both":            {query: "page=1&pageSize=100", want: &dashboardPagination{Page: 1, PageSize: 100, TotalCount: 101}},
 		"newest globally": {query: "pageSize=1", want: &dashboardPagination{PageSize: 1, TotalCount: 101}, wantFirst: "wl-100"},
+		"workload name":   {query: "page=0&search=WL-042", want: &dashboardPagination{PageSize: 25, TotalCount: 1}, wantFirst: "wl-042"},
+		"owner":           {query: "page=0&search=rayjob%2Ftrain", want: &dashboardPagination{PageSize: 25, TotalCount: 2}, wantFirst: "wl-100"},
+		"local queue":     {query: "page=0&localQueue=batch", want: &dashboardPagination{PageSize: 25, TotalCount: 2}, wantFirst: "wl-100"},
+		"cluster queue":   {query: "page=0&clusterQueue=gpu", want: &dashboardPagination{PageSize: 25, TotalCount: 2}, wantFirst: "wl-100"},
+		"preempted":       {query: "page=0&preempted=true", want: &dashboardPagination{PageSize: 25, TotalCount: 2}, wantFirst: "wl-100"},
+		"pending":         {query: "page=0&status=Pending", want: &dashboardPagination{PageSize: 25, TotalCount: 98}, wantFirst: "wl-100"},
+		"quota reserved":  {query: "page=0&status=QuotaReserved", want: &dashboardPagination{PageSize: 25, TotalCount: 1}, wantFirst: "wl-096"},
+		"admitted":        {query: "page=0&status=Admitted", want: &dashboardPagination{PageSize: 25, TotalCount: 1}, wantFirst: "wl-097"},
+		"finished":        {query: "page=0&status=Finished", want: &dashboardPagination{PageSize: 25, TotalCount: 1}, wantFirst: "wl-098"},
 		"combined filters before paging": {
 			query:     "pageSize=1&page=1&search=RAYJOB%2FTRAIN&localQueue=batch&clusterQueue=gpu&status=Pending&preempted=true",
 			want:      &dashboardPagination{Page: 1, PageSize: 1, TotalCount: 2},
 			wantFirst: "wl-099",
 		},
-		"no matching rows":  {query: "page=2&status=Admitted", want: &dashboardPagination{PageSize: 25}},
+		"no matching rows":  {query: "page=2&search=missing", want: &dashboardPagination{PageSize: 25}},
 		"unknown status":    {query: "page=0&status=Running", wantError: "status must be Pending, QuotaReserved, Admitted, or Finished"},
 		"invalid preempted": {query: "page=0&preempted=perhaps", wantError: "preempted must be true or false"},
 		"empty page":        {query: "page=", wantError: "page must be a non-negative integer"},
@@ -146,8 +166,9 @@ func TestDashboardPaginationQuery(t *testing.T) {
 				if result.Workloads.TotalCount != 101 {
 					t.Errorf("namespace total = %d, want 101", result.Workloads.TotalCount)
 				}
-				if diff := cmp.Diff([]string{"gpu"}, result.Workloads.FilterOptions.ClusterQueues); diff != "" {
-					t.Errorf("unexpected cluster queue choices (-want,+got):\n%s", diff)
+				wantOptions := workloadFilterOptions{LocalQueues: []string{"batch", "training"}, ClusterQueues: []string{"cpu", "gpu"}}
+				if diff := cmp.Diff(wantOptions, result.Workloads.FilterOptions); diff != "" {
+					t.Errorf("unexpected filter options (-want,+got):\n%s", diff)
 				}
 			}
 			if tc.wantFirst != "" && (len(result.Workloads.Items) == 0 || result.Workloads.Items[0].Name != tc.wantFirst) {

@@ -18,6 +18,8 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { MemoryRouter } from "react-router-dom";
 import Workloads from "./Workloads";
 import useWebSocket from "../hooks/useWebSocket";
 import { mockWebSocket, renderWithRouter } from "../testing/helpers";
@@ -217,6 +219,48 @@ describe("Workloads", () => {
 
     expect(vi.mocked(useWebSocket)).toHaveBeenLastCalledWith("/ws/workloads?namespace=ns-2");
   });
+
+  it.each([
+    ["lq", true],
+    ["other", false],
+  ])(
+    "waits for the new namespace before validating its local queue (%s)",
+    (destinationQueue, keep) => {
+      const responses = {
+        "/ws/namespaces": namespaceList.data,
+        "/ws/workloads": { workloads: { items: [wl("ns-1", "source")] } },
+      };
+      // The hook retains the last response until the new socket receives a message.
+      vi.mocked(useWebSocket).mockImplementation(function useRetainedResponse(url) {
+        const [previous, setPrevious] = useState(null);
+        const data = responses[url] ?? previous;
+        if (data !== previous) setPrevious(data);
+        return { data, error: null };
+      });
+      const { rerender } = renderWithRouter(<Workloads />);
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Local queue" }));
+      fireEvent.click(screen.getByRole("option", { name: "lq" }));
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+      fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
+
+      expect(screen.getByRole("progressbar")).toBeVisible();
+      expect(screen.queryByText(/No workloads/)).not.toBeInTheDocument();
+      responses["/ws/workloads?namespace=ns-2"] = {
+        workloads: {
+          items: [wl("ns-2", "destination", { spec: { queueName: destinationQueue } })],
+        },
+      };
+      rerender(
+        <MemoryRouter>
+          <Workloads />
+        </MemoryRouter>
+      );
+      expect(screen.getByRole("link", { name: "destination" })).toBeVisible();
+      expect(screen.getByRole("combobox", { name: "Local queue" })).toHaveTextContent(
+        keep ? "lq" : "All"
+      );
+    }
+  );
 
   it("names the namespace in the empty message of a filtered view", () => {
     renderPage(

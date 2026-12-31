@@ -15,13 +15,14 @@ limitations under the License.
 */
 
 import { TableCell } from "@mui/material";
-import { WorkloadConditionType } from "../types";
+import { type Workload, WorkloadConditionType } from "../types";
 
 const formatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 
-const timestamp = (value) => {
+const timestamp = (value?: string | number | null) => {
+  if (value == null) return "—";
   const date = new Date(value);
-  if (!value || Number.isNaN(date.getTime())) return "—";
+  if (Number.isNaN(date.getTime())) return "—";
   return (
     <time dateTime={date.toISOString()} title={date.toISOString()}>
       {formatter.format(date)}
@@ -29,32 +30,37 @@ const timestamp = (value) => {
   );
 };
 
-export function WorkloadTimeHeaders({ withPods, newestFirst = true }) {
-  return (
-    <>
-      <TableCell sortDirection={newestFirst ? "desc" : false}>
-        Created{newestFirst && " ↓"}
-      </TableCell>
-      <TableCell title="When Kueue most recently admitted this workload">Admitted at</TableCell>
-      {withPods && (
-        <TableCell title="Earliest start reported by a pod currently visible for this workload">
-          First pod start
-        </TableCell>
-      )}
-    </>
-  );
-}
+type WorkloadTimeHeadersProps = { withPods?: boolean; newestFirst?: boolean };
 
-export function WorkloadTimes({ workload, withPods }) {
+const WorkloadTimeHeaders = ({ withPods, newestFirst = true }: WorkloadTimeHeadersProps) => (
+  <>
+    <TableCell sortDirection={newestFirst ? "desc" : false}>Created{newestFirst && " ↓"}</TableCell>
+    <TableCell title="When Kueue most recently admitted this workload">Admitted at</TableCell>
+    {withPods && (
+      <TableCell title="Earliest start reported by a pod currently visible for this workload">
+        First pod start
+      </TableCell>
+    )}
+  </>
+);
+
+type WorkloadTimesProps = {
+  workload: Workload & { pods?: { status?: { startTime?: string } }[] };
+  withPods?: boolean;
+};
+
+const WorkloadTimes = ({ workload, withPods }: WorkloadTimesProps) => {
   const admitted = workload.status?.conditions?.find(
     (c) => c.type === WorkloadConditionType.Admitted && c.status === "True"
   );
   const starts = withPods
-    ? (workload.pods || []).map((p) => Date.parse(p.status?.startTime)).filter(Number.isFinite)
+    ? (workload.pods ?? [])
+        .map((p) => Date.parse(p.status?.startTime ?? ""))
+        .filter(Number.isFinite)
     : [];
   return (
     <>
-      <TableCell>{timestamp(workload.metadata.creationTimestamp)}</TableCell>
+      <TableCell>{timestamp(workload.metadata?.creationTimestamp)}</TableCell>
       <TableCell>{timestamp(admitted?.lastTransitionTime)}</TableCell>
       {withPods && (
         <TableCell>
@@ -63,4 +69,6 @@ export function WorkloadTimes({ workload, withPods }) {
       )}
     </>
   );
-}
+};
+
+export { WorkloadTimeHeaders, WorkloadTimes };

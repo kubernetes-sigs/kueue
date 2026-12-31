@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import type { Condition } from "./kubernetes";
+import type { Condition, ObjectMeta } from "./kubernetes";
 
 export enum WorkloadConditionType {
   Admitted = "Admitted",
@@ -29,14 +29,17 @@ export type PodSet = {
 };
 
 export type WorkloadSpec = {
+  queueName?: string;
   podSets?: PodSet[];
 };
 
 export type WorkloadStatus = {
+  admission?: { clusterQueue: string };
   conditions?: Condition[];
 };
 
 export type Workload = {
+  metadata?: ObjectMeta;
   spec?: WorkloadSpec;
   status?: WorkloadStatus;
 };

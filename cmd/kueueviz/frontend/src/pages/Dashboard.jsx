@@ -44,6 +44,8 @@ import ErrorMessage, { errorToString } from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
 import { podCount } from "../utils/workloadStatus";
 import WorkloadFilters from "../components/WorkloadFilters";
+import WebSocketSubscription from "../components/WebSocketSubscription";
+import useLocalQueueOnNamespaceChange from "../hooks/useLocalQueueOnNamespaceChange";
 import { WorkloadTimeHeaders, WorkloadTimes } from "../components/WorkloadTimes";
 import { emptyFilters, selectWorkloads, workloadFilterOptions } from "../utils/workloadFilters";
 import { WorkloadConditionType } from "../types";
@@ -71,16 +73,6 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
 // namespace, and the dashboard can list workloads from all namespaces.
 export const workloadKey = (workload) =>
   `${workload.metadata?.namespace}/${workload.metadata?.name}`;
-
-// Only the subscription remounts when a page changes. The dashboard shell and
-// notifications keep their state while the next snapshot is loading.
-const DashboardSubscription = ({ url, onSnapshot }) => {
-  const { data, error } = useWebSocket(url);
-  useEffect(() => {
-    if (data || error) onSnapshot({ url, data, error });
-  }, [url, data, error, onSnapshot]);
-  return null;
-};
 
 const Dashboard = () => {
   const { token } = useAuth();
@@ -113,7 +105,7 @@ const DashboardView = () => {
   }
   const dashboardUrl = `/ws/workloads/dashboard?${params}`;
   const subscription = (
-    <DashboardSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />
+    <WebSocketSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />
   );
   const loading = snapshot?.url !== dashboardUrl;
   const kueueError = !loading && snapshot?.error;
@@ -132,6 +124,11 @@ const DashboardView = () => {
   const options = useMemo(
     () => (pagination ? kueueData.workloads.filterOptions : workloadFilterOptions(items)),
     [items, pagination, kueueData]
+  );
+  useLocalQueueOnNamespaceChange(
+    filters,
+    setFilters,
+    !loading && hasData ? options?.localQueues : undefined
   );
   const workloadsByUid = hasData ? kueueData.workloads?.workloads_by_uid || {} : {};
   const totalCount = pagination?.totalCount ?? workloads.length;
@@ -347,7 +344,7 @@ const DashboardView = () => {
           filters={filters}
           onChange={(next) => {
             setFilters(next);
-            setPage(0);
+            showPage(0);
           }}
           namespaces={namespaces}
           options={options}

@@ -16,9 +16,12 @@ can still be found by local queue.
 **Created** is when the Workload object was created. **Admitted at** is the
 time of its latest true admission condition, which can change on readmission.
 The Dashboard also shows **First pod start**, the earliest start time reported
-by a currently visible pod. Deleted pods and pods the viewer cannot see do not
-contribute to this time. Missing times appear as a dash. Times are shown in
-the browser's local time zone; hover for UTC.
+by a currently visible pod that the dashboard can match to the Workload. It
+matches batch Job pods by controller UID and pod groups (including StatefulSets
+and LeaderWorkerSets) by Workload name. Other integrations, such as RayJob and
+JobSet, can therefore show a dash even when their pods are running. Deleted
+pods and pods the viewer cannot see do not contribute. Times are shown in the
+browser's local time zone; hover for UTC.
 
 # Installation
 To install KueueViz, just follow the [installation guide](INSTALL.md).

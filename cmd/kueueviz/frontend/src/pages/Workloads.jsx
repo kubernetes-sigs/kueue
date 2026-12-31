@@ -44,12 +44,15 @@ import {
 import { WorkloadConditionType } from "../types";
 
 import WorkloadFilters from "../components/WorkloadFilters";
+import WebSocketSubscription from "../components/WebSocketSubscription";
+import useLocalQueueOnNamespaceChange from "../hooks/useLocalQueueOnNamespaceChange";
 import { WorkloadTimeHeaders, WorkloadTimes } from "../components/WorkloadTimes";
 import { emptyFilters, selectWorkloads, workloadFilterOptions } from "../utils/workloadFilters";
 
 const Workloads = () => {
   const [filters, setFilters] = useState(emptyFilters);
   const selectedNamespace = filters.namespace;
+  const [snapshot, setSnapshot] = useState(null);
 
   // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
@@ -60,19 +63,26 @@ const Workloads = () => {
   // Fetch workloads with namespace filter
   const workloadsUrl =
     selectedNamespace === "" ? "/ws/workloads" : `/ws/workloads?namespace=${selectedNamespace}`;
-  const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
+  const current = snapshot?.url === workloadsUrl ? snapshot : null;
+  const workloadsData = current?.data ?? null;
 
   const workloads = React.useMemo(() => {
     return workloadsData?.workloads?.items || [];
   }, [workloadsData]);
 
-  const error = workloadsError || namespacesError;
+  const error = current?.error || namespacesError;
 
   const options = React.useMemo(() => workloadFilterOptions(workloads), [workloads]);
+  useLocalQueueOnNamespaceChange(
+    filters,
+    setFilters,
+    workloadsData ? options.localQueues : undefined
+  );
   const rows = React.useMemo(() => selectWorkloads(workloads, filters), [workloads, filters]);
 
   return (
     <Paper className="parentContainer">
+      <WebSocketSubscription key={workloadsUrl} url={workloadsUrl} onSnapshot={setSnapshot} />
       {/* Display a table with workload details */}
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Workloads
