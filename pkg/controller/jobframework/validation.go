@@ -129,9 +129,9 @@ func ShouldValidateRayOrSparkJob(ctx context.Context, k8sClient client.Client, j
 }
 
 // ShouldValidateRayOrSparkJobOnUpdate reports whether an update must be validated.
-// Jobs that Kueue does not manage are never validated on update. A job that was
-// managed before the update is also validated, so removing its queue-name label
-// cannot leave it running unmanaged.
+// It follows ShouldValidateRayOrSparkJob for the new object. A job that had a
+// queue name before the update is also validated, so removing its queue-name
+// label cannot leave it running unmanaged.
 func ShouldValidateRayOrSparkJobOnUpdate(ctx context.Context, k8sClient client.Client, oldJob, newJob GenericJob,
 	manageJobsWithoutQueueName bool, managedJobsNamespaceSelector labels.Selector) (bool, error) {
 	if QueueName(oldJob) != "" {

@@ -29,9 +29,11 @@ import (
 	"go.uber.org/mock/gomock"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
@@ -46,6 +48,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -1128,6 +1131,98 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			gotErr := jobframework.ValidateJobOnCreate(mj, maxTimeout)
 			if diff := cmp.Diff(tc.wantErr, gotErr); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestShouldValidateRayOrSparkJob covers ShouldValidateRayOrSparkJob, and
+// ShouldValidateRayOrSparkJobOnUpdate in the cases that set oldJob.
+func TestShouldValidateRayOrSparkJob(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed").
+		Label("kueue.x-k8s.io/managed-namespace", "true").
+		Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
+	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
+
+	testCases := map[string]struct {
+		oldJob                       *batchv1.Job
+		job                          *batchv1.Job
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		want                         bool
+		wantErr                      func(error) bool
+	}{
+		"queue name without manageJobsWithoutQueueName": {
+			job:                          utiltestingjob.MakeJob("job", "unmanaged").Queue("queue").Obj(),
+			managedJobsNamespaceSelector: selector,
+			want:                         true,
+		},
+		"queue name in a namespace that the selector does not match": {
+			job:                          utiltestingjob.MakeJob("job", "unmanaged").Queue("queue").Obj(),
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: selector,
+			want:                         true,
+		},
+		"no queue name without manageJobsWithoutQueueName": {
+			job:                          utiltestingjob.MakeJob("job", "managed").Obj(),
+			managedJobsNamespaceSelector: selector,
+			want:                         false,
+		},
+		"no queue name in a namespace that the selector matches": {
+			job:                          utiltestingjob.MakeJob("job", "managed").Obj(),
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: selector,
+			want:                         true,
+		},
+		"no queue name in a namespace that the selector does not match": {
+			job:                          utiltestingjob.MakeJob("job", "unmanaged").Obj(),
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: selector,
+			want:                         false,
+		},
+		"no queue name with a nil selector": {
+			job:                        utiltestingjob.MakeJob("job", "unmanaged").Obj(),
+			manageJobsWithoutQueueName: true,
+			want:                       true,
+		},
+		"no queue name in a missing namespace": {
+			job:                          utiltestingjob.MakeJob("job", "missing").Obj(),
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: selector,
+			wantErr:                      apierrors.IsNotFound,
+		},
+		"update that removes the queue name in a namespace that the selector does not match": {
+			oldJob:                       utiltestingjob.MakeJob("job", "unmanaged").Queue("queue").Obj(),
+			job:                          utiltestingjob.MakeJob("job", "unmanaged").Obj(),
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: selector,
+			want:                         true,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
+
+			var got bool
+			var err error
+			if tc.oldJob == nil {
+				got, err = jobframework.ShouldValidateRayOrSparkJob(ctx, cl, (*job.Job)(tc.job),
+					tc.manageJobsWithoutQueueName, tc.managedJobsNamespaceSelector)
+			} else {
+				got, err = jobframework.ShouldValidateRayOrSparkJobOnUpdate(ctx, cl, (*job.Job)(tc.oldJob), (*job.Job)(tc.job),
+					tc.manageJobsWithoutQueueName, tc.managedJobsNamespaceSelector)
+			}
+			if tc.wantErr != nil {
+				if !tc.wantErr(err) {
+					t.Fatalf("Unexpected error: got %v, want the expected API error", err)
+				}
+			} else if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Unexpected result: got %v, want %v", got, tc.want)
 			}
 		})
 	}
