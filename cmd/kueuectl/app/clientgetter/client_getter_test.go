@@ -20,6 +20,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/rest"
@@ -36,60 +38,63 @@ func (s stubRESTClientGetter) ToRESTConfig() (*rest.Config, error) {
 }
 
 func TestClientGetter(t *testing.T) {
-	t.Run("creates clients from valid REST config", func(t *testing.T) {
-		restCfg := &rest.Config{Host: "https://localhost:6443"}
-		cg := New(stubRESTClientGetter{
-			RESTClientGetter: genericclioptions.NewTestConfigFlags(),
-			cfg:              restCfg,
+	restConfigErr := errors.New("rest config failure")
+
+	testCases := map[string]struct {
+		restConfigErr   error
+		wantContentType string
+		wantErr         error
+	}{
+		"valid REST config": {
+			wantContentType: runtime.ContentTypeProtobuf,
+		},
+		"REST config error": {
+			restConfigErr: restConfigErr,
+			wantErr:       restConfigErr,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			restCfg := &rest.Config{Host: "https://localhost:6443"}
+			cg := New(stubRESTClientGetter{
+				RESTClientGetter: genericclioptions.NewTestConfigFlags(),
+				cfg:              restCfg,
+				err:              tc.restConfigErr,
+			})
+
+			kueueClient, err := cg.KueueClientSet()
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("KueueClientSet() unexpected error (-want/+got):\n%s", diff)
+			}
+			if tc.wantErr == nil && kueueClient == nil {
+				t.Error("KueueClientSet() returned nil client")
+			}
+
+			k8sClient, err := cg.K8sClientSet()
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("K8sClientSet() unexpected error (-want/+got):\n%s", diff)
+			}
+			if tc.wantErr == nil {
+				if k8sClient == nil {
+					t.Error("K8sClientSet() returned nil client")
+				}
+				if restCfg.ContentType != tc.wantContentType {
+					t.Errorf("K8sClientSet() ContentType = %q, want %q", restCfg.ContentType, tc.wantContentType)
+				}
+			}
+
+			dynClient, err := cg.DynamicClient()
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("DynamicClient() unexpected error (-want/+got):\n%s", diff)
+			}
+			if tc.wantErr == nil && dynClient == nil {
+				t.Error("DynamicClient() returned nil client")
+			}
+
+			if tc.wantErr == nil && cg.NewResourceBuilder() == nil {
+				t.Error("NewResourceBuilder() returned nil")
+			}
 		})
-
-		kueueClient, err := cg.KueueClientSet()
-		if err != nil {
-			t.Fatalf("KueueClientSet() returned unexpected error: %v", err)
-		}
-		if kueueClient == nil {
-			t.Fatal("KueueClientSet() returned nil client")
-		}
-
-		k8sClient, err := cg.K8sClientSet()
-		if err != nil {
-			t.Fatalf("K8sClientSet() returned unexpected error: %v", err)
-		}
-		if k8sClient == nil {
-			t.Fatal("K8sClientSet() returned nil client")
-		}
-		if restCfg.ContentType != runtime.ContentTypeProtobuf {
-			t.Errorf("K8sClientSet() ContentType = %q, want %q", restCfg.ContentType, runtime.ContentTypeProtobuf)
-		}
-
-		dynClient, err := cg.DynamicClient()
-		if err != nil {
-			t.Fatalf("DynamicClient() returned unexpected error: %v", err)
-		}
-		if dynClient == nil {
-			t.Fatal("DynamicClient() returned nil client")
-		}
-
-		if cg.NewResourceBuilder() == nil {
-			t.Fatal("NewResourceBuilder() returned nil")
-		}
-	})
-
-	t.Run("propagates ToRESTConfig error", func(t *testing.T) {
-		wantErr := errors.New("rest config failure")
-		cg := New(stubRESTClientGetter{
-			RESTClientGetter: genericclioptions.NewTestConfigFlags(),
-			err:              wantErr,
-		})
-
-		if _, err := cg.KueueClientSet(); !errors.Is(err, wantErr) {
-			t.Errorf("KueueClientSet() error = %v, want %v", err, wantErr)
-		}
-		if _, err := cg.K8sClientSet(); !errors.Is(err, wantErr) {
-			t.Errorf("K8sClientSet() error = %v, want %v", err, wantErr)
-		}
-		if _, err := cg.DynamicClient(); !errors.Is(err, wantErr) {
-			t.Errorf("DynamicClient() error = %v, want %v", err, wantErr)
-		}
-	})
+	}
 }
