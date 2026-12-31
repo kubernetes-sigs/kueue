@@ -2423,6 +2423,17 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			// admission, so successive probes within one scale event get distinct names,
 			// while a retry against an unchanged level reuses the same one.
 			extra = fmt.Sprintf("%s-%d", extra, admitted)
+			// If the predecessor already carries this probe name (for example, when its
+			// effective grant was reconciled downward without a new desired-count revision),
+			// disambiguate with the predecessor's UID so the new probe gets a distinct name
+			// while retries against the same predecessor remain deterministic.
+			if newWorkloadName(job, extra) == prevWl.Name {
+				disambiguator := string(prevWl.UID)
+				if disambiguator == "" {
+					disambiguator = prevWl.Name
+				}
+				extra = fmt.Sprintf("%s-%s", extra, disambiguator)
+			}
 		}
 	}
 	return extra, nil
