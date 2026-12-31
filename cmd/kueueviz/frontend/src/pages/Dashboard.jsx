@@ -489,9 +489,7 @@ const DashboardView = () => {
                         {workload.spec.priority ?? "N/A"}
                       </TableCell>
                       <TableCell className="priority-class-column">
-                        {workload.spec.priorityClassRef?.name ||
-                          workload.spec.priorityClassName ||
-                          "N/A"}
+                        {workload.spec.priorityClassRef?.name ?? "N/A"}
                       </TableCell>
                     </TableRow>
                     <TableRow>

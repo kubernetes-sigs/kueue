@@ -194,9 +194,7 @@ const Workloads = () => {
                     </TableCell>
                     <TableCell>{getPreemptionReason(workload) || "N/A"}</TableCell>
                     <TableCell>{workload.spec.priority}</TableCell>
-                    <TableCell>
-                      {workload.spec.priorityClassRef?.name || workload.spec.priorityClassName}
-                    </TableCell>
+                    <TableCell>{workload.spec.priorityClassRef?.name}</TableCell>
                     <TableCell align="right">
                       <Box display="flex" justifyContent="flex-end">
                         <ViewYamlButton

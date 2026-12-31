@@ -108,15 +108,20 @@ describe("Workloads", () => {
     expect(screen.getByText("No workloads found in any namespace.")).toBeInTheDocument();
   });
 
-  it("shows referenced and legacy priority class names", () => {
+  it("shows the referenced priority class name", () => {
     renderPage({
       data: {
         workloads: {
           items: [
             wl("ns-1", "referenced", {
-              spec: { priorityClassRef: { name: "training" }, priorityClassName: "old" },
+              spec: {
+                priorityClassRef: {
+                  group: "scheduling.k8s.io",
+                  kind: "PriorityClass",
+                  name: "training",
+                },
+              },
             }),
-            wl("ns-2", "legacy", { spec: { priorityClassName: "batch" } }),
           ],
         },
       },
@@ -124,11 +129,6 @@ describe("Workloads", () => {
     expect(
       within(screen.getByRole("link", { name: "referenced" }).closest("tr")).getByRole("cell", {
         name: "training",
-      })
-    ).toBeVisible();
-    expect(
-      within(screen.getByRole("link", { name: "legacy" }).closest("tr")).getByRole("cell", {
-        name: "batch",
       })
     ).toBeVisible();
   });

@@ -356,30 +356,26 @@ describe("Dashboard page", () => {
       expect(screen.getByText("Not admitted: NoReservation")).toBeInTheDocument();
     });
 
-    it("displays zero priority and uses the referenced class before the legacy name", () => {
+    it("displays zero priority and the referenced class", () => {
       renderDashboard(
         payload({
           workloads: [
             dashWorkload("ns-a", "referenced", {
               spec: {
                 priority: 0,
-                priorityClassRef: { name: "training" },
-                priorityClassName: "old",
+                priorityClassRef: {
+                  group: "scheduling.k8s.io",
+                  kind: "PriorityClass",
+                  name: "training",
+                },
               },
             }),
-            dashWorkload("ns-a", "legacy", { spec: { priorityClassName: "batch" } }),
           ],
         })
       );
       const row = screen.getByRole("link", { name: "referenced" }).closest("tr");
       expect(row.querySelector(".priority-column")).toHaveTextContent(/^0$/);
       expect(row.querySelector(".priority-class-column")).toHaveTextContent(/^training$/);
-      expect(
-        screen
-          .getByRole("link", { name: "legacy" })
-          .closest("tr")
-          .querySelector(".priority-class-column")
-      ).toHaveTextContent(/^batch$/);
     });
 
     it("shows N/A for a workload without admission, priority and class", () => {
