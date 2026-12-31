@@ -24,8 +24,9 @@ import {
   TableRow,
   Typography,
 } from "@mui/material";
+import type { Workload } from "../types";
 
-const WorkloadQuota = ({ workload }) => {
+const WorkloadQuota = ({ workload }: { workload: Workload }) => {
   const admission = workload.status?.admission;
   const requestedCounts = new Map(workload.spec?.podSets?.map(({ name, count }) => [name, count]));
 

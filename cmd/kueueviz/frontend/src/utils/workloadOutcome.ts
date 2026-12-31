@@ -25,7 +25,17 @@ export const getOutcomeCondition = (workload: Workload) => {
   if (status === Type.Finished) return find(Type.Finished, "True");
   const evicted = find(Type.Evicted, "True");
   if (status === "Pending") {
-    return find(Type.QuotaReserved, "False") ?? evicted ?? find(Type.Admitted, "False");
+    const quota = find(Type.QuotaReserved, "False");
+    // Releasing quota copies the eviction message into PendingEvaluation (formerly Pending).
+    // It is only a new scheduling blocker once the scheduler reports its own reason or message.
+    if (
+      evicted &&
+      (quota?.reason === "PendingEvaluation" || quota?.reason === "Pending") &&
+      quota.message === evicted.message
+    ) {
+      return evicted;
+    }
+    return quota ?? evicted ?? find(Type.Admitted, "False");
   }
   if (evicted) return evicted;
   if (status === Type.QuotaReserved)

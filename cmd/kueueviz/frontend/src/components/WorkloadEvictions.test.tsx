@@ -18,6 +18,7 @@ limitations under the License.
 import { afterEach, describe, expect, it } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { KubernetesEvent, Workload } from "../types";
 import WorkloadEvictions from "./WorkloadEvictions";
 
 afterEach(cleanup);
@@ -29,8 +30,8 @@ const workload = {
       evictions: [{ reason: "PodsReadyTimeout", count: 10, underlyingCause: "WaitForStart" }],
     },
   },
-};
-const eviction = (uid, fields) => ({
+} satisfies Workload;
+const eviction = (uid: string, fields: Partial<KubernetesEvent>): KubernetesEvent => ({
   metadata: { uid },
   involvedObject: { uid: workload.metadata.uid },
   reason: "EvictedDueToPodsReadyTimeout",
@@ -94,7 +95,7 @@ describe("Eviction timeline", () => {
       />
     );
     fireEvent.click(screen.getByText("Eviction timeline"));
-    const row = within(screen.getByRole("table")).getAllByRole("row")[1];
+    const row = within(screen.getByRole("table")).getByRole("row", { name: /Evicted/ });
     expect(
       within(row)
         .getAllByRole("cell")

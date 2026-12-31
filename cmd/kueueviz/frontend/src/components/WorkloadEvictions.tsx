@@ -24,6 +24,7 @@ import {
   TableRow,
   Typography,
 } from "@mui/material";
+import type { KubernetesEvent, Workload } from "../types";
 import { compareEvents, formatEventTimestamp } from "../utils/events";
 
 const podsReadyTimeoutCauses = new Map([
@@ -32,9 +33,15 @@ const podsReadyTimeoutCauses = new Map([
   ["WaitForScheduling", "Not all required pods were scheduled before the scheduling timeout."],
 ]);
 
-const eventCount = (event) => event.series?.count || event.count || 1;
+const eventCount = (event: KubernetesEvent) => event.series?.count || event.count || 1;
 
-const EvictionTimeline = ({ events, loading, error }) => (
+type EvictionTimelineProps = {
+  events: KubernetesEvent[];
+  loading: boolean;
+  error?: string | null;
+};
+
+const EvictionTimeline = ({ events, loading, error }: EvictionTimelineProps) => (
   <Box component="details" sx={{ mt: 1 }}>
     <Box component="summary" sx={{ cursor: "pointer" }}>
       Eviction timeline
@@ -67,7 +74,8 @@ const EvictionTimeline = ({ events, loading, error }) => (
               {events.map((event) => {
                 const count = eventCount(event);
                 const last = event.series?.lastObservedTime || event.lastTimestamp;
-                const first = event.firstTimestamp || event.eventTime || (count === 1 && last);
+                const first =
+                  event.firstTimestamp || event.eventTime || (count === 1 ? last : undefined);
                 return (
                   <TableRow key={event.metadata.uid}>
                     <TableCell>{formatEventTimestamp(first)}</TableCell>
@@ -85,7 +93,13 @@ const EvictionTimeline = ({ events, loading, error }) => (
   </Box>
 );
 
-const WorkloadEvictions = ({ workload, events, eventError }) => {
+type WorkloadEvictionsProps = {
+  workload: Workload;
+  events: KubernetesEvent[] | null;
+  eventError?: string | null;
+};
+
+const WorkloadEvictions = ({ workload, events, eventError }: WorkloadEvictionsProps) => {
   const evictions = workload.status?.schedulingStats?.evictions ?? [];
   // The events endpoint can return events for a previous Workload with the same name.
   const uid = workload.metadata?.uid;
@@ -107,7 +121,7 @@ const WorkloadEvictions = ({ workload, events, eventError }) => {
         {total ? `${total} recorded ${total === 1 ? "eviction" : "evictions"}` : "Evictions"}
       </Typography>
       {total > 0 && (
-        <Box component="ul" sx={{ mt: 0.5, mb: 0.5, pl: 3 }}>
+        <Box component="ul" sx={{ mt: 0.5, mb: 0.5, p: 0, listStyle: "none" }}>
           {recorded.map(({ count, reason, underlyingCause }) => {
             const explanation =
               reason === "PodsReadyTimeout" && podsReadyTimeoutCauses.get(underlyingCause);

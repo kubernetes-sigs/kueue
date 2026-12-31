@@ -41,6 +41,22 @@ export type Toleration = {
   tolerationSeconds?: number;
 };
 
+export type ObjectMeta = {
+  name?: string;
+  uid?: string;
+};
+
+export type KubernetesEvent = {
+  metadata: ObjectMeta;
+  involvedObject?: { uid?: string };
+  reason?: string;
+  count?: number;
+  firstTimestamp?: string | null;
+  lastTimestamp?: string | null;
+  eventTime?: string | null;
+  series?: { count: number; lastObservedTime: string };
+};
+
 export type ConditionStatus = "True" | "False" | "Unknown";
 
 export type Condition = {

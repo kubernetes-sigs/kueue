@@ -330,6 +330,42 @@ describe("WorkloadDetail", () => {
       expect(summary.getByText(/Previously evicted: Preempted/)).toBeVisible();
   });
 
+  it.each([
+    ["PodsReadyTimeout", "PendingEvaluation", "False"],
+    ["Deactivated", "Pending", "False"],
+    ["Preempted", "PendingEvaluation", "True"],
+  ])(
+    "shows the eviction once when quota release copies its message (%s, %s, Requeued=%s)",
+    (reason, quotaReason, requeued) => {
+      const message = "Workload evicted.";
+      const conditions = [
+        { type: "Evicted", status: "True", reason, message },
+        { type: "Requeued", status: requeued, reason, message },
+        { type: "QuotaReserved", status: "False", reason: quotaReason, message },
+      ];
+      renderPage({ workloadResponse: { data: workload({ status: { conditions } }) } });
+      const summary = within(screen.getByRole("region", { name: "Workload status" }));
+      expect(summary.getByRole("heading", { name: `Evicted · ${reason}` })).toBeVisible();
+      expect(summary.getByText(message)).toBeVisible();
+      expect(summary.queryByText(/Previously evicted/)).not.toBeInTheDocument();
+    }
+  );
+
+  it("shows a new quota blocker after requeue even when the legacy reason is still Pending", () => {
+    const conditions = [
+      { type: "Evicted", status: "True", reason: "PodsReadyTimeout", message: "Pods timed out." },
+      { type: "Requeued", status: "True", reason: "BackoffFinished" },
+      { type: "QuotaReserved", status: "False", reason: "Pending", message: "Waiting for CPU." },
+    ];
+    renderPage({ workloadResponse: { data: workload({ status: { conditions } }) } });
+    const summary = within(screen.getByRole("region", { name: "Workload status" }));
+    expect(summary.getByRole("heading", { name: "Pending" })).toBeVisible();
+    expect(summary.getByText("Waiting for CPU.")).toBeVisible();
+    expect(
+      summary.getByText("Previously evicted: PodsReadyTimeout · Pods timed out.")
+    ).toBeVisible();
+  });
+
   it("keeps recorded evictions visible after readmission and completion, without retained events", () => {
     renderPage({
       workloadResponse: {

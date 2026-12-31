@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-export const formatEventTimestamp = (timestamp) => {
+import type { KubernetesEvent } from "../types";
+
+export const formatEventTimestamp = (timestamp?: string | null) => {
   if (!timestamp) return "N/A";
 
   const date = new Date(timestamp);
@@ -23,14 +25,14 @@ export const formatEventTimestamp = (timestamp) => {
   return `${date.toISOString().replace("T", "@").slice(0, 19)} UTC`;
 };
 
-export const getEventTimestamp = (event) =>
+export const getEventTimestamp = (event?: KubernetesEvent) =>
   event?.firstTimestamp ||
   event?.eventTime ||
   event?.lastTimestamp ||
   event?.series?.lastObservedTime ||
   "";
 
-export const compareEvents = (a, b, oldestFirst = false) => {
+export const compareEvents = (a: KubernetesEvent, b: KubernetesEvent, oldestFirst = false) => {
   const aTime = new Date(getEventTimestamp(a)).getTime();
   const bTime = new Date(getEventTimestamp(b)).getTime();
   const aHasValidTime = !Number.isNaN(aTime);
