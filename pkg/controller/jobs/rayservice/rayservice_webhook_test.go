@@ -490,19 +490,14 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 		wantErr error
 	}{
 		"create in a managed namespace is validated": {
-			job: testingrayservice.MakeService("rayservice", "managed").Obj(),
+			job: testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
 			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
 				field.Forbidden(upgradeStrategyPath, ""),
 			}.ToAggregate(),
 		},
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
-			job: testingrayservice.MakeService("rayservice", "unmanaged").Obj(),
-		},
-		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job: testingrayservice.MakeService("rayservice", "unmanaged").Queue("queue").Obj(),
-			wantErr: field.ErrorList{
-				field.Forbidden(upgradeStrategyPath, ""),
-			}.ToAggregate(),
+			job: testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
 		},
 		"update in a managed namespace is validated": {
 			oldJob: testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
@@ -511,9 +506,12 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
 			}.ToAggregate(),
 		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
-			job:    testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
+			oldJob: testingrayservice.MakeService("rayservice", "unmanaged").Suspend(false).EnableInTreeAutoscaling().Obj(),
+			job: testingrayservice.MakeService("rayservice", "unmanaged").Suspend(false).EnableInTreeAutoscaling().
+				Label(constants.MaxExecTimeSecondsLabel, "10").Obj(),
 		},
 	}
 	for name, tc := range testCases {

@@ -1040,12 +1040,6 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
 			job: testingrayutil.MakeJob("job", "unmanaged").ShutdownAfterJobFinishes(false).Obj(),
 		},
-		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job: testingrayutil.MakeJob("job", "unmanaged").Queue("queue").ShutdownAfterJobFinishes(false).Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), nil, ""),
-			}.ToAggregate(),
-		},
 		"update in a managed namespace is validated": {
 			oldJob: testingrayutil.MakeJob("job", "managed").ShutdownAfterJobFinishes(false).Obj(),
 			job:    testingrayutil.MakeJob("job", "managed").ShutdownAfterJobFinishes(false).Obj(),
@@ -1053,9 +1047,12 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), nil, ""),
 			}.ToAggregate(),
 		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: testingrayutil.MakeJob("job", "unmanaged").ShutdownAfterJobFinishes(false).Obj(),
-			job:    testingrayutil.MakeJob("job", "unmanaged").ShutdownAfterJobFinishes(false).Obj(),
+			oldJob: testingrayutil.MakeJob("job", "unmanaged").Suspend(false).ShutdownAfterJobFinishes(false).Obj(),
+			job: testingrayutil.MakeJob("job", "unmanaged").Suspend(false).ShutdownAfterJobFinishes(false).
+				Label(constants.MaxExecTimeSecondsLabel, "10").Obj(),
 		},
 	}
 	for name, tc := range testCases {

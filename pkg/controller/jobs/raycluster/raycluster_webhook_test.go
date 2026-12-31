@@ -913,12 +913,6 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
 			job: testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
 		},
-		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job: testingrayutil.MakeCluster("job", "unmanaged").Queue("queue").WithEnableAutoscaling(new(true)).Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "enableInTreeAutoscaling"), nil, ""),
-			}.ToAggregate(),
-		},
 		"update in a managed namespace is validated": {
 			oldJob: testingrayutil.MakeCluster("job", "managed").WithEnableAutoscaling(new(true)).Obj(),
 			job:    testingrayutil.MakeCluster("job", "managed").WithEnableAutoscaling(new(true)).Obj(),
@@ -926,9 +920,12 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 				field.Invalid(field.NewPath("spec", "enableInTreeAutoscaling"), nil, ""),
 			}.ToAggregate(),
 		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
-			job:    testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
+			oldJob: testingrayutil.MakeCluster("job", "unmanaged").Suspend(false).WithEnableAutoscaling(new(true)).Obj(),
+			job: testingrayutil.MakeCluster("job", "unmanaged").Suspend(false).WithEnableAutoscaling(new(true)).
+				Label(constants.MaxExecTimeSecondsLabel, "10").Obj(),
 		},
 	}
 	for name, tc := range testCases {

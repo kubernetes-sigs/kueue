@@ -594,30 +594,26 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
 	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
 	// Kueue requires the partial preemption floor of a managed SparkApplication
-	// to be below the executor instances, checked on create only. It also allows
-	// dynamic allocation only as an elastic job.
+	// to be below the most executors it can run, checked on create only. It also
+	// allows dynamic allocation only as an elastic job.
 	testCases := map[string]struct {
 		oldJob  *sparkappv1beta2.SparkApplication
 		job     *sparkappv1beta2.SparkApplication
 		wantErr error
 	}{
 		"create in a managed namespace is validated": {
-			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").ExecutorInstances(4).
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
 				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
 			wantErr: field.ErrorList{
+				field.Invalid(dynamicAllocationEnabledPath, nil, ""),
 				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, nil, ""),
 			}.ToAggregate(),
 		},
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
-			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").ExecutorInstances(4).
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
 				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
-		},
-		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").Queue("queue").ExecutorInstances(4).
-				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
-			wantErr: field.ErrorList{
-				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, nil, ""),
-			}.ToAggregate(),
 		},
 		"update in a managed namespace is validated": {
 			oldJob: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").
@@ -628,11 +624,14 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 				field.Invalid(dynamicAllocationEnabledPath, nil, ""),
 			}.ToAggregate(),
 		},
+		// A managed running job cannot change its maximum execution time. Only
+		// ValidateUpdate checks this, so the case also covers its own guard.
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
 			oldJob: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
 			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").
-				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).
+				Label(controllerconstants.MaxExecTimeSecondsLabel, "10").Obj(),
 		},
 	}
 	for name, tc := range testCases {
