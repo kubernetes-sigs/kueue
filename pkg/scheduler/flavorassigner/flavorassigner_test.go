@@ -8465,6 +8465,114 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 	}
 }
 
+// TestAssignFlavorsConflictingNodeLabelsAcrossPodSetsAreAllowed verifies that
+// the conflicting node label check runs per PodSet: two PodSets of one topology
+// group may use flavors that set the same node label key to different values,
+// because each PodSet runs on its own nodes within the shared topology domain.
+// Only flavors resolved for the same PodSet have to agree.
+func TestAssignFlavorsConflictingNodeLabelsAcrossPodSetsAreAllowed(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.FailAdmissionOnConflictingFlavorLabels, true)
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	resourceFlavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"tas-a": utiltestingapi.MakeResourceFlavor("tas-a").
+			TopologyName("tas-topo").
+			NodeLabel("pool", "a").
+			Obj(),
+		"tas-b": utiltestingapi.MakeResourceFlavor("tas-b").
+			TopologyName("tas-topo").
+			NodeLabel("pool", "b").
+			Obj(),
+	}
+	topology := utiltestingapi.MakeTopology("tas-topo").Levels("rack", corev1.LabelHostname).Obj()
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("a", 1).
+				Request("example.com/gpu-a", "1").
+				RequiredTopologyRequest("rack").
+				PodSetGroup("group1").
+				Obj(),
+			*utiltestingapi.MakePodSet("b", 1).
+				Request("example.com/gpu-b", "1").
+				RequiredTopologyRequest("rack").
+				PodSetGroup("group1").
+				Obj(),
+		).Obj()
+	clusterQueue := utiltestingapi.MakeClusterQueue("test-clusterqueue").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-a").
+				Resource("example.com/gpu-a", "1").
+				Obj(),
+		).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-b").
+				Resource("example.com/gpu-b", "1").
+				Obj(),
+		).Obj()
+
+	wlInfo := workload.NewInfo(log, wl)
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	if err := cache.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Failed to add CQ to cache: %v", err)
+	}
+	for _, rf := range resourceFlavors {
+		cache.AddOrUpdateResourceFlavor(log, rf)
+	}
+	cache.AddOrUpdateTopology(log, topology)
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("node-a").
+			Label(corev1.LabelHostname, "node-a").
+			Label("rack", "rack-1").
+			Label("pool", "a").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourcePods: resource.MustParse("32"),
+				"example.com/gpu-a": resource.MustParse("1"),
+			}).
+			Ready().
+			Obj(),
+		*testingnode.MakeNode("node-b").
+			Label(corev1.LabelHostname, "node-b").
+			Label("rack", "rack-1").
+			Label("pool", "b").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourcePods: resource.MustParse("32"),
+				"example.com/gpu-b": resource.MustParse("1"),
+			}).
+			Ready().
+			Obj(),
+	}
+	for i := range nodes {
+		cache.TASCache().SyncNode(&nodes[i])
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error while building snapshot: %v", err)
+	}
+	cq := snapshot.ClusterQueue(kueue.ClusterQueueReference(clusterQueue.Name))
+	if cq == nil {
+		t.Fatal("Failed to get CQ snapshot")
+	}
+
+	assigner := New(wlInfo, cq, resourceFlavors, false, &testOracle{}, nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+	assignment := assigner.AssignFlavors(ctx, log, nil)
+	if got := assignment.RepresentativeMode(); got != Fit {
+		t.Fatalf("RepresentativeMode() = %v, want Fit; podSets = %+v", got, assignment.PodSets)
+	}
+	wantFlavors := map[kueue.PodSetReference]ResourceAssignment{
+		"a": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+		"b": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit}},
+	}
+	gotFlavors := make(map[kueue.PodSetReference]ResourceAssignment, len(assignment.PodSets))
+	for _, ps := range assignment.PodSets {
+		gotFlavors[ps.Name] = ps.Flavors
+	}
+	if diff := cmp.Diff(wantFlavors, gotFlavors, cmpopts.IgnoreUnexported(FlavorAssignment{}), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("podSet flavors mismatch (-want,+got):\n%s", diff)
+	}
+}
+
 // TestAssignFlavors_TopologySpreadingRequiresLevel verifies that a flavor whose
 // topology is missing a level named by a Required topology-spreading rule is
 // rejected during flavor assignment, rather than silently admitted with

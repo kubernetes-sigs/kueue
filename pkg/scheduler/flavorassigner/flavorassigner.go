@@ -541,11 +541,16 @@ func (a *FlavorAssigner) assignGroupFlavors(
 	}
 	alreadyReserved := a.wl.Obj.Status.Admission != nil
 	if groupFlavors != nil && !alreadyReserved && !a.sliceFlavorsInherited(psIDs) && features.Enabled(features.FailAdmissionOnConflictingFlavorLabels) {
-		if err := a.conflictingFlavors(groupFlavors); err != nil {
-			return nil, Status{
-				reasons:     []string{err.Error()},
-				noFitReason: kueue.WorkloadQuotaReservedReasonNoMatchingFlavor,
-			}, consideredFlavors
+		// PodSets of one group share the topology domain but can run on nodes
+		// with different labels, so check the flavors each PodSet resolves to
+		// rather than the whole group.
+		for _, podSet := range podSets {
+			if err := a.conflictingFlavors(a.resolvePodSetFlavors(log, podSet, groupFlavors)); err != nil {
+				return nil, Status{
+					reasons:     []string{err.Error()},
+					noFitReason: kueue.WorkloadQuotaReservedReasonNoMatchingFlavor,
+				}, consideredFlavors
+			}
 		}
 	}
 	return groupFlavors, groupStatus, consideredFlavors
