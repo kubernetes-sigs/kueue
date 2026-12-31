@@ -19,6 +19,7 @@ package tas
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -108,6 +109,8 @@ func ValidateTASPodSetRequest(replicaPath *field.Path, replicaMetadata *metav1.O
 	offsetAnnotationErr := validatePodIndexOffsetAnnotation(annotationsPath, replicaMetadata)
 	allErrs = append(allErrs, offsetAnnotationErr...)
 
+	allErrs = append(allErrs, validateFailedNodeWithSucceededPodsAnnotation(annotationsPath, replicaMetadata)...)
+
 	// validate slice annotations
 	if sliceRequiredFound && !sliceSizeFound {
 		allErrs = append(allErrs, field.Required(annotationsPath.Key(kueue.PodSetSliceSizeAnnotation), fmt.Sprintf("must be set when '%s' is specified", kueue.PodSetSliceRequiredTopologyAnnotation)))
@@ -188,6 +191,18 @@ func validatePodIndexOffsetAnnotation(annotationsPath *field.Path, replicaMetada
 		}
 	}
 
+	return nil
+}
+
+func validateFailedNodeWithSucceededPodsAnnotation(annotationsPath *field.Path, replicaMetadata *metav1.ObjectMeta) field.ErrorList {
+	val, found := replicaMetadata.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation]
+	if !found || !features.Enabled(features.TASKeepNodeWithSucceededPods) {
+		return nil
+	}
+	supported := []string{kueue.PodSetFailedNodeWithSucceededPodsReplace, kueue.PodSetFailedNodeWithSucceededPodsKeep}
+	if !slices.Contains(supported, val) {
+		return field.ErrorList{field.NotSupported(annotationsPath.Key(kueue.PodSetFailedNodeWithSucceededPodsAnnotation), val, supported)}
+	}
 	return nil
 }
 

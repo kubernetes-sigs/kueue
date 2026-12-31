@@ -346,6 +346,17 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 			annotations = map[string]string{kueue.PodIndexOffsetAnnotation: "0"}
 			maps.Copy(annotations, info.Annotations)
 		}
+		// A TrainJob runs as the resolved JobSet, so the JobSet decides whether a
+		// Pod can run in the place of a succeeded one.
+		if jobframeworktas.NeedsDefaultFailedNodeWithSucceededPods(
+			&replicatedJob.Template.Spec.Template.ObjectMeta,
+			info.SchedulingGates,
+			(*workloadjobset.JobSet)(jobset).NeverReplacesSucceededPods(replicatedJob),
+		) {
+			keep := map[string]string{kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep}
+			maps.Copy(keep, annotations)
+			annotations = keep
+		}
 		replicatedJobPatches = append(replicatedJobPatches,
 			kftrainer.ReplicatedJobPatch{
 				Name: string(info.Name),

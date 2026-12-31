@@ -401,7 +401,16 @@ func (j *Job) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSetsIn
 			j.Spec.Completions = j.Spec.Parallelism
 		}
 	}
-	return podset.Merge(ctrl.LoggerFrom(ctx), &j.Spec.Template.ObjectMeta, &j.Spec.Template.Spec, info)
+	if err := podset.Merge(ctrl.LoggerFrom(ctx), &j.Spec.Template.ObjectMeta, &j.Spec.Template.Spec, info); err != nil {
+		return err
+	}
+	// The Job controller never runs a succeeded Pod again, but it can run the next
+	// completion in its place. Check it after partial admission set the parallelism.
+	// An elastic Job can lower its parallelism later without being stopped, so the
+	// check would not hold for it.
+	keep := !jobframework.WorkloadSliceEnabled(j) && jobframeworktas.RunsAllCompletionsAtOnce(&j.Spec)
+	jobframeworktas.DefaultFailedNodeWithSucceededPods(&j.Spec.Template.ObjectMeta, info.SchedulingGates, keep)
+	return nil
 }
 
 func (j *Job) RestorePodSetsInfo(_ context.Context, podSetsInfo []podset.PodSetInfo) bool {
