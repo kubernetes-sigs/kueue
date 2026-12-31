@@ -57,6 +57,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -2423,20 +2424,37 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			// admission, so successive probes within one scale event get distinct names,
 			// while a retry against an unchanged level reuses the same one.
 			extra = fmt.Sprintf("%s-%d", extra, admitted)
-			// If the predecessor already carries this probe name (for example, when its
-			// effective grant was reconciled downward without a new desired-count revision),
-			// disambiguate with the predecessor's UID so the new probe gets a distinct name
-			// while retries against the same predecessor remain deterministic.
-			if newWorkloadName(job, extra) == prevWl.Name {
-				disambiguator := string(prevWl.UID)
-				if disambiguator == "" {
-					disambiguator = prevWl.Name
+			// If any stored workload of the job (including a finished slice) already
+			// carries this probe name—for example, when an effective grant is reconciled
+			// downward or partially preempted without a new desired-count revision—
+			// disambiguate with the predecessor's UID so the new probe gets a distinct
+			// name while retries against the same predecessor remain deterministic.
+			candidateName := newWorkloadName(job, extra)
+			if candidateName == prevWl.Name {
+				extra = disambiguateProbeExtra(extra, prevWl)
+			} else {
+				var existingWorkloads kueue.WorkloadList
+				if err := c.List(ctx, &existingWorkloads, client.InNamespace(object.GetNamespace()), indexer.OwnerReferenceIndexFieldMatcher(job.GVK(), object.GetName())); err != nil {
+					return "", err
 				}
-				extra = fmt.Sprintf("%s-%s", extra, disambiguator)
+				for i := range existingWorkloads.Items {
+					if existingWorkloads.Items[i].Name == candidateName {
+						extra = disambiguateProbeExtra(extra, prevWl)
+						break
+					}
+				}
 			}
 		}
 	}
 	return extra, nil
+}
+
+func disambiguateProbeExtra(extra string, prevWl *kueue.Workload) string {
+	disambiguator := string(prevWl.UID)
+	if disambiguator == "" {
+		disambiguator = prevWl.Name
+	}
+	return fmt.Sprintf("%s-%s", extra, disambiguator)
 }
 
 // prepareWorkloadSlice adds necessary workload slice annotations.

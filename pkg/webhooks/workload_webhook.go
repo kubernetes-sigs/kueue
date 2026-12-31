@@ -504,9 +504,29 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
 	}
 	if len(new.PodSetAssignments) == len(old.PodSetAssignments) {
 		partialPreemptionEnabled := features.Enabled(features.PartialPreemption)
+		allowMultiKueuePartialGrantShrink := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+			workloadslicing.IsElasticWorkload(newObj) &&
+			newObj.Status.ClusterName != nil
+		var oldSpecCounts workload.PodSetsCounts
+		if allowMultiKueuePartialGrantShrink {
+			oldSpecCounts = workload.ExtractPodSetCountsFromWorkload(oldObj)
+		}
 		for i := range new.PodSetAssignments {
 			np := &new.PodSetAssignments[i]
 			op := &old.PodSetAssignments[i]
+			if allowMultiKueuePartialGrantShrink && np.Name == op.Name && np.Count != nil {
+				oldCount := ptr.Deref(op.Count, oldSpecCounts[op.Name])
+				newCount := *np.Count
+				if oldCount > 0 && newCount >= 0 && newCount < oldCount {
+					expectedUsage := resources.NewRequestsFromResourceList(op.ResourceUsage)
+					expectedUsage.Divide(int64(oldCount))
+					expectedUsage.Mul(int64(newCount))
+					if resources.Equal(resources.NewRequestsFromResourceList(np.ResourceUsage), expectedUsage) {
+						op.Count = np.Count
+						op.ResourceUsage = np.ResourceUsage
+					}
+				}
+			}
 			if !partialPreemptionEnabled {
 				op.PartialPreemption = np.PartialPreemption
 				continue

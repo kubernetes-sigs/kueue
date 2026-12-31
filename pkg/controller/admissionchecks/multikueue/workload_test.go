@@ -146,6 +146,8 @@ func TestWlReconcile(t *testing.T) {
 		// second worker
 		wantWorker2Workloads []kueue.Workload
 		wantWorker2Jobs      []batchv1.Job
+
+		compareAdmission bool
 	}{
 		"deleted regular workload is removed from the cache": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -4639,6 +4641,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up reconciles smaller remote grant and scales manager resource usage": {
+			compareAdmission: true,
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -4737,6 +4740,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up recovers already-ready workload with smaller remote grant": {
+			compareAdmission: true,
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -4830,6 +4834,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up deactivates oversized remote workload without releasing manager quota": {
+			compareAdmission: true,
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -4913,6 +4918,7 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"partial scale-up gate off does not reconcile smaller remote grant": {
+			compareAdmission: true,
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
@@ -5006,6 +5012,194 @@ func TestWlReconcile(t *testing.T) {
 					Reason:    "MultiKueue",
 					Message:   `The workload was admitted on "worker1"`,
 				},
+			},
+		},
+		"partial scale-up preserves in-place elastic scale-down without deactivating remote": {
+			compareAdmission: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "1500m").
+							Count(6).
+							Obj(),
+					).Obj(), now).
+					ClusterName("worker1").
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "1500m").
+							Count(6).
+							Obj(),
+					).Obj(), now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadAdmitted,
+						Status: metav1.ConditionTrue,
+						Reason: "Admitted",
+					}).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "750m").
+							Count(3).
+							Obj(),
+					).Obj(), now).
+					ClusterName("worker1").
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "1500m").
+							Count(6).
+							Obj(),
+					).Obj(), now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadAdmitted,
+						Status: metav1.ConditionTrue,
+						Reason: "Admitted",
+					}).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
+			},
+		},
+		"partial scale-up scales resource usage from stored assignment count when spec was scaled down": {
+			compareAdmission: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			reconcileFor: "wl1",
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "1500m").
+							Count(6).
+							Obj(),
+					).Obj(), now).
+					ClusterName("worker1").
+					Obj(),
+			},
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "500m").
+							Count(2).
+							Obj(),
+					).Obj(), now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadAdmitted,
+						Status: metav1.ConditionTrue,
+						Reason: "Admitted",
+					}).
+					Obj(),
+			},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:    "ac1",
+						State:   kueue.CheckStateReady,
+						Message: `The workload was admitted on "worker1"`,
+					}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "500m").
+							Count(2).
+							Obj(),
+					).Obj(), now).
+					ClusterName("worker1").
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).SetMinimumCount(1).Obj()).
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Flavor(corev1.ResourceCPU, "default").
+							ResourceUsage(corev1.ResourceCPU, "500m").
+							Count(2).
+							Obj(),
+					).Obj(), now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadAdmitted,
+						Status: metav1.ConditionTrue,
+						Reason: "Admitted",
+					}).
+					Obj(),
+			},
+			wantWorker1Jobs: []batchv1.Job{
+				*baseJobBuilder.Clone().
+					PrebuiltWorkloadAnnotation("wl1").
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Obj(),
 			},
 		},
 	}
@@ -5130,11 +5324,12 @@ func TestWlReconcile(t *testing.T) {
 					t.Errorf("unexpected events (-want/+got):\n%s", diff)
 				}
 
+				caseCheckOpts := slices.Clone(objCheckOpts)
 				// The fake client with patch.Apply cannot reset the Admission field (patch.Merge can).
 				// However, other important Status fields (e.g. Conditions) still reflect the change,
-				// so we deliberately ignore the Admission field here.
-				if features.Enabled(features.WorkloadRequestUseMergePatch) {
-					objCheckOpts = append(objCheckOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "Admission", "ClusterName"))
+				// so we deliberately ignore the Admission field here unless the case explicitly checks it.
+				if !tc.compareAdmission && features.Enabled(features.WorkloadRequestUseMergePatch) {
+					caseCheckOpts = append(caseCheckOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "Admission", "ClusterName"))
 				}
 
 				gotManagersWorkloads := &kueue.WorkloadList{}
@@ -5148,7 +5343,7 @@ func TestWlReconcile(t *testing.T) {
 					for i := range tc.wantManagersWorkloads {
 						slices.Sort(tc.wantManagersWorkloads[i].Status.NominatedClusterNames)
 					}
-					if diff := cmp.Diff(tc.wantManagersWorkloads, gotManagersWorkloads.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantManagersWorkloads, gotManagersWorkloads.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected manager's workloads (-want/+got):\n%s", diff)
 					}
 				}
@@ -5157,7 +5352,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := worker1Client.List(ctx, gotWorker1Workloads); err != nil {
 					t.Errorf("unexpected list worker's workloads error: %s", err)
 				} else {
-					if diff := cmp.Diff(tc.wantWorker1Workloads, gotWorker1Workloads.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantWorker1Workloads, gotWorker1Workloads.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected worker's workloads (-want/+got):\n%s", diff)
 					}
 				}
@@ -5166,7 +5361,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := managerClient.List(ctx, gotManagersJobs); err != nil {
 					t.Errorf("unexpected list manager's jobs error %s", err)
 				} else {
-					if diff := cmp.Diff(tc.wantManagersJobs, gotManagersJobs.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantManagersJobs, gotManagersJobs.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected manager's jobs (-want/+got):\n%s", diff)
 					}
 				}
@@ -5175,7 +5370,7 @@ func TestWlReconcile(t *testing.T) {
 				if err := worker1Client.List(ctx, gotWorker1Jobs); err != nil {
 					t.Error("unexpected list worker's jobs error")
 				} else {
-					if diff := cmp.Diff(tc.wantWorker1Jobs, gotWorker1Jobs.Items, objCheckOpts...); diff != "" {
+					if diff := cmp.Diff(tc.wantWorker1Jobs, gotWorker1Jobs.Items, caseCheckOpts...); diff != "" {
 						t.Errorf("unexpected worker's jobs (-want/+got):\n%s", diff)
 					}
 				}
@@ -5185,7 +5380,7 @@ func TestWlReconcile(t *testing.T) {
 					if err := worker2Client.List(ctx, gotWorker2Workloads); err != nil {
 						t.Errorf("unexpected list worker2 workloads error: %s", err)
 					} else {
-						if diff := cmp.Diff(tc.wantWorker2Workloads, gotWorker2Workloads.Items, objCheckOpts...); diff != "" {
+						if diff := cmp.Diff(tc.wantWorker2Workloads, gotWorker2Workloads.Items, caseCheckOpts...); diff != "" {
 							t.Errorf("unexpected worker2 workloads (-want/+got):\n%s", diff)
 						}
 					}
@@ -5194,7 +5389,7 @@ func TestWlReconcile(t *testing.T) {
 					if err := worker2Client.List(ctx, gotWorker2Jobs); err != nil {
 						t.Errorf("unexpected list worker2 jobs error: %s", err)
 					} else {
-						if diff := cmp.Diff(tc.wantWorker2Jobs, gotWorker2Jobs.Items, objCheckOpts...); diff != "" {
+						if diff := cmp.Diff(tc.wantWorker2Jobs, gotWorker2Jobs.Items, caseCheckOpts...); diff != "" {
 							t.Errorf("unexpected worker2 jobs (-want/+got):\n%s", diff)
 						}
 					}

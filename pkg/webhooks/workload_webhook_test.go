@@ -2660,3 +2660,135 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	now := time.Now().Truncate(time.Second)
+
+	makeWL := func(elastic, setMinCount bool, clusterName string, nominated []string, count int32, cpuMilli int64) *kueue.Workload {
+		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6)
+		if setMinCount {
+			ps = ps.SetMinimumCount(1)
+		}
+		b := utiltestingapi.MakeWorkload("wl", "ns").
+			PodSets(*ps.Obj()).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Flavor(corev1.ResourceCPU, "default").
+						ResourceUsage(corev1.ResourceCPU, resource.NewMilliQuantity(cpuMilli, resource.DecimalSI).String()).
+						Count(count).
+						Obj(),
+				).Obj(),
+				now,
+			)
+		if elastic {
+			b = b.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+		}
+		if clusterName != "" {
+			b = b.ClusterName(clusterName)
+		}
+		if len(nominated) > 0 {
+			b = b.NominatedClusterNames(nominated...)
+		}
+		return b.Obj()
+	}
+
+	cases := map[string]struct {
+		gateEnabled bool
+		elastic     bool
+		setMinCount bool
+		clusterName string
+		oldCount    int32
+		oldMilli    int64
+		newCount    int32
+		newMilli    int64
+		wantErr     field.ErrorList
+	}{
+		"proportional decrease on admitting MultiKueue elastic workload is allowed": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: "worker1",
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+		},
+		"non-proportional decrease is rejected": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: "worker1",
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    1000,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"increase is rejected": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: "worker1",
+			oldCount:    2,
+			oldMilli:    500,
+			newCount:    4,
+			newMilli:    1000,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected when ClusterName is not set": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: "",
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected when partial scale-up feature gate is off": {
+			gateEnabled: false,
+			elastic:     true,
+			setMinCount: false,
+			clusterName: "worker1",
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+		"rejected for non-elastic workload": {
+			gateEnabled: true,
+			elastic:     false,
+			setMinCount: true,
+			clusterName: "worker1",
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, tc.gateEnabled)
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, false)
+
+			var nominated []string
+			if tc.clusterName != "" {
+				nominated = []string{tc.clusterName}
+			}
+			before := makeWL(tc.elastic, tc.setMinCount, "", nominated, tc.oldCount, tc.oldMilli)
+			after := makeWL(tc.elastic, tc.setMinCount, tc.clusterName, nil, tc.newCount, tc.newMilli)
+
+			errList := ValidateWorkloadUpdate(after, before)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
