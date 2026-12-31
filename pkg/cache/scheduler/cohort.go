@@ -205,7 +205,7 @@ func (c *cohort) subtreeHasClusterQueueWithLabels(labelVals []string) bool {
 }
 
 func (c *cohort) fairSharingEnabled(globalDefault bool) bool {
-	if c == nil {
+	if !features.Enabled(features.RootCohortFairSharing) || c == nil {
 		return globalDefault
 	}
 	if hierarchy.HasCycle(c) {

@@ -75,12 +75,6 @@ func validateCohort(cohort *kueue.Cohort) field.ErrorList {
 
 	if fs := cohort.Spec.FairSharing; fs != nil {
 		allErrs = append(allErrs, validateFairSharing(&fs.FairSharing, path.Child("fairSharing"))...)
-		if fs.Mode != nil && *fs.Mode != kueue.CohortFairSharingEnabled && *fs.Mode != kueue.CohortFairSharingDisabled {
-			allErrs = append(allErrs, field.NotSupported(path.Child("fairSharing", "mode"), *fs.Mode, []kueue.CohortFairSharingMode{kueue.CohortFairSharingEnabled, kueue.CohortFairSharingDisabled}))
-		}
-		if fs.Mode != nil && config.hasParent {
-			allErrs = append(allErrs, field.Forbidden(path.Child("fairSharing", "mode"), "may only be set on a root Cohort"))
-		}
 	}
 	allErrs = append(allErrs, validateResourceGroups(cohort.Spec.ResourceGroups, config, path.Child("resourceGroups"), true)...)
 	return allErrs

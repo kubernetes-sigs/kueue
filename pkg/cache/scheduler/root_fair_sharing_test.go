@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -33,40 +34,44 @@ import (
 
 func TestRootCohortFairSharing(t *testing.T) {
 	cases := map[string]struct {
-		featureGate     bool
+		featureGates    map[featuregate.Feature]bool
 		globalDefault   bool
 		root            *kueue.Cohort
 		wantEnabled     bool
 		wantMetricCount int
 	}{
 		"unset mode inherits enabled global default": {
-			featureGate: true, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: true, wantMetricCount: 1,
+			featureGates:  map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault: true,
+			root:          utiltestingapi.MakeCohort("root").Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 		"unset mode inherits disabled global default": {
-			featureGate: true, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").Obj(), wantEnabled: false, wantMetricCount: 0,
+			featureGates:  map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault: false,
+			root:          utiltestingapi.MakeCohort("root").Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"Enabled overrides disabled global default": {
-			featureGate: true, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: true, wantMetricCount: 1,
+			featureGates:  map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault: false,
+			root:          utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 		"Disabled overrides enabled global default": {
-			featureGate: true, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: false, wantMetricCount: 0,
+			featureGates:  map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault: true,
+			root:          utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"gate off ignores Enabled override": {
-			featureGate: false, globalDefault: false,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: false, wantMetricCount: 0,
+			globalDefault: false,
+			root:          utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(), wantEnabled: false, wantMetricCount: 0,
 		},
 		"gate off ignores Disabled override": {
-			featureGate: false, globalDefault: true,
-			root: utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: true, wantMetricCount: 1,
+			globalDefault: true,
+			root:          utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(), wantEnabled: true, wantMetricCount: 1,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.featureGate)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient(), WithFairSharing(tc.globalDefault))
 			for _, cohort := range []*kueue.Cohort{tc.root, utiltestingapi.MakeCohort("child").Parent("root").Obj(), utiltestingapi.MakeCohort("other").Obj()} {

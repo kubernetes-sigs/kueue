@@ -783,7 +783,7 @@ func TestCohortReconcilerExpirationTimeOnlyUpdateSkipsClusterQueueNotification(t
 func TestUpdateCohortStatusIfChanged(t *testing.T) {
 	cases := map[string]struct {
 		fairSharingEnabled      bool
-		rootFairSharingGate     bool
+		featureGates            map[featuregate.Feature]bool
 		cohort                  *kueue.Cohort
 		setupCache              func(ctx context.Context, t *testing.T, cache *schdcache.Cache)
 		cohortStatus            kueue.CohortStatus
@@ -793,17 +793,18 @@ func TestUpdateCohortStatusIfChanged(t *testing.T) {
 	}{
 		"fair sharing disabled and status unchanged": {},
 		"local opt in reports status with global disabled": {
-			rootFairSharingGate:     true,
+			featureGates:            map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
 			cohort:                  utiltestingapi.MakeCohort("cohort").FairSharingEnabled(true).Obj(),
 			wantCohortStatus:        kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{}},
 			wantStatusUpdates:       1,
 			wantWeightedShareMetric: new(0.0),
 		},
 		"local opt out clears status with global enabled": {
-			fairSharingEnabled: true, rootFairSharingGate: true,
-			cohort:            utiltestingapi.MakeCohort("cohort").FairSharingEnabled(false).Obj(),
-			cohortStatus:      kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{WeightedShare: 3}},
-			wantStatusUpdates: 1,
+			featureGates:       map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			fairSharingEnabled: true,
+			cohort:             utiltestingapi.MakeCohort("cohort").FairSharingEnabled(false).Obj(),
+			cohortStatus:       kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{WeightedShare: 3}},
+			wantStatusUpdates:  1,
 		},
 		"fair sharing disabled clears stale weighted share": {
 			cohortStatus:      kueue.CohortStatus{FairSharing: &kueue.FairSharingStatus{WeightedShare: 3}},
@@ -865,7 +866,7 @@ func TestUpdateCohortStatusIfChanged(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.rootFairSharingGate)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cohort := tc.cohort
 			if cohort == nil {

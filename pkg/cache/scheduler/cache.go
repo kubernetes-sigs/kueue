@@ -1152,7 +1152,7 @@ func (c *Cache) Usage(cqObj *kueue.ClusterQueue) (*ClusterQueueUsageStats, error
 		AdmittedWorkloads:  cq.admittedWorkloadsCount,
 	}
 
-	if stats.FairSharingEnabled {
+	if stats.FairSharingEnabled && (!cq.HasParent() || !hierarchy.HasCycle(cq.Parent())) {
 		drs := dominantResourceShare(cq)
 		stats.WeightedShare = drs.PreciseWeightedShare()
 		stats.ZeroWeightBorrows = drs.ZeroWeightBorrows()

@@ -32,6 +32,8 @@ type CohortFairSharingApplyConfiguration struct {
 	FairSharingApplyConfiguration `json:""`
 	// mode overrides the global FairSharing configuration for this root Cohort
 	// and all its descendants. When omitted, the global configuration is used.
+	// Possible values are Enabled (fair ordering and preemption for the whole
+	// tree) and Disabled (classical ordering and preemption for the whole tree).
 	// This field may only be set on a root Cohort. It is alpha-level and requires
 	// the RootCohortFairSharing feature gate. When the gate is disabled, existing
 	// values are ignored.

@@ -17,18 +17,24 @@ limitations under the License.
 package core
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -103,44 +109,44 @@ func TestRootCohortClusterQueueMetricCleanup(t *testing.T) {
 func TestRootCohortEventsEnqueueEmptyDescendants(t *testing.T) {
 	root := utiltestingapi.MakeCohort("root").FairSharingEnabled(true)
 	cases := map[string]struct {
-		featureGate bool
-		old         *kueue.Cohort
-		updated     *kueue.Cohort
-		wantQueued  []kueue.CohortReference
+		featureGates map[featuregate.Feature]bool
+		old          *kueue.Cohort
+		updated      *kueue.Cohort
+		wantQueued   []kueue.CohortReference
 	}{
 		"creating an explicit root queues its existing empty descendants": {
-			featureGate: true,
-			updated:     root.Clone().Obj(),
-			wantQueued:  []kueue.CohortReference{"root", "child", "grandchild"},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			updated:      root.Clone().Obj(),
+			wantQueued:   []kueue.CohortReference{"root", "child", "grandchild"},
 		},
 		"changing root mode queues empty descendants": {
-			featureGate: true,
-			old:         root.Clone().Obj(),
-			updated:     root.Clone().FairSharingEnabled(false).Obj(),
-			wantQueued:  []kueue.CohortReference{"root", "child", "grandchild"},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          root.Clone().Obj(),
+			updated:      root.Clone().FairSharingEnabled(false).Obj(),
+			wantQueued:   []kueue.CohortReference{"root", "child", "grandchild"},
 		},
 		"removing an override queues empty descendants": {
-			featureGate: true,
-			old:         root.Clone().Obj(),
-			updated:     utiltestingapi.MakeCohort("root").Obj(),
-			wantQueued:  []kueue.CohortReference{"root", "child", "grandchild"},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          root.Clone().Obj(),
+			updated:      utiltestingapi.MakeCohort("root").Obj(),
+			wantQueued:   []kueue.CohortReference{"root", "child", "grandchild"},
 		},
 		"moving a subtree queues empty descendants": {
-			featureGate: true,
-			old:         root.Clone().Obj(),
-			updated:     utiltestingapi.MakeCohort("root").Parent("other").Obj(),
-			wantQueued:  []kueue.CohortReference{"root", "child", "grandchild"},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          root.Clone().Obj(),
+			updated:      utiltestingapi.MakeCohort("root").Parent("other").Obj(),
+			wantQueued:   []kueue.CohortReference{"root", "child", "grandchild"},
 		},
 		"deleting a root queues descendants under its implicit replacement": {
-			featureGate: true,
-			old:         root.Clone().Obj(),
-			wantQueued:  []kueue.CohortReference{"root", "child", "grandchild"},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          root.Clone().Obj(),
+			wantQueued:   []kueue.CohortReference{"root", "child", "grandchild"},
 		},
 		"a status update does not start another notification cycle": {
-			featureGate: true,
-			old:         root.Clone().Obj(),
-			updated:     root.Clone().Condition(kueue.EffectiveQuotaActive, metav1.ConditionTrue, kueue.EffectiveQuotaActiveReasonIssued, "").Obj(),
-			wantQueued:  nil,
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          root.Clone().Obj(),
+			updated:      root.Clone().Condition(kueue.EffectiveQuotaActive, metav1.ConditionTrue, kueue.EffectiveQuotaActiveReasonIssued, "").Obj(),
+			wantQueued:   nil,
 		},
 		"gate off keeps create notifications local": {
 			updated:    root.Clone().Obj(),
@@ -158,7 +164,7 @@ func TestRootCohortEventsEnqueueEmptyDescendants(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.featureGate)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cl := utiltesting.NewFakeClient()
 			cache := schdcache.New(cl)
@@ -207,6 +213,118 @@ func TestRootCohortEventsEnqueueEmptyDescendants(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantQueued, got, cmpopts.SortSlices(func(a, b kueue.CohortReference) bool { return a < b })); diff != "" {
 				t.Errorf("queued Cohorts (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRootCohortFairSharingCycleStatus(t *testing.T) {
+	cases := map[string]struct {
+		featureGates                 map[featuregate.Feature]bool
+		globalDefault                bool
+		wantUsageEnabled             bool
+		wantInitialZeroWeightBorrows bool
+		wantFairSharing              *kueue.FairSharingStatus
+		wantMetricCount              int
+	}{
+		"gate off preserves enabled global status in a cycle": {
+			globalDefault:                true,
+			wantInitialZeroWeightBorrows: true,
+			wantUsageEnabled:             true,
+			wantFairSharing:              &kueue.FairSharingStatus{},
+			wantMetricCount:              1,
+		},
+		"gate off preserves disabled global status in a cycle": {
+			globalDefault:                false,
+			wantInitialZeroWeightBorrows: false,
+			wantUsageEnabled:             false,
+			wantFairSharing:              nil,
+			wantMetricCount:              0,
+		},
+		"gate on disables fair sharing in a cycle with global enabled": {
+			featureGates:                 map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault:                true,
+			wantInitialZeroWeightBorrows: true,
+			wantUsageEnabled:             false,
+			wantFairSharing:              nil,
+			wantMetricCount:              0,
+		},
+		"gate on disables fair sharing in a cycle with global disabled": {
+			featureGates:                 map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			globalDefault:                false,
+			wantInitialZeroWeightBorrows: false,
+			wantUsageEnabled:             false,
+			wantFairSharing:              nil,
+			wantMetricCount:              0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, log := utiltesting.ContextWithLog(t)
+			root := utiltestingapi.MakeCohort("cycle-root").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj())
+			cq := utiltestingapi.MakeClusterQueue("cycle-cq").Cohort("cycle-root").FairWeight(resource.MustParse("0")).ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(cq, utiltesting.MakeNamespaceWrapper("default").Obj()).
+				WithStatusSubresource(cq).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				Build()
+			cache := schdcache.New(cl, schdcache.WithFairSharing(tc.globalDefault))
+			metrics.ClearClusterQueueResourceMetrics(cq.Name)
+			t.Cleanup(func() { metrics.ClearClusterQueueResourceMetrics(cq.Name) })
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+			for _, cohort := range []*kueue.Cohort{root.Clone().Obj(), utiltestingapi.MakeCohort("cycle-child").Parent("cycle-root").Obj()} {
+				if err := cache.AddOrUpdateCohort(cohort); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			queues := qcache.NewManagerForUnitTests(cl, cache)
+			if err := queues.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatal(err)
+			}
+			// Borrowing with zero weight would produce an infinite share if
+			// Usage calculated DRS after the hierarchy becomes cyclic.
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			wl := utiltestingapi.MakeWorkload("cycle-wl", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("cycle-cq", "default", now).Obj()
+			if !cache.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("adding reserved workload")
+			}
+			initialUsage, err := cache.Usage(cq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.wantInitialZeroWeightBorrows, initialUsage.ZeroWeightBorrows); diff != "" {
+				t.Fatalf("initial zero-weight borrowing fixture (-want,+got):\n%s", diff)
+			}
+			if err := cache.AddOrUpdateCohort(root.Clone().Parent("cycle-child").Obj()); !errors.Is(err, schdcache.ErrCohortHasCycle) {
+				t.Fatalf("expected cyclic hierarchy, got %v", err)
+			}
+			usage, err := cache.Usage(cq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantUsage := &schdcache.ClusterQueueUsageStats{FairSharingEnabled: tc.wantUsageEnabled}
+			if diff := cmp.Diff(
+				wantUsage,
+				usage,
+				cmpopts.IgnoreFields(schdcache.ClusterQueueUsageStats{}, "ReservedResources", "ReservingWorkloads", "AdmittedResources", "AdmittedWorkloads"),
+			); diff != "" {
+				t.Errorf("cycle usage policy and DRS (-want,+got):\n%s", diff)
+			}
+			reconciler := NewClusterQueueReconciler(cl, queues, cache, WithFairSharing(tc.globalDefault), WithReportResourceMetrics(true))
+			if _, err := reconciler.updateCqStatusIfChanged(ctx, cq, metav1.ConditionFalse, kueue.ClusterQueueActiveReasonCohortCycleDetected, "Cohort contains a cycle"); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.wantFairSharing, cq.Status.FairSharing); diff != "" {
+				t.Errorf("cycle status (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantMetricCount, len(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueWeightedShare, map[string]string{"cluster_queue": cq.Name}))); diff != "" {
+				t.Errorf("cycle metric count (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -47,6 +47,7 @@ var _ = ginkgo.Describe("Cohort root Fair Sharing schema", ginkgo.Label("feature
 	},
 		ginkgo.Entry("an Enabled root is valid", utiltestingapi.MakeCohort("placement").FairSharingEnabled(true).Obj(), gomega.Succeed()),
 		ginkgo.Entry("a Disabled root is valid", utiltestingapi.MakeCohort("placement").FairSharingEnabled(false).Obj(), gomega.Succeed()),
+		ginkgo.Entry("an unknown mode is invalid", utiltestingapi.MakeCohort("placement").FairSharingMode("Unknown").Obj(), utiltesting.BeInvalidError()),
 		ginkgo.Entry("an inheriting child is valid", utiltestingapi.MakeCohort("placement").Parent("parent").Obj(), gomega.Succeed()),
 		ginkgo.Entry("a child with only a fair-sharing weight is valid", utiltestingapi.MakeCohort("placement").Parent("parent").FairWeight(resource.MustParse("2")).Obj(), gomega.Succeed()),
 		ginkgo.Entry("a child cannot enable Fair Sharing", utiltestingapi.MakeCohort("placement").Parent("parent").FairSharingEnabled(true).Obj(), utiltesting.BeInvalidError()),
@@ -62,6 +63,10 @@ var _ = ginkgo.Describe("Cohort root Fair Sharing schema", ginkgo.Label("feature
 		cohort.Spec = updated.Spec
 		gomega.Expect(k8sClient.Patch(ctx, cohort, client.MergeFrom(before))).To(matcher)
 	},
+		ginkgo.Entry("changing a root to an unknown mode is invalid",
+			utiltestingapi.MakeCohort("placement").FairSharingEnabled(true).Obj(),
+			utiltestingapi.MakeCohort("placement").FairSharingMode("Unknown").Obj(),
+			utiltesting.BeInvalidError()),
 		ginkgo.Entry("moving a configured root is invalid",
 			utiltestingapi.MakeCohort("placement").FairSharingEnabled(true).Obj(),
 			utiltestingapi.MakeCohort("placement").Parent("parent").FairSharingEnabled(true).Obj(),

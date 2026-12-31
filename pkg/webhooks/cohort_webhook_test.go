@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -63,45 +64,27 @@ func TestValidateCohort(t *testing.T) {
 func TestRootCohortFairSharingValidation(t *testing.T) {
 	modePath := field.NewPath("spec", "fairSharing", "mode")
 	cases := map[string]struct {
-		featureGate bool
-		old         *kueue.Cohort
-		cohort      *kueue.Cohort
-		wantErr     field.ErrorList
+		featureGates map[featuregate.Feature]bool
+		old          *kueue.Cohort
+		cohort       *kueue.Cohort
+		wantErr      field.ErrorList
 	}{
 		"root enables fair sharing": {
-			featureGate: true,
-			cohort:      utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			cohort:       utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
 		},
 		"root disables fair sharing": {
-			featureGate: true,
-			cohort:      utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			cohort:       utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(),
 		},
 		"unconfigured child inherits the root": {
-			featureGate: true,
-			cohort:      utiltestingapi.MakeCohort("child").Parent("root").Obj(),
-		},
-		"child cannot override the root": {
-			featureGate: true,
-			cohort:      utiltestingapi.MakeCohort("child").Parent("root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(),
-			wantErr:     field.ErrorList{field.Forbidden(modePath, "may only be set on a root Cohort")},
-		},
-		"moving a configured root requires removing its override": {
-			featureGate: true,
-			old:         utiltestingapi.MakeCohort("child").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
-			cohort:      utiltestingapi.MakeCohort("child").Parent("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
-			wantErr:     field.ErrorList{field.Forbidden(modePath, "may only be set on a root Cohort")},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			cohort:       utiltestingapi.MakeCohort("child").Parent("root").Obj(),
 		},
 		"root can move after removing its override": {
-			featureGate: true,
-			old:         utiltestingapi.MakeCohort("child").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
-			cohort:      utiltestingapi.MakeCohort("child").Parent("root").Obj(),
-		},
-		"unknown mode is rejected": {
-			featureGate: true,
-			cohort:      utiltestingapi.MakeCohort("root").FairSharingMode("Unknown").Obj(),
-			wantErr: field.ErrorList{
-				field.NotSupported(modePath, kueue.CohortFairSharingMode("Unknown"), []kueue.CohortFairSharingMode{kueue.CohortFairSharingEnabled, kueue.CohortFairSharingDisabled}),
-			},
+			featureGates: map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			old:          utiltestingapi.MakeCohort("child").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
+			cohort:       utiltestingapi.MakeCohort("child").Parent("root").Obj(),
 		},
 		"gate off rejects a new override": {
 			cohort:  utiltestingapi.MakeCohort("root").FairSharingMode(kueue.CohortFairSharingEnabled).Obj(),
@@ -128,7 +111,7 @@ func TestRootCohortFairSharingValidation(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.RootCohortFairSharing, tc.featureGate)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			wh := &CohortWebhook{}
 			var gotErr error
