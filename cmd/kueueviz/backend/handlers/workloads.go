@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -64,6 +65,9 @@ func (h *Handlers) WorkloadDetailsWebSocketHandler() gin.HandlerFunc {
 	}
 }
 
+// Pod counts are optional; don't delay workload rows indefinitely on a cold pod informer.
+const podCountTimeout = 2 * time.Second
+
 type workloadsResponse struct {
 	PodCountsOmitted       bool                `json:"podCountsOmitted,omitempty"`
 	Workloads              *kueue.WorkloadList `json:"workloads"`
@@ -92,7 +96,9 @@ func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identit
 		}
 		if !havePods {
 			var err error
-			pods, result.PodCountsOmitted, err = fetchNamespacePods(ctx, h, identity, namespace, isPodUnschedulable)
+			podCtx, cancel := context.WithTimeout(ctx, podCountTimeout)
+			pods, result.PodCountsOmitted, err = fetchNamespacePods(podCtx, h, identity, namespace, isPodUnschedulable)
+			cancel()
 			if err != nil || result.PodCountsOmitted {
 				result.PodCountsOmitted = true
 				break

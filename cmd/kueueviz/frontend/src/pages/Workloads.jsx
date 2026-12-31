@@ -38,6 +38,7 @@ import "react-toastify/dist/ReactToastify.css";
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
+import WebSocketSubscription from "../components/WebSocketSubscription";
 import UnschedulablePodStatus from "../components/UnschedulablePodStatus";
 import ViewYamlButton from "../components/ViewYamlButton";
 import {
@@ -50,6 +51,7 @@ import { WorkloadConditionType } from "../types";
 
 const Workloads = () => {
   const [selectedNamespace, setSelectedNamespace] = useState("");
+  const [snapshot, setSnapshot] = useState(null);
 
   // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
@@ -61,13 +63,14 @@ const Workloads = () => {
   const workloadsUrl = selectedNamespace
     ? `/ws/workloads?${new URLSearchParams({ includePodCounts: "true", namespace: selectedNamespace })}`
     : "/ws/workloads";
-  const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
+  const current = snapshot?.url === workloadsUrl ? snapshot : null;
+  const workloadsData = current?.data ?? null;
 
   const workloads = React.useMemo(() => {
     return workloadsData?.workloads?.items || [];
   }, [workloadsData]);
 
-  const error = workloadsError || namespacesError;
+  const error = current?.error || namespacesError;
 
   // Group workloads by namespace
   const workloadsByNamespace = workloads.reduce((acc, workload) => {
@@ -81,6 +84,7 @@ const Workloads = () => {
 
   return (
     <Paper className="parentContainer">
+      <WebSocketSubscription key={workloadsUrl} url={workloadsUrl} onSnapshot={setSnapshot} />
       {/* Display a table with workload details */}
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Workloads
@@ -92,7 +96,10 @@ const Workloads = () => {
         <Select
           labelId="namespace-select-label"
           value={selectedNamespace}
-          onChange={(e) => setSelectedNamespace(e.target.value)}
+          onChange={(e) => {
+            setSnapshot(null);
+            setSelectedNamespace(e.target.value);
+          }}
           label="Filter by Namespace"
         >
           <MenuItem value="">All Namespaces</MenuItem>

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -78,66 +79,89 @@ func TestFetchWorkloadPodCounts(t *testing.T) {
 	gated.Name, gated.Status.Conditions[0].Reason = "gated", "SchedulingGated"
 	second := blocked.DeepCopy()
 	second.Name = "second"
-	client := &fakeDashboardClient{workloads: []kueue.Workload{job, group, hidden, done, pending},
-		pods: []corev1.Pod{blocked, *grouped, *second, *running, *gated}}
-	h := New(client, nil, authorizerFunc(func(a authorizationv1.ResourceAttributes) (bool, error) {
-		return a.Verb == "list" && a.Resource == "pods" && a.Namespace == "allowed", nil
-	}))
-	legacy, err := h.fetchWorkloads(t.Context(), "", middleware.Identity{}, false)
-	if err != nil || len(legacy.UnschedulablePodCounts) != 0 || len(client.podListCallsByNamespace) != 0 {
-		t.Fatalf("without opt-in: response %v, lists %v, err %v", legacy, client.podListCallsByNamespace, err)
+	all := []kueue.Workload{job, group, hidden, done, pending}
+	allowed := &kueue.WorkloadList{Items: []kueue.Workload{job, group, done, pending}}
+	pods := []corev1.Pod{blocked, *grouped, *second, *running, *gated}
+	tests := map[string]struct {
+		namespace     string
+		includeCounts bool
+		pods          []corev1.Pod
+		want          workloadsResponse
+		wantPodLists  map[string]int
+	}{
+		"counts not requested in an allowed namespace": {
+			namespace: "allowed", pods: pods,
+			want: workloadsResponse{Workloads: allowed},
+		},
+		"all namespaces never lists pods": {
+			includeCounts: true, pods: pods,
+			want: workloadsResponse{Workloads: &kueue.WorkloadList{Items: all}},
+		},
+		"denied namespace omits counts": {
+			namespace: "denied", includeCounts: true, pods: pods,
+			want: workloadsResponse{Workloads: &kueue.WorkloadList{Items: []kueue.Workload{hidden}}, PodCountsOmitted: true},
+		},
+		"counts only blocked pods for admitted unfinished workloads": {
+			namespace: "allowed", includeCounts: true, pods: pods,
+			want:         workloadsResponse{Workloads: allowed, UnschedulablePodCounts: map[types.UID]int{job.UID: 2, group.UID: 1}},
+			wantPodLists: map[string]int{"allowed": 1},
+		},
+		"no unschedulable pods is an available zero count": {
+			namespace: "allowed", includeCounts: true, pods: []corev1.Pod{*running, *gated},
+			want:         workloadsResponse{Workloads: allowed},
+			wantPodLists: map[string]int{"allowed": 1},
+		},
 	}
-	all, err := h.fetchWorkloads(t.Context(), "", middleware.Identity{}, true)
-	if err != nil || len(all.Workloads.Items) != 5 || len(client.podListCallsByNamespace) != 0 {
-		t.Fatalf("all namespaces: response %v, lists %v, err %v", all, client.podListCallsByNamespace, err)
-	}
-	denied, err := h.fetchWorkloads(t.Context(), "denied", middleware.Identity{}, true)
-	if err != nil || !denied.PodCountsOmitted || len(denied.Workloads.Items) != 1 || len(client.podListCallsByNamespace) != 0 {
-		t.Fatalf("denied: response %v, lists %v, err %v", denied, client.podListCallsByNamespace, err)
-	}
-	got, err := h.fetchWorkloads(t.Context(), "allowed", middleware.Identity{}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if diff := cmp.Diff(map[types.UID]int{job.UID: 2, group.UID: 1}, got.UnschedulablePodCounts); diff != "" {
-		t.Errorf("counts (-want,+got):\n%s", diff)
-	}
-	if n := len(got.Workloads.Items); n != 4 {
-		t.Errorf("got %d workloads, want %d including workloads with no visible pods", n, 4)
-	}
-	if diff := cmp.Diff(map[string]int{"allowed": 1}, client.podListCallsByNamespace); diff != "" {
-		t.Errorf("pod lists (-want,+got):\n%s", diff)
-	}
-
-	for i := range client.pods {
-		client.pods[i].Status.Phase = corev1.PodRunning
-	}
-	got, err = h.fetchWorkloads(t.Context(), "allowed", middleware.Identity{}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.UnschedulablePodCounts) != 0 {
-		t.Errorf("pods are now running, but counts remain: %v", got.UnschedulablePodCounts)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeDashboardClient{workloads: all, pods: tc.pods}
+			h := New(client, nil, authorizerFunc(func(a authorizationv1.ResourceAttributes) (bool, error) {
+				return a.Verb == "list" && a.Resource == "pods" && a.Namespace == "allowed", nil
+			}))
+			got, err := h.fetchWorkloads(t.Context(), tc.namespace, middleware.Identity{}, tc.includeCounts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(&tc.want, got); diff != "" {
+				t.Errorf("workloads response (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantPodLists, client.podListCallsByNamespace); diff != "" {
+				t.Errorf("pod lists (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 
-func TestWorkloadRemainsVisibleWhenPodListIsForbidden(t *testing.T) {
+func TestWorkloadRemainsVisibleWhenPodListIsUnavailable(t *testing.T) {
 	wl := makeWorkloadObj("ns", "train", "training", metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue})
-	h := New(newFakeClient(t, &interceptor.Funcs{
-		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-			if _, ok := list.(*corev1.PodList); ok {
-				return apierrors.NewForbidden(PodsGVR().GroupResource(), "", errors.New("pod list denied"))
-			}
-			return c.List(ctx, list, opts...)
-		},
-	}, wl), nil, nil)
+	for name, blocked := range map[string]bool{"forbidden": false, "cache cannot sync": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := New(newFakeClient(t, &interceptor.Funcs{
+					List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+						if _, ok := list.(*corev1.PodList); !ok {
+							return c.List(ctx, list, opts...)
+						}
+						if !blocked {
+							return apierrors.NewForbidden(PodsGVR().GroupResource(), "", errors.New("pod list denied"))
+						}
+						if _, bounded := ctx.Deadline(); !bounded {
+							t.Fatal("optional pod list has no deadline")
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				}, wl), nil, nil)
 
-	got, err := h.fetchWorkloads(t.Context(), wl.Namespace, middleware.Identity{}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Workloads.Items) != 1 || got.Workloads.Items[0].Name != wl.Name || len(got.UnschedulablePodCounts) != 0 || !got.PodCountsOmitted {
-		t.Errorf("want workload %q with no pod count, got %+v", wl.Name, got)
+				got, err := h.fetchWorkloads(t.Context(), wl.Namespace, middleware.Identity{}, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got.Workloads.Items) != 1 || got.Workloads.Items[0].Name != wl.Name || len(got.UnschedulablePodCounts) != 0 || !got.PodCountsOmitted {
+					t.Errorf("want workload %q with omitted pod counts, got %+v", wl.Name, got)
+				}
+			})
+		})
 	}
 }
 

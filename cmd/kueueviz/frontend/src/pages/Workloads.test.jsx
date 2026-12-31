@@ -18,6 +18,8 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { MemoryRouter } from "react-router-dom";
 import Workloads from "./Workloads";
 import useWebSocket from "../hooks/useWebSocket";
 import { mockWebSocket, renderWithRouter } from "../testing/helpers";
@@ -155,6 +157,40 @@ describe("Workloads", () => {
     fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
     expect(screen.getByRole("cell", { name: status })).toBeVisible();
     expect(!!screen.queryByText(/Pod scheduling counts are unavailable/)).toBe(omitted);
+  });
+
+  it("clears the old namespace's omission notice while the next request loads or fails", () => {
+    const responses = {
+      "/ws/namespaces": namespaceList,
+      "/ws/workloads?includePodCounts=true&namespace=ns-1": {
+        data: { workloads: { items: [wl("ns-1", "train")] }, podCountsOmitted: true },
+      },
+    };
+    vi.mocked(useWebSocket).mockImplementation(function useRetainedResponse(url) {
+      const [previous, setPrevious] = useState(null);
+      const data = responses[url]?.data ?? previous;
+      if (data !== previous) setPrevious(data);
+      return { data, error: responses[url]?.error ?? null };
+    });
+    const { rerender } = renderWithRouter(<Workloads />);
+    fireEvent.mouseDown(screen.getByRole("combobox"));
+    fireEvent.click(screen.getByRole("option", { name: "ns-1" }));
+    expect(screen.getByText(/Pod scheduling counts are unavailable/)).toBeVisible();
+
+    fireEvent.mouseDown(screen.getByRole("combobox"));
+    fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
+    expect(screen.queryByText(/Pod scheduling counts are unavailable/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "train" })).not.toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeVisible();
+
+    responses["/ws/workloads?includePodCounts=true&namespace=ns-2"] = { error: "workloads failed" };
+    rerender(
+      <MemoryRouter>
+        <Workloads />
+      </MemoryRouter>
+    );
+    expect(screen.getByText("workloads failed")).toBeVisible();
+    expect(screen.queryByText(/Pod scheduling counts are unavailable/)).not.toBeInTheDocument();
   });
 
   it('shows "No" and "N/A" for a workload that was not preempted', () => {
