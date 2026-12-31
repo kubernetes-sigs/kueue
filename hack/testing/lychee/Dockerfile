@@ -1,1 +1,1 @@
-FROM lycheeverse/lychee:0.24.2
+FROM lycheeverse/lychee:0.25.0
