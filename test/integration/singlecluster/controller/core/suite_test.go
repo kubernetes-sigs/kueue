@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -137,6 +138,7 @@ func managerAndControllerSetup(
 		customMetricLabels = customLabels
 
 		cacheOpts := []schdcache.Option{
+			schdcache.WithFairSharing(fairsharing.Enabled(controllersCfg.FairSharing)),
 			schdcache.WithResourceMetrics(controllersCfg.Metrics.EnableClusterQueueResources),
 			schdcache.WithRoleTracker(opts.roleTracker),
 			schdcache.WithLocalQueueMetrics(lqMetrics),
@@ -177,6 +179,7 @@ func managerAndControllerSetup(
 				cCache,
 				mgr.GetClient(),
 				mgr.GetEventRecorder(constants.AdmissionName),
+				scheduler.WithFairSharing(controllersCfg.FairSharing),
 				scheduler.WithPreemptionExpectations(preemptionExpectations),
 				scheduler.WithCustomLabels(customLabels),
 			)
