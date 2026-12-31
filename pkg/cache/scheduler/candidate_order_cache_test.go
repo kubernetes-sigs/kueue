@@ -330,31 +330,20 @@ func TestEvictedPrefixLen(t *testing.T) {
 	}
 }
 
-// phaseEntryWorkload builds a workload that partial preemption may shrink
-// when shrinkable is true, and whose eviction is already in progress when
-// evicted is true.
-func phaseEntryWorkload(t *testing.T, name string, evicted, shrinkable bool) *workload.Info {
-	t.Helper()
-	_, log := utiltesting.ContextWithLog(t)
-	podSet := utiltestingapi.MakePodSet("main", 2)
-	wl := utiltestingapi.MakeWorkload(name, "ns")
-	if shrinkable {
-		podSet = podSet.PartialPreemptionMinRetainedCount(1)
-		wl = wl.Annotation(constants.PartialPreemptionAnnotation, "true")
-	}
-	wl = wl.PodSets(*podSet.Obj())
-	if evicted {
-		wl = wl.EvictedAt(time.Now())
-	}
-	return workload.NewInfo(log, wl.Obj())
-}
-
-// TestBuildCandidateOrderEntryPhases covers the candidates of the phases of
-// the shrink pass, which the entry computes once per scheduling cycle.
 func TestBuildCandidateOrderEntryPhases(t *testing.T) {
-	evicted := phaseEntryWorkload(t, "a-evicted", true, false)
-	shrinkable := phaseEntryWorkload(t, "b-shrinkable", false, true)
-	fixed := phaseEntryWorkload(t, "c-fixed", false, false)
+	_, log := utiltesting.ContextWithLog(t)
+	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).
+		EvictedAt(time.Now()).Obj())
+	partial := workload.NewInfo(log, utiltestingapi.MakeWorkload("b-partial", "ns").
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).PartialPreemptionMinRetainedCount(1).Obj()).Obj())
+	workload.SetPartiallyPreemptedCondition(partial.Obj, time.Now(), true, "test", "")
+	shrinkable := workload.NewInfo(log, utiltestingapi.MakeWorkload("b-shrinkable", "ns").
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).PartialPreemptionMinRetainedCount(1).Obj()).Obj())
+	fixed := workload.NewInfo(log, utiltestingapi.MakeWorkload("c-fixed", "ns").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).Obj())
 
 	cases := map[string]struct {
 		partialPreemption     bool
@@ -371,11 +360,11 @@ func TestBuildCandidateOrderEntryPhases(t *testing.T) {
 			partialPreemption: true,
 			workloads:         []*workload.Info{fixed},
 		},
-		"the candidates of PhaseInProgress are the ones of PhaseShrink": {
+		"the in-progress candidates are in both phases, the shrinkable ones only in PhaseShrink": {
 			partialPreemption:     true,
-			workloads:             []*workload.Info{evicted, shrinkable, fixed},
-			wantInProgress:        []string{"a-evicted"},
-			wantShrink:            []string{"a-evicted", "b-shrinkable"},
+			workloads:             []*workload.Info{evicted, partial, shrinkable, fixed},
+			wantInProgress:        []string{"a-evicted", "b-partial"},
+			wantShrink:            []string{"a-evicted", "b-partial", "b-shrinkable"},
 			wantInProgressEvicted: 1,
 			wantShrinkEvicted:     1,
 		},

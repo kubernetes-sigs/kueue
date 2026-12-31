@@ -23,12 +23,11 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	corev1 "k8s.io/api/core/v1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
-
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -82,56 +81,6 @@ func segmentBucket(sortedWorkloads []*workload.Info, advantage bool) *bucket {
 	return b
 }
 
-// fixedCandidate builds a candidate of the preemptor ClusterQueue that partial
-// preemption may not shrink.
-func fixedCandidate(t *testing.T, name string) *workload.Info {
-	return newCandidate(t, name, false)
-}
-
-// shrinkableCandidate builds a candidate of the preemptor ClusterQueue that
-// partial preemption may shrink.
-func shrinkableCandidate(t *testing.T, name string) *workload.Info {
-	return newCandidate(t, name, true)
-}
-
-// pendingPartiallyPreemptedCandidate builds a shrinkable candidate whose
-// partial preemption is already in progress.
-func pendingPartiallyPreemptedCandidate(t *testing.T, name string) *workload.Info {
-	info := newCandidate(t, name, true)
-	workload.SetPartiallyPreemptedCondition(info.Obj, time.Now(), true, "test", "")
-	return info
-}
-
-// evictedCandidate builds a candidate whose eviction is already in progress.
-func evictedCandidate(t *testing.T, name string) *workload.Info {
-	info := newCandidate(t, name, false)
-	workload.SetEvictedCondition(info.Obj, time.Now(), "test", "")
-	return info
-}
-
-// newCandidate builds a candidate of the preemptor ClusterQueue that partial
-// preemption may shrink when shrinkable is true.
-func newCandidate(t *testing.T, name string, shrinkable bool) *workload.Info {
-	t.Helper()
-	_, log := utiltesting.ContextWithLog(t)
-	podSet := utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1")
-	wl := utiltestingapi.MakeWorkload(name, "ns").Priority(1)
-	if shrinkable {
-		podSet = podSet.PartialPreemptionMinRetainedCount(1)
-		wl = wl.Annotation(constants.PartialPreemptionAnnotation, "true")
-	}
-	wl = wl.PodSets(*podSet.Obj())
-	info := workload.NewInfo(log, wl.Obj())
-	info.ClusterQueue = preemptorCQName
-	// Stamp the flavor so that the candidate uses the contested resources.
-	for i := range info.TotalRequests {
-		info.TotalRequests[i].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{
-			corev1.ResourceCPU: testFlavor,
-		}
-	}
-	return info
-}
-
 // drainPhase returns the names of the candidates of a phase, and the rank of
 // every one of them.
 func drainPhase(it CandidateIterator, phase Phase, borrow bool) (names []string, ranks []int) {
@@ -147,10 +96,35 @@ func drainPhase(it CandidateIterator, phase Phase, borrow bool) (names []string,
 
 func TestPhaseRanks(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
-	evicted := evictedCandidate(t, "a-evicted")
-	partial := pendingPartiallyPreemptedCandidate(t, "b-partial")
-	shrinkable := shrinkableCandidate(t, "c-shrinkable")
-	fixed := fixedCandidate(t, "d-fixed")
+	_, log := utiltesting.ContextWithLog(t)
+	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	evicted.ClusterQueue = preemptorCQName
+	evicted.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetEvictedCondition(evicted.Obj, time.Now(), "test", "")
+	partial := workload.NewInfo(log, utiltestingapi.MakeWorkload("b-partial", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	partial.ClusterQueue = preemptorCQName
+	partial.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetPartiallyPreemptedCondition(partial.Obj, time.Now(), true, "test", "")
+	shrinkable := workload.NewInfo(log, utiltestingapi.MakeWorkload("c-shrinkable", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	shrinkable.ClusterQueue = preemptorCQName
+	shrinkable.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	fixed := workload.NewInfo(log, utiltestingapi.MakeWorkload("d-fixed", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	fixed.ClusterQueue = preemptorCQName
+	fixed.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
 
 	cases := map[string]struct {
 		candidates     []*candidateElem
@@ -189,12 +163,40 @@ func TestPhaseRanks(t *testing.T) {
 func TestCandidateIteratorPhases(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 	ctx := preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyNever, nil)
-	// The candidates in the order of the iterator: the evicted ones first.
+	_, log := utiltesting.ContextWithLog(t)
+	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	evicted.ClusterQueue = preemptorCQName
+	evicted.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetEvictedCondition(evicted.Obj, time.Now(), "test", "")
+	partial := workload.NewInfo(log, utiltestingapi.MakeWorkload("b-partial", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	partial.ClusterQueue = preemptorCQName
+	partial.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetPartiallyPreemptedCondition(partial.Obj, time.Now(), true, "test", "")
+	shrinkable := workload.NewInfo(log, utiltestingapi.MakeWorkload("c-shrinkable", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	shrinkable.ClusterQueue = preemptorCQName
+	shrinkable.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	fixed := workload.NewInfo(log, utiltestingapi.MakeWorkload("d-fixed", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	fixed.ClusterQueue = preemptorCQName
+	fixed.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
 	candidates := []*candidateElem{
-		{wl: evictedCandidate(t, "a-evicted"), preemptionVariant: WithinCQ},
-		{wl: pendingPartiallyPreemptedCandidate(t, "b-partial"), preemptionVariant: WithinCQ},
-		{wl: shrinkableCandidate(t, "c-shrinkable"), preemptionVariant: WithinCQ},
-		{wl: fixedCandidate(t, "d-fixed"), preemptionVariant: WithinCQ},
+		{wl: evicted, preemptionVariant: WithinCQ},
+		{wl: partial, preemptionVariant: WithinCQ},
+		{wl: shrinkable, preemptionVariant: WithinCQ},
+		{wl: fixed, preemptionVariant: WithinCQ},
 	}
 	it := &candidateIterator{candidates: candidates, hierarchicalReclaimCtx: ctx}
 	it.runs[PhaseInProgress].ranks, it.runs[PhaseShrink].ranks = phaseRanks(candidates)
@@ -204,19 +206,19 @@ func TestCandidateIteratorPhases(t *testing.T) {
 	it.borrowCandidates = borrowCandidates
 	it.runs[PhaseInProgress].borrowRanks, it.runs[PhaseShrink].borrowRanks = phaseRanks(borrowCandidates)
 
-	for _, tc := range []struct {
-		name      string
+	cases := map[string]struct {
 		phase     Phase
 		borrow    bool
 		want      []string
 		wantRanks []int
 	}{
-		{name: "PhaseInProgress", phase: PhaseInProgress, want: []string{"a-evicted", "b-partial"}, wantRanks: []int{0, 1}},
-		{name: "PhaseShrink", phase: PhaseShrink, want: []string{"a-evicted", "b-partial", "c-shrinkable"}, wantRanks: []int{0, 1, 2}},
-		{name: "PhaseEviction", phase: PhaseEviction, want: []string{"a-evicted", "b-partial", "c-shrinkable", "d-fixed"}, wantRanks: []int{0, 1, 2, 3}},
-		{name: "a borrow run walks the borrow ranks", phase: PhaseShrink, borrow: true, want: []string{"c-shrinkable"}, wantRanks: []int{1}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		"PhaseInProgress":                     {phase: PhaseInProgress, want: []string{"a-evicted", "b-partial"}, wantRanks: []int{0, 1}},
+		"PhaseShrink":                         {phase: PhaseShrink, want: []string{"a-evicted", "b-partial", "c-shrinkable"}, wantRanks: []int{0, 1, 2}},
+		"PhaseEviction":                       {phase: PhaseEviction, want: []string{"a-evicted", "b-partial", "c-shrinkable", "d-fixed"}, wantRanks: []int{0, 1, 2, 3}},
+		"a borrow run walks the borrow ranks": {phase: PhaseShrink, borrow: true, want: []string{"c-shrinkable"}, wantRanks: []int{1}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			it.Reset(tc.phase)
 			got, ranks := drainPhase(it, tc.phase, tc.borrow)
 			if !slices.Equal(got, tc.want) {
@@ -245,10 +247,35 @@ func TestCandidateIteratorPhases(t *testing.T) {
 func TestCacheCandidateIteratorPhases(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 	ctx := preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyNever, nil)
-	evicted := evictedCandidate(t, "a-evicted")
-	partial := pendingPartiallyPreemptedCandidate(t, "b-partial")
-	shrinkable := shrinkableCandidate(t, "c-shrinkable")
-	fixed := fixedCandidate(t, "d-fixed")
+	_, log := utiltesting.ContextWithLog(t)
+	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	evicted.ClusterQueue = preemptorCQName
+	evicted.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetEvictedCondition(evicted.Obj, time.Now(), "test", "")
+	partial := workload.NewInfo(log, utiltestingapi.MakeWorkload("b-partial", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	partial.ClusterQueue = preemptorCQName
+	partial.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetPartiallyPreemptedCondition(partial.Obj, time.Now(), true, "test", "")
+	shrinkable := workload.NewInfo(log, utiltestingapi.MakeWorkload("c-shrinkable", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	shrinkable.ClusterQueue = preemptorCQName
+	shrinkable.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	fixed := workload.NewInfo(log, utiltestingapi.MakeWorkload("d-fixed", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	fixed.ClusterQueue = preemptorCQName
+	fixed.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
 	all := []*workload.Info{evicted, partial, shrinkable, fixed}
 	cc := classifiedClusterQueue{cq: makeWorkloadCQ(all), isSameQueue: true}
 	// The segments of a phase: the evicted candidates of the first segment,
@@ -271,17 +298,17 @@ func TestCacheCandidateIteratorPhases(t *testing.T) {
 	}
 
 	// The rank of a candidate is the segment that offered it.
-	for _, tc := range []struct {
-		name      string
+	cases := map[string]struct {
 		phase     Phase
 		want      []string
 		wantRanks []int
 	}{
-		{name: "PhaseInProgress", phase: PhaseInProgress, want: []string{"a-evicted", "b-partial"}, wantRanks: []int{0, 3}},
-		{name: "PhaseShrink", phase: PhaseShrink, want: []string{"a-evicted", "b-partial", "c-shrinkable"}, wantRanks: []int{0, 3, 3}},
-		{name: "PhaseEviction", phase: PhaseEviction, want: []string{"a-evicted", "b-partial", "c-shrinkable", "d-fixed"}, wantRanks: []int{0, 3, 3, 3}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		"PhaseInProgress": {phase: PhaseInProgress, want: []string{"a-evicted", "b-partial"}, wantRanks: []int{0, 3}},
+		"PhaseShrink":     {phase: PhaseShrink, want: []string{"a-evicted", "b-partial", "c-shrinkable"}, wantRanks: []int{0, 3, 3}},
+		"PhaseEviction":   {phase: PhaseEviction, want: []string{"a-evicted", "b-partial", "c-shrinkable", "d-fixed"}, wantRanks: []int{0, 3, 3, 3}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			it.Reset(tc.phase)
 			got, ranks := drainPhase(it, tc.phase, false)
 			if !slices.Equal(got, tc.want) {
@@ -305,8 +332,21 @@ func TestCacheCandidateIteratorPhases(t *testing.T) {
 }
 
 func TestBuckets(t *testing.T) {
-	evicted := evictedCandidate(t, "a-evicted")
-	shrinkable := shrinkableCandidate(t, "c-shrinkable")
+	_, log := utiltesting.ContextWithLog(t)
+	evicted := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-evicted", "ns").
+		Priority(1).
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
+		Obj())
+	evicted.ClusterQueue = preemptorCQName
+	evicted.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
+	workload.SetEvictedCondition(evicted.Obj, time.Now(), "test", "")
+	shrinkable := workload.NewInfo(log, utiltestingapi.MakeWorkload("c-shrinkable", "ns").
+		Priority(1).
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1).Obj()).
+		Obj())
+	shrinkable.ClusterQueue = preemptorCQName
+	shrinkable.TotalRequests[0].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: testFlavor}
 	cc := classifiedClusterQueue{cq: makeWorkloadCQ([]*workload.Info{evicted, shrinkable}), isSameQueue: true}
 
 	cases := map[string]struct {

@@ -101,7 +101,15 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 			}
 			shrinkWalk := func(phase classical.Phase) iter.Seq[*Target] {
 				return func(yieldCandidate func(*Target) bool) {
-					iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, phase, allowBorrowing, yieldCandidate)
+					cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, phase, allowBorrowing, yieldCandidate)
+					if cont && features.Enabled(features.ConfigurablePreemptions) {
+						preemptionCtx.configurableEvaluator.FindCandidates(
+							preemptionCtx.snapshot,
+							preemptionCtx.frsNeedPreemption,
+							func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
+							yieldCandidate,
+						)
+					}
 				}
 			}
 			candidateOrder := candidatesGenerator.Compare

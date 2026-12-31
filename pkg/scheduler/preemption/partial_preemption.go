@@ -165,11 +165,12 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 	fits := p.inProgressPass(ctx) || p.shrinkCandidatesPass(ctx)
 	p.strategy.pCtx.shrinkingPlan = nil
 
+	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
+		// The search without partial preemption finds the same targets.
+		p.done = true
+		return nil
+	}
 	if !fits {
-		if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
-			// The search without partial preemption finds the same targets.
-			p.done = true
-		}
 		return nil
 	}
 	// A victim that only the in-progress pass offered was put back with the
@@ -189,8 +190,6 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 // that the next pass offers the candidates as the search found them.
 func (p *partialPlan) inProgressPass(ctx context.Context) bool {
 	if p.strategy.shrinkWalk == nil {
-		// The strategy does not order its candidates by phase: it offers no
-		// candidates of this phase.
 		return false
 	}
 	if p.walkCandidates(ctx, p.strategy.shrinkWalk(classical.PhaseInProgress), (*victim).inProgress) {
@@ -206,10 +205,14 @@ func (p *partialPlan) inProgressPass(ctx context.Context) bool {
 // candidates of the in-progress pass are among them. It reports whether the
 // workload fits.
 func (p *partialPlan) shrinkCandidatesPass(ctx context.Context) bool {
-	if walk := p.strategy.shrinkWalk; walk != nil {
-		return p.walkCandidates(ctx, walk(classical.PhaseShrink), (*victim).shrunk)
+	if p.strategy.shrinkWalk == nil {
+		for candidate := range p.strategy.candidates {
+			v := p.observe(candidate)
+			p.setKeep(v, v.shrunk())
+		}
+		return p.fits(ctx)
 	}
-	return p.walkCandidates(ctx, p.strategy.candidates, (*victim).shrunk)
+	return p.walkCandidates(ctx, p.strategy.shrinkWalk(classical.PhaseShrink), (*victim).shrunk)
 }
 
 // walkCandidates makes every candidate that candidates offers a victim that
@@ -287,6 +290,10 @@ func (p *partialPlan) observe(candidate *Target) *victim {
 		v = &victim{target: candidate, podSet: shrinkablePodSet(candidate)}
 		p.byKey[key] = v
 		p.victims = append(p.victims, v)
+	} else if v.target.Reason == kueue.ConfigurablePreemptionReason && candidate.Reason != kueue.ConfigurablePreemptionReason {
+		// Without this, a candidate that a walk first offered through a
+		// configurable preemption would stay wrongly recorded as unshrinkable.
+		v.target, v.podSet = candidate, shrinkablePodSet(candidate)
 	}
 	v.keep, v.current = keepNone, nil
 	cq := p.strategy.pCtx.snapshot.ClusterQueue(candidate.WorkloadInfo.ClusterQueue)

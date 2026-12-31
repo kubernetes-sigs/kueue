@@ -479,16 +479,13 @@ func TestPartialPlan(t *testing.T) {
 			wantTargets:       []planTarget{shrink("v", 3)},
 			wantYielded:       1,
 		},
-		// A walk that does not order its candidates by phase stops at the first
-		// fit, so it takes from as few candidates as it can: a victim can shrink
-		// further than its in-flight target.
-		"a walk without phases stops at the first fit": {
+		"every in-flight shrink is used before any victim shrinks further": {
 			partialPreemption: true,
 			quota:             "10",
 			candidates:        []*kueue.Workload{shrinking("a", 5, 1, 3).Obj(), shrinking("b", 5, 1, 3).Obj()},
 			incomingCPU:       "4",
-			wantTargets:       []planTarget{shrink("a", 1)},
-			wantYielded:       1,
+			wantTargets:       []planTarget{shrink("a", 3), shrink("b", 3)},
+			wantYielded:       2,
 		},
 		"an in-flight victim shrinks further when its in-flight target is not enough": {
 			partialPreemption: true,
@@ -520,7 +517,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{beingEvicted(fixed("e", 4)).Obj(), shrinkable("a", 6, 2).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("e")},
-			wantYielded:       1,
+			wantYielded:       2,
 		},
 		"a victim that is being evicted does not shrink": {
 			partialPreemption: true,
@@ -528,7 +525,7 @@ func TestPartialPlan(t *testing.T) {
 			candidates:        []*kueue.Workload{beingEvicted(shrinkable("v", 5, 1)).Obj()},
 			incomingCPU:       "4",
 			wantTargets:       []planTarget{evict("v")},
-			wantYielded:       1,
+			wantYielded:       2,
 		},
 		"a victim that has not reached readiness is evicted": {
 			partialPreemption: true,
