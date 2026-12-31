@@ -25,6 +25,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -447,6 +448,59 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should create the surge Workload and delete it again as a rolling update scales the leader StatefulSet up and down", func() {
+		lws := testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			MaxSurge(intstr.FromInt32(1)).
+			MaxUnavailable(intstr.FromInt32(0)).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		ginkgo.By("Manually creating the leader StatefulSet a real LeaderWorkerSet controller would create")
+		sts := testingstatefulset.MakeStatefulSet(lws.Name, ns.Name).
+			Label(leaderworkersetv1.SetNameLabelKey, lws.Name).
+			OwnerReferenceWithUID(lws.Name, leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet"), string(lws.UID)).
+			Template(lws.Spec.LeaderWorkerTemplate.WorkerTemplate).
+			PodTemplateSpecLabel("app", lws.Name+"-pod").
+			Replicas(1).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		wlKey := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "0"), Namespace: ns.Name}
+		surgeWl := &kueue.Workload{}
+		surgeWlKey := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(lws.UID, lws.Name, "1"), Namespace: ns.Name}
+		behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, wlKey)
+
+		ginkgo.By("Verifying there is no surge Workload while the leader StatefulSet has no surge group")
+		// Long enough for the reconciles that the first Workload triggers to finish, so that
+		// only the StatefulSet can trigger the next one.
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, surgeWlKey, surgeWl)).To(utiltesting.BeNotFoundError())
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("Adding the surge group to the leader StatefulSet")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).Should(gomega.Succeed())
+			sts.Spec.Replicas = new(int32(2))
+			sts.Spec.UpdateStrategy.RollingUpdate.Partition = new(int32(1))
+			g.Expect(k8sClient.Update(ctx, sts)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, surgeWlKey)
+
+		gomega.Expect(k8sClient.Get(ctx, surgeWlKey, surgeWl)).To(gomega.Succeed())
+
+		ginkgo.By("Removing the surge group from the leader StatefulSet")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).Should(gomega.Succeed())
+			sts.Spec.Replicas = new(int32(1))
+			sts.Spec.UpdateStrategy.RollingUpdate.Partition = new(int32(0))
+			g.Expect(k8sClient.Update(ctx, sts)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, surgeWl, false)
 	})
 
 	ginkgo.When("the ResourceFlavor has a taint", func() {

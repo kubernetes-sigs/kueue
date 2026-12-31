@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -215,6 +216,18 @@ func (w *LeaderWorkerSetWrapper) Replicas(n int32) *LeaderWorkerSetWrapper {
 	return w
 }
 
+// StatusReplicas sets the number of replicas in the status of the LeaderWorkerSet.
+func (w *LeaderWorkerSetWrapper) StatusReplicas(n int32) *LeaderWorkerSetWrapper {
+	w.Status.Replicas = n
+	return w
+}
+
+// UpdatedReplicas sets the number of updated replicas of the LeaderWorkerSet.
+func (w *LeaderWorkerSetWrapper) UpdatedReplicas(n int32) *LeaderWorkerSetWrapper {
+	w.Status.UpdatedReplicas = n
+	return w
+}
+
 // ReadyReplicas sets the number of ready replicas of the LeaderWorkerSet.
 func (w *LeaderWorkerSetWrapper) ReadyReplicas(n int32) *LeaderWorkerSetWrapper {
 	w.Status.ReadyReplicas = n
@@ -342,6 +355,24 @@ func (w *LeaderWorkerSetWrapper) Partition(partition int32) *LeaderWorkerSetWrap
 		w.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{}
 	}
 	w.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = &partition
+	return w
+}
+
+// MaxSurge sets the rolling update maxSurge of the LeaderWorkerSet.
+func (w *LeaderWorkerSetWrapper) MaxSurge(maxSurge intstr.IntOrString) *LeaderWorkerSetWrapper {
+	if w.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+		w.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{}
+	}
+	w.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge = maxSurge
+	return w
+}
+
+// MaxUnavailable sets the rolling update maxUnavailable of the LeaderWorkerSet.
+func (w *LeaderWorkerSetWrapper) MaxUnavailable(maxUnavailable intstr.IntOrString) *LeaderWorkerSetWrapper {
+	if w.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+		w.Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{}
+	}
+	w.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = maxUnavailable
 	return w
 }
 
