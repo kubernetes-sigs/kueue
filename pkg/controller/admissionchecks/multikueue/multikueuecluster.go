@@ -1368,12 +1368,13 @@ func (c *clustersReconciler) stopAndRemoveCluster(clusterName string) {
 }
 
 // disconnectCluster marks the remoteClient for clusterName as disconnected
-// without removing it from the map. This allows the workload reconciler to
-// detect the disconnection and apply the workerLostTimeout delay.
+// before stopping its watchers, without removing it from the map. Marking
+// first lets Workload reconciles that start during StopWatchers see the
+// worker as unavailable immediately and apply the workerLostTimeout delay.
 func (c *clustersReconciler) disconnectCluster(clusterName string) {
 	if rc, found := c.controllerFor(clusterName); found {
-		rc.StopWatchers()
 		rc.connState.markDisconnected(rc.clock.Now())
+		rc.StopWatchers()
 	}
 }
 
