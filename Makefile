@@ -469,6 +469,8 @@ prepare-release-branch: yq helm-docs ## Prepare the release branch with the rele
 update-security-insights: yq
 	$(YQ) e '.header.last-updated = "$(shell git log -1 --date=short --format=%cd $(GIT_TAG))"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.header.last-reviewed = "$(shell git log -1 --date=short --format=%cd $(GIT_TAG))"' -i SECURITY-INSIGHTS.yaml
+	# The schema allows expiration-date to be at most one year after last-reviewed.
+	$(YQ) e '.header.expiration-date = ((.header.last-reviewed + "T00:00:00Z") | . tag = "!!timestamp" | . + "8760h" | . tag = "!!str")' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.header.commit-hash = "$(shell git rev-list -1 $(GIT_TAG))"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.header.project-release = "$(shell echo "$(GIT_TAG)" | $(SED) 's/v//g')"' -i SECURITY-INSIGHTS.yaml
 	$(YQ) e '.distribution-points[0] = "https://github.com/kubernetes-sigs/kueue/releases/download/$(GIT_TAG)/manifests.yaml"' -i SECURITY-INSIGHTS.yaml
