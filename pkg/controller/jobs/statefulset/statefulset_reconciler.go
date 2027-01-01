@@ -482,7 +482,13 @@ func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1
 		return false, err
 	}
 	for i := range pods.Items {
-		total, err := strconv.Atoi(pods.Items[i].Annotations[podconstants.GroupTotalCountAnnotation])
+		pod := &pods.Items[i]
+		// The index matches the owner name only, so skip the Pods of a previous
+		// StatefulSet with the same name. They belong to another Workload.
+		if !metav1.IsControlledBy(pod, sts) {
+			continue
+		}
+		total, err := strconv.Atoi(pod.Annotations[podconstants.GroupTotalCountAnnotation])
 		if err == nil && total > int(replicas) {
 			return true, nil
 		}

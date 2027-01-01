@@ -470,6 +470,12 @@ func TestReconciler(t *testing.T) {
 					GroupNameAnnotation(GetWorkloadName("other-sts-uid", "other-sts")).
 					GroupTotalCount("5").
 					Obj(),
+				*testingjobspod.MakePod("pod3", "ns").
+					OwnerReferenceWithUID("sts", gvk, "previous-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("previous-sts-uid", "sts")).
+					GroupTotalCount("5").
+					Obj(),
 				*testingjobspod.MakePod("pod1", "other-ns").
 					OwnerReferenceWithUID("sts", gvk, "other-ns-sts-uid").
 					ManagedByKueueLabel().
@@ -491,6 +497,12 @@ func TestReconciler(t *testing.T) {
 					OwnerReferenceWithUID("other-sts", gvk, "other-sts-uid").
 					ManagedByKueueLabel().
 					GroupNameAnnotation(GetWorkloadName("other-sts-uid", "other-sts")).
+					GroupTotalCount("5").
+					Obj(),
+				*testingjobspod.MakePod("pod3", "ns").
+					OwnerReferenceWithUID("sts", gvk, "previous-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("previous-sts-uid", "sts")).
 					GroupTotalCount("5").
 					Obj(),
 				*testingjobspod.MakePod("pod1", "other-ns").
