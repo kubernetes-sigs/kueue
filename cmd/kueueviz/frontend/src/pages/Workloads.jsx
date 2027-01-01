@@ -38,6 +38,8 @@ import "react-toastify/dist/ReactToastify.css";
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
+import WebSocketSubscription from "../components/WebSocketSubscription";
+import UnschedulablePodStatus from "../components/UnschedulablePodStatus";
 import ViewYamlButton from "../components/ViewYamlButton";
 import {
   getPreemptionReason,
@@ -49,6 +51,7 @@ import { WorkloadConditionType } from "../types";
 
 const Workloads = () => {
   const [selectedNamespace, setSelectedNamespace] = useState("");
+  const [snapshot, setSnapshot] = useState(null);
 
   // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket("/ws/namespaces");
@@ -57,15 +60,17 @@ const Workloads = () => {
   }, [namespacesData]);
 
   // Fetch workloads with namespace filter
-  const workloadsUrl =
-    selectedNamespace === "" ? "/ws/workloads" : `/ws/workloads?namespace=${selectedNamespace}`;
-  const { data: workloadsData, error: workloadsError } = useWebSocket(workloadsUrl);
+  const workloadsUrl = selectedNamespace
+    ? `/ws/workloads?${new URLSearchParams({ includePodCounts: "true", namespace: selectedNamespace })}`
+    : "/ws/workloads";
+  const current = snapshot?.url === workloadsUrl ? snapshot : null;
+  const workloadsData = current?.data ?? null;
 
   const workloads = React.useMemo(() => {
     return workloadsData?.workloads?.items || [];
   }, [workloadsData]);
 
-  const error = workloadsError || namespacesError;
+  const error = current?.error || namespacesError;
 
   // Group workloads by namespace
   const workloadsByNamespace = workloads.reduce((acc, workload) => {
@@ -79,6 +84,7 @@ const Workloads = () => {
 
   return (
     <Paper className="parentContainer">
+      <WebSocketSubscription key={workloadsUrl} url={workloadsUrl} onSnapshot={setSnapshot} />
       {/* Display a table with workload details */}
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Workloads
@@ -90,7 +96,10 @@ const Workloads = () => {
         <Select
           labelId="namespace-select-label"
           value={selectedNamespace}
-          onChange={(e) => setSelectedNamespace(e.target.value)}
+          onChange={(e) => {
+            setSnapshot(null);
+            setSelectedNamespace(e.target.value);
+          }}
           label="Filter by Namespace"
         >
           <MenuItem value="">All Namespaces</MenuItem>
@@ -102,6 +111,9 @@ const Workloads = () => {
         </Select>
       </FormControl>
 
+      {workloadsData?.podCountsOmitted && (
+        <Alert severity="info">Pod scheduling counts are unavailable for this namespace.</Alert>
+      )}
       {error ? (
         <ErrorMessage error={error} />
       ) : workloadsData === null ? (
@@ -188,7 +200,14 @@ const Workloads = () => {
                         {workload.spec.queueName}
                       </Link>
                     </TableCell>
-                    <TableCell>{getWorkloadStatus(workload)}</TableCell>
+                    <TableCell>
+                      <UnschedulablePodStatus
+                        workload={workload}
+                        count={workloadsData?.unschedulablePodCounts?.[workload.metadata.uid]}
+                      >
+                        {getWorkloadStatus(workload)}
+                      </UnschedulablePodStatus>
+                    </TableCell>
                     <TableCell>
                       {hasTrueCondition(workload, WorkloadConditionType.Preempted) ? "Yes" : "No"}
                     </TableCell>

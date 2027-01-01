@@ -45,7 +45,8 @@ import "../App.css";
 import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage, { errorToString } from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
-import { podCount } from "../utils/workloadStatus";
+import UnschedulablePodStatus from "../components/UnschedulablePodStatus";
+import { pendingPodSchedulingCondition, podCount } from "../utils/workloadStatus";
 import { WorkloadConditionType } from "../types";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
@@ -453,7 +454,11 @@ const DashboardView = () => {
                         </Link>
                       </TableCell>
                       <TableCell className="pods-count-column">{workloadPodCount}</TableCell>
-                      <TableCell className="status-column">{statusIcon}</TableCell>
+                      <TableCell className="status-column">
+                        <UnschedulablePodStatus workload={workload}>
+                          {statusIcon}
+                        </UnschedulablePodStatus>
+                      </TableCell>
                       <TableCell className="queue-name-column">
                         <Link
                           to={`/local-queue/${workload.metadata.namespace}/${workload.spec.queueName}`}
@@ -509,9 +514,7 @@ const DashboardView = () => {
                             <TableBody>
                               {pods.map((pod) => {
                                 const podPhase = pod.status?.phase;
-                                const pendingCondition = pod.status?.conditions?.find(
-                                  (cond) => cond.type === "PodScheduled" && cond.status === "False"
-                                );
+                                const pendingCondition = pendingPodSchedulingCondition(pod);
                                 return (
                                   <TableRow key={pod.name}>
                                     <TableCell className="icon-column"></TableCell>
@@ -521,7 +524,7 @@ const DashboardView = () => {
                                     <TableCell className="pod-name-column">{pod.name}</TableCell>
                                     <TableCell className="pod-status-column">{podPhase}</TableCell>
                                     <TableCell className="pod-reason-column">
-                                      {podPhase === "Pending" && pendingCondition ? (
+                                      {pendingCondition ? (
                                         <Tooltip
                                           title={`${pendingCondition.reason}: ${pendingCondition.message}`}
                                         >

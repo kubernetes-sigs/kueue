@@ -29,7 +29,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/websocket"
-	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"kueueviz/middleware"
@@ -256,22 +255,27 @@ func BenchmarkDashboardPagination(b *testing.B) {
 }
 
 func TestPaginatedDashboardOmitsUnauthorizedPods(t *testing.T) {
-	client := &fakeDashboardClient{workloads: []kueue.Workload{makeDashboardWorkload("wl", "ns", "uid", "job")}}
-	h := &Handlers{client: client, authorizer: authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
-		return attrs.Resource != "pods", nil
-	})}
-	data, omitted, err := h.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{PageSize: 25})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !omitted {
-		t.Error("expected pods to be marked omitted")
-	}
-	if len(client.podListCallsByNamespace) != 0 {
-		t.Error("queried unauthorized pods")
-	}
-	if len(dashboardWorkloadItems(t, data)) != 1 {
-		t.Error("pod authorization incorrectly hides workload")
+	for name, authorizer := range map[string]stubAuthorizer{
+		"permission denied":    {},
+		"authorization failed": {allowed: true, err: errors.New("access review unavailable")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeDashboardClient{workloads: []kueue.Workload{makeDashboardWorkload("wl", "ns", "uid", "job")}}
+			h := &Handlers{client: client, authorizer: authorizer}
+			data, omitted, err := h.fetchWorkloadsDashboardData(t.Context(), "ns", middleware.Identity{}, &dashboardPagination{PageSize: 25})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !omitted {
+				t.Error("expected pods to be marked omitted")
+			}
+			if len(client.podListCallsByNamespace) != 0 {
+				t.Error("queried unauthorized pods")
+			}
+			if len(dashboardWorkloadItems(t, data)) != 1 {
+				t.Error("pod authorization incorrectly hides workload")
+			}
+		})
 	}
 }
 

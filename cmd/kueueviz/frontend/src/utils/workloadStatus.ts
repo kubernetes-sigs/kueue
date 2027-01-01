@@ -47,3 +47,13 @@ export const getPreemptionReason = (workload: Workload): string | undefined =>
 // podCount sums the pod counts of all pod sets of a workload.
 export const podCount = (workload: Workload): number | undefined =>
   workload?.spec?.podSets?.reduce((sum, podSet) => sum + (podSet.count || 0), 0);
+
+export const pendingPodSchedulingCondition = (pod: {
+  status?: {
+    phase?: string;
+    conditions?: { type: string; status: string; reason?: string; message?: string }[];
+  };
+}) =>
+  pod.status?.phase === "Pending"
+    ? pod.status.conditions?.find((c) => c.type === "PodScheduled" && c.status === "False")
+    : undefined;

@@ -26,6 +26,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -197,7 +198,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	}
 
 	for _, workload := range items {
-		workloadPods := podIndex.podsFor(&workload)
+		workloadPods := podIndex[workload.Namespace].podsFor(&workload)
 
 		cond := apimeta.FindStatusCondition(workload.Status.Conditions, kueue.WorkloadPreempted)
 
@@ -254,78 +255,78 @@ func dashboardWorkloadLinks(all, visible []kueue.Workload, paginated bool) map[t
 	return links
 }
 
-// workloadPodsIndex stores dashboard pod details by namespace.
-// The namespace key preserves the All namespaces dashboard view semantics.
-type workloadPodsIndex struct {
-	podsByNamespace map[string]namespacePods
+// namespacePods indexes the same pod associations for the dashboard details and
+// the Workloads summary, which retains only a boolean for each matching pod.
+type namespacePods[T any] struct {
+	byControllerUID map[string][]T
+	byWorkloadName  map[string][]T
 }
 
-// namespacePods stores the pod details of one namespace by controller UID and
-// by the name of the Workload that a pod group Pod belongs to.
-type namespacePods struct {
-	byControllerUID map[string][]map[string]any
-	byWorkloadName  map[string][]map[string]any
-}
-
-// buildWorkloadPodsIndex lists pods once per workload namespace and indexes them
-// for lookup by each workload's job UID or name, but respects RBAC.
-func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueue.Workload) (workloadPodsIndex, bool, error) {
-	workloadNamespaces := make(map[string]struct{})
-	for i := range workloads {
-		workloadNamespaces[workloads[i].Namespace] = struct{}{}
-	}
-
-	index := workloadPodsIndex{
-		podsByNamespace: make(map[string]namespacePods, len(workloadNamespaces)),
-	}
+func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueue.Workload) (map[string]namespacePods[map[string]any], bool, error) {
+	index := make(map[string]namespacePods[map[string]any])
 	podsOmitted := false
-	for namespace := range workloadNamespaces {
-		if h.authorizer != nil {
-			allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", PodsGVR(), namespace, ""))
-			if err != nil || !allowed {
-				podsOmitted = true
-				continue
-			}
+	for i := range workloads {
+		ns := workloads[i].Namespace
+		if _, ok := index[ns]; ok {
+			continue
 		}
-
-		pl := &corev1.PodList{}
-		if err := h.client.List(ctx, pl, ctrlclient.InNamespace(namespace)); err != nil {
-			return workloadPodsIndex{}, false, fmt.Errorf("error fetching pods in namespace %s: %w", namespace, err)
+		pods, omitted, err := fetchNamespacePods(ctx, h, identity, ns, func(p *corev1.Pod) map[string]any {
+			return map[string]any{"name": p.Name, "status": p.Status}
+		})
+		if err != nil {
+			return nil, false, err
 		}
-
-		pods := namespacePods{
-			byControllerUID: make(map[string][]map[string]any),
-			byWorkloadName:  make(map[string][]map[string]any),
-		}
-		for _, pod := range pl.Items {
-			controllerUID := pod.GetLabels()["controller-uid"]
-			workloadName := podWorkloadName(&pod)
-			if controllerUID == "" && workloadName == "" {
-				continue
-			}
-			podDetails := map[string]any{
-				"name":   pod.GetName(),
-				"status": pod.Status,
-			}
-			// Empty keys are skipped: they would match every Workload without a job UID.
-			if controllerUID != "" {
-				pods.byControllerUID[controllerUID] = append(pods.byControllerUID[controllerUID], podDetails)
-			}
-			if workloadName != "" {
-				pods.byWorkloadName[workloadName] = append(pods.byWorkloadName[workloadName], podDetails)
-			}
-		}
-		index.podsByNamespace[namespace] = pods
+		index[ns] = pods
+		podsOmitted = podsOmitted || omitted
 	}
 	return index, podsOmitted, nil
+}
+
+func (h *Handlers) canListPods(ctx context.Context, identity middleware.Identity, namespace string) bool {
+	if h.authorizer == nil {
+		return true
+	}
+	allowed, err := h.authorizer.Authorize(ctx, identity, middleware.ResourceAccess("list", PodsGVR(), namespace, ""))
+	return err == nil && allowed
+}
+
+func fetchNamespacePods[T any](ctx context.Context, h *Handlers, identity middleware.Identity, namespace string, project func(*corev1.Pod) T) (namespacePods[T], bool, error) {
+	var pods namespacePods[T]
+	if !h.canListPods(ctx, identity, namespace) {
+		return pods, true, nil
+	}
+	pl := &corev1.PodList{}
+	if err := h.client.List(ctx, pl, ctrlclient.InNamespace(namespace)); err != nil {
+		if apierrors.IsForbidden(err) {
+			return pods, true, nil
+		}
+		return pods, false, fmt.Errorf("error fetching pods in namespace %s: %w", namespace, err)
+	}
+	pods.byControllerUID = make(map[string][]T)
+	pods.byWorkloadName = make(map[string][]T)
+	for i := range pl.Items {
+		pod := &pl.Items[i]
+		controllerUID := pod.GetLabels()["controller-uid"]
+		name := podWorkloadName(pod)
+		if controllerUID == "" && name == "" {
+			continue
+		}
+		value := project(pod)
+		if controllerUID != "" {
+			pods.byControllerUID[controllerUID] = append(pods.byControllerUID[controllerUID], value)
+		}
+		if name != "" {
+			pods.byWorkloadName[name] = append(pods.byWorkloadName[name], value)
+		}
+	}
+	return pods, false, nil
 }
 
 // podsFor returns the pod details of the workload. Pods created by a batch Job
 // match the workload's job UID. Pod group Pods, including those of StatefulSets
 // and LeaderWorkerSets, have no controller UID, so they are matched by the
 // workload name.
-func (i workloadPodsIndex) podsFor(wl *kueue.Workload) []map[string]any {
-	pods := i.podsByNamespace[wl.Namespace]
+func (pods namespacePods[T]) podsFor(wl *kueue.Workload) []T {
 	if jobPods := pods.byControllerUID[wl.Labels[controllerconstants.JobUIDLabel]]; len(jobPods) != 0 {
 		return jobPods
 	}
