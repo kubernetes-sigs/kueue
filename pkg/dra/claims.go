@@ -370,6 +370,53 @@ func GetResourceRequestsForResourceClaimTemplates(
 	return perPodSet, nil
 }
 
+// CheckUnsupportedMultiKueueDRA returns a descriptive message if a MultiKueue
+// workload references a ResourceClaimTemplate backed by a counter or capacity
+// DeviceClass mapping while the corresponding feature gate is enabled.
+// Counter-based and capacity-based quota require reading ResourceSlices on the
+// manager cluster, which MultiKueue does not sync across clusters.
+func CheckUnsupportedMultiKueueDRA(ctx context.Context, cl client.Client, mapper *ResourceMapper, wl *kueue.Workload) (string, error) {
+	if mapper == nil {
+		return "", nil
+	}
+	checkCounters := features.Enabled(features.KueueDRAIntegrationPartitionableDevices) && len(mapper.deviceClassCounters) > 0
+	checkCapacity := features.Enabled(features.KueueDRAIntegrationConsumableCapacity) && len(mapper.deviceClassCapacity) > 0
+	if !checkCounters && !checkCapacity {
+		return "", nil
+	}
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		for _, prc := range ps.Template.Spec.ResourceClaims {
+			if prc.ResourceClaimTemplateName == nil {
+				continue
+			}
+			spec, err := getClaimSpec(ctx, cl, wl.Namespace, prc)
+			if err != nil {
+				return "", fmt.Errorf("failed to get claim spec for ResourceClaimTemplate %s in podset %s: %w", *prc.ResourceClaimTemplateName, ps.Name, err)
+			}
+			if spec == nil {
+				continue
+			}
+			for _, req := range spec.Devices.Requests {
+				if req.Exactly == nil || isAdminAccessRequest(req.Exactly) {
+					continue
+				}
+				dc := corev1.ResourceName(req.Exactly.DeviceClassName)
+				if mapper.isExcluded(dc) {
+					continue
+				}
+				if checkCounters && len(mapper.getCounterConfigs(dc)) > 0 {
+					return fmt.Sprintf("DRA counter-based quota (%s) is not supported with MultiKueue (DeviceClass %q)", features.KueueDRAIntegrationPartitionableDevices, dc), nil
+				}
+				if checkCapacity && len(mapper.getCapacityConfigs(dc)) > 0 {
+					return fmt.Sprintf("DRA capacity-based quota (%s) is not supported with MultiKueue (DeviceClass %q)", features.KueueDRAIntegrationConsumableCapacity, dc), nil
+				}
+			}
+		}
+	}
+	return "", nil
+}
+
 // validateDeviceClassesExist returns an error for each DeviceClass the claim names that
 // does not exist, because kube-scheduler fails the whole claim when one is missing.
 func validateDeviceClassesExist(ctx context.Context, cl client.Client, claimSpec *resourcev1.ResourceClaimSpec, basePath *field.Path) field.ErrorList {
