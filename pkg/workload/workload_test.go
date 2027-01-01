@@ -1834,6 +1834,53 @@ func TestPodSetResourcesScaledTo(t *testing.T) {
 				Count:    1,
 			},
 		},
+		// A replacement slice keeps a drained PodSet at count 0, and the slice it
+		// replaces still holds quota for 4 of its Pods, so the delta is -4.
+		"PodSet with count 0 is scaled to a negative delta from the per-Pod request": {
+			podSet: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 0}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          0,
+			},
+			newCount: -4,
+			want: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: -2_000}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          -4,
+			},
+		},
+		"PodSet with count 0 is scaled up from the per-Pod request": {
+			podSet: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 0}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          0,
+			},
+			newCount: 2,
+			want: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1_000}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          2,
+			},
+		},
+		// Without a per-Pod request the size of one Pod can't be derived from a
+		// total of 0, so the PodSet is returned as it is.
+		"PodSet with count 0 and no per-Pod request is not scaled": {
+			podSet: PodSetResources{
+				Name:     kueue.DefaultPodSetName,
+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 0}),
+				Count:    0,
+			},
+			newCount: 3,
+			want: PodSetResources{
+				Name:     kueue.DefaultPodSetName,
+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 0}),
+				Count:    0,
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

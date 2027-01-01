@@ -386,7 +386,11 @@ func (a *Assignment) TotalRequestsFor(log logr.Logger, wl *workload.Info) resour
 			if q.Sign() == 0 {
 				return
 			}
-			if IgnoreUndeclaredResources(a.quotaCheckStrategy) && psAssignment.Flavors[res] == nil {
+			// A resource can have no flavor when the ClusterQueue doesn't declare it, either
+			// with IgnoreUndeclared, or when its total request was 0 at flavor assignment. The
+			// latter includes every resource of a replacement slice's PodSet kept at count 0,
+			// whose negative credit is scaled from its per-Pod request.
+			if psAssignment.Flavors[res] == nil {
 				log.V(5).Info("Skipping usage count for resource with undefined flavor", "resource", res)
 				return
 			}

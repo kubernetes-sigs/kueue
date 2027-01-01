@@ -6505,6 +6505,80 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 	}
 }
 
+// The flavor assigner skips a resource that the ClusterQueue doesn't declare when its
+// total request is 0, which it is for every resource of a PodSet with count 0. When a
+// replacement slice keeps such a PodSet at count 0, TotalRequestsFor scales it from its
+// per-Pod request to a negative credit, so it must not expect a flavor for the skipped
+// resource. The assignment here comes from the flavor assigner, as in the scheduler.
+func TestAssignment_TotalRequestsForZeroCountPodSetWithUndeclaredResource(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	// The replaced slice runs 4 Pods of the old shape, which also request a resource
+	// that the ClusterQueue doesn't declare, for example because the ClusterQueue
+	// stopped declaring it after the slice was admitted. A replacement reuses the
+	// flavors that the replaced slice was admitted with.
+	replaced := workload.NewInfo(log, utiltestingapi.MakeWorkload("replaced", "default").
+		PodSets(*utiltestingapi.MakePodSet("old", 4).
+			Request(corev1.ResourceCPU, "500m").
+			Request("example.com/undeclared", "1").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("old").
+				Assignment(corev1.ResourceCPU, "default", "2").
+				Assignment("example.com/undeclared", "default", "4").
+				Count(4).
+				Obj()).
+			Obj(), time.Now()).
+		Obj())
+	// Its replacement keeps the old shape at count 0 and runs 4 Pods of the new shape.
+	replacement := workload.NewInfo(log, utiltestingapi.MakeWorkload("replacement", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("old", 0).
+				Request(corev1.ResourceCPU, "500m").
+				Request("example.com/undeclared", "1").
+				Obj(),
+			*utiltestingapi.MakePodSet("new", 4).
+				Request(corev1.ResourceCPU, "600m").
+				Obj(),
+		).
+		Obj())
+
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	flavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"default": utiltestingapi.MakeResourceFlavor("default").Obj(),
+	}
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	for _, flavor := range flavors {
+		cache.AddOrUpdateResourceFlavor(log, flavor)
+	}
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed to add ClusterQueue to the cache: %v", err)
+	}
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Unexpected error while building the snapshot: %v", err)
+	}
+
+	assigner := New(replacement, snapshot.ClusterQueue("cq"), flavors, false, &testOracle{}, replaced,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+	assignment := assigner.AssignFlavors(ctx, log, nil)
+	if old := assignment.PodSetAssignmentByName("old"); old == nil || old.Flavors["example.com/undeclared"] != nil {
+		t.Fatalf("Expected the flavor assigner to skip the undeclared resource of the count-0 PodSet, got %+v", old)
+	}
+
+	got := assignment.TotalRequestsFor(log, replacement)
+	want := resources.FlavorResourceQuantities{
+		// old: (0 - 4) * 500m = -2000m, new: 4 * 600m = 2400m.
+		{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(400),
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("TotalRequestsFor() (-want +got):\n%s", diff)
+	}
+}
+
 func TestAssignment_TotalRequestsFor(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
 	tests := map[string]struct {
@@ -6854,6 +6928,70 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 				// Total Memory: 0 + 4Mi = 4Mi
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(4 * 1000),
 				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(4 * 1048576),
+			},
+		},
+		"WorkloadWithReplacementThatDrainsAPodSetToZero": {
+			// A Recreate rollout that changes the request: the replacement slice keeps
+			// the drained PodSet at count 0, so its quota is credited to the new one.
+			podSets: []PodSetAssignment{
+				{
+					Name:    "old",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   0,
+				},
+				{
+					Name:    "new",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Preempt}},
+					Count:   4,
+				},
+			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet("old", 4).Request(corev1.ResourceCPU, "500m").Obj()).
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("old", 0).Request(corev1.ResourceCPU, "500m").Obj(),
+					*utiltestingapi.MakePodSet("new", 4).Request(corev1.ResourceCPU, "600m").Obj(),
+				).
+				Obj()),
+			want: resources.FlavorResourceQuantities{
+				// old: (0 - 4) * 500m = -2000m, new: 4 * 600m = 2400m.
+				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(400),
+			},
+		},
+		"WorkloadWithReplacementThatDrainsAPodSetWithAnUntrackedResource": {
+			// The ClusterQueue stopped tracking example.com/gpu after the replaced slice was
+			// admitted, so the drained PodSet has no flavor for it.
+			podSets: []PodSetAssignment{
+				{
+					Name:    "old",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
+					Count:   0,
+				},
+				{
+					Name:    "new",
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Preempt}},
+					Count:   4,
+				},
+			},
+			replaceWorkloadSlice: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(*utiltestingapi.MakePodSet("old", 4).
+					Request(corev1.ResourceCPU, "500m").
+					Request("example.com/gpu", "1").
+					Obj()).
+				Obj()),
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("old", 0).
+						Request(corev1.ResourceCPU, "500m").
+						Request("example.com/gpu", "1").
+						Obj(),
+					*utiltestingapi.MakePodSet("new", 4).Request(corev1.ResourceCPU, "600m").Obj(),
+				).
+				Obj()),
+			want: resources.FlavorResourceQuantities{
+				// old: (0 - 4) * 500m = -2000m, new: 4 * 600m = 2400m. The gpu credit is skipped.
+				resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(400),
 			},
 		},
 	}
