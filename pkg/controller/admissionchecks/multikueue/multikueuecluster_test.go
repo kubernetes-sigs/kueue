@@ -21,8 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,9 +48,11 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -72,6 +78,7 @@ import (
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -1167,6 +1174,260 @@ func TestDisconnectedClientReconnectsWithSameConfig(t *testing.T) {
 	}
 }
 
+// queueCacheTestClient registers cache event handlers at once, except for the type of neverSyncs:
+// that registration waits until its context ends, like a cache that never syncs.
+type queueCacheTestClient struct {
+	client.WithWatch
+	neverSyncs client.Object
+}
+
+func (c *queueCacheTestClient) AddCacheEventHandler(ctx context.Context, obj client.Object, _ toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	if c.neverSyncs == nil || reflect.TypeOf(obj) != reflect.TypeOf(c.neverSyncs) {
+		return nil, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestReconnectWaitsForQueueCachesWithTimeout(t *testing.T) {
+	errWorkloadWatch := errors.New("workload watch failed")
+	cases := map[string]struct {
+		neverSyncs         client.Object
+		workloadWatchErr   error
+		wantErr            error
+		wantRetryAfter     *time.Duration
+		wantConnected      bool
+		wantFailedAttempts uint
+		wantWatchStopped   bool
+		wantCacheStopped   bool
+	}{
+		"queue caches sync": {
+			wantConnected: true,
+		},
+		"ClusterQueue cache never syncs": {
+			neverSyncs:         &kueue.ClusterQueue{},
+			wantErr:            context.DeadlineExceeded,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
+			wantCacheStopped:   true,
+		},
+		"LocalQueue cache never syncs": {
+			neverSyncs:         &kueue.LocalQueue{},
+			wantErr:            context.DeadlineExceeded,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantWatchStopped:   true,
+			wantCacheStopped:   true,
+		},
+		"Workload watch fails": {
+			workloadWatchErr:   errWorkloadWatch,
+			wantErr:            errWorkloadWatch,
+			wantRetryAfter:     new(retryAfter(1)),
+			wantFailedAttempts: 1,
+			wantCacheStopped:   true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			defaultEstablishBackoff := establishBackoff
+			establishBackoff = utilwait.NewBackoff(100*time.Millisecond, time.Second, 2, 0)
+			t.Cleanup(func() { establishBackoff = defaultEstablishBackoff })
+
+			rc := newTestClient(ctx, []byte(testKubeconfig("worker1")), nil, nil)
+			workloadWatch := watch.NewFake()
+			var cacheDone <-chan struct{}
+			rc.builderOverride = func(builderCtx context.Context, _ *clientConfig, _ client.Options) (SelectivelyCachingClient, error) {
+				cacheDone = builderCtx.Done()
+				remoteClient := getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+					Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+						if tc.workloadWatchErr != nil {
+							return nil, tc.workloadWatchErr
+						}
+						return workloadWatch, nil
+					},
+				}).Build()
+				return &queueCacheTestClient{WithWatch: remoteClient, neverSyncs: tc.neverSyncs}, nil
+			}
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				resultCh <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			var got result
+			select {
+			case got = <-resultCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the reconnect did not return")
+			}
+			if diff := cmp.Diff(tc.wantErr, got.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantRetryAfter, got.retryAfter); diff != "" {
+				t.Errorf("unexpected retry interval (-want/+got):\n%s", diff)
+			}
+			if connected := rc.connState.isConnected(); connected != tc.wantConnected {
+				t.Errorf("connected: want %v, got %v", tc.wantConnected, connected)
+			}
+			if diff := cmp.Diff(tc.wantFailedAttempts, rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts (-want/+got):\n%s", diff)
+			}
+			if stopped := workloadWatch.IsStopped(); stopped != tc.wantWatchStopped {
+				t.Errorf("Workload watch stopped: want %v, got %v", tc.wantWatchStopped, stopped)
+			}
+			cacheStopped := false
+			select {
+			case <-cacheDone:
+				cacheStopped = true
+			default:
+			}
+			if cacheStopped != tc.wantCacheStopped {
+				t.Errorf("remote cache stopped: want %v, got %v", tc.wantCacheStopped, cacheStopped)
+			}
+		})
+	}
+}
+
+func TestReconnectBoundsStalledDiscovery(t *testing.T) {
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+	}{
+		"discovery stalls while the client is built": {
+			featureGates: map[featuregate.Feature]bool{features.DQOMultiKueueCapacityProvider: true},
+		},
+		"discovery stalls while the Workload watch is opened": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			defaultEstablishBackoff, defaultDiscoveryTimeout := establishBackoff, remoteDiscoveryTimeout
+			establishBackoff = utilwait.NewBackoff(2*time.Second, 10*time.Second, 2, 0)
+			remoteDiscoveryTimeout = 200 * time.Millisecond
+			t.Cleanup(func() {
+				establishBackoff = defaultEstablishBackoff
+				remoteDiscoveryTimeout = defaultDiscoveryTimeout
+			})
+
+			// The fake worker API server holds every request that arrives while stalled, without
+			// answering it, until the client gives up. After that it serves discovery, empty lists
+			// and watches that stay open.
+			var stalled atomic.Bool
+			stalled.Store(true)
+			release := make(chan struct{})
+			gv := kueue.SchemeGroupVersion.String()
+			kinds := map[string]string{"workloads": "Workload", "localqueues": "LocalQueue", "clusterqueues": "ClusterQueue"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stalled.Load() {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api":
+					fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+				case "/apis":
+					fmt.Fprintf(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":%q,"versions":[{"groupVersion":%q,"version":%q}],"preferredVersion":{"groupVersion":%q,"version":%q}}]}`,
+						kueue.SchemeGroupVersion.Group, gv, kueue.SchemeGroupVersion.Version, gv, kueue.SchemeGroupVersion.Version)
+				case "/apis/" + gv:
+					fmt.Fprintf(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":%q,"resources":[`+
+						`{"name":"workloads","namespaced":true,"kind":"Workload","verbs":["list","watch"]},`+
+						`{"name":"localqueues","namespaced":true,"kind":"LocalQueue","verbs":["list","watch"]},`+
+						`{"name":"clusterqueues","namespaced":false,"kind":"ClusterQueue","verbs":["list","watch"]}]}`, gv)
+				default:
+					kind, found := kinds[path.Base(r.URL.Path)]
+					if !found {
+						http.NotFound(w, r)
+						return
+					}
+					if r.URL.Query().Get("watch") != "true" {
+						fmt.Fprintf(w, `{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1"},"items":[]}`, kind+"List", gv)
+						return
+					}
+					if r.URL.Query().Get("sendInitialEvents") == "true" {
+						fmt.Fprintf(w, `{"type":"BOOKMARK","object":{"kind":%q,"apiVersion":%q,"metadata":{"resourceVersion":"1","annotations":{%q:"true"}}}}`+"\n",
+							kind, gv, metav1.InitialEventsAnnotationKey)
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+
+			rc := newTestClient(ctx, nil, &rest.Config{Host: server.URL}, nil)
+			rc.builderOverride = nil
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			rc.clock = fakeClock
+			t.Cleanup(rc.StopWatchers)
+
+			type result struct {
+				retryAfter *time.Duration
+				err        error
+			}
+			results := make(chan result, 2)
+			recovered := make(chan struct{})
+			go func() {
+				_, retryAfter, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+				<-recovered
+				_, retryAfter, err = rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+				results <- result{retryAfter: retryAfter, err: err}
+			}()
+
+			var first result
+			select {
+			case first = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first connection attempt did not return while discovery was stalled")
+			}
+			if diff := cmp.Diff(context.DeadlineExceeded, first.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the first connection attempt (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(new(retryAfter(1)), first.retryAfter); diff != "" {
+				t.Fatalf("unexpected retry interval after the first attempt (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(uint(1), rc.getFailedConnAttempts()); diff != "" {
+				t.Errorf("unexpected failedConnAttempts after the first attempt (-want/+got):\n%s", diff)
+			}
+
+			stalled.Store(false)
+			fakeClock.Step(*first.retryAfter)
+			close(recovered)
+
+			var second result
+			select {
+			case second = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second connection attempt did not return after discovery recovered")
+			}
+			if diff := cmp.Diff(nil, second.err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error from the second connection attempt (-want/+got):\n%s", diff)
+			}
+			if !rc.connState.isConnected() {
+				t.Error("the worker is not connected after discovery recovered")
+			}
+		})
+	}
+}
+
 func TestConnectionStateTransitions(t *testing.T) {
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
@@ -1351,10 +1612,11 @@ func TestWorkloadWatchRecoveryTracksPendingDisconnect(t *testing.T) {
 			t.Cleanup(rc.StopWatchers)
 			t.Cleanup(func() { releaseReplacementOnce.Do(func() { close(releaseReplacement) }) })
 
-			startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+			workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 			if err != nil {
 				t.Fatalf("establishing workload watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 			startWatcher()
 			firstWatcher.Stop()
 
@@ -1424,10 +1686,11 @@ func TestWorkloadWatchEndDisconnectsExecCredentialsWorker(t *testing.T) {
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("establishing workload watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -1508,10 +1771,11 @@ func TestWatchReplacementRequeuesWorkerWorkloads(t *testing.T) {
 			watchCtx, cancel := context.WithCancel(ctx)
 			rc.setWatchCancel(cancel)
 			t.Cleanup(rc.StopWatchers)
-			startWatcher, err := rc.establishWatcher(watchCtx, tc.kind, tc.watcher)
+			remoteWatch, err := rc.newWatcher(watchCtx, tc.kind, tc.watcher)
 			if err != nil {
 				t.Fatalf("establishing watcher: %v", err)
 			}
+			startWatcher := rc.startWatcher(watchCtx, tc.kind, tc.watcher, remoteWatch)
 			startWatcher()
 			// The fake watch is unbuffered, so this returns once the watcher consumes the first watch.
 			firstWatcher.Action(watch.Bookmark, &kueue.Workload{})
@@ -2840,10 +3104,11 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 			}
 		},
 	}
-	startWatcher, err := rc.establishWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
+	adapterWatch, err := rc.newWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher)
 	if err != nil {
 		t.Fatalf("unexpected error establishing adapter watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "batch/v1, Kind=Job", adapterWatcher, adapterWatch)
 	startWatcher()
 	firstWatcher.Stop()
 
@@ -2929,10 +3194,11 @@ func TestStopWatchersJoinsParkedWatcher(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 
 	stopped := make(chan struct{})
@@ -2963,12 +3229,13 @@ func TestStopWatchersStopsRemoteWatch(t *testing.T) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	rc.setWatchCancel(cancel)
 
-	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	workloadWatch, err := rc.newWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
 	if err != nil {
 		t.Fatalf("unexpected error establishing the watcher: %v", err)
 	}
 	// Cancel before the watcher goroutine starts, so it exits before its first loop check.
 	cancel()
+	startWatcher := rc.startWatcher(watchCtx, "Workload", &workloadKueueWatcher{}, workloadWatch)
 	startWatcher()
 	rc.StopWatchers()
 
