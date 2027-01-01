@@ -253,6 +253,7 @@ This section is normative for how a scale-up replacement Workload ("probe") move
 3. If the probe is partially admitted, its granted counts become the baseline for the next probe for as long as it stays admitted (see [Opportunistic scale up when capacity is freed](#opportunistic-scale-up-when-capacity-is-freed)).
 4. Probing stops once granted counts equal target counts for every PodSet.
 5. The target must track the job's actual desired counts while a probe is pending: the job controller must update it upward when the desired count increases further (as in Step 2, from 10 to 12), but must never narrow it down to match the currently running count, or a later quota increase would have nothing left to scale into.
+6. A pending probe does not decide whether the Job runs. While the Job is suspended, for example after an eviction, it starts on the admitted Workload slice that the pending probe replaces. It stays suspended if that slice is being deleted.
 
 ### Eviction and readmission behavior
 
@@ -412,6 +413,7 @@ The accepted number of pods in each PodSet is recorded in `workload.Status.Admis
 - Verifying that an all-baseline fit which the giveback phase grows into real progress is admitted, since the progress check is applied after that phase.
 - Verifying that the progress check does not apply to a Workload with no admitted predecessor, so classic partial admission and post-eviction readmission can both land on `minCount`.
 - Verifying that a predecessor that holds quota but is not admitted (admission checks not `Ready`) neither imposes the progress check nor overrides the baseline, so the scale-up is not stalled.
+- Verifying a suspended Job with a pending probe starts on the admitted Workload slice that the probe replaces. The Job stays suspended if that slice is being deleted, if the admitted slice is not the one that the probe replaces, or if `ElasticJobsViaWorkloadSlices` is disabled.
 - Verifying ungater controller behavior when workloads are partially admitted.
 - Verifying the `ElasticJobUngater` selects `Indexed` `batch/v1 Job` Pods for ungating in numeric `batch.kubernetes.io/job-completion-index` order when indexes are valid and unique, falling back to name order otherwise.
 
@@ -423,6 +425,7 @@ The accepted number of pods in each PodSet is recorded in `workload.Status.Admis
 - `test/integration/singlecluster/controller/jobs/rayjob/rayjob_controller_partial_scaleup_test.go`: the same flow for the RayJob integration, whose workload slice naming differs.
 - `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go`: the same flow for `NonIndexed` `batch/v1 Job`s (scaling `.spec.parallelism` alone).
 - `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go`: the same flow for `Indexed` `batch/v1 Job`s, additionally verifying ascending completion-index ungating order.
+- `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go` and `test/integration/singlecluster/controller/jobs/sparkapplication/sparkapplication_controller_partial_scaleup_test.go`: a suspended Job starting on its partially readmitted slice while the new probe stays pending. For `batch/v1 Job`, the readmitted slice is the probe of a preempted slice. For SparkApplication, it is the evicted slice itself, after a scale-down below the initial executors.
 
 #### E2E tests
 
