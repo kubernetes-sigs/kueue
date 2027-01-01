@@ -442,6 +442,12 @@ charging. Ensure it matches only devices that support shared allocation.
 If your cluster has a mix of exclusive and shareable devices under the
 same driver, narrow the selector using device attributes.
 
+If the devices of a DeviceClass come from more than one driver, add a
+`capacity` source for each driver to the same mapping. Devices from different
+drivers can together satisfy the requested count. For each quota resource,
+Kueue charges the largest amount among drivers that can serve the request.
+Only devices that accept every requested dimension contribute to the charge.
+
 The `sources[].capacity.name` must match a capacity dimension key published by
 your DRA driver in `ResourceSlice` devices. You can inspect these with:
 
@@ -497,11 +503,14 @@ Kueue rounds capacity requests according to the device's `RequestPolicy`:
 |---------------|----------|
 | `ValidValues` | Rounds up to the smallest valid value >= request |
 | `ValidRange` with `Step` | Rounds up to `Min + n*Step` |
-| `ValidRange` without `Step` | Rounds up to `Min` if below; errors if exceeds `Max` |
+| `ValidRange` without `Step` | Rounds up to `Min` if below it and skips the device if the request exceeds `Max` |
 | No policy | Uses request as-is |
 
-If the rounded value exceeds `Max` or all valid values, the workload is
-marked inadmissible.
+If the rounded value exceeds `Max` or all valid values, Kueue skips that
+device. Other devices, including those from another driver, can still serve
+the request. Kueue marks the Workload inadmissible without a timer retry only
+when enough devices match, all refuse the same requested dimension, and
+there is no retryable error such as missing capacity data.
 
 If the Kubernetes `DRAFractionalCapacityRange` feature gate is enabled,
 kube-scheduler aligns a fractional `ValidRange` in milli units, while Kueue
@@ -510,9 +519,12 @@ be higher or lower than what the device consumes.
 
 ### Troubleshooting capacity-based quota
 
-**Workload rejected with "insufficient matching devices"**: Kueue could not
-find enough devices matching the `deviceSelector` CEL expression. Verify that
-ResourceSlices exist and contain devices matching your selector.
+**Workload rejected with "insufficient matching devices"**: Check that the
+ResourceSlices contain enough devices matching the source, DeviceClass and
+request selectors. If enough devices match, check that at least `count` of
+them each publish every requested capacity dimension and accept the requested
+amounts under their `RequestPolicy`. Two devices that each accept only one of
+two requested dimensions cannot satisfy a request for both.
 
 **Workload rejected with "matched devices have no capacity dimension"**: The
 devices in `ResourceSlice` objects do not have a capacity entry matching the
