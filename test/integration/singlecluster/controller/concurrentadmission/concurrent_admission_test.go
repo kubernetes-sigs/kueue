@@ -198,17 +198,14 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				}
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-			ginkgo.By("Creating an unfinished parent and waiting for it to be admitted")
-			unfinishedWl := utiltestingapi.MakeWorkload("parent-wl-unfinished", ns.Name).
+			ginkgo.By("Creating a control parent and waiting for it to be admitted")
+			controlWl := utiltestingapi.MakeWorkload("parent-wl-control", ns.Name).
 				Request(corev1.ResourceCPU, "1").
 				Queue(kueue.LocalQueueName(lq.Name)).
 				ParentVariant().
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, unfinishedWl)
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unfinishedWl), unfinishedWl)).To(gomega.Succeed())
-				g.Expect(workload.IsAdmitted(unfinishedWl)).To(gomega.BeTrue())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.MustCreate(ctx, k8sClient, controlWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, controlWl)
 
 			ginkgo.By("Adding a flavor to the ClusterQueue")
 			additionalFlavor = utiltestingapi.MakeResourceFlavor("additional").Obj()
@@ -221,14 +218,77 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			// The ClusterQueue update reaches the parents a batch period later.
-			ginkgo.By("Waiting for the unfinished parent to get a variant for the added flavor")
+			ginkgo.By("Waiting for the control parent to get a variant for the added flavor")
 			gomega.Eventually(func(g gomega.Gomega) {
 				list := &kueue.WorkloadList{}
 				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
-				g.Expect(getVariantByFlavor(list, unfinishedWl.Name, additionalFlavor.Name)).NotTo(gomega.BeNil())
+				g.Expect(getVariantByFlavor(list, controlWl.Name, additionalFlavor.Name)).NotTo(gomega.BeNil())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Checking that no variant is created for the finished parent")
+			gomega.Consistently(func(g gomega.Gomega) {
+				list := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				g.Expect(getVariantByFlavor(list, parentWl.Name, additionalFlavor.Name)).To(gomega.BeNil())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("does not create a variant when a flavor is added while the owner is being deleted", func() {
+			// Use a ConfigMap as the controller owner because this suite has no Job webhook.
+			owner := &corev1.ConfigMap{
+				Name:       "parent-owner",
+				Namespace:  ns.Name,
+				Finalizers: []string{"test.kueue.x-k8s.io/hold-deletion"},
+			}
+			behavioral.MustCreate(ctx, k8sClient, owner)
+			ginkgo.DeferCleanup(func() error {
+				patch := client.MergeFrom(owner.DeepCopy())
+				owner.Finalizers = nil
+				return client.IgnoreNotFound(k8sClient.Patch(ctx, owner, patch))
+			})
+
+			parentWl := utiltestingapi.MakeWorkload("parent-wl-deleting-owner", ns.Name).
+				Request(corev1.ResourceCPU, "1").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ControllerReference(corev1.SchemeGroupVersion.WithKind("ConfigMap"), owner.Name, string(owner.UID)).
+				ParentVariant().
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, parentWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, parentWl)
+
+			ginkgo.By("Deleting the owner while its finalizer keeps it present")
+			gomega.Expect(k8sClient.Delete(ctx, owner)).To(gomega.Succeed())
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(owner), owner)).To(gomega.Succeed())
+			gomega.Expect(owner.DeletionTimestamp).NotTo(gomega.BeNil())
+
+			ginkgo.By("Creating a control parent and waiting for it to be admitted")
+			controlWl := utiltestingapi.MakeWorkload("parent-wl-control", ns.Name).
+				Request(corev1.ResourceCPU, "1").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ParentVariant().
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, controlWl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, controlWl)
+
+			ginkgo.By("Adding a flavor to the ClusterQueue")
+			additionalFlavor = utiltestingapi.MakeResourceFlavor("additional").Obj()
+			behavioral.MustCreate(ctx, k8sClient, additionalFlavor)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+				cq.Spec.ResourceGroups[0].Flavors = append(cq.Spec.ResourceGroups[0].Flavors,
+					*utiltestingapi.MakeFlavorQuotas(additionalFlavor.Name).Resource(corev1.ResourceCPU, "5").Obj())
+				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// The ClusterQueue update reaches the parents a batch period later.
+			ginkgo.By("Waiting for the control parent to get a variant for the added flavor")
+			gomega.Eventually(func(g gomega.Gomega) {
+				list := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				g.Expect(getVariantByFlavor(list, controlWl.Name, additionalFlavor.Name)).NotTo(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that no variant is created for the parent with a deleting owner")
 			gomega.Consistently(func(g gomega.Gomega) {
 				list := &kueue.WorkloadList{}
 				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())

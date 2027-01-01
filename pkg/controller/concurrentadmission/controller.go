@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -75,6 +76,7 @@ type variantReconciler struct {
 	logName     string
 	queues      *qcache.Manager
 	client      client.Client
+	apiReader   client.Reader
 	recorder    events.EventRecorder
 	roleTracker *roletracker.RoleTracker
 	clock       clock.Clock
@@ -83,10 +85,11 @@ type variantReconciler struct {
 var _ reconcile.Reconciler = (*variantReconciler)(nil)
 var _ predicate.TypedPredicate[*kueue.Workload] = (*variantReconciler)(nil)
 
-func newVariantReconciler(c client.Client, queues *qcache.Manager, recorder events.EventRecorder, roleTracker *roletracker.RoleTracker) *variantReconciler {
+func newVariantReconciler(c client.Client, apiReader client.Reader, queues *qcache.Manager, recorder events.EventRecorder, roleTracker *roletracker.RoleTracker) *variantReconciler {
 	return &variantReconciler{
 		logName:     ConcurrentAdmissionController,
 		client:      c,
+		apiReader:   apiReader,
 		queues:      queues,
 		recorder:    recorder,
 		roleTracker: roleTracker,
@@ -96,7 +99,7 @@ func newVariantReconciler(c client.Client, queues *qcache.Manager, recorder even
 
 func SetupControllers(mgr ctrl.Manager, queues *qcache.Manager, cfg *configapi.Configuration, roleTracker *roletracker.RoleTracker) (string, error) {
 	recorder := mgr.GetEventRecorder(ConcurrentAdmissionController)
-	variantRec := newVariantReconciler(mgr.GetClient(), queues, recorder, roleTracker)
+	variantRec := newVariantReconciler(mgr.GetClient(), mgr.GetAPIReader(), queues, recorder, roleTracker)
 	if ctrlName, err := variantRec.setupWithManager(mgr, cfg); err != nil {
 		return ctrlName, err
 	}
@@ -373,13 +376,29 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 }
 
 func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) error {
-	log := ctrl.LoggerFrom(ctx)
-	for _, flavorQuota := range resourceFlavors {
-		if r.hasVariantWithFlavor(ctx, variants, flavorQuota.Name) {
-			continue
+	var missingFlavors []kueue.ResourceFlavorReference
+	for _, flavor := range resourceFlavors {
+		if !r.hasVariantWithFlavor(ctx, variants, flavor.Name) {
+			missingFlavors = append(missingFlavors, flavor.Name)
 		}
+	}
+	if len(missingFlavors) == 0 {
+		return nil
+	}
 
-		variant := generateVariant(parent, flavorQuota.Name)
+	// A reconcile can outlive the parent or its owner. Check once before creating variants.
+	available, err := r.parentAvailableForVariant(ctx, parent)
+	if err != nil {
+		return fmt.Errorf("checking parent for variant creation: %w", err)
+	}
+	log := ctrl.LoggerFrom(ctx)
+	if !available {
+		log.V(3).Info("Skipping variant creation because the parent or its owner is unavailable")
+		return nil
+	}
+
+	for _, flavor := range missingFlavors {
+		variant := generateVariant(parent, flavor)
 
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {
@@ -394,10 +413,42 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 			err = fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
 			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
-		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavorQuota.Name)
+		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavor)
 		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonCreatedVariant, ReasonCreatedVariant, "Variant Workload %q created", klog.KObj(variant))
 	}
 	return nil
+}
+
+func (r *variantReconciler) parentAvailableForVariant(ctx context.Context, parent *kueue.Workload) (bool, error) {
+	var liveParent kueue.Workload
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(parent), &liveParent); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if liveParent.UID != parent.UID || !concurrentadmission.IsParent(&liveParent) ||
+		!liveParent.DeletionTimestamp.IsZero() || workload.IsFinished(&liveParent) ||
+		workload.IsOrphanedPendingFinalization(&liveParent) {
+		return false, nil
+	}
+
+	owner := metav1.GetControllerOf(&liveParent)
+	if owner == nil {
+		return true, nil
+	}
+	gvk := schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind)
+	ownerMetadata := &metav1.PartialObjectMetadata{}
+	ownerMetadata.SetGroupVersionKind(gvk)
+	ownerKey := client.ObjectKey{Namespace: liveParent.Namespace, Name: owner.Name}
+	if err := r.apiReader.Get(ctx, ownerKey, ownerMetadata); err != nil {
+		// External or disabled integrations can refer to owners the
+		// controller cannot read. The live Workload check still applies.
+		if apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+			ctrl.LoggerFrom(ctx).V(4).Info("Skipping owner check for an unreadable resource",
+				"owner", klog.KRef(ownerKey.Namespace, ownerKey.Name), "ownerGVK", gvk, "error", err)
+			return true, nil
+		}
+		return false, client.IgnoreNotFound(err)
+	}
+	return ownerMetadata.UID == owner.UID && ownerMetadata.DeletionTimestamp.IsZero(), nil
 }
 
 func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) ([]kueue.Workload, error) {
