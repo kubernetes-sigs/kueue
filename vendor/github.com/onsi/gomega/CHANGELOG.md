@@ -6,6 +6,11 @@
 
 ### Maintenance
 
+## 1.47.7
+
+### Fixes
+- Gomega can be used with any Go 1.26 release again.  The released `go.mod` asked for Go 1.26.7, which only Gomega's own tests need, and now asks for the lowest patch release that Gomega's dependencies need, currently 1.26.0.  Thanks @ldez! (#968)
+
 ## 1.47.6
 
 ### Fixes
