@@ -2080,7 +2080,8 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
      If the device has no `RequestPolicy`, the base charge is used as-is.
      `ValidValues` rounds up to the smallest valid value >= base;
      `ValidRange` rounds up to `Min` if below, aligns to `Min + n*Step`
-     if `Step` is set. If the rounded value exceeds `Max` or all valid
+     if `Step` is set. A fractional `ValidRange` is aligned in milli
+     units. If the rounded value exceeds `Max` or all valid
      values, the device is skipped (it cannot satisfy the request)
    - Takes the maximum rounded charge across all devices. This ensures
      Kueue never under-charges even if the `deviceSelector` matches
@@ -2088,7 +2089,8 @@ and each PodSet's charges are tracked separately in `resourceUsage`.
    - If no matched device has the capacity dimension or can satisfy the
      request, the workload is marked inadmissible
 8. For `count > 1`, multiplies per-device charge by count using saturating
-   arithmetic (capped at `MaxInt64` rather than wrapping)
+   arithmetic (capped at `MaxInt64` rather than wrapping). A fractional
+   charge keeps milli precision when the total fits in that range.
 
 The rounded charge (not the raw request) appears in
 `status.admission.podSetAssignments[].resourceUsage`, preserving the quantity format
@@ -2550,7 +2552,7 @@ predicts, so a cluster running one of them gets a different answer than this che
 | Feature | Effect | What it waits on |
 |---|---|---|
 | `DRADeviceTaintRules` on Kubernetes 1.35 and 1.36 | admits onto a node whose devices a rule has tainted | Kubernetes 1.37, which serves the rules as `v1` |
-| `DRAFractionalCapacityRange` | charges whole units for a fractional policy | charging in the policy's own units |
+| Kubernetes 1.36, or `DRAFractionalCapacityRange` off | charges milli units for a fractional policy, while kube-scheduler rounds in whole units | matching kube-scheduler whole unit rounding when the gate is off |
 | `DRAOptionalNodeOperations` | never admits: the device is rejected on every node | carrying the node's declared features |
 | `DRAWorkloadResourceClaims` | charges a shared claim once per Pod, and spreads a group its allocation pins to one node | a claim shared by a group; upstream owns placement |
 | `DRANodeAllocatableResources` | a domain looks emptier than it is, so it takes more Pods than fit | knowing the device, which Kueue admits without |
@@ -3259,7 +3261,6 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - re-evaluate MAX-based capacity charging across devices with different `RequestPolicy`.
   Accurate charging requires knowing which device the scheduler will allocate, as for
   partitionable devices
-- charge a `DRAFractionalCapacityRange` policy in its own units instead of whole units
 
 ##### KueueDRAIntegrationPrioritizedList
 
