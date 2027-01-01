@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/wait"
@@ -33,10 +33,17 @@ const (
 	maxBackoff     = 30 * time.Second
 )
 
+// Each pending pass has its own identity, even when the same Workload
+// loses and regains its reservation within one backoff window.
+type secondPassRequest struct {
+	key       client.ObjectKey
+	iteration int
+}
+
 type secondPassQueue struct {
 	sync.RWMutex
 
-	prequeued sets.Set[workload.Reference]
+	prequeued map[workload.Reference]*secondPassRequest
 	queued    map[workload.Reference]*workload.Info
 
 	backoff wait.Backoff
@@ -44,7 +51,7 @@ type secondPassQueue struct {
 
 func newSecondPassQueue() *secondPassQueue {
 	return &secondPassQueue{
-		prequeued: sets.New[workload.Reference](),
+		prequeued: make(map[workload.Reference]*secondPassRequest),
 		queued:    make(map[workload.Reference]*workload.Info),
 		backoff:   wait.NewBackoff(initialBackoff, maxBackoff, backoffFactor, 0),
 	}
@@ -71,26 +78,27 @@ func (q *secondPassQueue) takeAllReady() []workload.Info {
 	return result
 }
 
-func (q *secondPassQueue) prequeueIfAbsent(obj *kueue.Workload) bool {
+func (q *secondPassQueue) prequeueIfAbsent(obj *kueue.Workload, iteration int) *secondPassRequest {
 	q.Lock()
 	defer q.Unlock()
 
 	key := workload.Key(obj)
-	if q.prequeued.Has(key) {
-		return false
+	if q.prequeued[key] != nil {
+		return nil
 	}
-	q.prequeued.Insert(key)
-	return true
+	request := &secondPassRequest{key: client.ObjectKeyFromObject(obj), iteration: iteration}
+	q.prequeued[key] = request
+	return request
 }
 
 func (q *secondPassQueue) queueLocked(w *workload.Info) bool {
 	key := workload.Key(w.Obj)
-	enqueued := q.prequeued.Has(key) && workload.NeedsSecondPass(w.Obj)
-	if enqueued {
-		q.queued[key] = w
+	delete(q.prequeued, key)
+	if !workload.NeedsSecondPass(w.Obj) {
+		return false
 	}
-	q.prequeued.Delete(key)
-	return enqueued
+	q.queued[key] = w
+	return true
 }
 
 func (q *secondPassQueue) deleteByKey(key workload.Reference) {
@@ -101,7 +109,7 @@ func (q *secondPassQueue) deleteByKey(key workload.Reference) {
 
 func (q *secondPassQueue) deleteByKeyLocked(key workload.Reference) {
 	delete(q.queued, key)
-	q.prequeued.Delete(key)
+	delete(q.prequeued, key)
 }
 
 func (q *secondPassQueue) nextDelay(iteration int) time.Duration {

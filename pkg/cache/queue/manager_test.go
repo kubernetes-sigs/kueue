@@ -3317,6 +3317,8 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 		clientWorkloads  []*kueue.Workload
 		updateWorkload   *kueue.Workload
 		wantUpdateQueued *bool
+		cancelAfter      time.Duration
+		requeueWorkload  *kueue.Workload
 		passTime         time.Duration
 		wantReady        sets.Set[workload.Reference]
 		wantNoTimers     bool
@@ -3433,22 +3435,44 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 			wantReady:        sets.New(workload.Key(baseWorkloadNeedingSecondPass.Obj())),
 			wantNoTimers:     true,
 		},
+		"cancelled pass does not make a new reservation ready early": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			cancelAfter:     initialBackoff / 2,
+			requeueWorkload: baseWorkloadNeedingSecondPass.Clone().Obj(),
+			passTime:        initialBackoff / 2,
+			wantReady:       nil,
+		},
+		"new reservation is ready when its own backoff expires": {
+			workloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			clientWorkloads: []*kueue.Workload{
+				baseWorkloadNeedingSecondPass.Clone().Obj(),
+			},
+			cancelAfter:     initialBackoff / 2,
+			requeueWorkload: baseWorkloadNeedingSecondPass.Clone().Obj(),
+			passTime:        initialBackoff,
+			wantReady:       sets.New(workload.Key(baseWorkloadNeedingSecondPass.Obj())),
+			wantNoTimers:    true,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 
-			opts := make([]client.Object, 0, len(tc.clientWorkloads))
+			builder := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType)
 			for _, wl := range tc.clientWorkloads {
-				opts = append(opts, wl)
+				builder.WithObjects(wl)
 			}
 			fakeClock := testingclock.NewFakeClock(now)
-			manager := NewManagerForUnitTests(
-				utiltesting.NewFakeClient(opts...),
-				nil,
-				WithClock(fakeClock),
-			)
+			manager := NewManagerForUnitTests(builder.Build(), nil, WithClock(fakeClock))
 
 			for _, wl := range tc.workloads {
 				manager.QueueSecondPassIfNeeded(ctx, wl, 0)
@@ -3459,6 +3483,14 @@ func TestQueueSecondPassIfNeeded(t *testing.T) {
 				if tc.wantUpdateQueued != nil && got != *tc.wantUpdateQueued {
 					t.Errorf("Unexpected return from QueueSecondPassIfNeeded for updateWorkload: want %v, got %v", *tc.wantUpdateQueued, got)
 				}
+			}
+
+			if tc.requeueWorkload != nil {
+				fakeClock.Step(tc.cancelAfter)
+				manager.Lock()
+				manager.DeleteSecondPassWithoutLock(workload.Key(tc.requeueWorkload))
+				manager.Unlock()
+				manager.QueueSecondPassIfNeeded(ctx, tc.requeueWorkload, 0)
 			}
 
 			fakeClock.Step(tc.passTime)
@@ -4787,7 +4819,7 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 		if got := len(manager.getClusterQueue("cq").workloads.inflight); got != 0 {
 			t.Errorf("inflight entries left after requeue of an inadmissible workload: %d", got)
 		}
-		if !manager.secondPassQueue.prequeued.Has("earth/a") {
+		if manager.secondPassQueue.prequeued["earth/a"] == nil {
 			t.Error("second pass request dropped by the requeue")
 		}
 	})
