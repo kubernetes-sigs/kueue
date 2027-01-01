@@ -199,6 +199,42 @@ This setup allows teams to use any combination of GPU types while staying within
 their total "budget" of 500 credits. A team could use 5 A100s (500 credits), or
 12 V100s (480 credits), or a mix of different types.
 
+### Assign different costs to flavors that share a resource name
+
+When GPU models all use `nvidia.com/gpu`, set `flavor` on each transformation
+to charge the rate for the candidate ResourceFlavor.
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+resources:
+  transformations:
+  - input: nvidia.com/gpu
+    flavor: h100
+    strategy: Retain
+    outputs:
+      quota.example.com/gpu-credit: 4
+  - input: nvidia.com/gpu
+    flavor: a100
+    strategy: Retain
+    outputs:
+      quota.example.com/gpu-credit: 2
+```
+
+In the ClusterQueue, configure `nvidia.com/gpu` under both GPU flavors and put
+`quota.example.com/gpu-credit` in its own resource group with one quota-only
+ResourceFlavor. The credit flavor must have no node labels, taints, tolerations
+or topology. Workloads request GPUs, and Kueue generates the credit request.
+
+For a workload requesting two GPUs, the H100 candidate requires eight credits
+and the A100 candidate requires four. With six credits available, the A100
+flavor can be selected if it matches the workload and has sufficient GPU quota.
+Kueue records the selected flavor's credit usage in the Workload admission.
+
+Flavor-scoped rules support `Retain` with positive whole-number rates and
+extended-resource inputs. Use a dedicated output resource for each scoped input.
+Rules without `flavor` continue to apply globally.
+
 ### Track costs across resource types
 
 Generate credits from multiple input resources (CPU, memory, GPU) to enforce a

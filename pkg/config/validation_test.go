@@ -1666,6 +1666,31 @@ func TestValidate(t *testing.T) {
 			},
 		},
 
+		"flavor scoped transformations can share the same input": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					Transformations: []configapi.ResourceTransformation{
+						{Input: "nvidia.com/gpu", Flavor: "h100", Strategy: new(configapi.Retain), Outputs: corev1.ResourceList{"quota.example.com/gpu-credit": resource.MustParse("4")}},
+						{Input: "nvidia.com/gpu", Flavor: "a100", Strategy: new(configapi.Retain), Outputs: corev1.ResourceList{"quota.example.com/gpu-credit": resource.MustParse("2")}},
+					},
+				},
+			},
+		},
+		"duplicate flavor scoped transformation": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					Transformations: []configapi.ResourceTransformation{
+						{Input: "nvidia.com/gpu", Flavor: "h100", Strategy: new(configapi.Retain), Outputs: corev1.ResourceList{"quota.example.com/gpu-credit": resource.MustParse("4")}},
+						{Input: "nvidia.com/gpu", Flavor: "h100", Strategy: new(configapi.Retain), Outputs: corev1.ResourceList{"quota.example.com/gpu-credit": resource.MustParse("2")}},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeDuplicate, Field: "resources.transformations[1].input"},
+			},
+		},
 		"invalid .resources.transformations.inputs": {
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
