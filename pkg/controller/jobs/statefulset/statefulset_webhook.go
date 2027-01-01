@@ -222,7 +222,18 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 	if err != nil {
 		return nil, err
 	}
-	if suspend {
+	keepImmutableChecks := suspend
+	if !keepImmutableChecks {
+		// The namespace may have stopped matching the selector after admission.
+		// Keep the replica and pod-template immutability checks while a Workload
+		// exists so an admitted object cannot be resized beyond its quota.
+		hasWorkload, err := jobframework.HasWorkloadForObject(ctx, wh.client, newStatefulSet.Object())
+		if err != nil {
+			return nil, err
+		}
+		keepImmutableChecks = hasWorkload
+	}
+	if keepImmutableChecks {
 		newPodSpec, oldPodSpec := &newStatefulSet.Spec.Template.Spec, &oldStatefulSet.Spec.Template.Spec
 		var in workload.AdjustmentInputs
 		if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {

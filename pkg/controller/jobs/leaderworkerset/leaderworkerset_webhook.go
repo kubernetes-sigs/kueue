@@ -260,13 +260,29 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderwor
 	if err != nil {
 		return nil, err
 	}
+	keepImmutableChecks := suspend
+	if !keepImmutableChecks {
+		// The namespace may have stopped matching the selector after admission.
+		// Keep the replica and pod-template immutability checks while a Workload
+		// exists so an admitted object cannot be resized beyond its quota.
+		hasWorkload, err := jobframework.HasWorkloadForObject(ctx, wh.client, newLeaderWorkerSet.Object())
+		if err != nil {
+			return nil, err
+		}
+		keepImmutableChecks = hasWorkload
+	}
 	if suspend {
+		// Only while the new object is managed: in an excluded namespace the old
+		// object is not managed either, so an existing Hash LeaderWorkerSet would
+		// be rejected on every update.
 		groupIdentityWarns, groupIdentityErrs, err := wh.validateGroupIdentityOnUpdate(ctx, oldLeaderWorkerSet, newLeaderWorkerSet)
 		if err != nil {
 			return nil, err
 		}
 		warnings = append(warnings, groupIdentityWarns...)
 		allErrs = append(allErrs, groupIdentityErrs...)
+	}
+	if keepImmutableChecks {
 		partition := rollingUpdatePartition(newLeaderWorkerSet)
 		var in workload.AdjustmentInputs
 		if features.Enabled(features.AllowMutatingContainersWhenEffectiveRequestsDontChange) || features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {

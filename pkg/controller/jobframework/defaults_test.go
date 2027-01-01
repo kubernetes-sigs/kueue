@@ -142,6 +142,32 @@ func TestWorkloadShouldBeSuspended(t *testing.T) {
 			manageJobsWithoutQueueName: true,
 			wantSuspend:                false,
 		},
+		"job with queue name in unmanaged ns": {
+			obj:         utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Queue("default").Obj(),
+			wantSuspend: false,
+		},
+		"job with queue name and a missing parent in unmanaged ns": {
+			obj: utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).
+				Queue("default").
+				OwnerReference("nonexistent-parent", batchv1.SchemeGroupVersion.WithKind("Job")).
+				Obj(),
+			// The namespace is checked before the ancestor lookup, so the
+			// missing parent doesn't fail an object that Kueue doesn't manage.
+			wantSuspend: false,
+		},
+		"job without queue name and a missing parent": {
+			obj: utiltestingjob.MakeJob("test-job", managedNamespace.Name).
+				OwnerReference("nonexistent-parent", batchv1.SchemeGroupVersion.WithKind("Job")).
+				Obj(),
+			// Without a queue name and manageJobsWithoutQueueName, the job can't be
+			// managed, so neither the namespace nor the ancestors are looked up.
+			wantSuspend: false,
+		},
+		"job with queue name with manageJobs in unmanaged ns": {
+			obj:                        utiltestingjob.MakeJob("test-job", unmanagedNamespace.Name).Queue("default").Obj(),
+			manageJobsWithoutQueueName: true,
+			wantSuspend:                false,
+		},
 	}
 
 	for tcName, tc := range cases {

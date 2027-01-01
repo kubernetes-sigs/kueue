@@ -48,6 +48,7 @@ import (
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset", "area:jobs"), func() {
@@ -195,19 +196,81 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 					behavioral.MustHaveOwnerReference(g, wl.OwnerReferences, sts, k8sClient.Scheme())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
+
+			ginkgo.It("Should create a Workload for a queued StatefulSet", func() {
+				sts := testingstatefulset.MakeStatefulSet("queued-sts", ns.Name).Queue(lq.Name).Replicas(1).Obj()
+				behavioral.MustCreate(ctx, k8sClient, sts)
+
+				gomega.Eventually(func(g gomega.Gomega) {
+					var wl kueue.Workload
+					g.Expect(k8sClient.Get(ctx, client.ObjectKey{
+						Namespace: ns.Name, Name: statefulset.GetWorkloadName(sts.UID, sts.Name),
+					}, &wl)).Should(gomega.Succeed())
+					g.Expect(wl.Spec.QueueName).Should(gomega.Equal(kueue.LocalQueueName(lq.Name)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.It("Should keep the Workload and reject a resize of a queued StatefulSet after the namespace stops matching", func() {
+				sts := testingstatefulset.MakeStatefulSet("queued-sts", ns.Name).Queue(lq.Name).Replicas(1).Obj()
+				behavioral.MustCreate(ctx, k8sClient, sts)
+				wlKey := client.ObjectKey{Namespace: ns.Name, Name: statefulset.GetWorkloadName(sts.UID, sts.Name)}
+
+				ginkgo.By("Waiting for the Workload", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, wlKey, &kueue.Workload{})).Should(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Removing the label that the selector matches from the namespace", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).Should(gomega.Succeed())
+						delete(ns.Labels, "managed")
+						g.Expect(k8sClient.Update(ctx, ns)).Should(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Waiting for the webhook to see the namespace change", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						probe := testingstatefulset.MakeStatefulSet("sts-probe", ns.Name).Queue(lq.Name).Obj()
+						g.Expect(k8sClient.Create(ctx, probe, client.DryRunAll)).Should(gomega.Succeed())
+						g.Expect(probe.Spec.Template.Annotations).ShouldNot(gomega.HaveKey(constants.SuspendedByParentAnnotation))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Scaling the StatefulSet up is rejected", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).Should(gomega.Succeed())
+						sts.Spec.Replicas = new(int32(2))
+						g.Expect(k8sClient.Update(ctx, sts)).Should(integration.BeForbiddenErrorWithMessage("spec.replicas"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Checking that the Workload is kept", func() {
+					gomega.Expect(k8sClient.Get(ctx, wlKey, &kueue.Workload{})).Should(gomega.Succeed())
+				})
+			})
 		})
 
-		ginkgo.It("Should create a Workload for a queued StatefulSet outside selected namespaces", func() {
+		ginkgo.It("Should leave queued StatefulSets and their Pods unmanaged outside selected namespaces", func() {
 			sts := testingstatefulset.MakeStatefulSet("queued-sts", ns.Name).Queue(lq.Name).Replicas(1).Obj()
 			behavioral.MustCreate(ctx, k8sClient, sts)
+			gomega.Expect(sts.Spec.Template.Annotations).ShouldNot(gomega.HaveKey(constants.SuspendedByParentAnnotation))
 
-			gomega.Eventually(func(g gomega.Gomega) {
-				var wl kueue.Workload
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Namespace: ns.Name, Name: statefulset.GetWorkloadName(sts.UID, sts.Name),
-				}, &wl)).Should(gomega.Succeed())
-				g.Expect(wl.Spec.QueueName).Should(gomega.Equal(kueue.LocalQueueName(lq.Name)))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			before := behavioral.SuccessfulReconciles("statefulset")
+			pod := testingjobspod.MakePod("queued-sts-0", ns.Name).
+				OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
+			behavioral.MustCreate(ctx, k8sClient, pod)
+			behavioral.ExpectSuccessfulReconcile("statefulset", before)
+
+			gomega.Consistently(func(g gomega.Gomega) {
+				var workloads kueue.WorkloadList
+				g.Expect(k8sClient.List(ctx, &workloads, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+				g.Expect(workloads.Items).Should(gomega.BeEmpty())
+				var gotPod corev1.Pod
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &gotPod)).Should(gomega.Succeed())
+				g.Expect(gotPod.Labels).ShouldNot(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+				g.Expect(gotPod.Spec.SchedulingGates).Should(gomega.BeEmpty())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 

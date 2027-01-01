@@ -22,15 +22,18 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	deploymentcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -459,5 +462,52 @@ var _ = ginkgo.Describe("Deployment Webhook", func() {
 			terminatingChild.Finalizers = nil
 			gomega.Expect(k8sClient.Patch(ctx, &terminatingChild, patch)).To(gomega.Succeed())
 		})
+	})
+})
+
+var _ = ginkgo.Describe("Deployment Webhook with a managedJobsNamespaceSelector", func() {
+	var (
+		ns          *corev1.Namespace
+		unmanagedNs *corev1.Namespace
+	)
+
+	ginkgo.BeforeEach(func() {
+		discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		serverVersionFetcher = kubeversion.NewServerVersionFetcher(discoveryClient)
+		gomega.Expect(serverVersionFetcher.FetchServerVersion()).To(gomega.Succeed())
+
+		unmanagedNsName := "unmanaged-ns-" + rand.String(8)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+			deploymentcontroller.SetupWebhook,
+			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNsName)),
+			jobframework.WithKubeServerVersion(serverVersionFetcher),
+		))
+		unmanagedNs = utiltesting.MakeNamespace(unmanagedNsName)
+		behavioral.MustCreate(ctx, k8sClient, unmanagedNs)
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "deployment-")
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanagedNs)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("should gate the Pods of a queued Deployment in a selected namespace", func() {
+		deployment := testingdeployment.MakeDeployment("deployment", ns.Name).Queue("user-queue").Obj()
+		behavioral.MustCreate(ctx, k8sClient, deployment)
+
+		gomega.Expect(deployment.Spec.Template.Annotations).
+			To(gomega.HaveKeyWithValue(podconstants.SuspendedByParentAnnotation, deploymentcontroller.FrameworkName))
+		gomega.Expect(deployment.Spec.Template.Labels).To(gomega.HaveKeyWithValue(constants.QueueLabel, "user-queue"))
+	})
+
+	ginkgo.It("should leave the Pods of a queued Deployment outside selected namespaces unmanaged", func() {
+		deployment := testingdeployment.MakeDeployment("deployment", unmanagedNs.Name).Queue("user-queue").Obj()
+		behavioral.MustCreate(ctx, k8sClient, deployment)
+
+		gomega.Expect(deployment.Spec.Template.Annotations).NotTo(gomega.HaveKey(podconstants.SuspendedByParentAnnotation))
+		gomega.Expect(deployment.Spec.Template.Labels).NotTo(gomega.HaveKey(kueueconstants.ManagedByKueueLabelKey))
+		gomega.Expect(deployment.Spec.Template.Labels).NotTo(gomega.HaveKey(constants.QueueLabel))
 	})
 })
