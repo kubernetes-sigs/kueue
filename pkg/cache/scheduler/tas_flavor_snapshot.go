@@ -1446,43 +1446,29 @@ func (s *TASFlavorSnapshot) findReplacementAssignment(
 		trCopy.PodSet.TopologyRequest.PodSetSliceRequiredTopology = effectiveSliceTopology
 		trCopy.PodSet.TopologyRequest.PodSetSliceSize = new(effectiveSliceSize)
 	}
+	candidates := []utiltas.TopologyDomainID{requiredReplacementDomain}
+	if requiredReplacementDomain == "" {
+		candidates = append(s.preferredReplacementDomains(tr, existingAssignment, groupAnchor, wl.Obj.Status.UnhealthyNodes), "")
+	}
 	var replacementAssignment map[kueue.PodSetReference]*utiltas.TopologyAssignment
 	// Node replacement doesn't re-spread an already-admitted Workload, so no
 	// counts are passed and a domain over its spreading limit isn't excluded.
-	if requiredReplacementDomain == "" {
-		for _, softAnchor := range s.preferredReplacementDomains(tr, existingAssignment, groupAnchor, wl.Obj.Status.UnhealthyNodes) {
-			replacementAssignment, _, reason = s.findTopologyAssignment(
-				ctx,
-				trCopy,
-				nil,
-				assumedUsage,
-				false,
-				softAnchor,
-				wl,
-				nil,
-				nodesEvaluator,
-				draChecker,
-			)
-			if reason == "" && replacementAssignment != nil && len(replacementAssignment[tr.PodSet.Name].Domains) > 0 {
-				break
-			}
-			replacementAssignment = nil
-			reason = ""
-		}
-	}
-	if replacementAssignment == nil {
+	for _, targetDomain := range candidates {
 		replacementAssignment, _, reason = s.findTopologyAssignment(
 			ctx,
 			trCopy,
 			nil,
 			assumedUsage,
 			false,
-			requiredReplacementDomain,
+			targetDomain,
 			wl,
 			nil,
 			nodesEvaluator,
 			draChecker,
 		)
+		if reason == "" && replacementAssignment != nil && len(replacementAssignment[tr.PodSet.Name].Domains) > 0 {
+			break
+		}
 	}
 	if reason != "" {
 		return nil, nil, reason
