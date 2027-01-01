@@ -80,6 +80,71 @@ feature enabled by default in v0.21. Disabling it restores reservation-only TAS
 accounting; non-TAS Pods continue to consume physical capacity. The feature also
 defers admission when waiting for releasing Pods can avoid additional preemption.
 
+### Independent PodSet topology groups
+
+{{< feature-state state="alpha" for_version="v0.22" >}}
+
+Enable `TASIndependentPodSetGroups` to place one to five fixed-count PodSets in a shared
+domain while each member fits in its own required domain.
+This default-off gate requires `TopologyAwareScheduling` and
+`TASNodeFeasibilityForAllLevels`.
+It supports the native TAS fitter, not `SchedulerLibraryIntegration`.
+
+For a Topology with zone and rack levels, the following `Workload.spec.podSets`
+fragment places 16 Pods in one rack and four in another rack in the same
+dynamically selected zone. The members may also share a rack with enough capacity.
+Pod templates are omitted.
+
+```yaml
+- name: first
+  count: 16
+  topologyRequest:
+    required: example.org/rack
+    podSetGroupName: pair
+    podSetGroupRequiredTopology: example.org/zone
+- name: second
+  count: 4
+  topologyRequest:
+    required: example.org/rack
+    podSetGroupName: pair
+    podSetGroupRequiredTopology: example.org/zone
+```
+
+All members must use the same nonempty group name and group topology level.
+The group level must exist at or above each member's `required` level;
+member levels may differ. Members use a common flavor but keep their own
+resource requests, node constraints, and zero-based Pod indices.
+Groups assigned different TAS flavors are rejected, even when their resources
+are disjoint or the flavors share a Topology.
+An integration must create and associate Pods with the prebuilt Workload.
+Without the new field, leader/worker grouping is unchanged.
+
+This alpha supports one to five fixed, positive-count members with required
+topology only. Partial admission, reclaimable Pods, partial preemption,
+elastic Workloads, slices, subgroups, topology spreading, resource claims,
+and admission-check PodSet updates are not supported.
+All PodSets in an opted-in Workload are immutable; use a new revision to change
+counts, templates, membership, or the opt-in. Drain and readmit to change an
+existing topology assignment. Replacement Pods keep their member-local indices.
+Inactive, evicted, or deleting independent-group Workloads do not ungate
+replacement Pods, even while admission is retained for draining.
+
+TAS tries shared ancestor domains in lexicographic order and uses the first
+where the whole group fits. Within an ancestor, it places the member with
+the fewest capacity-fitting domains first, breaking ties by the largest
+estimated minimum node count, then member name.
+Candidate member domains use best fit: least remaining Pod capacity after
+placement, then lexicographic domain path. Scores use each member's native
+resource and node feasibility checks, including already-tried member usage.
+The member order is recomputed after each tentative placement; stored PodSets
+are not reordered.
+
+Capacity is committed only when all members fit. Each group call permits at
+most 256 native capacity-scoring passes and member fits combined.
+Exhaustion or cancellation leaves the Workload pending with a placement
+failure reason. Existing node placement within a candidate domain is unchanged
+and can conservatively miss a feasible heterogeneous packing.
+
 ### Admin-facing APIs
 
 As an admin, in order to enable the feature you need to:

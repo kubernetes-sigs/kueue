@@ -1402,6 +1402,11 @@ func (in *PodSetTopologyRequest) DeepCopyInto(out *PodSetTopologyRequest) {
 		*out = new(string)
 		**out = **in
 	}
+	if in.PodSetGroupRequiredTopology != nil {
+		in, out := &in.PodSetGroupRequiredTopology, &out.PodSetGroupRequiredTopology
+		*out = new(string)
+		**out = **in
+	}
 	if in.PodSetSliceRequiredTopology != nil {
 		in, out := &in.PodSetSliceRequiredTopology, &out.PodSetSliceRequiredTopology
 		*out = new(string)

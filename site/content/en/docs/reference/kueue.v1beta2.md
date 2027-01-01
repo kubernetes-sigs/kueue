@@ -2715,6 +2715,23 @@ For example, in the context of JobSet this value is read from jobset.sigs.k8s.io
 PodSets with the same <code>PodSetGroupName</code> should be assigned the same ResourceFlavor</p>
 </td>
 </tr>
+<tr><td><code>podSetGroupRequiredTopology</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>podSetGroupRequiredTopology opts this PodSet into independent placement
+within the single domain selected for its PodSet group at this topology
+level. Each member's required field selects its own domain at that level
+or a finer level; member domains may differ. Pod indices are local to each
+member, rather than shared across the group.
+When unset, existing PodSet grouping behavior is unchanged.
+The value must be a nonempty topology label name.
+Requires the TASIndependentPodSetGroups feature gate, which is alpha and
+disabled by default. Groups support one to five fixed, positive-count
+PodSets with required topology.
+All Workload PodSets become immutable when this field is set.</p>
+</td>
+</tr>
 <tr><td><code>podSetSliceRequiredTopology</code><br/>
 <code>string</code>
 </td>
