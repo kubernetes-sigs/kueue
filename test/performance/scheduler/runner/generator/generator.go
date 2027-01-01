@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/performance/framework/controllers"
@@ -44,16 +45,32 @@ const (
 	CleanupLabel              = "kueue.x-k8s.io/performance-scheduler-cleanup"
 )
 
+type PartialPreemption struct {
+	MinRetainedCount int32 `json:"minRetainedCount"`
+}
+
 type WorkloadTemplate struct {
 	ClassName     string `json:"className"`
 	RuntimeMs     uint   `json:"runtimeMs"`
 	Priority      int32  `json:"priority"`
 	Request       string `json:"request"`
-	PodCount      int    `json:"podCount"`      // for TAS: number of pods in workload (default 1)
+	PodCount      int    `json:"podCount"`      // for TAS or partial preemption: number of pods in workload (default 1)
 	TASConstraint string `json:"tasConstraint"` // for TAS: "required", "preferred", "balanced"
 	TASLevel      string `json:"tasLevel"`      // for TAS: topology level
 	SliceSize     int32  `json:"sliceSize"`     // for TAS: pods per slice in balanced placement
 	Devices       int64  `json:"devices"`       // for TAS with DRA: devices each pod claims
+
+	PartialPreemption *PartialPreemption `json:"partialPreemption,omitempty"`
+}
+
+// effectivePodCount returns the number of Pods the template generates, which is
+// one when podCount is not set. Validation and generation must agree on this,
+// otherwise a template that omits podCount is rejected for a count it never has.
+func (wlt WorkloadTemplate) effectivePodCount() int {
+	if wlt.PodCount == 0 {
+		return 1
+	}
+	return wlt.PodCount
 }
 
 type WorkloadsSet struct {
@@ -149,6 +166,9 @@ func validateCohortSet(cSet CohortSet, dra *DRAConfig) error {
 		if err := validateQueueSetDevices(qSet, dra); err != nil {
 			return err
 		}
+		if err := validatePartialPreemption(qSet); err != nil {
+			return err
+		}
 	}
 	for _, child := range cSet.Children {
 		if err := validateCohortSet(child, dra); err != nil {
@@ -175,6 +195,26 @@ func validateQueueSetDevices(qSet QueuesSet, dra *DRAConfig) error {
 			}
 			if qSet.DeviceNominalQuota == "" {
 				return fmt.Errorf("queue class %q runs workloads that request devices but has no deviceNominalQuota", qSet.ClassName)
+			}
+		}
+	}
+	return nil
+}
+
+// validatePartialPreemption rejects partial preemption templates the runner
+// cannot simulate.
+func validatePartialPreemption(qSet QueuesSet) error {
+	for _, wlSet := range qSet.WorkloadsSets {
+		for _, wlt := range wlSet.Workloads {
+			pp := wlt.PartialPreemption
+			if pp == nil {
+				continue
+			}
+			if wlt.TASLevel != "" || wlt.TASConstraint != "" || wlt.Devices != 0 {
+				return fmt.Errorf("workload class %q: partialPreemption does not support TAS or DRA", wlt.ClassName)
+			}
+			if pp.MinRetainedCount <= 0 || int(pp.MinRetainedCount) >= wlt.effectivePodCount() {
+				return fmt.Errorf("workload class %q: minRetainedCount must be positive and less than podCount (%d)", wlt.ClassName, wlt.effectivePodCount())
 			}
 		}
 	}
@@ -238,11 +278,7 @@ func generateWlSet(ctx context.Context, c client.Client, wlSet WorkloadsSet, nam
 
 			wlName := fmt.Sprintf("%s-%d-%d-%d", wlt.ClassName, wlSetIdx, si, i)
 
-			// Use podCount if specified, otherwise default to 1
-			podCount := wlt.PodCount
-			if podCount == 0 {
-				podCount = 1
-			}
+			podCount := wlt.effectivePodCount()
 
 			// Build workload with optional TAS features
 			wlBuilder := utiltestingapi.MakeWorkload(wlName, namespace).
@@ -274,6 +310,12 @@ func generateWlSet(ctx context.Context, c client.Client, wlSet WorkloadsSet, nam
 				}
 
 				wlBuilder = wlBuilder.PodSets(*podSetBuilder.Obj())
+			} else if pp := wlt.PartialPreemption; pp != nil {
+				podSetBuilder := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, podCount).
+					Request(corev1.ResourceCPU, wlt.Request).
+					PartialPreemptionMinRetainedCount(pp.MinRetainedCount)
+				wlBuilder = wlBuilder.PodSets(*podSetBuilder.Obj()).
+					Annotation(constants.PartialPreemptionAnnotation, "true")
 			} else {
 				// Standard mode: simple request without PodSet
 				wlBuilder = wlBuilder.Request(corev1.ResourceCPU, wlt.Request)

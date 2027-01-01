@@ -17,14 +17,20 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/performance/scheduler/runner/recorder"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -76,6 +82,72 @@ func TestCreatePredicate(t *testing.T) {
 			got := r.Create(event.CreateEvent{Object: tc.object})
 			if got != tc.want {
 				t.Errorf("Create() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcilePartialPreemption(t *testing.T) {
+	cases := map[string]struct {
+		count         int32
+		retainedCount *int32
+		wantCount     int32
+		wantCPU       string
+	}{
+		"shrinks to the retained count":                            {count: 4, retainedCount: ptr.To[int32](2), wantCount: 2, wantCPU: "100m"},
+		"leaves an assignment already at the retained count alone": {count: 2, retainedCount: ptr.To[int32](2), wantCount: 2, wantCPU: "200m"},
+		"leaves an assignment without a pending request alone":     {count: 4, retainedCount: nil, wantCount: 4, wantCPU: "200m"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			psa := kueue.PodSetAssignment{
+				Name:          kueue.DefaultPodSetName,
+				Count:         ptr.To(tc.count),
+				ResourceUsage: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+			}
+			if tc.retainedCount != nil {
+				psa.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: tc.retainedCount}
+			}
+			wl := utiltestingapi.MakeWorkload("wl", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).
+					PartialPreemptionMinRetainedCount(1).Obj()).
+				Admission(&kueue.Admission{
+					ClusterQueue:      "test-cq",
+					PodSetAssignments: []kueue.PodSetAssignment{psa},
+				}).Obj()
+
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(wl).
+				WithStatusSubresource(wl).
+				WithInterceptorFuncs(interceptor.Funcs{
+					// The fake client does not handle the merge patch for slice
+					// fields; the object already carries the mutation.
+					Patch: func(ctx context.Context, clnt client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+						return clnt.Update(ctx, obj)
+					},
+				}).
+				Build()
+			r := &reconciler{
+				client: cl,
+				clock:  behavioral.RealClock,
+			}
+
+			if _, err := r.reconcilePartialPreemption(ctx, wl.DeepCopy(), time.Minute); err != nil {
+				t.Fatalf("reconcilePartialPreemption() error = %v", err)
+			}
+
+			var got kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &got); err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			gotPsa := got.Status.Admission.PodSetAssignments[0]
+			if gotPsa.Count == nil || *gotPsa.Count != tc.wantCount {
+				t.Errorf("count = %v, want %d", gotPsa.Count, tc.wantCount)
+			}
+			if cpu := gotPsa.ResourceUsage[corev1.ResourceCPU]; cpu.String() != tc.wantCPU {
+				t.Errorf("cpu = %s, want %s", cpu.String(), tc.wantCPU)
 			}
 		})
 	}
