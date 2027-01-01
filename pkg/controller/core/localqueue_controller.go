@@ -495,7 +495,9 @@ func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedReso
 	}
 	// Stopping a LocalQueue clears its gauges, and its usage is still sampled
 	// while it is stopped, so don't recreate the series until it resumes.
-	if ptr.Deref(lq.Spec.StopPolicy, kueue.None) != kueue.None {
+	// A nil StopPolicy is None. ptr.Equal(nil, &None) is false, so that
+	// comparison would treat an unset policy as stopped.
+	if lq.Spec.StopPolicy != nil && *lq.Spec.StopPolicy != kueue.None {
 		return
 	}
 	if !r.lqMetrics.ShouldExposeLocalQueueMetrics(lq.GetLabels()) {
