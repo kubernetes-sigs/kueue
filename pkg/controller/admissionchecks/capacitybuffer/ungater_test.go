@@ -34,6 +34,7 @@ func TestUngater(t *testing.T) {
 	const otherGate = "example.com/other"
 	cases := map[string]struct {
 		pod       *corev1.Pod
+		disabled  bool
 		wantGates []corev1.PodSchedulingGate
 	}{
 		"removes only the CapacityBuffer gate": {
@@ -44,12 +45,20 @@ func TestUngater(t *testing.T) {
 			pod:       testingpod.MakePod("pod", testNamespace).Gate(otherGate).Obj(),
 			wantGates: []corev1.PodSchedulingGate{{Name: otherGate}},
 		},
+		"keeps the CapacityBuffer gate once disabled": {
+			pod:       testingpod.MakePod("pod", testNamespace).Gate(otherGate, kueuealpha.CapacityBufferSchedulingGate).Obj(),
+			disabled:  true,
+			wantGates: []corev1.PodSchedulingGate{{Name: otherGate}, {Name: kueuealpha.CapacityBufferSchedulingGate}},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			k8sClient := fake.NewClientBuilder().WithScheme(newScheme()).WithObjects(tc.pod).Build()
 			ungater := NewUngater(k8sClient, nil)
+			if tc.disabled {
+				ungater.disable()
+			}
 
 			if _, err := ungater.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.pod)}); err != nil {
 				t.Fatalf("Unexpected reconcile error: %v", err)

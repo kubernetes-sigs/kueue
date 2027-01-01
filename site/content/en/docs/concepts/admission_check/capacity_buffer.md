@@ -35,9 +35,10 @@ The CapacityBuffer admission check controller is part of Kueue and is behind the
 The check needs an autoscaler that serves the CapacityBuffer API (`capacitybuffers.autoscaling.x-k8s.io`) and reports `FitsExistingCapacity`.
 In alpha, the check works with [Karpenter](https://karpenter.sh/) with its CapacityBuffer support enabled.
 
-If the gate is enabled but the CapacityBuffer API is not served, the controller is not started,
-and Kueue removes the `kueue.x-k8s.io/capacity-buffer` scheduling gate from Pods that still have it.
+If the gate is enabled but the CapacityBuffer or CapacityBufferConfig API is not served, the controller does not start until both APIs are served.
+Until then, Kueue removes the `kueue.x-k8s.io/capacity-buffer` scheduling gate from Pods that still have it.
 A new AdmissionCheck for the controller does not become active, so its ClusterQueues are inactive.
+When both APIs are served, Kueue starts the controller without a restart.
 
 ## Enable the CapacityBuffer admission check
 
