@@ -111,13 +111,13 @@ const ResourceFlavorDetail = () => {
             )}
           </Box>
           <Box>
-            <Typography variant="body2" color="text.secondary" gutterBottom>
+            <Typography variant="body2" sx={{ color: "text.secondary" }} gutterBottom>
               <strong>Topology</strong>
             </Typography>
             {details.topologyName ? (
               <Link to={`/topology/${details.topologyName}`}>{details.topologyName}</Link>
             ) : (
-              <Typography variant="body2" color="text.secondary">
+              <Typography variant="body2" sx={{ color: "text.secondary" }}>
                 —
               </Typography>
             )}

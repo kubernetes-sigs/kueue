@@ -77,6 +77,10 @@ CLI flags take precedence over environment variables.
 | `/ws/workloads`                                   | Streams updates for workloads           |
 | `/ws/resource-flavors`                            | Streams updates for resource flavors    |
 | `/ws/resource-flavor/{flavor_name}`               | Streams updates for a specific flavor   |
+| `/ws/topologies`                                  | Streams updates for topologies          |
+| `/ws/topology/{topology_name}`                    | Streams updates for a specific topology |
+| `/ws/admission-checks`                            | Streams updates for admission checks    |
+| `/ws/admission-check/{admission_check_name}`      | Streams updates for a specific admission check |
 | `/ws/local-queue/{namespace}/{queue_name}`        | Streams updates for a specific queue    |
 | `/ws/cohorts`                                     | Streams updates for cohorts             |
 | `/ws/cohort/{cohort_name}`                        | Streams updates for a specific cohort   |

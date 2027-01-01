@@ -115,7 +115,7 @@ const AdmissionCheckDetail = () => {
           )}
         </Typography>
         {clusterQueuesOmitted ? (
-          <Typography color="text.secondary">
+          <Typography sx={{ color: "text.secondary" }}>
             Cluster queues list unavailable due to permissions.
           </Typography>
         ) : clusterQueues.length === 0 ? (

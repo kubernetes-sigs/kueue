@@ -177,6 +177,8 @@ matches Kubernetes API server collection semantics.
 | `/api/clusterqueue/{name}?output=yaml` | `get` `clusterqueues.kueue.x-k8s.io` | 403 |
 | `/api/cohort/{name}?output=yaml` | `get` `cohorts.kueue.x-k8s.io` | 403 |
 | `/api/resourceflavor/{name}?output=yaml` | `get` `resourceflavors.kueue.x-k8s.io` | 403 |
+| `/api/topology/{name}?output=yaml` | `get` `topologies.kueue.x-k8s.io` | 403 |
+| `/api/admissioncheck/{name}?output=yaml` | `get` `admissionchecks.kueue.x-k8s.io` | 403 |
 | `/api/node/{name}?output=yaml` | `get` `nodes` | 403 |
 | `/ws/workloads?namespace={ns}` | `list` and `watch` `workloads.kueue.x-k8s.io` in `{ns}` | close code 4000 for empty namespace; close code 4003 |
 | `/ws/workloads` | `list` and `watch` `workloads.kueue.x-k8s.io` cluster-scoped | close code 4003 |
@@ -193,6 +195,10 @@ matches Kubernetes API server collection semantics.
 | `/ws/cohort/{name}` | `get` and `watch` `cohorts.kueue.x-k8s.io` named `{name}`; related ClusterQueues require `list` and `watch` `clusterqueues` | close code 4003 for primary checks; omit unauthorized related data |
 | `/ws/resource-flavors` | `list` and `watch` `resourceflavors.kueue.x-k8s.io` | close code 4003 |
 | `/ws/resource-flavor/{name}` | `get` and `watch` `resourceflavors.kueue.x-k8s.io` named `{name}`; related Nodes require `list` and `watch` `nodes`; related ClusterQueues require `list` and `watch` `clusterqueues` | close code 4003 for primary checks; omit unauthorized related data |
+| `/ws/topologies` | `list` and `watch` `topologies.kueue.x-k8s.io` | close code 4003 |
+| `/ws/topology/{name}` | `get` and `watch` `topologies.kueue.x-k8s.io` named `{name}`; related ResourceFlavors require `list` and `watch` `resourceflavors` | close code 4003 for primary checks; omit unauthorized related data |
+| `/ws/admission-checks` | `list` and `watch` `admissionchecks.kueue.x-k8s.io` | close code 4003 |
+| `/ws/admission-check/{name}` | `get` and `watch` `admissionchecks.kueue.x-k8s.io` named `{name}`; related ClusterQueues require `list` and `watch` `clusterqueues` | close code 4003 for primary checks; omit unauthorized related data |
 | `/ws/workloads/dashboard?namespace={ns}` | non-empty `{ns}`; `list` and `watch` Workloads in `{ns}`; Pods require `list` and `watch` pods in `{ns}` | close code 4000 for empty namespace; close code 4003 for primary checks; omit unauthorized panels/details |
 | `/ws/workloads/dashboard` | cluster-scoped `list` and `watch` for Workloads, Pods, LocalQueues, ClusterQueues, and ResourceFlavors | close code 4003 for primary checks; omit unauthorized panels |
 

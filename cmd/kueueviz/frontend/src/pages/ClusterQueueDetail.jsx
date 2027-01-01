@@ -423,7 +423,7 @@ const ClusterQueueDetail = () => {
                   </TableCell>
                   <TableCell>
                     {rule.onFlavors?.length > 0 ? (
-                      <Box display="flex" flexWrap="wrap" gap={0.5}>
+                      <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
                         {rule.onFlavors.map((flavor) => (
                           <Chip
                             key={flavor}

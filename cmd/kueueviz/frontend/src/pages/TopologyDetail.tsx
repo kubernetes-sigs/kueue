@@ -98,7 +98,7 @@ const TopologyDetail = () => {
           {flavors.length > 0 && <Chip label={flavors.length} size="small" sx={{ ml: 1 }} />}
         </Typography>
         {flavorsOmitted ? (
-          <Typography color="text.secondary">
+          <Typography sx={{ color: "text.secondary" }}>
             Resource flavors list unavailable due to permissions.
           </Typography>
         ) : flavors.length === 0 ? (
@@ -131,7 +131,7 @@ const TopologyDetail = () => {
                           ))}
                         </Box>
                       ) : (
-                        <Typography variant="body2" color="text.secondary">
+                        <Typography variant="body2" sx={{ color: "text.secondary" }}>
                           None
                         </Typography>
                       )}

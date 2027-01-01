@@ -78,7 +78,7 @@ const TopologyAssignmentCell = memo(({ topologyAssignment }) => {
   });
 
   return (
-    <Box display="flex" flexDirection="column" gap={0.5}>
+    <Box sx={{ display: "flex", flexDirection: "column", gap: 0.5 }}>
       {keyedRows.map(({ row, label, key }) => (
         <Typography variant="body2" key={key}>
           {label} ({row.count})
@@ -239,7 +239,7 @@ const WorkloadDetail = () => {
                     <TableCell>{assignmentCount}</TableCell>
                     <TableCell>
                       {flavorEntries.length > 0 ? (
-                        <Box display="flex" flexDirection="column" gap={0.5}>
+                        <Box sx={{ display: "flex", flexDirection: "column", gap: 0.5 }}>
                           {flavorEntries.map(([resName, flavorName]) => (
                             <span key={resName}>
                               {resName}:{" "}
@@ -261,7 +261,7 @@ const WorkloadDetail = () => {
           </Table>
         </TableContainer>
       ) : (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>
           None
         </Typography>
       )}
@@ -310,7 +310,7 @@ const WorkloadDetail = () => {
           </Table>
         </TableContainer>
       ) : (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>
           None
         </Typography>
       )}
@@ -344,7 +344,7 @@ const WorkloadDetail = () => {
           </Table>
         </TableContainer>
       ) : (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" sx={{ color: "text.secondary" }}>
           None
         </Typography>
       )}
