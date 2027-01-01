@@ -40,6 +40,7 @@ import (
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
 func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, workloadName, origin string) (bool, error) {
 	localJob := kftrainerapi.TrainJob{}
@@ -123,4 +124,29 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: trainJob.Namespace}}, nil
+}
+
+// ResetLocalStatus clears the active child Job counts copied from the remote
+// TrainJob so an evicted Workload whose remote TrainJob was lost can finish
+// eviction and release quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := kftrainerapi.TrainJob{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	tj := fromObject(&localJob)
+	if _, _, finished := tj.Finished(ctx); finished || !tj.IsActive() {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		for i := range localJob.Status.JobsStatus {
+			if ptr.Deref(localJob.Status.JobsStatus[i].Active, 0) > 0 {
+				localJob.Status.JobsStatus[i].Active = new(int32(0))
+			}
+		}
+		return true, nil
+	})
 }

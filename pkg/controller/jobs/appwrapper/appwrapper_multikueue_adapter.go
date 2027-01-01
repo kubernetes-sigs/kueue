@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +39,7 @@ import (
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
 func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, workloadName, origin string) (bool, error) {
 	localAppWrapper := awv1beta2.AppWrapper{}
@@ -117,4 +119,24 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: aw.Namespace}}, nil
+}
+
+// ResetLocalStatus clears the QuotaReserved condition copied from the remote
+// AppWrapper so an evicted Workload whose remote AppWrapper was lost can
+// finish eviction and release quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localAW := awv1beta2.AppWrapper{}
+	if err := localClient.Get(ctx, key, &localAW); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localAW.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localAW.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	aw := fromObject(&localAW)
+	if _, _, finished := aw.Finished(ctx); finished || !aw.IsActive() {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localAW, func() (bool, error) {
+		return apimeta.RemoveStatusCondition(&localAW.Status.Conditions, string(awv1beta2.QuotaReserved)), nil
+	})
 }

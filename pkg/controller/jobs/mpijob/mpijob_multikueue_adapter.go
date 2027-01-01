@@ -38,6 +38,7 @@ import (
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
 func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, workloadName, origin string) (bool, error) {
 	localJob := kfmpi.MPIJob{}
@@ -116,4 +117,29 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: job.Namespace}}, nil
+}
+
+// ResetLocalStatus clears the active replica counts copied from the remote
+// MPIJob so an evicted Workload whose remote MPIJob was lost can finish
+// eviction and release quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := kfmpi.MPIJob{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.RunPolicy.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	mj := fromObject(&localJob)
+	if _, _, finished := mj.Finished(ctx); finished || !mj.IsActive() {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		for _, rs := range localJob.Status.ReplicaStatuses {
+			if rs != nil && rs.Active != 0 {
+				rs.Active = 0
+			}
+		}
+		return true, nil
+	})
 }

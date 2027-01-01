@@ -50,6 +50,7 @@ type adapter[PtrT objAsPtr[T], T any] struct {
 type fullInterface interface {
 	jobframework.MultiKueueAdapter
 	jobframework.MultiKueueWatcher
+	jobframework.MultiKueueLocalStatusResetter
 }
 
 func NewMKAdapter[PtrT objAsPtr[T], T any](
@@ -149,4 +150,43 @@ func (a adapter[PtrT, T]) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: job.GetNamespace()}}, nil
+}
+
+// ResetLocalStatus clears the active replica counts copied from the remote
+// Kubeflow job so an evicted Workload whose remote job was lost can finish
+// eviction and release quota.
+func (a adapter[PtrT, T]) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := PtrT(new(T))
+	if err := localClient.Get(ctx, key, localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	kJob := a.fromObject(localJob)
+	if ptr.Deref(kJob.KFJobControl.RunPolicy().ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+	if _, _, finished := kJob.Finished(ctx); finished {
+		return nil
+	}
+	jobStatus := kJob.KFJobControl.JobStatus()
+	if jobStatus == nil {
+		return nil
+	}
+	hasActive := false
+	for _, rs := range jobStatus.ReplicaStatuses {
+		if rs != nil && rs.Active != 0 {
+			hasActive = true
+			break
+		}
+	}
+	if !hasActive {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, localJob, func() (bool, error) {
+		for _, rs := range a.fromObject(localJob).KFJobControl.JobStatus().ReplicaStatuses {
+			if rs != nil && rs.Active != 0 {
+				rs.Active = 0
+			}
+		}
+		return true, nil
+	})
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -39,8 +40,10 @@ import (
 	testingpytorchjob "sigs.k8s.io/kueue/pkg/util/testingjobs/pytorchjob"
 	testingtfjob "sigs.k8s.io/kueue/pkg/util/testingjobs/tfjob"
 	testingxgboostjob "sigs.k8s.io/kueue/pkg/util/testingjobs/xgboostjob"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("MultiKueue TrainingOperator", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
@@ -411,6 +414,90 @@ var _ = ginkgo.Describe("MultiKueue TrainingOperator", ginkgo.Label("area:multik
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			waitForWorkloadToFinishAndRemoteWorkloadToBeDeleted(wlLookupKey, finishJobReason)
+		})
+	})
+
+	ginkgo.It("Should finish evicting a PyTorchJob whose remote objects are removed before the worker reports its Pods terminated", func() {
+		pyTorchJob := testingpytorchjob.MakePyTorchJob("pytorchjob-evict", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(f.managerLq.Name).
+			PyTorchReplicaSpecsDefault().
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, pyTorchJob)
+		pyTorchJobKey := client.ObjectKeyFromObject(pyTorchJob)
+		wlLookupKey := types.NamespacedName{Name: workloadpytorchjob.GetWorkloadNameForPyTorchJob(pyTorchJob.Name, pyTorchJob.UID), Namespace: f.managerNs.Name}
+		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
+			utiltestingapi.MakePodSetAssignment("master").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+			utiltestingapi.MakePodSetAssignment("worker").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+		).Obj()
+
+		ginkgo.By("admitting the workload in the manager and in worker1", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdPyTorchJob := &kftraining.PyTorchJob{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, pyTorchJobKey, createdPyTorchJob)).To(gomega.Succeed())
+				g.Expect(createdPyTorchJob.Spec.RunPolicy.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("syncing an active Pod from the worker1 PyTorchJob to the manager PyTorchJob", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				remotePyTorchJob := &kftraining.PyTorchJob{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, pyTorchJobKey, remotePyTorchJob)).To(gomega.Succeed())
+				remotePyTorchJob.Status.ReplicaStatuses = map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+					kftraining.PyTorchJobReplicaTypeMaster: {Active: 1},
+					kftraining.PyTorchJobReplicaTypeWorker: {Active: 1},
+				}
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remotePyTorchJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdPyTorchJob := &kftraining.PyTorchJob{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, pyTorchJobKey, createdPyTorchJob)).To(gomega.Succeed())
+				g.Expect(createdPyTorchJob.Status.ReplicaStatuses).To(gomega.HaveKey(kftraining.PyTorchJobReplicaTypeMaster))
+				g.Expect(createdPyTorchJob.Status.ReplicaStatuses[kftraining.PyTorchJobReplicaTypeMaster].Active).To(gomega.Equal(int32(1)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("evicting the workload in the manager", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.SetConditionAndUpdate(managerTestCluster.ctx, managerTestCluster.client, managerWl, kueue.WorkloadEvicted, metav1.ConditionTrue,
+					kueue.WorkloadEvictedByPreemption, "By test", "evict", behavioral.RealClock)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("removing the worker1 objects before the worker1 PyTorchJob reports its Pods terminated", func() {
+			remotePyTorchJob := &kftraining.PyTorchJob{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, pyTorchJobKey, remotePyTorchJob)).To(gomega.Succeed())
+				g.Expect(remotePyTorchJob.Spec.RunPolicy.Suspend).To(gomega.Equal(new(true)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			remoteWl := &kueue.Workload{}
+			gomega.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(worker1TestCluster.ctx, worker1TestCluster.client, remoteWl, true)
+			gomega.Expect(client.IgnoreNotFound(
+				worker1TestCluster.client.Delete(worker1TestCluster.ctx, remotePyTorchJob, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+			)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("checking that the manager PyTorchJob status is reset and the workload releases its quota", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdPyTorchJob := &kftraining.PyTorchJob{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, pyTorchJobKey, createdPyTorchJob)).To(gomega.Succeed())
+				g.Expect(createdPyTorchJob.Status.ReplicaStatuses[kftraining.PyTorchJobReplicaTypeMaster].Active).To(gomega.BeZero())
+				g.Expect(createdPyTorchJob.Status.ReplicaStatuses[kftraining.PyTorchJobReplicaTypeWorker].Active).To(gomega.BeZero())
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })

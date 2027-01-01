@@ -17,7 +17,9 @@ limitations under the License.
 package sparkapplication
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
@@ -293,6 +296,80 @@ func TestMultiKueueAdapterWorkloadKeysFor(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantKeys, gotKeys); diff != "" {
 				t.Errorf("WorkloadKeysFor() keys mismatch (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	baseSparkApp := sparkapplicationtesting.MakeSparkApplication("sparkapp1", "ns").ManagedBy(kueue.MultiKueueControllerName)
+	deletingSparkApp := baseSparkApp.Clone().
+		AppState(sparkappv1beta2.ApplicationStateRunning).
+		Obj()
+	deletingSparkApp.Finalizers = []string{"test/finalizer"}
+	deletingSparkApp.DeletionTimestamp = &metav1.Time{Time: now}
+
+	cases := map[string]struct {
+		localSparkApp *sparkappv1beta2.SparkApplication
+		wantSparkApp  *sparkappv1beta2.SparkApplication
+		wantUpdates   int
+	}{
+		"SparkApplication with running state copied from remote": {
+			localSparkApp: baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
+			wantSparkApp:  baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateNew).Obj(),
+			wantUpdates:   1,
+		},
+		"nothing to reset": {
+			localSparkApp: baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSubmitted).Obj(),
+			wantSparkApp:  baseSparkApp.Clone().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSubmitted).Obj(),
+		},
+		"finished SparkApplication": {
+			localSparkApp: baseSparkApp.Clone().AppState(sparkappv1beta2.ApplicationStateCompleted).Obj(),
+			wantSparkApp:  baseSparkApp.Clone().AppState(sparkappv1beta2.ApplicationStateCompleted).Obj(),
+		},
+		"SparkApplication being deleted": {
+			localSparkApp: deletingSparkApp.DeepCopy(),
+			wantSparkApp:  deletingSparkApp.DeepCopy(),
+		},
+		"SparkApplication not managed by MultiKueue": {
+			localSparkApp: baseSparkApp.Clone().ManagedBy(sparkcommon.SparkOperatorManagerName).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
+			wantSparkApp:  baseSparkApp.Clone().ManagedBy(sparkcommon.SparkOperatorManagerName).AppState(sparkappv1beta2.ApplicationStateRunning).Obj(),
+		},
+		"missing SparkApplication": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(sparkappv1beta2.AddToScheme).WithStatusSubresource(&sparkappv1beta2.SparkApplication{})
+			if tc.localSparkApp != nil {
+				builder = builder.WithObjects(tc.localSparkApp)
+			}
+			updates := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					updates++
+					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "sparkapp1", Namespace: "ns"}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if updates != tc.wantUpdates {
+				t.Errorf("ResetLocalStatus() status updates = %d, want %d", updates, tc.wantUpdates)
+			}
+			if tc.wantSparkApp == nil {
+				return
+			}
+			gotSparkApp := &sparkappv1beta2.SparkApplication{}
+			if err := localClient.Get(ctx, key, gotSparkApp); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantSparkApp.Status, gotSparkApp.Status, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

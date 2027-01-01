@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -266,6 +267,107 @@ func TestMultiKueueAdapter(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWorkerMpiJobs, gotWorkerMpiJobs.Items, objCheckOpts...); diff != "" {
 					t.Errorf("unexpected worker's mpijobs (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	baseMPIJob := utiltestingmpijob.MakeMPIJob("mpijob1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName)
+
+	withReplicas := func(b *utiltestingmpijob.MPIJobWrapper, statuses map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus) *kfmpi.MPIJob {
+		job := b.Clone().Obj()
+		job.Status.ReplicaStatuses = statuses
+		return job
+	}
+
+	deletingMPIJob := withReplicas(baseMPIJob, map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+		kfmpi.MPIReplicaTypeWorker: {Active: 1},
+	})
+	deletingMPIJob.Finalizers = []string{"test/finalizer"}
+	deletingMPIJob.DeletionTimestamp = &metav1.Time{Time: now}
+
+	cases := map[string]struct {
+		localMPIJob *kfmpi.MPIJob
+		wantMPIJob  *kfmpi.MPIJob
+		wantPatches int
+	}{
+		"MPIJob with active replicas copied from remote": {
+			localMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeLauncher: {Active: 1, Succeeded: 0},
+				kfmpi.MPIReplicaTypeWorker:   {Active: 2, Failed: 1},
+			}),
+			wantMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeLauncher: {Active: 0, Succeeded: 0},
+				kfmpi.MPIReplicaTypeWorker:   {Active: 0, Failed: 1},
+			}),
+			wantPatches: 1,
+		},
+		"nothing to reset": {
+			localMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 0, Succeeded: 2},
+			}),
+			wantMPIJob: withReplicas(baseMPIJob.Clone().Suspend(true), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 0, Succeeded: 2},
+			}),
+		},
+		"finished MPIJob": {
+			localMPIJob: withReplicas(
+				baseMPIJob.Clone().StatusConditions(kfmpi.JobCondition{Type: kfmpi.JobSucceeded, Status: corev1.ConditionTrue}),
+				map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{kfmpi.MPIReplicaTypeWorker: {Active: 1}},
+			),
+			wantMPIJob: withReplicas(
+				baseMPIJob.Clone().StatusConditions(kfmpi.JobCondition{Type: kfmpi.JobSucceeded, Status: corev1.ConditionTrue}),
+				map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{kfmpi.MPIReplicaTypeWorker: {Active: 1}},
+			),
+		},
+		"MPIJob being deleted": {
+			localMPIJob: deletingMPIJob.DeepCopy(),
+			wantMPIJob:  deletingMPIJob.DeepCopy(),
+		},
+		"MPIJob not managed by MultiKueue": {
+			localMPIJob: withReplicas(baseMPIJob.Clone().ManagedBy("other-controller"), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 1},
+			}),
+			wantMPIJob: withReplicas(baseMPIJob.Clone().ManagedBy("other-controller"), map[kfmpi.MPIReplicaType]*kfmpi.ReplicaStatus{
+				kfmpi.MPIReplicaTypeWorker: {Active: 1},
+			}),
+		},
+		"missing MPIJob": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(kfmpi.AddToScheme).WithStatusSubresource(&kfmpi.MPIJob{})
+			if tc.localMPIJob != nil {
+				builder = builder.WithObjects(tc.localMPIJob)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "mpijob1", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantMPIJob == nil {
+				return
+			}
+			gotMPIJob := &kfmpi.MPIJob{}
+			if err := localClient.Get(ctx, key, gotMPIJob); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantMPIJob.Status, gotMPIJob.Status, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
