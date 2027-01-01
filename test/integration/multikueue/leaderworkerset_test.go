@@ -165,6 +165,47 @@ var _ = ginkgo.Describe("MultiKueue LeaderWorkerSet", ginkgo.Label("area:multiku
 		})
 	})
 
+	ginkgo.It("Should grow the remote LeaderWorkerSet when a group added by a scale up is admitted", func() {
+		lwsKey, _, _, remoteLws := admitTwoGroupsOnWorker2()
+
+		managerLws := &leaderworkersetv1.LeaderWorkerSet{}
+		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, lwsKey, managerLws)).To(gomega.Succeed())
+		group2Key := types.NamespacedName{Name: workloadleaderworkerset.GetWorkloadName(managerLws.UID, managerLws.Name, "2"), Namespace: managerLws.Namespace}
+		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+		)
+
+		ginkgo.By("scaling the LeaderWorkerSet up to three groups", func() {
+			scaleLeaderWorkerSet(lwsKey, 3)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, group2Key, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("admitting the added group on the worker of the other ones", func() {
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, group2Key, admission.Obj())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, group2Key, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker2TestCluster.ctx, worker2TestCluster.client, group2Key, admission.Obj())
+			behavioral.ExpectAdmissionCheckStateWithMessage(
+				managerTestCluster.ctx, managerTestCluster.client, group2Key,
+				f.multiKueueAC.Name,
+				kueue.CheckStateReady,
+				`The workload was admitted on "worker2"`,
+			)
+		})
+
+		ginkgo.By("checking the LeaderWorkerSet on worker2 is grown to three groups", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				gotLws := &leaderworkersetv1.LeaderWorkerSet{}
+				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, lwsKey, gotLws)).To(gomega.Succeed())
+				g.Expect(gotLws.UID).To(gomega.Equal(remoteLws.UID))
+				g.Expect(gotLws.Spec.Replicas).To(gomega.Equal(new(int32(3))))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
 	ginkgo.It("Should copy the changed containers and init containers to the remote LeaderWorkerSet", func() {
 		lws := testingleaderworkerset.MakeLeaderWorkerSet("lws", f.managerNs.Name).
 			Queue(f.managerLq.Name).

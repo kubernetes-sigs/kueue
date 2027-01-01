@@ -67,11 +67,12 @@ func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Clie
 	// LWS doesn't support managedBy, so the local LWS controller would
 	// immediately overwrite any status we sync from the worker cluster.
 	if err == nil {
-		// The remote LWS is kept while other groups still run on the worker,
-		// so a scale down must shrink it to stop the removed groups there.
+		// All groups share the remote LWS, so scaling must reach it: a scale
+		// down stops the removed groups on the worker, and a scale up creates
+		// the added ones there.
 		localReplicas := ptr.Deref(localLWS.Spec.Replicas, defaultLeaderWorkerSetReplicas)
 		if err := clientutil.Patch(ctx, remoteClient, &remoteLWS, func() (bool, error) {
-			if localReplicas >= ptr.Deref(remoteLWS.Spec.Replicas, defaultLeaderWorkerSetReplicas) {
+			if localReplicas == ptr.Deref(remoteLWS.Spec.Replicas, defaultLeaderWorkerSetReplicas) {
 				return false, nil
 			}
 			remoteLWS.Spec.Replicas = new(localReplicas)
@@ -137,7 +138,7 @@ func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Clie
 
 // patchRemoteSpec patches the remote LeaderWorkerSet with the change that copyFn
 // makes to its spec. Each change is patched separately, so that a rejection does
-// not block the scale down or the other changes.
+// not block scaling or the other changes.
 func patchRemoteSpec(ctx context.Context, remoteClient client.Client, remoteLWS *leaderworkersetv1.LeaderWorkerSet, field string, copyFn func() bool) error {
 	beforePatch := remoteLWS.DeepCopy()
 	err := clientutil.Patch(ctx, remoteClient, remoteLWS, func() (bool, error) {
@@ -234,8 +235,8 @@ func (*multiKueueAdapter) GetEmptyList() client.ObjectList {
 // NewEmptyLocalJob lets the MultiKueue controller watch the manager
 // LeaderWorkerSet when the MultiKueueRemoteSpecSync feature gate is enabled, so
 // that changed containers promptly reach the worker. Unlike added tolerations or
-// a scale down, they do not change the Workloads, which would otherwise trigger
-// the sync.
+// scaling, they do not change the Workloads, which would otherwise trigger the
+// sync.
 func (*multiKueueAdapter) NewEmptyLocalJob() client.Object {
 	if !features.Enabled(features.AllowMutatingContainersWhenEffectiveRequestsDontChange) {
 		return nil
