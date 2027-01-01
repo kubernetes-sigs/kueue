@@ -291,7 +291,7 @@ func (c *Controller) syncPendingCheck(
 
 	buffers, err := c.ensureCapacityBuffers(ctx, wl, check, podSets, buffers)
 	if foreignErr, ok := errors.AsType[*foreignObjectError](err); ok {
-		c.record.Eventf(wl, nil, corev1.EventTypeWarning, "FailedCreate", "FailedCreate", foreignErr.Error())
+		c.record.Eventf(wl, nil, corev1.EventTypeWarning, "FailedCreate", "FailedCreate", "%s", foreignErr.Error())
 		setCheckState(&checkState, kueue.CheckStatePending, foreignErr.Error())
 		return checkState, 0, err
 	}

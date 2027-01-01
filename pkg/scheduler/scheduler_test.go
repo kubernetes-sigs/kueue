@@ -11391,6 +11391,48 @@ func TestRequeueAndUpdateEventFormatting(t *testing.T) {
 	}
 }
 
+func TestRecordQuotaReservationEventFormatting(t *testing.T) {
+	const consideredFlavors = "flavor-a: failure: %s, usage: 100%"
+	_, log := utiltesting.ContextWithLog(t)
+	wl := utiltestingapi.MakeWorkload("incoming", "default").Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(wl).Build()
+	cqCache := schdcache.New(cl)
+	recorder := &utiltesting.EventRecorder{}
+	queues := qcache.NewManagerForUnitTests(cl, cqCache)
+	sched := New(queues, cqCache, cl, recorder)
+	sched.recordQuotaReservationMetrics(log, wl, wl, utiltestingapi.MakeAdmission("event-formatting-cq").Obj(), 0, consideredFlavors)
+	want := []utiltesting.EventRecord{
+		utiltesting.MakeEventRecord("default", "incoming", "QuotaReserved", corev1.EventTypeNormal).
+			Message("Quota reserved in ClusterQueue event-formatting-cq, wait time since queued was 0s; Flavors considered: " + consideredFlavors).
+			Obj(),
+	}
+	if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+		t.Errorf("events (-want,+got):\n%s", diff)
+	}
+}
+
+func TestReplaceWorkloadSliceEventFormatting(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	oldSlice := utiltestingapi.MakeWorkload("old-slice", "default").Obj()
+	newSlice := utiltestingapi.MakeWorkload("new-slice", "default").UID("uid-%s").JobUID("job-100%").Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(oldSlice).WithStatusSubresource(oldSlice).Build()
+	cqCache := schdcache.New(cl)
+	recorder := &utiltesting.EventRecorder{}
+	queues := qcache.NewManagerForUnitTests(cl, cqCache)
+	sched := New(queues, cqCache, cl, recorder)
+	if err := sched.replaceWorkloadSlice(ctx, "event-formatting-cq", newSlice, oldSlice); err != nil {
+		t.Fatalf("replaceWorkloadSlice() error = %v", err)
+	}
+	want := []utiltesting.EventRecord{
+		utiltesting.MakeEventRecord("default", "old-slice", kueue.WorkloadSliceReplaced, corev1.EventTypeNormal).
+			Message("Replaced to accommodate a workload (UID: uid-%s, JobUID: job-100%) due to workload slice aggregation").
+			Obj(),
+	}
+	if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+		t.Errorf("events (-want,+got):\n%s", diff)
+	}
+}
+
 func TestRequeueAndUpdate(t *testing.T) {
 	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 	q1 := utiltestingapi.MakeLocalQueue("q1", "ns1").ClusterQueue(cq.Name).Obj()

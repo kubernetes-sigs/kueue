@@ -589,7 +589,7 @@ func (r *JobReconciler) findTopLevelAncestor(ctx context.Context, job GenericJob
 		if err != nil {
 			if errors.Is(err, ErrManagedOwnersChainLimitReached) {
 				errMsg := fmt.Sprintf("Terminated search for Kueue-managed Job because ancestor depth exceeded limit of %d", managedOwnersChainLimit)
-				r.record.Eventf(object, nil, corev1.EventTypeWarning, ReasonJobNestingTooDeep, "JobNestingTooDeep", errMsg)
+				r.record.Eventf(object, nil, corev1.EventTypeWarning, ReasonJobNestingTooDeep, "JobNestingTooDeep", "%s", errMsg)
 			}
 			return nil, false, err
 		}
@@ -1137,10 +1137,10 @@ func (r *JobReconciler) recordAdmissionCheckUpdate(wl *kueue.Workload, job Gener
 	if message != "" {
 		if cJob, isComposable := job.(ComposableJob); isComposable {
 			cJob.ForEach(func(obj runtime.Object) {
-				r.record.Eventf(obj, nil, corev1.EventTypeNormal, ReasonUpdatedAdmissionCheck, "UpdatedAdmissionCheck", api.TruncateEventMessage(message))
+				r.record.Eventf(obj, nil, corev1.EventTypeNormal, ReasonUpdatedAdmissionCheck, "UpdatedAdmissionCheck", "%s", api.TruncateEventMessage(message))
 			})
 		} else {
-			r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonUpdatedAdmissionCheck, "UpdatedAdmissionCheck", api.TruncateEventMessage(message))
+			r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonUpdatedAdmissionCheck, "UpdatedAdmissionCheck", "%s", api.TruncateEventMessage(message))
 		}
 	}
 }
@@ -1350,7 +1350,7 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 		msg := fmt.Sprintf("Prebuilt workload %q is controlled by %s %q and cannot be used by this job. "+
 			"Select a different prebuilt workload", klog.KObj(wl), controlledBy.Kind, controlledBy.Name)
 		r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadHasAnotherController, "PrebuiltWorkloadRefused",
-			api.TruncateEventMessage(msg))
+			"%s", api.TruncateEventMessage(msg))
 		return nil, nil
 	}
 
@@ -1375,7 +1375,7 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 			msg := fmt.Sprintf("Prebuilt workload %q is already finished and cannot be used by this job. "+
 				"Select a different prebuilt workload", klog.KObj(wl))
 			r.record.Eventf(jobObj, nil, corev1.EventTypeWarning, ReasonPrebuiltWorkloadFinished, "PrebuiltWorkloadRefused",
-				api.TruncateEventMessage(msg))
+				"%s", api.TruncateEventMessage(msg))
 		}
 		return nil, nil
 	}
@@ -2209,7 +2209,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
 		}); err != nil {
 			return err
 		}
-		r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStarted, "Started", msg)
+		r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStarted, "Started", "%s", msg)
 	}
 
 	return nil
@@ -2270,7 +2270,7 @@ func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.W
 	if jws, implements := job.(JobWithCustomStop); implements {
 		stoppedNow, err := jws.Stop(ctx, r.client, info, stopReason, eventMsg)
 		if stoppedNow {
-			r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", api.TruncateEventMessage(eventMsg))
+			r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", "%s", api.TruncateEventMessage(eventMsg))
 		}
 		return err
 	}
@@ -2284,7 +2284,7 @@ func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.W
 		}
 		stoppedNow, err := jws.Stop(ctx, r.client, info, reason, eventMsg)
 		for _, objStoppedNow := range stoppedNow {
-			r.record.Eventf(objStoppedNow, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", api.TruncateEventMessage(eventMsg))
+			r.record.Eventf(objStoppedNow, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", "%s", api.TruncateEventMessage(eventMsg))
 		}
 		return err
 	}
@@ -2303,7 +2303,7 @@ func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.W
 		return err
 	}
 
-	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", api.TruncateEventMessage(eventMsg))
+	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonStopped, "Stopped", "%s", api.TruncateEventMessage(eventMsg))
 	return nil
 }
 

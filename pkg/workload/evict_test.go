@@ -25,6 +25,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -219,6 +220,37 @@ func TestEvict(t *testing.T) {
 			}
 			if got := len(recorder.RecordedEvents); got != wantReports {
 				t.Errorf("Recorded %d events, want %d: %v", got, wantReports, recorder.RecordedEvents)
+			}
+		})
+	}
+}
+
+func TestEvictEventFormatting(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cases := map[string]struct {
+		message string
+	}{
+		"message with a format verb": {
+			message: "At least one admission check is false: failure: %s",
+		},
+		"message with a trailing percent sign": {
+			message: "At least one admission check is false: usage: 100%",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+			recorder := &utiltesting.EventRecorder{}
+			if err := Evict(ctx, cl, recorder, wl, kueue.WorkloadEvictedByAdmissionCheck, tc.message, "", testingclock.NewFakeClock(now), nil, nil, nil); err != nil {
+				t.Fatalf("Evict() error = %v", err)
+			}
+			want := []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("ns", "wl", "EvictedDueToAdmissionCheck", corev1.EventTypeNormal).Message(tc.message).Obj(),
+			}
+			if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+				t.Errorf("events (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -372,7 +372,7 @@ func reportEvictedWorkload(log logr.Logger, recorder events.EventRecorder, wl *k
 	if features.Enabled(features.WaitForPodsReadyUnscheduledTimeout) && reason == kueue.WorkloadEvictedByPodsReadyTimeout && underlyingCause == kueue.WorkloadWaitForScheduling {
 		eventReason = patching.ReasonWithCause(eventReason, string(underlyingCause))
 	}
-	recorder.Eventf(wl, nil, corev1.EventTypeNormal, eventReason, eventReason, api.TruncateEventMessage(message))
+	recorder.Eventf(wl, nil, corev1.EventTypeNormal, eventReason, eventReason, "%s", api.TruncateEventMessage(message))
 }
 
 func ReportPreemption(preemptingCqName kueue.ClusterQueueReference, preemptingReason string, targetCqName kueue.ClusterQueueReference, tracker *roletracker.RoleTracker, cl *metrics.CustomLabels) {
