@@ -2153,10 +2153,12 @@ func TestGetQueueOrderTimestamp(t *testing.T) {
 
 	creationTime := metav1.Now()
 	conditionTime := metav1.NewTime(creationTime.Add(time.Hour))
+	yieldTime := metav1.NewTime(creationTime.Add(2 * time.Hour))
 
 	cases := map[string]struct {
-		wl   *kueue.Workload
-		want map[Ordering]metav1.Time
+		wl           *kueue.Workload
+		featureGates map[featuregate.Feature]bool
+		want         map[Ordering]metav1.Time
 	}{
 		"no condition": {
 			wl: utiltestingapi.MakeWorkload("name", "ns").
@@ -2212,9 +2214,21 @@ func TestGetQueueOrderTimestamp(t *testing.T) {
 				creationOrdering: creationTime,
 			},
 		},
+		"yield time": {
+			wl: utiltestingapi.MakeWorkload("name", "ns").
+				Creation(creationTime.Time).
+				YieldTime(yieldTime.Time).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			want: map[Ordering]metav1.Time{
+				evictionOrdering: creationTime,
+				creationOrdering: creationTime,
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			for ordering, want := range tc.want {
 				gotTime := ordering.GetQueueOrderTimestamp(tc.wl)
 				if diff := cmp.Diff(*gotTime, want); diff != "" {

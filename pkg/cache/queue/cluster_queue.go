@@ -918,8 +918,8 @@ func baseCompareFunc(log logr.Logger, wo workload.Ordering, stickyMatches func(w
 			return cmpResult
 		}
 
-		tA := wo.GetQueueOrderTimestamp(a.Obj)
-		tB := wo.GetQueueOrderTimestamp(b.Obj)
+		tA := queueOrderTimestamp(wo, a.Obj)
+		tB := queueOrderTimestamp(wo, b.Obj)
 		if !tA.Equal(tB) {
 			if tA.Before(tB) {
 				return -1
@@ -928,6 +928,29 @@ func baseCompareFunc(log logr.Logger, wo workload.Ordering, stickyMatches func(w
 		}
 		return cmp.Compare(a.Obj.UID, b.Obj.UID)
 	}
+}
+
+// queueOrderTimestamp returns the timestamp to order pending workloads of the
+// same priority within a ClusterQueue. It is the same as
+// workload.Ordering.GetQueueOrderTimestamp, except that it also uses
+// spec.yieldTime when the YieldTime feature gate is enabled.
+func queueOrderTimestamp(wo workload.Ordering, w *kueue.Workload) *metav1.Time {
+	t := wo.GetQueueOrderTimestamp(w)
+	if !features.Enabled(features.YieldTime) || w.Spec.YieldTime == nil {
+		return t
+	}
+	// GetQueueOrderTimestamp returns a pointer to w.CreationTimestamp when no
+	// eviction or preemption timestamp applies. Compare pointers, not values:
+	// an eviction can have the same time as the creation.
+	if t != &w.CreationTimestamp {
+		return t
+	}
+	// yieldTime does not apply after a PodsReadyTimeout eviction. The check above
+	// does not cover it when requeuingStrategy.timestamp is Creation.
+	if _, evictedByTimeout := workload.IsEvictedByPodsReadyTimeout(w); evictedByTimeout {
+		return t
+	}
+	return w.Spec.YieldTime
 }
 
 // queueOrderingFunc composes fair-sharing usage (when enabled) with baseCompareFunc.

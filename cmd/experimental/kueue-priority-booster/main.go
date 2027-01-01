@@ -83,6 +83,7 @@ func start(configFile string) error {
 		mgr.GetEventRecorder("kueue-priority-booster"),
 		controller.WithTimeSharingInterval(cfg.TimeSharingInterval),
 		controller.WithNegativeBoostValue(cfg.NegativeBoostValue),
+		controller.WithOrdering(cfg.Ordering),
 		controller.WithWorkloadSelector(cfg.WorkloadSelector),
 		controller.WithMaxWorkloadPriority(cfg.MaxWorkloadPriority),
 	)

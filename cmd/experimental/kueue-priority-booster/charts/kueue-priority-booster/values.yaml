@@ -10,9 +10,13 @@ kueuePriorityBooster:
     #     after this, a negative spec.priorityBoost is applied while still admitted.
     #     Requires ClusterQueue withinClusterQueue: LowerPriority. Set to "0" to disable.
     #   negativeBoost is the magnitude of the negative boost after the interval (see README).
+    #   ordering is DefaultOrder or RoundRobin (see README).
     timeSharing:
       interval: "30m"
       negativeBoost: 100000
+      # Optional: set to RoundRobin for round-robin ordering (omit = DefaultOrder).
+      # Requires the alpha YieldTime feature gate of Kueue.
+      # ordering: RoundRobin
       # Optional: limit to workloads matching this label selector (omit = all workloads).
       # workloadSelector:
       #   matchLabels:

@@ -3997,6 +3997,18 @@ If unspecified, the boost is 0.</p>
 <p>This is an alpha field and requires enabling PriorityBoost feature gate.</p>
 </td>
 </tr>
+<tr><td><code>yieldTime</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
+</td>
+<td>
+   <p>yieldTime is the time when the Workload yielded its turn to other pending Workloads of the same priority.
+An external controller sets this field, and Kueue does not set or clear it.
+If this field is set, Kueue uses it in place of metadata.creationTimestamp to order the Workload among pending Workloads of the same priority in its ClusterQueue.
+Kueue does not use it for a Workload evicted by PodsReadyTimeout.
+If this field is unset, Kueue uses its default ordering.</p>
+<p>This is an alpha field and requires enabling the YieldTime feature gate.</p>
+</td>
+</tr>
 <tr><td><code>active</code> <B>[Required]</B><br/>
 <code>bool</code>
 </td>

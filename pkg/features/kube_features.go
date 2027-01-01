@@ -1128,6 +1128,13 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// owner: @dddwsd
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/11980-priority-booster-round-robin-order
+	//
+	// Enables the Workload spec.yieldTime field, which orders a pending Workload
+	// within its ClusterQueue by the time when it yielded its turn.
+	YieldTime featuregate.Feature = "YieldTime"
 )
 
 func init() {
@@ -1738,6 +1745,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	RayJobRetainQuotaUntilClusterShutdown: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	YieldTime: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }

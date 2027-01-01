@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -1959,10 +1960,12 @@ func TestStrictFIFO(t *testing.T) {
 	t1 := time.Now()
 	t2 := t1.Add(time.Second)
 	t3 := t2.Add(time.Second)
+	t4 := t3.Add(time.Second)
 	cases := map[string]struct {
 		w1               *kueue.Workload
 		w2               *kueue.Workload
 		workloadOrdering *workload.Ordering
+		featureGates     map[featuregate.Feature]bool
 		expected         string
 	}{
 		"w1.priority is higher than w2.priority": {
@@ -2035,9 +2038,148 @@ func TestStrictFIFO(t *testing.T) {
 				Obj(),
 			expected: "w2",
 		},
+		"w1 yielded after w2 was created and was evicted by preemption": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t3).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(t3),
+					Reason:             kueue.WorkloadEvictedByPreemption,
+					Message:            "by test",
+				}).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w2",
+		},
+		"w1 yielded before w2 was created": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t2).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t3).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w1",
+		},
+		"w1 yielded after w2 was created and the YieldTime gate is disabled": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t3).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				Obj(),
+			expected: "w1",
+		},
+		"w1.priority is higher than w2.priority and w1 yielded after w2 was created": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t3).
+				PodPriorityClassRef("highPriority").
+				Priority(highPriority).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				PodPriorityClassRef("lowPriority").
+				Priority(lowPriority).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w1",
+		},
+		"w1 was evicted by PodsReady timeout after w2 was created and yielded before it": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t2).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(t4),
+					Reason:             kueue.WorkloadEvictedByPodsReadyTimeout,
+					Message:            "by test",
+				}).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t3).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w2",
+		},
+		"w1 was evicted by PodsReady timeout and yielded after w2 was created; the requeuing timestamp is Creation": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t3).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(t3),
+					Reason:             kueue.WorkloadEvictedByPodsReadyTimeout,
+					Message:            "by test",
+				}).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				Obj(),
+			workloadOrdering: &workload.Ordering{PodsReadyRequeuingTimestamp: config.CreationTimestamp},
+			featureGates:     map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:         "w1",
+		},
+		"w1 was evicted by an admission check after w2 was created and yielded before it": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t2).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(t4),
+					Reason:             kueue.WorkloadEvictedByAdmissionCheck,
+					Message:            "by test",
+				}).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t3).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w2",
+		},
+		"w1 was evicted by an admission check in the second it was created and yielded after w2 was created": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t1).
+				YieldTime(t3).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(t1),
+					Reason:             kueue.WorkloadEvictedByAdmissionCheck,
+					Message:            "by test",
+				}).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w1",
+		},
+		"w1 was created after w2 and yielded before w2 was created": {
+			w1: utiltestingapi.MakeWorkload("w1", "").
+				Creation(t3).
+				YieldTime(t1).
+				Obj(),
+			w2: utiltestingapi.MakeWorkload("w2", "").
+				Creation(t2).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.YieldTime: true},
+			expected:     "w1",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			if tc.workloadOrdering == nil {
 				// The default ordering:
 				tc.workloadOrdering = &workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp}

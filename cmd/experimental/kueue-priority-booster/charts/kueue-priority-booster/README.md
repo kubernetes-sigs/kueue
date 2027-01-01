@@ -28,6 +28,10 @@ Main values are under `kueuePriorityBooster`:
   running workload easier to preempt when within-cluster preemption uses lower effective priority.
   The boost is negative so the workload becomes *less* urgent; the Helm key stays positive as
   the magnitude used to lower effective priority.
+- `config.timeSharing.ordering` — `DefaultOrder` (default) or `RoundRobin`. With `RoundRobin`, a workload
+  preempted after its interval waits behind the workloads of the same priority that were already pending.
+  It also needs the `YieldTime` feature gate enabled in kueue-controller-manager.
+  See [Round-robin ordering](../../README.md#round-robin-ordering) for the full setup.
 - `config.workloadSelector` — optional `LabelSelector`; workloads that do not match are not
   managed (boost cleared)
 - `config.maxWorkloadPriority` — optional; workloads with higher `spec.priority` are excluded (omit key for no limit)

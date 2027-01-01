@@ -614,6 +614,96 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 		})
 	})
 
+	ginkgo.It("should not copy the workload’s yield time to the worker, and should keep the worker workload if it changes on the manager", func() {
+		ginkgo.By("Holding the manager LocalQueue", func() {
+			behavioral.SetLocalQueueStopPolicy(managerTestCluster.ctx, managerTestCluster.client, managerLq, kueue.Hold)
+			heldLq := &kueue.LocalQueue{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(managerLq), heldLq)).To(gomega.Succeed())
+				g.Expect(heldLq.Status.Conditions).To(utiltesting.HaveConditionStatusFalse(kueue.LocalQueueActive))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		// The held LocalQueue is not in the queue manager, so the webhook cannot
+		// default managedBy from its ClusterQueue.
+		job := testingjob.MakeJob("job", managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(kueue.LocalQueueName(managerLq.Name)).
+			RequestAndLimit(corev1.ResourceCPU, "2").
+			RequestAndLimit(corev1.ResourceMemory, "1G").
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: managerNs.Name}
+		yieldTime := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+		newYieldTime := metav1.NewTime(time.Now().Truncate(time.Second))
+
+		managerWl := &kueue.Workload{}
+		workerWl := &kueue.Workload{}
+
+		ginkgo.By("Setting a yield time on the pending manager workload", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+				managerWl.Spec.YieldTime = new(yieldTime)
+				g.Expect(managerTestCluster.client.Update(managerTestCluster.ctx, managerWl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Releasing the manager LocalQueue", func() {
+			behavioral.SetLocalQueueStopPolicy(managerTestCluster.ctx, managerTestCluster.client, managerLq, kueue.None)
+		})
+
+		ginkgo.By("Checking that the workload is admitted in the manager cluster with its yield time", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(managerWl)).To(gomega.BeTrue())
+				g.Expect(managerWl.Spec.YieldTime).NotTo(gomega.BeNil())
+				g.Expect(managerWl.Spec.YieldTime.Time).To(gomega.BeTemporally("==", yieldTime.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Checking that the workload is created and admitted in worker1 without a yield time", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlKey, workerWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(workerWl)).To(gomega.BeTrue())
+				g.Expect(workerWl.Spec.YieldTime).To(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+		workerWlUID := workerWl.UID
+
+		ginkgo.By("Changing the yield time of the manager workload", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlKey, managerWl)).To(gomega.Succeed())
+				managerWl.Spec.YieldTime = new(newYieldTime)
+				g.Expect(managerTestCluster.client.Update(managerTestCluster.ctx, managerWl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Checking that the same worker workload stays admitted without a yield time", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlKey, managerWl)).To(gomega.Succeed())
+				g.Expect(managerWl.Spec.YieldTime).NotTo(gomega.BeNil())
+				g.Expect(managerWl.Spec.YieldTime.Time).To(gomega.BeTemporally("==", newYieldTime.Time))
+				g.Expect(workload.IsAdmitted(managerWl)).To(gomega.BeTrue())
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlKey, workerWl)).To(gomega.Succeed())
+				g.Expect(workerWl.UID).To(gomega.Equal(workerWlUID))
+				g.Expect(workerWl.Spec.YieldTime).To(gomega.BeNil())
+				g.Expect(workload.IsAdmitted(workerWl)).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlKey, managerWl)).To(gomega.Succeed())
+				g.Expect(managerWl.Spec.YieldTime).NotTo(gomega.BeNil())
+				g.Expect(managerWl.Spec.YieldTime.Time).To(gomega.BeTemporally("==", newYieldTime.Time))
+				g.Expect(workload.IsAdmitted(managerWl)).To(gomega.BeTrue())
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlKey, workerWl)).To(gomega.Succeed())
+				g.Expect(workerWl.UID).To(gomega.Equal(workerWlUID))
+				g.Expect(workerWl.Spec.YieldTime).To(gomega.BeNil())
+				g.Expect(workload.IsAdmitted(workerWl)).To(gomega.BeTrue())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+	})
+
 	ginkgo.When("MultiKueueOrchestratedPreemption is enabled", func() {
 		ginkgo.It("Should treat manager-level and worker-level preemption gates independently", func() {
 			job := testingjob.MakeJob("job-with-gates", managerNs.Name).

@@ -19,6 +19,7 @@ limitations under the License.
 package v1beta2
 
 import (
+	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
@@ -50,6 +51,14 @@ type WorkloadSpecApplyConfiguration struct {
 	//
 	// This is an alpha field and requires enabling PriorityBoost feature gate.
 	PriorityBoost *int32 `json:"priorityBoost,omitempty"`
+	// yieldTime is the time when the Workload yielded its turn to other pending Workloads of the same priority.
+	// An external controller sets this field, and Kueue does not set or clear it.
+	// If this field is set, Kueue uses it in place of metadata.creationTimestamp to order the Workload among pending Workloads of the same priority in its ClusterQueue.
+	// Kueue does not use it for a Workload evicted by PodsReadyTimeout.
+	// If this field is unset, Kueue uses its default ordering.
+	//
+	// This is an alpha field and requires enabling the YieldTime feature gate.
+	YieldTime *v1.Time `json:"yieldTime,omitempty"`
 	// active determines if a workload can be admitted into a queue.
 	// Changing active from true to false will evict any running workloads.
 	// Possible values are:
@@ -124,6 +133,14 @@ func (b *WorkloadSpecApplyConfiguration) WithPriority(value int32) *WorkloadSpec
 // If called multiple times, the PriorityBoost field is set to the value of the last call.
 func (b *WorkloadSpecApplyConfiguration) WithPriorityBoost(value int32) *WorkloadSpecApplyConfiguration {
 	b.PriorityBoost = &value
+	return b
+}
+
+// WithYieldTime sets the YieldTime field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the YieldTime field is set to the value of the last call.
+func (b *WorkloadSpecApplyConfiguration) WithYieldTime(value v1.Time) *WorkloadSpecApplyConfiguration {
+	b.YieldTime = &value
 	return b
 }
 

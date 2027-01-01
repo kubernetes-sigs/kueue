@@ -12,7 +12,11 @@ data:
     #                  Examples: "30m", "1h".
     #   negativeBoost: magnitude of the negative boost after the interval
     #                  (spec.priorityBoost is -negativeBoost).
+    #   ordering:      DefaultOrder (default) or RoundRobin (see README).
     timeSharing:
       interval: "30m"
       negativeBoost: 100000
+      # Optional: set to RoundRobin for round-robin ordering (omit = DefaultOrder).
+      # Requires the alpha YieldTime feature gate of Kueue.
+      # ordering: RoundRobin
     # Optional workloadSelector (metav1.LabelSelector) and maxWorkloadPriority — see README.

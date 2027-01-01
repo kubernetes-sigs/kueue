@@ -65,6 +65,16 @@ type WorkloadSpec struct {
 	// +optional
 	PriorityBoost *int32 `json:"priorityBoost,omitempty"`
 
+	// yieldTime is the time when the Workload yielded its turn to other pending Workloads of the same priority.
+	// An external controller sets this field, and Kueue does not set or clear it.
+	// If this field is set, Kueue uses it in place of metadata.creationTimestamp to order the Workload among pending Workloads of the same priority in its ClusterQueue.
+	// Kueue does not use it for a Workload evicted by PodsReadyTimeout.
+	// If this field is unset, Kueue uses its default ordering.
+	//
+	// This is an alpha field and requires enabling the YieldTime feature gate.
+	// +optional
+	YieldTime *metav1.Time `json:"yieldTime,omitempty"`
+
 	// active determines if a workload can be admitted into a queue.
 	// Changing active from true to false will evict any running workloads.
 	// Possible values are:

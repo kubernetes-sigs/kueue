@@ -131,6 +131,30 @@ func TestSatisfiesPreemptionPolicy(t *testing.T) {
 			policy: kueue.PreemptionPolicyLowerOrNewerEqualPriority,
 			want:   false,
 		},
+		"LowerOrNewerEqualPriority: candidate is newer by creation, yield time earlier than the preemptor's": {
+			featureGates: map[featuregate.Feature]bool{
+				features.YieldTime: true,
+			},
+			preemptor: preemptor.Clone().Priority(10).
+				Creation(now).
+				YieldTime(now.Add(3 * time.Minute)).Obj(),
+			candidate: candidate.Clone().Priority(10).
+				Creation(nowPlus1Min).
+				YieldTime(now.Add(2 * time.Minute)).Obj(),
+			policy: kueue.PreemptionPolicyLowerOrNewerEqualPriority,
+			want:   true, // the yield time does not make the candidate older
+		},
+		"LowerOrNewerEqualPriority: candidate is older by creation, yield time later than the preemptor's creation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.YieldTime: true,
+			},
+			preemptor: preemptor.Clone().Priority(10).Creation(nowPlus1Min).Obj(),
+			candidate: candidate.Clone().Priority(10).
+				Creation(now).
+				YieldTime(now.Add(2 * time.Minute)).Obj(),
+			policy: kueue.PreemptionPolicyLowerOrNewerEqualPriority,
+			want:   false, // the yield time does not make the candidate newer
+		},
 		"Any: always satisfies regardless of priority or boost": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PriorityBoost: true,
