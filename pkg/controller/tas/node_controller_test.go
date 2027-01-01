@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -105,6 +106,8 @@ func TestNodeFailureReconciler(t *testing.T) {
 
 	workloadWithUnhealthyNode := baseWorkload.DeepCopy()
 	workloadWithUnhealthyNode.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: nodeName}}
+	workloadWithUnhealthyNodeAndUID := workloadWithUnhealthyNode.DeepCopy()
+	workloadWithUnhealthyNodeAndUID.UID = "current-uid"
 	workloadWithTwoNodes := utiltestingapi.MakeWorkload(wlName, nsName).
 		Finalizers(kueue.ResourceInUseFinalizerName).
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
@@ -285,6 +288,53 @@ func TestNodeFailureReconciler(t *testing.T) {
 		},
 	}
 
+	deviceTaintEvictedCondition := corev1.PodCondition{
+		Type:   corev1.DisruptionTarget,
+		Status: corev1.ConditionTrue,
+		Reason: "DeletionByDeviceTaintManager",
+	}
+	deviceTaintEvictedPod := terminatingPod.DeepCopy()
+	deviceTaintEvictedPod.Status.Conditions = append(deviceTaintEvictedPod.Status.Conditions, deviceTaintEvictedCondition)
+
+	deviceTaintEvictedFailedPod := failedPod.DeepCopy()
+	deviceTaintEvictedFailedPod.DeletionTimestamp = &now
+	deviceTaintEvictedFailedPod.Finalizers = []string{podconstants.PodFinalizer}
+	deviceTaintEvictedFailedPod.Status.Conditions = append(deviceTaintEvictedFailedPod.Status.Conditions, deviceTaintEvictedCondition)
+
+	schedulerPreemptedPod := terminatingPod.DeepCopy()
+	schedulerPreemptedPod.Status.Conditions = append(schedulerPreemptedPod.Status.Conditions, corev1.PodCondition{
+		Type:   corev1.DisruptionTarget,
+		Status: corev1.ConditionTrue,
+		Reason: corev1.PodReasonPreemptionByScheduler,
+	})
+
+	secondRunningPod := basePod.DeepCopy()
+	secondRunningPod.Name = "test-pod-2"
+
+	replacementPod := basePod.DeepCopy()
+	replacementPod.Name = "test-pod-3"
+
+	workloadTolerating := func(count int, toleration corev1.Toleration) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(wlName, nsName).
+			Finalizers(kueue.ResourceInUseFinalizerName).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, count).
+				Request(corev1.ResourceCPU, "1").
+				Toleration(toleration).
+				Obj()).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "unit-test-flavor", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeName}, int32(count)).Obj()).
+							Obj()).
+						Obj()).
+					Obj(), testStartTime,
+			).
+			AdmittedAt(true, testStartTime).
+			Obj()
+	}
+
 	baseNode := testingnode.MakeNode(nodeName)
 	unassignedNode := testingnode.MakeNode(nodeNameUnassigned)
 	// The TopologyAssignment refers to the node by its kubernetes.io/hostname
@@ -305,6 +355,92 @@ func TestNodeFailureReconciler(t *testing.T) {
 	podOnDuplicateReadyNode := basePod.DeepCopy()
 	podOnDuplicateReadyNode.Spec.NodeName = duplicateNodeReady
 
+	readyNode := baseNode.Clone().StatusConditions(corev1.NodeCondition{
+		Type:               corev1.NodeReady,
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: now}).Obj()
+	jobOwner := metav1.OwnerReference{APIVersion: "batch/v1", Kind: "Job", Name: "train", UID: "job-uid", Controller: new(true)}
+	admittedBefore := metav1.NewTime(testStartTime.Add(-3 * time.Minute))
+	// lateEvictedPod was created after admittedBefore, and evicted by a device
+	// taint one minute before the test starts.
+	lateEvictedPod := deviceTaintEvictedPod.DeepCopy()
+	lateEvictedPod.UID = "late-pod-uid"
+	lateEvictedPod.OwnerReferences = []metav1.OwnerReference{jobOwner}
+	lateEvictedPod.CreationTimestamp = metav1.NewTime(testStartTime.Add(-2 * time.Minute))
+	lateEvictedPod.DeletionTimestamp = new(metav1.NewTime(testStartTime.Add(-time.Minute)))
+	lateEvictedPod.Status.Conditions = []corev1.PodCondition{deviceTaintEvictedCondition}
+	lateEvictedPod.Status.Conditions[0].LastTransitionTime = *lateEvictedPod.DeletionTimestamp
+
+	// The Job was deleted and created again with the same name when the test starts.
+	recreatedWorkload := baseWorkload.DeepCopy()
+	recreatedWorkload.UID = "new-workload-uid"
+	recreatedWorkload.CreationTimestamp = now
+	recreatedWorkload.OwnerReferences = []metav1.OwnerReference{jobOwner}
+	recreatedWorkload.OwnerReferences[0].UID = "new-job-uid"
+	podWithoutOwner := lateEvictedPod.DeepCopy()
+	podWithoutOwner.OwnerReferences = nil
+	// The Pod of the deleted Job is evicted in the second the new workload is created.
+	podOfDeletedJob := lateEvictedPod.DeepCopy()
+	podOfDeletedJob.CreationTimestamp = now
+	podOfDeletedJob.DeletionTimestamp = &now
+	podOfDeletedJob.Status.Conditions[0].LastTransitionTime = now
+
+	// The workload was evicted, and admitted again when the test starts.
+	readmittedWorkload := baseWorkload.DeepCopy()
+	readmittedWorkload.UID = "workload-uid"
+	readmittedWorkload.CreationTimestamp = admittedBefore
+	readmittedWorkload.OwnerReferences = []metav1.OwnerReference{jobOwner}
+	readmittedEvictedCond := metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionFalse, Reason: "QuotaReserved", Message: "Previously: evicted", LastTransitionTime: now}
+	apimeta.SetStatusCondition(&readmittedWorkload.Status.Conditions, readmittedEvictedCond)
+
+	// The workload reserved quota again when the test starts without being
+	// evicted, as after it was on hold.
+	requeuedWorkload := baseWorkload.DeepCopy()
+	requeuedWorkload.UID = "workload-uid"
+	requeuedWorkload.CreationTimestamp = admittedBefore
+	requeuedWorkload.OwnerReferences = []metav1.OwnerReference{jobOwner}
+
+	elasticWorkload := baseWorkload.DeepCopy()
+	elasticWorkload.Annotations = map[string]string{constants.ElasticJobAnnotation: "true", kueue.WorkloadSliceNameAnnotation: wlName}
+	podOfElasticWorkload := deviceTaintEvictedPod.DeepCopy()
+	podOfElasticWorkload.Annotations[kueue.WorkloadSliceNameAnnotation] = wlName
+
+	cordonedNode := readyNode.DeepCopy()
+	cordonedNode.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule}}
+
+	// The retry of evictedRetriedPod succeeded on the same node.
+	evictedRetriedPod := indexedPod("evicted-pod", "0", corev1.PodRunning).NodeName(nodeName).
+		StatusConditions(scheduledInCurrentAdmission, deviceTaintEvictedCondition).Obj()
+	evictedRetriedPod.DeletionTimestamp = &now
+	evictedRetriedPod.Finalizers = []string{podconstants.PodFinalizer}
+	succeededRetryPod := indexedPod("retry-pod", "0", corev1.PodSucceeded).NodeName(nodeName).
+		StatusConditions(scheduledInCurrentAdmission).Obj()
+	evictedRetriedPodWithoutKeep := evictedRetriedPod.DeepCopy()
+	delete(evictedRetriedPodWithoutKeep.Annotations, kueue.PodSetFailedNodeWithSucceededPodsAnnotation)
+	succeededRetryPodWithoutKeep := succeededRetryPod.DeepCopy()
+	delete(succeededRetryPodWithoutKeep.Annotations, kueue.PodSetFailedNodeWithSucceededPodsAnnotation)
+
+	// The device taint eviction controller set DisruptionTarget on the running
+	// Pod when the test starts, but did not delete it.
+	disruptedRunningPod := basePod.DeepCopy()
+	disruptedRunningPod.UID = "disrupted-pod-uid"
+	disruptedRunningPod.Status.Conditions = []corev1.PodCondition{deviceTaintEvictedCondition}
+	disruptedRunningPod.Status.Conditions[0].LastTransitionTime = now
+	// The eviction was canceled, but the Pod succeeded with the condition left.
+	succeededDisruptedPod := disruptedRunningPod.DeepCopy()
+	succeededDisruptedPod.Status.Phase = corev1.PodSucceeded
+	cancelDisruptionAndSucceed := func(ctx context.Context, t *testing.T, cl client.Client) {
+		pod := &corev1.Pod{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(disruptedRunningPod), pod); err != nil {
+			t.Fatalf("Failed to get the pod: %v", err)
+		}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(testStartTime.Add(2 * time.Minute))}}
+		pod.Status.Phase = corev1.PodSucceeded
+		if err := cl.Status().Update(ctx, pod); err != nil {
+			t.Fatalf("Failed to update the pod status: %v", err)
+		}
+	}
+
 	tests := map[string]struct {
 		initObjs            []client.Object
 		reconcileRequests   []reconcile.Request
@@ -319,8 +455,22 @@ func TestNodeFailureReconciler(t *testing.T) {
 		// counter value for the tas_node_replacements_total metric.
 		wantTASNodeReplacements map[string]map[string]int
 		// cqTeam, when set, configures a "team" custom ClusterQueue metric label with this value.
-		cqTeam       string
-		featureGates map[featuregate.Feature]bool
+		cqTeam            string
+		featureGates      map[featuregate.Feature]bool
+		wantUnpatchedPods []string
+		// beforeReconcile runs before the reconcile request with the same index.
+		beforeReconcile map[int]func(context.Context, *testing.T, client.Client)
+		// podDeleteEvents are passed to the Pod event handler before the first reconcile.
+		podDeleteEvents []*corev1.Pod
+		// podUpdateEvents are passed to the Pod event handler before the first reconcile.
+		podUpdateEvents []*corev1.Pod
+		// initDeviceTaintMarks prepares the device taint marks before the first reconcile.
+		initDeviceTaintMarks func(*deviceTaintMarks)
+		wantMarked           bool
+		// failUnhealthyNodeAdds is the number of status patches adding the node that fail.
+		failUnhealthyNodeAdds int
+		// wantErrorAt lists the reconcile requests that return an error.
+		wantErrorAt map[int]bool
 		// ignoreUnhealthyNodes is used only when we expect the unhealthy nodes list to be cleared.
 		// Patching the status in tests (via fake client and strategic merge interceptor)
 		// doesn't correctly handle clearing the list.
@@ -1013,6 +1163,728 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
+		},
+		"Node Ready, pod evicted by a device taint is terminating -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint has terminated -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedFailedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, replacement pod pending on the node -> Unhealthy, pending pod patched": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantPatchedPods:    []string{pendingPodWithSelector.Name},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, another pod of the workload running on the node -> Healthy (wait)": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			wantUnpatchedPods:  []string{pendingPodWithSelector.Name},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, another pod of the workload running on the node, ReplaceNodeOnPodTermination off -> Healthy (wait)": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASReplaceNodeOnPodTermination:      false,
+			},
+		},
+		"Node Ready, pod evicted by a device taint while another pod of the workload runs on the node, evicted pod gone before the other pod stops -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, deviceTaintEvictedPod.Name)(ctx, t, cl)
+					setPodPhase(nsName, secondRunningPod.Name, corev1.PodSucceeded)(ctx, t, cl)
+				},
+			},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint while another pod of the workload runs on the node, replacement pod runs on the node -> Healthy (wait)": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, deviceTaintEvictedPod.Name)(ctx, t, cl)
+					if err := cl.Create(ctx, replacementPod.DeepCopy()); err != nil {
+						t.Fatalf("Failed to create the replacement pod: %v", err)
+					}
+				},
+			},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint while another pod of the workload runs on the node, replacement pod runs on the node, then all pods stop -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, deviceTaintEvictedPod.Name)(ctx, t, cl)
+					if err := cl.Create(ctx, replacementPod.DeepCopy()); err != nil {
+						t.Fatalf("Failed to create the replacement pod: %v", err)
+					}
+				},
+				2: func(ctx context.Context, t *testing.T, cl client.Client) {
+					setPodPhase(nsName, secondRunningPod.Name, corev1.PodSucceeded)(ctx, t, cl)
+					setPodPhase(nsName, replacementPod.Name, corev1.PodSucceeded)(ctx, t, cl)
+				},
+			},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint is gone before the node is replaced -> stays Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile:    map[int]func(context.Context, *testing.T, client.Client){1: finishPodTermination(nsName, deviceTaintEvictedPod.Name)},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			// Removing the node from unhealthyNodes fails the second reconcile.
+			injectPatchError: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, node removed from unhealthyNodes before seen there, pod gone -> not marked again": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, deviceTaintEvictedPod.Name)(ctx, t, cl)
+					updateWorkloadStatus(wlKey, func(wl *kueue.Workload) { wl.Status.UnhealthyNodes = nil })(ctx, t, cl)
+				},
+			},
+			wantUnhealthyNodes: nil,
+			// The mark keeps the reported Pod, so that a late event for it does not mark the node again.
+			wantMarked: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, workload moved off the node with a failed pod left pinned -> mark dropped": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, deviceTaintEvictedPod.Name)(ctx, t, cl)
+					updateWorkloadStatus(wlKey, func(wl *kueue.Workload) {
+						wl.Status.Admission = workloadReassigned.Status.Admission.DeepCopy()
+						wl.Status.UnhealthyNodes = nil
+					})(ctx, t, cl)
+				},
+			},
+			wantUnhealthyNodes: nil,
+			wantPatchedPods:    []string{pendingPodWithSelector.Name},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Device taint eviction followed by another node failure drops the workload's mark on the first node": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASReplaceMultipleFailedNodes:       false,
+			},
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoNodes.DeepCopy(),
+			},
+			podDeleteEvents:   []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName2}},
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
+			},
+			ignoreUnhealthyNodes: true,
+		},
+		"Device taint eviction on a second failed node drops the mark when the workload is evicted": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASReplaceMultipleFailedNodes:       false,
+			},
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoNodes.DeepCopy(),
+			},
+			podDeleteEvents:   []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName2}, {Name: nodeName}},
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName2+", "+nodeName),
+			},
+			ignoreUnhealthyNodes: true,
+		},
+		"Node deleted, device taint mark -> Unhealthy, mark dropped": {
+			initObjs:           []client.Object{baseWorkload.DeepCopy()},
+			podDeleteEvents:    []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, workload finished -> mark dropped": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: updateWorkloadStatus(wlKey, func(wl *kueue.Workload) {
+					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: "Finished"})
+				}),
+			},
+			ignoreUnhealthyNodes: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node has NoSchedule taint tolerated permanently, pod evicted by a device taint is terminating -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).
+					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
+				workloadTolerating(1, corev1.Toleration{Key: "foo", Effect: corev1.TaintEffectNoSchedule, Operator: corev1.TolerationOpExists}),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node has NoExecute taint tolerated temporarily, pod evicted by a device taint, another pod running -> Healthy, pending pod patched": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).
+					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoExecute}).Obj(),
+				workloadTolerating(2, corev1.Toleration{Key: "foo", Effect: corev1.TaintEffectNoExecute, Operator: corev1.TolerationOpExists, TolerationSeconds: new(int64(300))}),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantPatchedPods:    []string{pendingPodWithSelector.Name},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, already in unhealthyNodes without a device taint eviction, no pods -> removed": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithUnhealthyNode.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			// The injected error on removal shows that the reconcile removes the node.
+			injectPatchError: true,
+			wantErrorAt:      map[int]bool{0: true},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node has untolerated NoSchedule taint, pod evicted by a device taint, another pod running -> Healthy, pending pod patched": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).
+					Taints(corev1.Taint{Key: "foo", Effect: corev1.TaintEffectNoSchedule}).Obj(),
+				workloadWithTwoExpectedPods.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+				secondRunningPod.DeepCopy(),
+				pendingPodWithSelector.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			wantPatchedPods:    []string{pendingPodWithSelector.Name},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, TASReplaceNodeOnDeviceTaintEviction off -> Healthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			podDeleteEvents:    []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			wantUnhealthyNodes: nil,
+		},
+		"Node Ready, pod evicted by a device taint, TASFailedNodeReplacement off -> Healthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			podDeleteEvents:    []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			wantUnhealthyNodes: nil,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASFailedNodeReplacement:       false,
+				features.TASReplaceNodeOnPodTermination: false,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, TASReplaceNodeOnNodeTaints off -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASReplaceNodeOnNodeTaints:          false,
+			},
+		},
+		"Node Ready, pod evicted by a device taint is gone before the first reconcile, Pod handler saw it -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+			},
+			podDeleteEvents:    []*corev1.Pod{deviceTaintEvictedPod.DeepCopy()},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, terminating pod evicted by a device taint was created before the workload of the same name -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), recreatedWorkload.DeepCopy(), podWithoutOwner.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, Pod handler saw a pod evicted by a device taint from a deleted Job of the same name in the second the workload was created -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), recreatedWorkload.DeepCopy()},
+			podDeleteEvents:   []*corev1.Pod{podOfDeletedJob.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, Pod handler saw a pod evicted by a device taint before the workload was admitted again -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), readmittedWorkload.DeepCopy()},
+			podDeleteEvents:   []*corev1.Pod{lateEvictedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			wantEvictedCond:   &readmittedEvictedCond,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint before the workload reserved quota again without an eviction -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), requeuedWorkload.DeepCopy(), lateEvictedPod.DeepCopy()},
+			podDeleteEvents:   []*corev1.Pod{lateEvictedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, Pod handler saw a pod of an elastic workload evicted by a device taint -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), elasticWorkload.DeepCopy()},
+			podDeleteEvents:   []*corev1.Pod{podOfElasticWorkload.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+		},
+		"Node Ready, terminating pod of an elastic workload evicted by a device taint -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), elasticWorkload.DeepCopy(), podOfElasticWorkload.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, its retry succeeded on the node -> Healthy, also after the pods are gone": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), evictedRetriedPod.DeepCopy(), succeededRetryPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					finishPodTermination(nsName, evictedRetriedPod.Name)(ctx, t, cl)
+					if err := cl.Delete(ctx, succeededRetryPod.DeepCopy()); err != nil {
+						t.Fatalf("Failed to delete the succeeded pod: %v", err)
+					}
+				},
+			},
+			wantMarked: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node cordoned, pod evicted by a device taint, its retry succeeded on the node -> Healthy, also after the pods are gone and the node is uncordoned": {
+			initObjs:          []client.Object{cordonedNode, baseWorkload.DeepCopy(), succeededRetryPod.DeepCopy()},
+			podDeleteEvents:   []*corev1.Pod{evictedRetriedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: func(ctx context.Context, t *testing.T, cl client.Client) {
+					if err := cl.Delete(ctx, succeededRetryPod.DeepCopy()); err != nil {
+						t.Fatalf("Failed to delete the succeeded pod: %v", err)
+					}
+					node := &corev1.Node{}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(cordonedNode), node); err != nil {
+						t.Fatalf("Failed to get the node: %v", err)
+					}
+					node.Spec.Taints = nil
+					if err := cl.Update(ctx, node); err != nil {
+						t.Fatalf("Failed to uncordon the node: %v", err)
+					}
+				},
+			},
+			wantMarked: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, in unhealthyNodes after a device taint eviction, retry of the evicted pod succeeded on the node -> removed": {
+			initObjs: []client.Object{readyNode.DeepCopy(), workloadWithUnhealthyNode.DeepCopy(), evictedRetriedPod.DeepCopy(), succeededRetryPod.DeepCopy()},
+			initDeviceTaintMarks: func(m *deviceTaintMarks) {
+				m.recordEvictedPod(nodeName, workloadWithUnhealthyNode, evictedRetriedPod.UID)
+				m.markNodeReported(nodeName, wlKey)
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			// The injected error on removal shows that the reconcile removes the node.
+			injectPatchError: true,
+			wantErrorAt:      map[int]bool{0: true},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, its retry succeeded on the node, pods not annotated with Keep -> Unhealthy": {
+			initObjs:           []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), evictedRetriedPodWithoutKeep.DeepCopy(), succeededRetryPodWithoutKeep.DeepCopy()},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod evicted by a device taint, its retry succeeded on the node, TASKeepNodeWithSucceededPods disabled -> Unhealthy": {
+			initObjs:           []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), evictedRetriedPod.DeepCopy(), succeededRetryPod.DeepCopy()},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+				features.TASKeepNodeWithSucceededPods:        false,
+			},
+		},
+		"Node Ready, device taint eviction of a running pod cancelled, then the pod succeeds -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), disruptedRunningPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile:   map[int]func(context.Context, *testing.T, client.Client){1: cancelDisruptionAndSucceed},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, Pod handler saw a running pod evicted by a device taint, eviction cancelled, then the pod succeeds -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), disruptedRunningPod.DeepCopy()},
+			podUpdateEvents:   []*corev1.Pod{disruptedRunningPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			beforeReconcile:   map[int]func(context.Context, *testing.T, client.Client){0: cancelDisruptionAndSucceed},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod succeeded with the device taint eviction condition but was never deleted -> Healthy": {
+			initObjs:          []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy(), succeededDisruptedPod.DeepCopy()},
+			podUpdateEvents:   []*corev1.Pod{succeededDisruptedPod.DeepCopy()},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, Pod handler saw the final delete of a running pod evicted by a device taint -> Unhealthy": {
+			initObjs:           []client.Object{readyNode.DeepCopy(), baseWorkload.DeepCopy()},
+			podDeleteEvents:    []*corev1.Pod{disruptedRunningPod.DeepCopy()},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, adding the node to unhealthyNodes fails, evicted pod gone before the retry -> Unhealthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests:     []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			beforeReconcile:       map[int]func(context.Context, *testing.T, client.Client){1: finishPodTermination(nsName, deviceTaintEvictedPod.Name)},
+			failUnhealthyNodeAdds: 1,
+			wantErrorAt:           map[int]bool{0: true},
+			wantUnhealthyNodes:    []kueue.UnhealthyNode{{Name: nodeName}},
+			wantMarked:            true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, node removed from unhealthyNodes before seen there, evicted pod still terminating -> not marked again": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}},
+			// unhealthyNodes is cleared while the node stays in the topology assignment.
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				1: updateWorkloadStatus(wlKey, func(wl *kueue.Workload) { wl.Status.UnhealthyNodes = nil }),
+			},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, node seen in unhealthyNodes and then removed, evicted pod still terminating -> not marked again": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}, {Name: nodeName}},
+			// unhealthyNodes is cleared while the node stays in the topology assignment.
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				2: updateWorkloadStatus(wlKey, func(wl *kueue.Workload) { wl.Status.UnhealthyNodes = nil }),
+			},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, device taint mark, unhealthyNodes cleared while the node stays assigned, new pod finishes while the evicted pod is still terminating -> not marked again": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				deviceTaintEvictedPod.DeepCopy(),
+			},
+			reconcileRequests: []reconcile.Request{{Name: nodeName}, {Name: nodeName}, {Name: nodeName}, {Name: nodeName}},
+			beforeReconcile: map[int]func(context.Context, *testing.T, client.Client){
+				// unhealthyNodes is cleared while the node stays assigned, and a new pod runs there.
+				2: func(ctx context.Context, t *testing.T, cl client.Client) {
+					updateWorkloadStatus(wlKey, func(wl *kueue.Workload) { wl.Status.UnhealthyNodes = nil })(ctx, t, cl)
+					if err := cl.Create(ctx, secondRunningPod.DeepCopy()); err != nil {
+						t.Fatalf("Failed to create the new pod: %v", err)
+					}
+				},
+				3: setPodPhase(nsName, secondRunningPod.Name, corev1.PodSucceeded),
+			},
+			wantUnhealthyNodes: nil,
+			wantMarked:         true,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, in unhealthyNodes, device taint mark of a deleted workload with the same name -> mark ignored, node removed": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				workloadWithUnhealthyNodeAndUID.DeepCopy(),
+			},
+			initDeviceTaintMarks: func(m *deviceTaintMarks) {
+				deleted := baseWorkload.DeepCopy()
+				deleted.UID = "deleted-uid"
+				m.recordEvictedPod(nodeName, deleted, "evicted-pod-uid")
+				m.markNodeReported(nodeName, wlKey)
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
+			// The injected error on removal shows that the reconcile removes the node.
+			injectPatchError: true,
+			wantErrorAt:      map[int]bool{0: true},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
+		},
+		"Node Ready, pod preempted by the scheduler is terminating -> Healthy": {
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: now}).Obj(),
+				baseWorkload.DeepCopy(),
+				schedulerPreemptedPod.DeepCopy(),
+			},
+			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
+			wantUnhealthyNodes: nil,
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceNodeOnDeviceTaintEviction: true,
+			},
 		},
 		"Node NotReady, pod pending (assigned via nodeSelector) -> Unhealthy": {
 			initObjs: []client.Object{
@@ -1848,19 +2720,25 @@ func TestNodeFailureReconciler(t *testing.T) {
 			fakeClock.SetTime(testStartTime)
 
 			initObjs := append([]client.Object{baseResourceFlavor.DeepCopy()}, tc.initObjs...)
+			failedAdds := 0
 			clientBuilder := utiltesting.NewClientBuilder().
 				WithObjects(initObjs...).
 				WithStatusSubresource(tc.initObjs...).
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceApply: func(ctx context.Context, client client.Client, subResource string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
-						if tc.injectPatchError && subResource == "status" {
+						if subResource == "status" && (tc.injectPatchError || failedAdds < tc.failUnhealthyNodeAdds) {
 							wl := &kueue.Workload{}
 							if err := utiltesting.DecodeApplyConfiguration(applyConf, wl); err != nil {
 								return err
 							}
-							if wl.Name == wlName && !slices.Contains(wl.Status.UnhealthyNodes, kueue.UnhealthyNode{Name: nodeName}) {
+							listed := slices.Contains(wl.Status.UnhealthyNodes, kueue.UnhealthyNode{Name: nodeName})
+							if tc.injectPatchError && wl.Name == wlName && !listed {
 								// Fail only if it's trying to remove the node (it's not in the list anymore).
 								return errors.New("injected patch error on removal")
+							}
+							if failedAdds < tc.failUnhealthyNodeAdds && wl.Name == wlName && listed {
+								failedAdds++
+								return errors.New("injected patch error on add")
 							}
 						}
 						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResource, applyConf, opts...)
@@ -1912,11 +2790,24 @@ func TestNodeFailureReconciler(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 			r := newNodeReconciler(cl, recorder, cache, nil, reconcilerOpts...)
 			r.clock = fakeClock
+			if tc.initDeviceTaintMarks != nil {
+				tc.initDeviceTaintMarks(&r.deviceTaintMarks)
+			}
+			podHandler := &nodeFailurePodHandler{client: cl, deviceTaintMarks: &r.deviceTaintMarks}
+			for _, pod := range tc.podDeleteEvents {
+				podHandler.Delete(ctx, event.DeleteEvent{Object: pod}, &utiltesting.MockTypedRateLimitingInterface{})
+			}
+			for _, pod := range tc.podUpdateEvents {
+				podHandler.Update(ctx, event.UpdateEvent{ObjectOld: pod, ObjectNew: pod}, &utiltesting.MockTypedRateLimitingInterface{})
+			}
 
-			for _, req := range tc.reconcileRequests {
+			for i, req := range tc.reconcileRequests {
+				if before := tc.beforeReconcile[i]; before != nil {
+					before(ctx, t, cl)
+				}
 				_, err = r.Reconcile(ctx, req)
-				if err != nil {
-					t.Fatalf("Reconcile() error = %v for request %v", err, req)
+				if wantErr := tc.wantErrorAt[i]; (err != nil) != wantErr {
+					t.Errorf("Reconcile() error = %v, wantError %v for request %v", err, wantErr, req)
 				}
 			}
 			wl := &kueue.Workload{}
@@ -1928,6 +2819,9 @@ func TestNodeFailureReconciler(t *testing.T) {
 				if diff := cmp.Diff(tc.wantUnhealthyNodes, wl.Status.UnhealthyNodes, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected unhealthyNodes in status (-want/+got):\n%s", diff)
 				}
+			}
+			if _, got := r.deviceTaintMarks.marks[deviceTaintKey{hostname: nodeName, wlKey: wlKey}]; got != tc.wantMarked {
+				t.Errorf("Unexpected device taint mark: got %v, want %v", got, tc.wantMarked)
 			}
 
 			evictedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
@@ -1994,6 +2888,16 @@ func TestNodeFailureReconciler(t *testing.T) {
 				}
 			}
 
+			for _, podName := range tc.wantUnpatchedPods {
+				pod := &corev1.Pod{}
+				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
+					t.Errorf("Expected pod %s to exist: %v", podName, err)
+					continue
+				}
+				if pod.Status.Phase == corev1.PodFailed {
+					t.Errorf("Expected pod %s not to be Failed", podName)
+				}
+			}
 			for _, podName := range tc.wantPatchedPods {
 				pod := &corev1.Pod{}
 				if err := cl.Get(ctx, types.NamespacedName{Name: podName, Namespace: nsName}, pod); err != nil {
@@ -2173,6 +3077,76 @@ func TestGetWorkloadStatus(t *testing.T) {
 	}
 }
 
+func TestNodeFailurePodHandlerRecordsDeviceTaintEviction(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASReplaceNodeOnDeviceTaintEviction, true)
+	base := utiltestingapi.MakeWorkload("wl", "ns").UID("wl-uid")
+	pod := testingpod.MakePod("evicted", "ns").
+		Annotation(kueue.WorkloadAnnotation, base.GetName()).
+		Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+		NodeSelector(corev1.LabelHostname, "x1").
+		NodeName("node-x1").
+		StatusPhase(corev1.PodRunning).
+		StatusConditions(corev1.PodCondition{
+			Type:   corev1.DisruptionTarget,
+			Status: corev1.ConditionTrue,
+			Reason: "DeletionByDeviceTaintManager",
+		}).
+		Obj()
+	cases := map[string]struct {
+		wl          *kueue.Workload
+		roleTracker *roletracker.RoleTracker
+		want        workloadStatus
+		wantQueued  []string
+	}{
+		"leader records the pod": {
+			wl:          base.Clone().Obj(),
+			roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
+			want:        workloadUnhealthy,
+			wantQueued:  []string{"x1"},
+		},
+		"single replica records the pod": {
+			wl:         base.Clone().Obj(),
+			want:       workloadUnhealthy,
+			wantQueued: []string{"x1"},
+		},
+		"follower does not record the pod": {
+			wl:          base.Clone().Obj(),
+			roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleFollower),
+			want:        workloadHealthy,
+		},
+		"late pod deletion after workload eviction is ignored": {
+			wl:         base.Clone().EvictedAt(time.Now()).Obj(),
+			want:       workloadHealthy,
+			wantQueued: []string{"x1"},
+		},
+		"late pod deletion after workload completion is ignored": {
+			wl:         base.Clone().Finished().Obj(),
+			want:       workloadHealthy,
+			wantQueued: []string{"x1"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var marks deviceTaintMarks
+			h := &nodeFailurePodHandler{
+				client:           utiltesting.NewClientBuilder().WithObjects(tc.wl).Build(),
+				deviceTaintMarks: &marks,
+				roleTracker:      tc.roleTracker,
+			}
+			q := &recordingQueue{}
+			h.Delete(ctx, event.DeleteEvent{Object: pod.DeepCopy()}, q)
+
+			if got := marks.checkNodeStatus("x1", tc.wl); got != tc.want {
+				t.Errorf("checkNodeStatus() = %v, want %v", got, tc.want)
+			}
+			if diff := cmp.Diff(tc.wantQueued, q.added); diff != "" {
+				t.Errorf("Unexpected queued hostnames (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 	cases := map[string]struct {
 		pod  *corev1.Pod
@@ -2242,4 +3216,48 @@ type recordingQueue struct {
 
 func (q *recordingQueue) AddAfter(item reconcile.Request, _ time.Duration) {
 	q.added = append(q.added, item.Name)
+}
+
+// finishPodTermination removes the finalizers of a terminating Pod, so the fake client deletes it.
+func finishPodTermination(namespace, name string) func(context.Context, *testing.T, client.Client) {
+	return func(ctx context.Context, t *testing.T, cl client.Client) {
+		pod := &corev1.Pod{}
+		podKey := types.NamespacedName{Name: name, Namespace: namespace}
+		if err := cl.Get(ctx, podKey, pod); err != nil {
+			t.Fatalf("Failed to get pod %q: %v", name, err)
+		}
+		pod.Finalizers = nil
+		if err := cl.Update(ctx, pod); err != nil {
+			t.Fatalf("Failed to remove finalizers from pod %q: %v", name, err)
+		}
+		if err := cl.Get(ctx, podKey, pod); !apierrors.IsNotFound(err) {
+			t.Fatalf("Expected pod %q to be gone, got err %v", name, err)
+		}
+	}
+}
+
+func setPodPhase(namespace, name string, phase corev1.PodPhase) func(context.Context, *testing.T, client.Client) {
+	return func(ctx context.Context, t *testing.T, cl client.Client) {
+		pod := &corev1.Pod{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, pod); err != nil {
+			t.Fatalf("Failed to get pod %q: %v", name, err)
+		}
+		pod.Status.Phase = phase
+		if err := cl.Status().Update(ctx, pod); err != nil {
+			t.Fatalf("Failed to update the phase of pod %q: %v", name, err)
+		}
+	}
+}
+
+func updateWorkloadStatus(key types.NamespacedName, update func(*kueue.Workload)) func(context.Context, *testing.T, client.Client) {
+	return func(ctx context.Context, t *testing.T, cl client.Client) {
+		wl := &kueue.Workload{}
+		if err := cl.Get(ctx, key, wl); err != nil {
+			t.Fatalf("Failed to get workload: %v", err)
+		}
+		update(wl)
+		if err := cl.Status().Update(ctx, wl); err != nil {
+			t.Fatalf("Failed to update workload status: %v", err)
+		}
+	}
 }
