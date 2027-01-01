@@ -1,0 +1,30 @@
+title: Limit Finished WorkloadSlice History
+kep-number: 19830
+authors:
+  - "@zhengchenyu"
+status: implementable
+creation-date: 2026-12-01
+reviewers:
+  - "@mimowo"
+  - "@tenzen-y"
+  - "@mbobrovskyi"
+approvers:
+  - "@mimowo"
+  - "@tenzen-y"
+see-also:
+  - "/keps/77-dynamically-sized-jobs"
+  - "/keps/1618-optional-gc-of-workloads"
+  - "/keps/14615-elastic-jobs-provisioning-request-scope"
+stage: alpha
+latest-milestone: "v0.22"
+milestone:
+  alpha: "v0.22"
+feature-gates:
+  - name: ElasticJobsSliceHistoryLimit
+    components:
+      - kueue-controller-manager
+  - name: ElasticJobsViaWorkloadSlices
+    components:
+      - kueue-controller-manager
+disable-supported: true
+metrics: []
