@@ -607,9 +607,8 @@ func (a *FlavorAssigner) skipsResource(resName corev1.ResourceName, quantity res
 	return quantity.Sign() == 0 || IgnoreUndeclaredResources(a.quotaCheckStrategy)
 }
 
-// needsFlavor reports whether the requests include a resource that flavor
-// assignment doesn't skip. A PodSet whose requests are all skipped gets no
-// flavors, and that is not a failure.
+// needsFlavor reports whether the requests include a resource that flavor assignment
+// doesn't skip. If it returns false, a PodSet without flavors is not a failure.
 func (a *FlavorAssigner) needsFlavor(requests resources.Requests) bool {
 	if requests == nil {
 		return false
