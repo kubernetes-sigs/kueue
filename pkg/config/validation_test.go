@@ -1496,6 +1496,60 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
+		"valid ReclaimOnly preemption strategy": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
+		},
+		"ReclaimOnly preemption strategy with FairSharingReclaimOnly disabled": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: false},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: "fairSharing.preemptionStrategies",
+				},
+			},
+		},
+		"ReclaimOnly after another preemption strategy": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.LessThanOrEqualToFinalShare, configapi.ReclaimOnly},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeNotSupported,
+					Field: "fairSharing.preemptionStrategies",
+				},
+			},
+		},
+		"ReclaimOnly before another preemption strategy": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly, configapi.LessThanOrEqualToFinalShare},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeNotSupported,
+					Field: "fairSharing.preemptionStrategies",
+				},
+			},
+		},
 		"valid admissionFairSharing configuration": {
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
