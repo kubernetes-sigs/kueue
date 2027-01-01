@@ -649,6 +649,26 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 	current := wl.Clone().Name("current").
 		PodSets(*utiltestingapi.MakePodSet("workers", 5).Obj()).
 		Obj()
+	// A replacement created in the same second as the slice it replaces. The
+	// replaced slice has the larger UID, so ordering by UID picks it.
+	sameSecondReplaced := wl.Clone().Name("same-second-replaced").
+		UID("bbbb").
+		Creation(now).
+		PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(2))},
+		).Obj(), now).
+		AdmittedAt(true, now).
+		FinishedAt(now)
+	sameSecondReplacement := wl.Clone().Name("same-second-replacement").
+		UID("aaaa").
+		Creation(now).
+		Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("ns", "same-second-replaced"))).
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(4))},
+		).Obj(), now).
+		AdmittedAt(true, now)
 
 	cases := map[string]struct {
 		existing   []client.Object
@@ -678,6 +698,19 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 		"no admitted predecessor": {
 			existing: []client.Object{pending},
 			current:  current,
+		},
+		"replacement created in the same second as the slice it replaces is the baseline (replaced slice has the larger UID)": {
+			existing:   []client.Object{sameSecondReplaced.Obj(), sameSecondReplacement.Obj()},
+			current:    current,
+			wantCounts: workload.PodSetsCounts{"workers": 4},
+		},
+		"replacement created in the same second as the slice it replaces is the baseline (replacement has the larger UID)": {
+			existing: []client.Object{
+				sameSecondReplaced.Clone().UID("aaaa").Obj(),
+				sameSecondReplacement.Clone().UID("bbbb").Obj(),
+			},
+			current:    current,
+			wantCounts: workload.PodSetsCounts{"workers": 4},
 		},
 		"listing workloads fails": {
 			existing:  []client.Object{admitted},
@@ -2187,6 +2220,27 @@ func TestFindLatestActiveWorkload(t *testing.T) {
 				*live("one", now.Add(-time.Minute)).EvictedAt(now).Obj(),
 				*live("two", now).EvictedAt(now).Obj(),
 			},
+		},
+		// After the scheduler admits a replacement, and before the slice it
+		// replaces is finished, both hold a reservation. The replaced slice has
+		// the larger UID, so ordering by UID picks it.
+		"a replacement created in the same second as the slice it replaces (replaced slice has the larger UID)": {
+			workloads: []kueue.Workload{
+				*live("replaced", now).UID("bbbb").Obj(),
+				*live("replacement", now).UID("aaaa").
+					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "replaced"))).
+					Obj(),
+			},
+			want: "replacement",
+		},
+		"a replacement created in the same second as the slice it replaces (replacement has the larger UID)": {
+			workloads: []kueue.Workload{
+				*live("replaced", now).UID("aaaa").Obj(),
+				*live("replacement", now).UID("bbbb").
+					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "replaced"))).
+					Obj(),
+			},
+			want: "replacement",
 		},
 	}
 
