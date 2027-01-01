@@ -226,6 +226,24 @@ Check also [PodSet updates in ProvisioningRequestConfig](/docs/concepts/admissio
 to see how you can configure Kueue if you want to restrict scheduling to the
 newly provisioned nodes (assuming the provisioning class supports it).
 
+### Node name affinity
+{{< feature-state state="alpha" for_version="v0.22" >}}
+{{% alert title="Note" color="primary" %}}
+`TASNodeNameAffinity` is currently an alpha feature and is disabled by default.
+
+You can enable it by editing the `TASNodeNameAffinity` feature gate. Refer to the
+[Installation guide](/docs/installation/#change-the-feature-gates-configuration)
+for instructions on configuring feature gates.
+{{% /alert %}}
+
+When the lowest level of Topology is `kubernetes.io/hostname`, Kueue assigns each Pod to a
+hostname using that label in its `nodeSelector`. In large clusters this slows down
+scheduling, because kube-scheduler checks all nodes to find the one with the label.
+
+With `TASNodeNameAffinity` enabled, Kueue also adds a required node affinity for the node
+name (`metadata.name`), so that kube-scheduler checks only the assigned node. This applies
+only to nodes whose `kubernetes.io/hostname` label is the same as the node name.
+
 ### Hot swap support
 {{< feature-state state="beta" for_version="v0.14" >}}
 {{% alert title="Note" color="primary" %}}

@@ -320,6 +320,15 @@ func TestFeatureGateDependencies(t *testing.T) {
 		wantEnabled map[featuregate.Feature]bool
 		wantErr     error
 	}{
+		"TASNodeNameAffinity defaults to disabled": {
+			feature:     TASNodeNameAffinity,
+			wantEnabled: map[featuregate.Feature]bool{TASNodeNameAffinity: false},
+		},
+		"TASNodeNameAffinity requires TopologyAwareScheduling": {
+			feature: TASNodeNameAffinity,
+			set:     map[string]bool{string(TASNodeNameAffinity): true, string(TopologyAwareScheduling): false},
+			wantErr: cmpopts.AnyError,
+		},
 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 		// is enabled, so the registry has to reject the combination rather than silently
 		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency

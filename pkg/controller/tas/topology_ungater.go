@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
@@ -46,6 +47,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
@@ -302,6 +304,48 @@ func withoutPodsOnUnhealthyNodes(
 	})
 }
 
+// canRequireNodeName returns whether Pods assigned to the hostname can also
+// require a Node with that name. The hostname label can differ from the Node
+// name, or be shared by several Nodes. The nodeSelector is then used alone.
+func (r *topologyUngater) canRequireNodeName(ctx context.Context, hostname string) bool {
+	if !features.Enabled(features.TASNodeNameAffinity) || hostname == "" {
+		return false
+	}
+	var nodes corev1.NodeList
+	if err := r.client.List(ctx, &nodes, client.MatchingFields{indexer.NodeHostnameKey: hostname}); err != nil {
+		ctrl.LoggerFrom(ctx).V(3).Info("Skipping the Node name affinity", "nodeHostname", hostname, "err", err)
+		return false
+	}
+	return len(nodes.Items) == 1 && nodes.Items[0].Name == hostname
+}
+
+// requireNodeName adds a required node affinity for the Node name. It lets
+// kube-scheduler look up the Node instead of filtering all Nodes by label.
+func requireNodeName(spec *corev1.PodSpec, name string) {
+	byName := corev1.NodeSelectorRequirement{
+		Key:      metav1.ObjectNameField,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{name},
+	}
+	spec.Affinity = cmp.Or(spec.Affinity, &corev1.Affinity{})
+	spec.Affinity.NodeAffinity = cmp.Or(spec.Affinity.NodeAffinity, &corev1.NodeAffinity{})
+	nodeAffinity := spec.Affinity.NodeAffinity
+	if nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{byName}}},
+		}
+		return
+	}
+	// The terms are ORed, so each of them needs the requirement. An empty term
+	// matches no Nodes, and adding the requirement would make it match one.
+	terms := nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for i := range terms {
+		if len(terms[i].MatchExpressions) > 0 || len(terms[i].MatchFields) > 0 {
+			terms[i].MatchFields = append(terms[i].MatchFields, byName)
+		}
+	}
+}
+
 func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sliceKey types.NamespacedName, allToUngate []podWithUngateInfo) error {
 	log := ctrl.LoggerFrom(ctx)
 	podsToUngateUIDs := utilslices.Map(allToUngate, func(p *podWithUngateInfo) types.UID { return p.pod.UID })
@@ -318,6 +362,10 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 					podWithUngateInfo.pod.Spec.NodeSelector = make(map[string]string)
 				}
 				maps.Copy(podWithUngateInfo.pod.Spec.NodeSelector, podWithUngateInfo.nodeLabels)
+				hostname := podWithUngateInfo.nodeLabels[corev1.LabelHostname]
+				if r.canRequireNodeName(ctx, hostname) {
+					requireNodeName(&podWithUngateInfo.pod.Spec, hostname)
+				}
 			}
 			return ungated, nil
 		})

@@ -68,6 +68,7 @@
   - [Cross-PodSet Topology Aware scheduling](#cross-podset-topology-aware-scheduling)
     - [Ensure leader and workers end up on the same flavor](#ensure-leader-and-workers-end-up-on-the-same-flavor)
   - [Enforcing the assignment](#enforcing-the-assignment)
+    - [Node name affinity](#node-name-affinity)
   - [Support for Elastic Workloads](#support-for-elastic-workloads)
   - [Balanced placement](#balanced-placement)
     - [Example](#example-3)
@@ -1938,6 +1939,62 @@ to ungate a Pod. The expectation is fulfilled if the Pod is observed as ungated
 or the ungating request fails. We hold ungating if there are pending ungatings
 within the PodSet.
 
+#### Node name affinity
+
+> [!NOTE]
+> Alpha since v0.22, behind the `TASNodeNameAffinity` feature gate, disabled by default.
+
+When the lowest topology level is `kubernetes.io/hostname`, the assignment already
+contains the hostname of the node, but kube-scheduler cannot benefit from it. It does
+not index node labels, so for every Pod it runs the Filter plugins on all nodes to find
+the one matching the `nodeSelector`.
+
+A required node affinity for the node name avoids this. When all required terms have
+it, the NodeAffinity plugin returns the node name from PreFilter, and kube-scheduler
+filters only that node. The `TopologyUngater` adds the affinity in the same request
+which removes the scheduling gate:
+
+```yaml
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: node-1
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchFields:
+          - key: metadata.name
+            operator: In
+            values: ["node-1"]
+```
+
+The `nodeSelector` stays, because usage accounting and node replacement read it.
+Setting `spec.nodeName` is not an alternative, as it bypasses kube-scheduler, including
+its handling of taints, volumes and DRA claims.
+
+The affinity is added only when exactly one node has the hostname, and the hostname is
+also the name of that node. Otherwise the Pod uses only the `nodeSelector`, as without
+the feature. We could look up the name of a node which differs from its hostname, but
+such a node can be replaced by one with the same hostname and another name. A Pod
+ungated before the replacement would then stay pending.
+
+The feature does not apply to topologies which do not declare `kubernetes.io/hostname`,
+even with `TASNodeFeasibilityForAllLevels` enabled. Their assignments do not name nodes,
+and the usage of admitted TAS workloads is recorded per domain, not per node (see
+[Support for topologies without a hostname level](#support-for-topologies-without-a-hostname-level)).
+Kueue therefore cannot tell which node has room, and requiring a full one would leave the
+Pod pending even if the domain has room elsewhere.
+
+If the Pod already has required node affinity, then the requirement is added to each of
+its terms, because the terms are ORed. An empty term is left as is, because it matches
+no nodes.
+
+In a benchmark of kube-scheduler 1.37.4 with 3,000 Pods on simulated nodes, throughput
+went from 455 to 1,863 Pods/s for 1,000 nodes, and from 152 to 1,944 Pods/s for 5,000
+nodes. This does not include ungating. With Pods ungated during the test at 300 QPS, the
+default limit in the Kueue configuration, throughput for 5,000 nodes went from 201 to 360
+Pods/s, as the limit became the bottleneck.
+
 ### Support for Elastic Workloads
 
 TAS supports integration with ElasticJobsViaWorkloadSlices when the
@@ -2219,6 +2276,9 @@ The new validations which are for MVP, but likely will be relaxed in the future:
   eviction-vs-incremental tradeoff is exposed as a per-ClusterQueue/per-Workload policy (see the
   open questions in [Node failures](#node-failures) and
   [#6514](https://github.com/kubernetes-sigs/kueue/issues/6514)).
+- re-evaluate the `TASNodeNameAffinity` sub-feature: confirm the gain in end-to-end scheduling
+  throughput on a large cluster, and decide whether to support nodes with a name different
+  from the hostname (see [Node name affinity](#node-name-affinity)).
 
 #### Stable
 
