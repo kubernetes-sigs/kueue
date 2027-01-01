@@ -459,13 +459,23 @@ func TestProfileSelection(t *testing.T) {
 		Request(corev1.ResourceCPU, "2").
 		Obj()
 	fittingPod.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new("pg")}
-	res = schedulerSimulator.ScheduleWorkload(ctx, []*corev1.Pod{fittingPod})
+	secondPod := fittingPod.DeepCopy()
+	secondPod.Name = "second"
+	fittingPod.Spec.SchedulerName = "other-scheduler"
+	pods := []*corev1.Pod{fittingPod, secondPod}
+	before := []*corev1.Pod{fittingPod.DeepCopy(), secondPod.DeepCopy()}
+	res = schedulerSimulator.ScheduleWorkload(ctx, pods)
+	if diff := cmp.Diff(before, pods); diff != "" {
+		t.Errorf("ScheduleWorkload modified the input pods (-before,+after):\n%s", diff)
+	}
 	if res.Error != nil {
 		t.Fatalf("ScheduleWorkload(fitting) unexpected error: %v", res.Error)
 	}
-	placement = res.PodPlacements[client.ObjectKeyFromObject(fittingPod)]
-	if placement == nil || placement.Node != "node1" {
-		t.Errorf("ScheduleWorkload(fitting) expected placement on node1, got %+v", placement)
+	for _, pod := range before {
+		placement := res.PodPlacements[client.ObjectKeyFromObject(pod)]
+		if placement == nil || placement.Node != "node1" {
+			t.Errorf("ScheduleWorkload(%s) expected placement on node1, got %+v", pod.Name, placement)
+		}
 	}
 }
 
