@@ -576,6 +576,7 @@ The label 'reason' can have the following values:
 - 'BudgetExhausted' means the refill budget was exhausted while workloads remain queued. The budget is shared by all ClusterQueues in a scheduling cycle, not kept per ClusterQueue, and the counter is incremented once per stop, not once per cycle.
 - 'QueueEmpty' means the ClusterQueue has no queued workloads left.
 - 'SuccessorNotNominated' means the popped successor could not be nominated or was already accounted for.
+When the budget is exhausted or there is no free capacity, the presence of queued successors is determined when the admitted workload is popped, not when refill stops.
 Globally configured custom ClusterQueue labels are also appended to the base labels.`,
 		}, append([]string{"cluster_queue", "reason", "replica_role"}, clusterQueueMetricsLabels...),
 	)

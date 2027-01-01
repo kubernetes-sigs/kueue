@@ -2050,7 +2050,7 @@ func expectDeviceClassDefaultedQuotaRefreshed(t *testing.T, qManager *qcache.Man
 	if got := infos[0].TotalRequests[0].Requests.ResourceValue(resourceName); got.CmpInt64(2) != 0 {
 		t.Errorf("original resource quota after DeviceClass change = %s, want 2", got)
 	}
-	if !qManager.HasQueuedWorkloads("cq") {
+	if !qManager.HasReadyHeadsForTest() {
 		t.Error("workload was not reactivated")
 	}
 }

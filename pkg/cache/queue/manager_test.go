@@ -5006,11 +5006,10 @@ func TestDeleteLocalQueueReleasesInflight(t *testing.T) {
 	}
 }
 
-// TestPopFromSkipsInactiveClusterQueue verifies that a mid-cycle pop and its
-// HasQueuedWorkloads probe honor the ClusterQueue status. The snapshot's set of
-// inactive ClusterQueues is frozen at the start of the cycle, so without this
-// check the scheduler could admit into a ClusterQueue that became inactive while
-// the cycle was running.
+// TestPopFromSkipsInactiveClusterQueue verifies that a mid-cycle pop honors the
+// ClusterQueue status. The snapshot's set of inactive ClusterQueues is frozen at
+// the start of the cycle, so without this check the scheduler could admit into a
+// ClusterQueue that became inactive while the cycle was running.
 func TestPopFromSkipsInactiveClusterQueue(t *testing.T) {
 	ctx, _ := utiltesting.ContextWithLog(t)
 	// fakeStatusChecker reports only names containing "active-" as active.
@@ -5028,12 +5027,88 @@ func TestPopFromSkipsInactiveClusterQueue(t *testing.T) {
 			}
 
 			wantPopped := cqName == "active-cq"
-			if got := manager.HasQueuedWorkloads(cqName); got != wantPopped {
-				t.Errorf("HasQueuedWorkloads returned %t, want %t", got, wantPopped)
-			}
 			popped := manager.PopFrom(cqName)
 			if (popped != nil) != wantPopped {
 				t.Errorf("PopFrom returned %v, want popped=%v", popped, wantPopped)
+			}
+		})
+	}
+}
+
+func TestPopsRecordSuccessorQueued(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	first := utiltestingapi.MakeWorkload("first", "earth").Queue("foo").Creation(now)
+	second := utiltestingapi.MakeWorkload("second", "earth").Queue("foo").Creation(now.Add(time.Second))
+	third := utiltestingapi.MakeWorkload("third", "earth").Queue("foo").Creation(now.Add(2 * time.Second))
+
+	cases := map[string]struct {
+		refillDisabled bool
+		workloads      []*kueue.Workload
+		// inadmissible is moved to the inadmissible list before the pops.
+		inadmissible string
+		wantHead     bool
+		// wantPopFrom is nil when PopFrom finds nothing to pop.
+		wantPopFrom *bool
+	}{
+		"nothing behind the head": {
+			workloads: []*kueue.Workload{first.Clone().Obj()},
+		},
+		"one workload behind the head": {
+			workloads:   []*kueue.Workload{first.Clone().Obj(), second.Clone().Obj()},
+			wantHead:    true,
+			wantPopFrom: new(false),
+		},
+		"only an inadmissible workload behind the head": {
+			workloads:    []*kueue.Workload{first.Clone().Obj(), second.Clone().Obj()},
+			inadmissible: "second",
+		},
+		"two workloads behind the head": {
+			workloads:   []*kueue.Workload{first.Clone().Obj(), second.Clone().Obj(), third.Clone().Obj()},
+			wantHead:    true,
+			wantPopFrom: new(true),
+		},
+		"fair sharing refill disabled": {
+			refillDisabled: true,
+			workloads:      []*kueue.Workload{first.Clone().Obj(), second.Clone().Obj(), third.Clone().Obj()},
+			wantPopFrom:    new(false),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.FairSharingRefill, !tc.refillDisabled)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cq := utiltestingapi.MakeClusterQueue("active-cq").Obj()
+			lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("active-cq").Obj()
+			objs := []client.Object{lq, cq}
+			for _, wl := range tc.workloads {
+				objs = append(objs, wl)
+			}
+			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(objs...), &fakeStatusChecker{})
+			if err := manager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed adding clusterQueue: %v", err)
+			}
+			if err := manager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Failed adding queue: %v", err)
+			}
+			if tc.inadmissible != "" {
+				key := workload.NewReference("earth", tc.inadmissible)
+				pending := manager.getClusterQueue("active-cq").workloads
+				pending.MoveToInadmissible(key, pending.GetActive(key))
+			}
+
+			heads := manager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("Heads returned %d heads, want 1", len(heads))
+			}
+			if heads[0].SuccessorQueued != tc.wantHead {
+				t.Errorf("Head SuccessorQueued = %t, want %t", heads[0].SuccessorQueued, tc.wantHead)
+			}
+			popped := manager.PopFrom("active-cq")
+			if (popped != nil) != (tc.wantPopFrom != nil) {
+				t.Fatalf("PopFrom returned %v, want popped=%t", popped, tc.wantPopFrom != nil)
+			}
+			if popped != nil && popped.SuccessorQueued != *tc.wantPopFrom {
+				t.Errorf("PopFrom SuccessorQueued = %t, want %t", popped.SuccessorQueued, *tc.wantPopFrom)
 			}
 		})
 	}

@@ -148,17 +148,17 @@ func (r *refillPass) tryRefill(ctx context.Context, e *entry) (refillStopReason,
 		return refillStopVariantAdmitted, nil
 	}
 	// Fit needs unused capacity, so a pop into a full ClusterQueue could only
-	// end in a deferral. Both this stop and the budget one below report an empty
-	// backlog as QueueEmpty, so each keeps meaning a successor was really held
-	// back.
+	// end in a deferral. This stop and the budget one below report QueueEmpty
+	// unless a successor was queued when the entry was popped, which avoids a
+	// queue lookup after every admission.
 	if !r.hasFreeCapacity(e.ClusterQueue) {
-		if !r.scheduler.queues.HasQueuedWorkloads(e.ClusterQueue) {
+		if !e.SuccessorQueued {
 			return refillStopQueueEmpty, nil
 		}
 		return refillStopNoFreeCapacity, nil
 	}
 	if r.budget <= 0 {
-		if !r.scheduler.queues.HasQueuedWorkloads(e.ClusterQueue) {
+		if !e.SuccessorQueued {
 			return refillStopQueueEmpty, nil
 		}
 		return refillStopBudget, nil

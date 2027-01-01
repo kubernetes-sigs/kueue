@@ -1776,17 +1776,8 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			if tc.variant {
 				admitted.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent-uid")
 			}
-			var pending []kueue.Workload
-			if tc.queuedSuccessor {
-				pending = append(pending, *utiltestingapi.MakeWorkload("successor", "default").
-					Queue("stop-lq").
-					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj())
-			}
-
 			cl := utiltesting.NewClientBuilder().
 				WithLists(
-					&kueue.WorkloadList{Items: pending},
 					&kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}},
 				).
 				WithObjects(utiltesting.MakeNamespaceWrapper("default").Obj()).
@@ -1803,9 +1794,6 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			}
 			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
 				t.Fatalf("Inserting localQueue in manager: %v", err)
-			}
-			if got := qManager.HasQueuedWorkloads("stop-cq"); got != tc.queuedSuccessor {
-				t.Fatalf("The fixture has a queued successor: %t, want %t", got, tc.queuedSuccessor)
 			}
 			if tc.full {
 				occupant := utiltestingapi.MakeWorkload("occupant", "default").Queue("stop-lq").
@@ -1831,7 +1819,8 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			}
 			e := &entry{
 				Obj: admitted.Obj(), ClusterQueue: "stop-cq",
-				status: tc.entryStatus,
+				SuccessorQueued: tc.queuedSuccessor,
+				status:          tc.entryStatus,
 			}
 
 			got, refilled := r.tryRefill(ctx, e)
