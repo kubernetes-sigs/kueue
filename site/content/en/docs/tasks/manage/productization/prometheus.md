@@ -30,6 +30,7 @@ Kueue supports either Kustomize or installation via a Helm chart.
 ### Kustomize Installation
 
 1. Enable `prometheus` in `config/default/kustomization.yaml` and uncomment all sections with 'PROMETHEUS'.
+2. To authorize scrapes with a dedicated ServiceAccount token, also uncomment all sections with 'PROMETHEUS-SCRAPER'.
 
 #### Kustomize Prometheus with certificates
 
@@ -94,3 +95,22 @@ metrics:
 ```
 
 When `metrics.serviceMonitor.authorization` is set, the chart renders `spec.endpoints[0].authorization` and omits `bearerTokenFile`. Create the Secret in the same namespace as the Kueue release and ensure the token's identity is permitted to scrape `GET /metrics` (for example, via a ClusterRoleBinding to the `<release-fullname>-metrics-reader` ClusterRole).
+
+#### Helm ServiceMonitor chart-managed scraper ServiceAccount (opt-in)
+
+If you do not want to create and bind the token yourself, the chart can create a scraper ServiceAccount for you. This is disabled by default (`metrics.serviceMonitor.createServiceAccount: false`). Enable it together with `enablePrometheus`:
+
+```yaml
+enablePrometheus: true
+metrics:
+  serviceMonitor:
+    createServiceAccount: true
+```
+
+When enabled, the chart creates a ServiceAccount, a long-lived token Secret for it, and a ClusterRoleBinding to the `<release-fullname>-metrics-reader` ClusterRole, which permits `GET /metrics`. The ServiceMonitor then authorizes scrapes with that token Secret.
+
+`metrics.serviceMonitor.createServiceAccount` is mutually exclusive with `metrics.serviceMonitor.authorization`. Set only one of them.
+
+{{% alert title="Note" color="primary" %}}
+A chart-managed long-lived token does not rotate. Where possible, prefer the Secret-based authorization above with an existing Secret whose token is rotated independently of the Kueue release.
+{{% /alert %}}

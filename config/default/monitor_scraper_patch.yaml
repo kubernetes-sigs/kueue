@@ -1,0 +1,11 @@
+# Patch for Prometheus ServiceMonitor to authorize scrapes with the token Secret
+# of the ServiceAccount created by ../components/prometheus-scraper
+- op: remove
+  path: /spec/endpoints/0/bearerTokenFile
+- op: add
+  path: /spec/endpoints/0/authorization
+  value:
+    type: Bearer
+    credentials:
+      name: metrics-scraper
+      key: token

@@ -1,0 +1,19 @@
+# Teaches kustomize which fields name the scraper's ServiceAccount and token Secret, so
+# namePrefix rewrites those references along with the objects themselves. Kustomize's
+# built-in reference table covers neither path: without the first entry the token Secret
+# keeps naming the unprefixed ServiceAccount and the token controller deletes it, and
+# without the second the ServiceMonitor keeps reading credentials from a Secret that
+# does not exist.
+nameReference:
+  - kind: ServiceAccount
+    version: v1
+    fieldSpecs:
+      - path: metadata/annotations/kubernetes.io\/service-account.name
+        version: v1
+        kind: Secret
+  - kind: Secret
+    version: v1
+    fieldSpecs:
+      - path: spec/endpoints/authorization/credentials/name
+        group: monitoring.coreos.com
+        kind: ServiceMonitor

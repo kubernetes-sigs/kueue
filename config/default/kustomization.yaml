@@ -28,6 +28,8 @@ resources:
 #- ../components/certmanager
 # [PROMETHEUS] To enable prometheus monitor, uncomment all sections with 'PROMETHEUS'.
 #- ../components/prometheus
+# [PROMETHEUS-SCRAPER] To authorize scrapes with a dedicated ServiceAccount token instead of Prometheus' own, uncomment all sections with 'PROMETHEUS-SCRAPER'. 'PROMETHEUS' is required.
+#- ../components/prometheus-scraper
 # [MAP] To enable MutatingAdmissionPolicy (requires K8s 1.36+), uncomment the following line.
 #- ../components/map
 # [METRICS] Expose the controller manager metrics service.
@@ -108,6 +110,11 @@ patches:
 #- path: cert_visibility_manager_patch.yaml
 #  target:
 #    kind: Deployment
+
+# [PROMETHEUS-SCRAPER] To authorize scrapes with the metrics-scraper ServiceAccount token, uncomment the following line.
+#- path: monitor_scraper_patch.yaml
+#  target:
+#    kind: ServiceMonitor
 
 #replacements:
 # [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER' prefix.
