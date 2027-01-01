@@ -380,3 +380,24 @@ func BenchmarkDetermineCapacityResourcesForWorkload(b *testing.B) {
 		})
 	}
 }
+
+func TestLookupCapacity(t *testing.T) {
+	const driver = "gpu.example.com"
+	for name, tc := range map[string]struct {
+		key, lookup resourcev1.QualifiedName
+		wantFound   bool
+	}{
+		"same spelling":                   {key: "memory", lookup: "memory", wantFound: true},
+		"key has the driver domain":       {key: driver + "/memory", lookup: "memory", wantFound: true},
+		"lookup has the driver domain":    {key: "memory", lookup: driver + "/memory", wantFound: true},
+		"another domain does not match":   {key: "other.example.com/memory", lookup: "memory"},
+		"another capacity does not match": {key: "cores", lookup: "memory"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, found := lookupCapacity(map[resourcev1.QualifiedName]int{tc.key: 1}, tc.lookup, driver)
+			if found != tc.wantFound {
+				t.Errorf("lookupCapacity(%q, %q) found = %v, want %v", tc.key, tc.lookup, found, tc.wantFound)
+			}
+		})
+	}
+}
