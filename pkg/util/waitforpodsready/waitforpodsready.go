@@ -83,18 +83,18 @@ func ParseAnnotation(value string) (*WorkloadLevelConfig, error) {
 	}
 	cfg := &WorkloadLevelConfig{}
 	if raw.TimeoutSeconds != nil {
-		cfg.Timeout = new(secondsToDuration(*raw.TimeoutSeconds))
+		cfg.Timeout = new(SecondsToDuration(*raw.TimeoutSeconds))
 	}
 	if raw.RecoveryTimeoutSeconds != nil {
-		cfg.RecoveryTimeout = new(secondsToDuration(*raw.RecoveryTimeoutSeconds))
+		cfg.RecoveryTimeout = new(SecondsToDuration(*raw.RecoveryTimeoutSeconds))
 	}
 	return cfg, nil
 }
 
-// secondsToDuration converts seconds to a time.Duration, saturating instead of
+// SecondsToDuration converts seconds to a time.Duration, saturating instead of
 // wrapping around on overflow. A wrapped value could turn a huge, user-provided
 // number of seconds into a small positive Duration that passes validation.
-func secondsToDuration(seconds int64) time.Duration {
+func SecondsToDuration(seconds int64) time.Duration {
 	return time.Duration(utilmath.SaturatingMul(seconds, int64(time.Second)))
 }
 

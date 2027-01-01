@@ -308,6 +308,7 @@ func (r *WorkloadReconciler) markDRAInadmissible(ctx context.Context, wl *kueue.
 type waitForPodsReadyConfig struct {
 	timeout                     time.Duration
 	recoveryTimeout             *time.Duration
+	maxTimeoutOnWorkload        *time.Duration
 	unscheduledTimeout          *time.Duration
 	requeuingBackoffLimitCount  *int32
 	requeuingBackoffBaseSeconds int32
@@ -2236,7 +2237,7 @@ func (r *WorkloadReconciler) determineTimeouts(ctx context.Context, wl *kueue.Wo
 	// Resolve the timeout, preferring the per-workload value over the cluster-level one.
 	switch {
 	case workloadTimeoutSeconds != nil && *workloadTimeoutSeconds > 0:
-		timeout = time.Duration(*workloadTimeoutSeconds) * time.Second
+		timeout = r.capPerWorkloadTimeout(*workloadTimeoutSeconds)
 	case hasClusterConfig:
 		timeout = r.waitForPodsReady.timeout
 	default:
@@ -2247,12 +2248,25 @@ func (r *WorkloadReconciler) determineTimeouts(ctx context.Context, wl *kueue.Wo
 	// Resolve the recovery timeout with the same per-workload-over-cluster precedence.
 	switch {
 	case workloadRecoveryTimeoutSeconds != nil && *workloadRecoveryTimeoutSeconds > 0:
-		recoveryTimeout = new(time.Duration(*workloadRecoveryTimeoutSeconds) * time.Second)
+		recoveryTimeout = new(r.capPerWorkloadTimeout(*workloadRecoveryTimeoutSeconds))
 	case hasClusterConfig:
 		recoveryTimeout = r.waitForPodsReady.recoveryTimeout
 	}
 
 	return timeout, recoveryTimeout, true
+}
+
+// capPerWorkloadTimeout converts a per-workload PodsReady timeout override from
+// seconds to a Duration and bounds it by the configured MaxTimeoutOnWorkload.
+// The cap is enforced where the value is used rather than persisted on the
+// Workload, so an override larger than the cap is still bounded even when it
+// bypassed the admission webhook.
+func (r *WorkloadReconciler) capPerWorkloadTimeout(seconds int64) time.Duration {
+	d := waitforpodsready.SecondsToDuration(seconds)
+	if r.waitForPodsReady != nil && r.waitForPodsReady.maxTimeoutOnWorkload != nil {
+		return min(d, *r.waitForPodsReady.maxTimeoutOnWorkload)
+	}
+	return d
 }
 
 // admittedNotReadyWorkload returns the underlying cause and remaining time for

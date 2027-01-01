@@ -1062,6 +1062,44 @@ func TestAdmittedNotReadyWorkload(t *testing.T) {
 			wantUnderlyingCause: kueue.WorkloadWaitForStart,
 			wantRecheckAfter:    4 * time.Minute,
 		},
+		"PodsReady=False/WaitForStart with spec timeout overflowing int64 nanoseconds; saturated and capped to MaxTimeoutOnWorkload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: true,
+			},
+			workload: *utiltestingapi.MakeWorkload("wl", "ns").
+				WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(math.MaxInt64))}).
+				Admission(&kueue.Admission{}).
+				AdmittedAt(true, minuteAgo).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPodsReady,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadWaitForStart,
+					LastTransitionTime: metav1.NewTime(minuteAgo),
+				}).
+				Obj(),
+			waitForPodsReady:    &waitForPodsReadyConfig{timeout: 1 * time.Minute, maxTimeoutOnWorkload: new(5 * time.Minute)},
+			wantUnderlyingCause: kueue.WorkloadWaitForStart,
+			wantRecheckAfter:    4 * time.Minute,
+		},
+		"PodsReady=False/WaitForRecovery with spec recovery timeout overflowing int64 nanoseconds; saturated and capped to MaxTimeoutOnWorkload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: true,
+			},
+			workload: *utiltestingapi.MakeWorkload("wl", "ns").
+				WaitForPodsReady(&kueue.WaitForPodsReady{RecoveryTimeoutSeconds: new(int64(math.MaxInt64))}).
+				Admission(&kueue.Admission{}).
+				AdmittedAt(true, minuteAgo).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPodsReady,
+					Status:             metav1.ConditionFalse,
+					Reason:             kueue.WorkloadWaitForRecovery,
+					LastTransitionTime: metav1.NewTime(minuteAgo),
+				}).
+				Obj(),
+			waitForPodsReady:    &waitForPodsReadyConfig{timeout: 5 * time.Minute, maxTimeoutOnWorkload: new(5 * time.Minute)},
+			wantUnderlyingCause: kueue.WorkloadWaitForRecovery,
+			wantRecheckAfter:    4 * time.Minute,
+		},
 	}
 
 	for name, tc := range testCases {

@@ -108,11 +108,10 @@ As a platform administrator, I want to configure Kueue with `blockAdmission: tru
   object. MultiKueue copies the Workload spec and checking the cap on the Workload would
   break MultiKueue workers with a stricter cap.
   As a result, a user with write access to Workload objects can set
-  `spec.waitForPodsReady.timeoutSeconds` above that cap. The workload controller uses the
-  value as given, so the admitted workload keeps its quota until that deadline, which can
-  delay other workloads. With Kueue's default roles the only end-user source of Workload
-  write access is `workload-editor-role`, which aggregates into `batch-admin-role` but not
-  `batch-user-role`, so this is limited to trusted actors and is accepted.
+  `spec.waitForPodsReady.timeoutSeconds` above that cap. This is now harmless given
+  the workload controller caps every per-workload timeout to `maxTimeoutOnWorkload` at the
+  point the deadline is computed. Each cluster, including MultiKueue workers, applies its
+  own cap on read.
 
 ## Design Details
 
@@ -204,6 +203,12 @@ specified, the cluster-wide values are used as the fallback for each.
 The annotation is propagated from the managed resource to the workload at
 construction time and re-evaluated on every reconciliation to keep the workload
 values in sync with any changes made.
+
+When a per-workload timeout or recovery timeout is used, the controller caps it to
+`maxTimeoutOnWorkload` by taking the minimum. A very large value is clamped to the cap
+instead of overflowing. This cap is applied on read, not written back to the Workload spec,
+so lowering `maxTimeoutOnWorkload` (including while Kueue is down) takes effect on the
+next reconcile, and MultiKueue workers apply their own cap.
 
 #### Jobs / Jobframework
 
