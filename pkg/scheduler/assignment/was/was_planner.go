@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
@@ -64,7 +65,22 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj)
+	log := ctrl.LoggerFrom(ctx)
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
+	if plan.Assignment.RepresentativeMode() == flavorassigner.NoFit {
+		return
+	}
+
+	if len(tasRequests) == 0 && hasPendingDelayedTopology(plan.Assignment) {
+		if plan.Assignment.RepresentativeMode() == flavorassigner.Preempt {
+			plan.PreemptionTargets = p.preemptForQuota(ctx, *plan.Assignment)
+		}
+		return
+	}
+
+	activePodSets := tasRequests.PodSetNames()
+	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj, activePodSets...)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pod groups: %w", err)
 		return
@@ -73,8 +89,7 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
+	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs, activePodSets...)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
 		return
@@ -111,11 +126,26 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	}
 
 	// Process topology assignments for PodSets with successfully calculated allotments.
-	log := ctrl.LoggerFrom(ctx)
-	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
+}
+
+func hasPendingDelayedTopology(asgn *flavorassigner.Assignment) bool {
+	return slices.ContainsFunc(asgn.PodSets, func(psa flavorassigner.PodSetAssignment) bool {
+		return psa.DelayedTopologyRequest != nil && *psa.DelayedTopologyRequest == kueue.DelayedTopologyRequestStatePending
+	})
+}
+
+func (p *wasPlanner) preemptForQuota(ctx context.Context, assignment flavorassigner.Assignment) []*preemption.Target {
+	strategies := p.preemptor.GetPreemptionStrategyIterator(
+		ctx,
+		*p.wl,
+		p.snapshot,
+		assignment,
+		preemption.WithNodeFeasibilityEvaluator(p.snapshot.DeepSimulator),
+	)
+	return p.preemptor.GetTargetsWithStrategy(ctx, strategies)
 }
 
 func (p *wasPlanner) simulateWorkloadPlacement(

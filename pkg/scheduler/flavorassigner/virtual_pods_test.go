@@ -108,9 +108,17 @@ func TestCandidateVirtualPods(t *testing.T) {
 		Obj()
 	conflictInfo := workload.NewInfo(log, conflictWl)
 
+	multiPSWl := utiltestingapi.MakeWorkload("wl-multi", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("active", 2).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("delayed", 3).Request(corev1.ResourceCPU, "1").Obj(),
+		).Obj()
+	multiPSInfo := workload.NewInfo(log, multiPSWl)
+
 	cases := map[string]struct {
 		workload           *workload.Info
 		assignment         Assignment
+		includePodSets     []kueue.PodSetReference
 		wantPodsCount      int
 		wantNodeSelector   map[string]string
 		wantLabels         map[string]string
@@ -198,11 +206,38 @@ func TestCandidateVirtualPods(t *testing.T) {
 			},
 			wantErr: errPodSet,
 		},
+		"filters to includePodSets": {
+			workload: multiPSInfo,
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:  "active",
+						Count: 2,
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "flavor-1", Mode: Fit},
+						},
+						Status: *NewStatus(),
+					},
+					{
+						Name:  "delayed",
+						Count: 3,
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "non-tas-flavor", Mode: Fit},
+						},
+						Status: *NewStatus(),
+					},
+				},
+			},
+			includePodSets:     []kueue.PodSetReference{"active"},
+			wantPodsCount:      2,
+			wantNodeSelector:   map[string]string{"flavor": "one"},
+			wantTolerationsLen: 0,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			pods, err := tc.assignment.CandidateVirtualPods(tc.workload, cq, nil)
+			pods, err := tc.assignment.CandidateVirtualPods(tc.workload, cq, nil, tc.includePodSets...)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("CandidateVirtualPods() error (-want,+got):\n%s", diff)
 			}
