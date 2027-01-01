@@ -150,6 +150,9 @@ type nodeReconciler struct {
 }
 
 func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !features.Enabled(features.TASFailedNodeReplacement) {
+		return ctrl.Result{}, nil
+	}
 	log := ctrl.LoggerFrom(ctx)
 	log.V(3).Info("Reconcile Node")
 
@@ -968,6 +971,11 @@ func (h *nodeFailurePodHandler) Generic(_ context.Context, _ event.GenericEvent,
 }
 
 func (h *nodeFailurePodHandler) queueReconcileForPod(object client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	// Non-leading replicas do not reach Reconcile; they requeue each request
+	// every lease duration (see core.WithLeadingManager), so drop the event here.
+	if !features.Enabled(features.TASFailedNodeReplacement) {
+		return
+	}
 	pod, isPod := object.(*corev1.Pod)
 	if !isPod || !utiltas.IsTAS(pod) {
 		return
