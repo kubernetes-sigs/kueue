@@ -36,7 +36,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -220,17 +219,16 @@ func filterWorkloads(ds *disaggregatedsetv1.DisaggregatedSet, existing []kueue.W
 		return wl.Name
 	})
 
-	var sliceCount int32
-	if !allRolesScaledToZero(ds) {
-		sliceCount = ptr.Deref(ds.Spec.Slices, defaultSlices)
-	}
-	for slice := range sliceCount {
-		name := GetWorkloadName(ds.UID, ds.Name, slice)
+	for slice := range sliceCount(ds) {
+		name := GetWorkloadName(ownerUID(ds), ds.Name, slice)
 		wl, found := remaining[name]
 		delete(remaining, name)
 		switch {
 		case !found:
-			toCreate = append(toCreate, slice)
+			// On a MultiKueue worker, the manager cluster creates the Workloads.
+			if !isMultiKueueRemote(ds) {
+				toCreate = append(toCreate, slice)
+			}
 		case isOutOfSync(wl):
 			toRecover = append(toRecover, sliceWorkload{slice: slice, wl: wl})
 		default:

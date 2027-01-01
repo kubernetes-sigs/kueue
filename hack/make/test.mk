@@ -246,7 +246,7 @@ test-multikueue-e2e-extended: setup-e2e-env helm run-test-multikueue-e2e-extende
 
 .PHONY: test-multikueue-e2e-extended-shard-0
 test-multikueue-e2e-extended-shard-0: E2E_NPROCS := 5
-test-multikueue-e2e-extended-shard-0: GINKGO_ARGS=--label-filter=feature:leaderworkerset,feature:jobset,feature:appwrapper,feature:pytorchjob,feature:mpijob,feature:trainjob,feature:spark
+test-multikueue-e2e-extended-shard-0: GINKGO_ARGS=--label-filter=feature:leaderworkerset,feature:disaggregatedset,feature:jobset,feature:appwrapper,feature:pytorchjob,feature:mpijob,feature:trainjob,feature:spark
 test-multikueue-e2e-extended-shard-0: E2E_CONFIG_FOLDER=multikueue/extended-shard-0
 test-multikueue-e2e-extended-shard-0: setup-e2e-env helm run-test-multikueue-e2e-extended-$(E2E_KIND_VERSION:kindest/node:v%=%)
 

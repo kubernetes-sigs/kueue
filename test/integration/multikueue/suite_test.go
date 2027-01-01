@@ -53,6 +53,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobcontrollers "sigs.k8s.io/kueue/pkg/controller/jobs"
 	workloadaw "sigs.k8s.io/kueue/pkg/controller/jobs/appwrapper"
+	workloaddisaggregatedset "sigs.k8s.io/kueue/pkg/controller/jobs/disaggregatedset"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
 	workloadpaddlejob "sigs.k8s.io/kueue/pkg/controller/jobs/kubeflow/jobs/paddlejob"
@@ -252,6 +253,7 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 		workloadaw.FrameworkName,
 		workloadtrainjob.FrameworkName,
 		workloadleaderworkerset.FrameworkName,
+		workloaddisaggregatedset.FrameworkName,
 		workloadsparkapplication.FrameworkName,
 	} {
 		integrationManager.EnableIntegration(frameworkName)
@@ -497,6 +499,21 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	err = workloadleaderworkerset.SetupWebhook(mgr, jobOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = workloaddisaggregatedset.SetupIndexes(ctx, mgr.GetFieldIndexer())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	disaggregatedSetReconciler, err := workloaddisaggregatedset.NewReconciler(
+		ctx,
+		mgr.GetClient(),
+		mgr.GetFieldIndexer(),
+		mgr.GetEventRecorder(constants.JobControllerName), jobOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	err = disaggregatedSetReconciler.SetupWithManager(mgr)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = workloaddisaggregatedset.SetupWebhook(mgr, jobOptions...)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	err = workloadsparkapplication.SetupIndexes(ctx, mgr.GetFieldIndexer())

@@ -187,9 +187,8 @@ Kueue applies the following rules to a DisaggregatedSet that it manages:
 | `leaderworkerset.sigs.k8s.io/exclusive-topology` and `leaderworkerset.sigs.k8s.io/subgroup-exclusive-topology` annotations | Supported without TAS | Rejected on a role whose templates have TAS annotations. |
 | `kueue.x-k8s.io/pod-group-fast-admission` annotation in a role template | Rejected | |
 
-MultiKueue is not supported for DisaggregatedSets. Kueue does not reject a
-DisaggregatedSet whose ClusterQueue has a MultiKueue admission check, and the
-behavior of its slices is not defined.
+Since Kueue v0.22, MultiKueue can run a DisaggregatedSet in a worker cluster. See
+[Run DisaggregatedSet in Multi-Cluster](/docs/tasks/run/multikueue/disaggregatedset).
 
 ## Configure Topology Aware Scheduling
 

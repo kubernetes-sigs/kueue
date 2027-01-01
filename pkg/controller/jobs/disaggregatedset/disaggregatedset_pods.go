@@ -317,7 +317,7 @@ func setPodDefaults(ds *disaggregatedsetv1.DisaggregatedSet, pod *corev1.Pod, sl
 	if setQueue {
 		pod.Labels[controllerconstants.QueueLabel] = queueName
 	}
-	wlName := GetWorkloadName(ds.UID, ds.Name, slot.slice)
+	wlName := GetWorkloadName(ownerUID(ds), ds.Name, slot.slice)
 	podcontroller.SetPodGroupName(pod, wlName)
 	jobframework.SetPrebuiltWorkloadName(pod, wlName)
 	pod.Annotations[podconstants.GroupTotalCountAnnotation] = strconv.Itoa(int(totalCount))

@@ -243,6 +243,22 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		"creates no Workloads on a MultiKueue worker, and adopts the Pods with the manager UID": {
+			ds: baseDS.Clone().
+				Label(kueue.MultiKueueOriginLabel, "origin").
+				Annotation(kueue.MultiKueueOriginUIDAnnotation, "manager-uid").
+				Obj(),
+			owners: []client.Object{prefillLWSObj.Obj(), prefillSTS.Obj()},
+			pods:   []corev1.Pod{*prefillPod.Clone().Obj()},
+			wantPods: []corev1.Pod{*prefillPod.Clone().
+				ManagedByKueueLabel().
+				Queue("lq").
+				GroupNameAnnotation(GetWorkloadName("manager-uid", testDS, 0)).
+				PrebuiltWorkloadAnnotation(GetWorkloadName("manager-uid", testDS, 0)).
+				GroupTotalCount("5").
+				RoleHash("prefill").
+				Obj()},
+		},
 		"creates no Workloads for an unmanaged DisaggregatedSet": {
 			ds: testingds.MakeDisaggregatedSet(testDS, testNS).
 				UID(testDS).

@@ -41,6 +41,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobset "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -119,6 +120,10 @@ var frameworkRules = map[string][]rbacv1.PolicyRule{
 	"leaderworkerset.x-k8s.io/leaderworkerset": {
 		PolicyRule(leaderworkersetv1.SchemeGroupVersion.Group, "leaderworkersets", resourceVerbs...),
 		PolicyRule(leaderworkersetv1.SchemeGroupVersion.Group, "leaderworkersets/status", "get"),
+	},
+	"disaggregatedset.x-k8s.io/disaggregatedset": {
+		PolicyRule(disaggregatedsetv1.GroupVersion.Group, "disaggregatedsets", resourceVerbs...),
+		PolicyRule(disaggregatedsetv1.GroupVersion.Group, "disaggregatedsets/status", "get"),
 	},
 	"trainer.kubeflow.org/trainjob": {
 		PolicyRule(kftrainerapi.SchemeGroupVersion.Group, "trainjobs", resourceVerbs...),

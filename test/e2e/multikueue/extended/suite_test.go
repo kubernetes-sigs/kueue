@@ -112,7 +112,7 @@ var _ = ginkgo.SynchronizedBeforeSuite(
 			e2e.WaitForKubeRayOperatorAvailability(ctx, k8sWorker2Client)
 		}
 
-		if ginkgo.Label("feature:leaderworkerset").MatchesLabelFilter(labelFilter) {
+		if ginkgo.Label("feature:leaderworkerset", "feature:disaggregatedset").MatchesLabelFilter(labelFilter) {
 			e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sManagerClient, managerCfg)
 			e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sWorker1Client, worker1Cfg)
 			e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sWorker2Client, worker2Cfg)
