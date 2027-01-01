@@ -87,8 +87,10 @@ type ClusterQueueSpecApplyConfiguration struct {
 	// - Hold - Admitted workloads will run to completion and Reserving workloads will cancel the reservation.
 	StopPolicy *kueuev1beta2.StopPolicy `json:"stopPolicy,omitempty"`
 	// fairSharing defines the properties of the ClusterQueue when
-	// participating in FairSharing.  The values are only relevant
-	// if FairSharing is enabled in the Kueue configuration.
+	// participating in FairSharing. The values are relevant only when
+	// Fair Sharing is enabled for this ClusterQueue. The effective policy
+	// comes from its root Cohort's mode override, when set, or the global
+	// Kueue configuration.
 	FairSharing *FairSharingApplyConfiguration `json:"fairSharing,omitempty"`
 	// admissionScope indicates whether ClusterQueue uses the Admission Fair Sharing
 	AdmissionScope *AdmissionScopeApplyConfiguration `json:"admissionScope,omitempty"`

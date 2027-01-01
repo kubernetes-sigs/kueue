@@ -37,7 +37,7 @@ func (c *Cache) RecordClusterQueueResourceMetrics(log logr.Logger, cqName kueue.
 		return
 	}
 
-	cq.reportResourceMetrics(c.fairSharingEnabled)
+	cq.reportResourceMetrics(cq.fairSharingEnabled(c.fairSharingEnabled))
 }
 
 func (c *Cache) ClearClusterQueueOldResourceMetrics(log logr.Logger, oldCq *kueue.ClusterQueue) {

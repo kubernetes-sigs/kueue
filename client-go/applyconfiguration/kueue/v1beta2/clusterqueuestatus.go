@@ -49,7 +49,8 @@ type ClusterQueueStatusApplyConfiguration struct {
 	AdmittedWorkloads *int32 `json:"admittedWorkloads,omitempty"`
 	// fairSharing contains the current state for this ClusterQueue
 	// when participating in Fair Sharing.
-	// This is recorded only when Fair Sharing is enabled in the Kueue configuration.
+	// This is recorded only when Fair Sharing is enabled for this ClusterQueue
+	// by its root Cohort's mode override, when set, or the global configuration.
 	FairSharing *FairSharingStatusApplyConfiguration `json:"fairSharing,omitempty"`
 	// effectiveQuotas is used for scheduling instead of spec.resourceGroups when
 	// present, unless the EffectiveQuotaActive condition is False. It is set by

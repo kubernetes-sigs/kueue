@@ -137,6 +137,10 @@ func (r *refillPass) tryRefill(ctx context.Context, e *entry) (refillStopReason,
 	if e.status != assumed {
 		return refillStopNotAdmitted, nil
 	}
+	// Classical trees keep their existing one-head-per-cycle behavior.
+	if features.Enabled(features.RootCohortFairSharing) && !e.clusterQueueSnapshot.FairSharingEnabled(r.iterator.globalFairSharing) {
+		return refillStopNotAdmitted, nil
+	}
 	// Second-pass workloads already held quota before this cycle, so their
 	// admission does not free a slot the successor could take.
 	if workload.HasQuotaReservation(e.Obj) {

@@ -1666,18 +1666,33 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 	cases := map[string]struct {
 		entryStatus   entryStatus
 		quotaReserved bool
-		// variant makes the admitted workload a concurrent admission variant;
-		// concurrentAdmission enables the gate, so the two can be set apart.
-		variant             bool
-		concurrentAdmission bool
+		// variant makes the admitted workload a concurrent admission variant.
+		variant bool
 		// full fills the ClusterQueue's quota before the entry is processed.
 		full            bool
 		queuedSuccessor bool
+		featureGates    map[featuregate.Feature]bool
+		rootCohort      *kueue.Cohort
 		want            refillStopReason
 		// Spelled out rather than derived from want, so renaming a constant
 		// cannot move the expectation with it.
 		wantLabel string
 	}{
+		"a classical root cannot start a refill chain": {
+			featureGates:    map[featuregate.Feature]bool{features.RootCohortFairSharing: true},
+			entryStatus:     assumed,
+			queuedSuccessor: true,
+			rootCohort:      utiltestingapi.MakeCohort("stop-root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(),
+			want:            refillStopNotAdmitted,
+			wantLabel:       "",
+		},
+		"gate off ignores a root opt out and reaches the normal budget guard": {
+			entryStatus:     assumed,
+			queuedSuccessor: true,
+			rootCohort:      utiltestingapi.MakeCohort("stop-root").FairSharingMode(kueue.CohortFairSharingDisabled).Obj(),
+			want:            refillStopBudget,
+			wantLabel:       "BudgetExhausted",
+		},
 		// One row per entryStatus that must not start a chain. A successor is
 		// queued throughout, so a leak reports a different reason.
 		"the processed entry was never nominated": {
@@ -1714,12 +1729,12 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			wantLabel:     "SecondPassAdmission",
 		},
 		"the admission was a concurrent admission variant": {
-			entryStatus:         assumed,
-			variant:             true,
-			concurrentAdmission: true,
-			queuedSuccessor:     true,
-			want:                refillStopVariantAdmitted,
-			wantLabel:           "VariantAdmitted",
+			featureGates:    map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
+			entryStatus:     assumed,
+			variant:         true,
+			queuedSuccessor: true,
+			want:            refillStopVariantAdmitted,
+			wantLabel:       "VariantAdmitted",
 		},
 		// The guard reads the workload only when the gate is on: with it off,
 		// a Workload-kind owner reference is not refill's business.
@@ -1758,7 +1773,7 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, tc.concurrentAdmission)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			now := time.Now().Truncate(time.Second)
 
@@ -1766,6 +1781,9 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
 					Resource(corev1.ResourceCPU, "8", "0").Obj()).
 				Obj()
+			if tc.rootCohort != nil {
+				cq.Spec.CohortName = kueue.CohortReference(tc.rootCohort.Name)
+			}
 			lq := utiltestingapi.MakeLocalQueue("stop-lq", "default").ClusterQueue("stop-cq").Obj()
 
 			admitted := utiltestingapi.MakeWorkload("admitted", "default").Queue("stop-lq").
@@ -1792,6 +1810,11 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 				WithObjects(utiltesting.MakeNamespaceWrapper("default").Obj()).
 				Build()
 			cqCache := schdcache.New(cl)
+			if tc.rootCohort != nil {
+				if err := cqCache.AddOrUpdateCohort(tc.rootCohort); err != nil {
+					t.Fatal(err)
+				}
+			}
 			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
 				qcache.WithPreemptionExpectations(preemptexpectations.New()))
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
@@ -1827,16 +1850,18 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			r := &refillPass{
 				scheduler: &Scheduler{queues: qManager, cache: cqCache},
 				snapshot:  snapshot,
+				iterator:  &fairSharingIterator{globalFairSharing: true},
 				budget:    0,
 			}
 			e := &entry{
 				Obj: admitted.Obj(), ClusterQueue: "stop-cq",
-				status: tc.entryStatus,
+				status:               tc.entryStatus,
+				clusterQueueSnapshot: snapshot.ClusterQueue("stop-cq"),
 			}
 
 			got, refilled := r.tryRefill(ctx, e)
-			if got != tc.want {
-				t.Errorf("tryRefill() reason = %q, want %q", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("tryRefill reason (-want,+got):\n%s", diff)
 			}
 			if refilled != nil {
 				t.Errorf("tryRefill() popped %q, want no successor", workload.Key(refilled.Obj))
@@ -1849,26 +1874,27 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			hook := &refillPass{
 				scheduler: &Scheduler{queues: qManager, cache: cqCache},
 				snapshot:  snapshot,
+				iterator:  &fairSharingIterator{globalFairSharing: true},
 				budget:    0,
 			}
 			hook.afterEntryProcessed(ctrl.LoggerInto(ctx, logger), e)
 			capture.verifyStop(t, tc.want, tc.wantLabel)
 
 			if tc.wantLabel == "" {
-				if gotSeries := promtestutil.CollectAndCount(metrics.RefillStopsTotal); gotSeries != 0 {
-					t.Errorf("refill_stops_total series count = %d, want 0", gotSeries)
+				if diff := cmp.Diff(0, promtestutil.CollectAndCount(metrics.RefillStopsTotal)); diff != "" {
+					t.Errorf("refill series count (-want,+got):\n%s", diff)
 				}
 				return
 			}
-			if gotSeries := promtestutil.CollectAndCount(metrics.RefillStopsTotal); gotSeries != 1 {
-				t.Errorf("refill_stops_total series count = %d, want 1", gotSeries)
+			if diff := cmp.Diff(1, promtestutil.CollectAndCount(metrics.RefillStopsTotal)); diff != "" {
+				t.Errorf("refill series count (-want,+got):\n%s", diff)
 			}
 			gotCount, err := testutil.GetCounterMetricValue(metrics.RefillStopsTotal.WithLabelValues("stop-cq", tc.wantLabel, roletracker.RoleStandalone))
 			if err != nil {
 				t.Fatalf("Getting refill_stops_total metric: %v", err)
 			}
-			if int(gotCount) != 1 {
-				t.Errorf("refill_stops_total{reason=%q} = %d, want 1", tc.wantLabel, int(gotCount))
+			if diff := cmp.Diff(1, int(gotCount)); diff != "" {
+				t.Errorf("refill stop counter (-want,+got):\n%s", diff)
 			}
 		})
 	}

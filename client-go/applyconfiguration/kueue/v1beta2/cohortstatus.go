@@ -33,7 +33,7 @@ type CohortStatusApplyConfiguration struct {
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// fairSharing contains the current state for this Cohort
 	// when participating in Fair Sharing.
-	// The is recorded only when Fair Sharing is enabled in the Kueue configuration.
+	// This is recorded only when Fair Sharing is enabled for this Cohort tree.
 	FairSharing *FairSharingStatusApplyConfiguration `json:"fairSharing,omitempty"`
 	// effectiveQuotas is used for scheduling instead of spec.resourceGroups when
 	// present, unless the EffectiveQuotaActive condition is False. It is set by

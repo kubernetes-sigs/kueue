@@ -1016,7 +1016,7 @@ func (c *CohortWrapper) Condition(conditionType string, status metav1.ConditionS
 
 func (c *CohortWrapper) FairWeight(w resource.Quantity) *CohortWrapper {
 	if c.Spec.FairSharing == nil {
-		c.Spec.FairSharing = &kueue.FairSharing{}
+		c.Spec.FairSharing = &kueue.CohortFairSharing{}
 	}
 	c.Spec.FairSharing.Weight = &w
 	return c
@@ -2142,5 +2142,23 @@ func (w *MatchExpressionWrapper) Obj() metav1.LabelSelectorRequirement {
 // ResourceVersion sets the resource version of the MultiKueueCluster.
 func (c *MultiKueueClusterWrapper) ResourceVersion(v string) *MultiKueueClusterWrapper {
 	c.SetResourceVersion(v)
+	return c
+}
+
+// FairSharingEnabled sets the root Cohort's fair sharing override.
+func (c *CohortWrapper) FairSharingEnabled(enabled bool) *CohortWrapper {
+	mode := kueue.CohortFairSharingDisabled
+	if enabled {
+		mode = kueue.CohortFairSharingEnabled
+	}
+	return c.FairSharingMode(mode)
+}
+
+// FairSharingMode sets the root Cohort's fair sharing mode.
+func (c *CohortWrapper) FairSharingMode(mode kueue.CohortFairSharingMode) *CohortWrapper {
+	if c.Spec.FairSharing == nil {
+		c.Spec.FairSharing = &kueue.CohortFairSharing{}
+	}
+	c.Spec.FairSharing.Mode = &mode
 	return c
 }

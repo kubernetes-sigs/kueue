@@ -373,6 +373,10 @@ func (c *Cache) snapshotCohorts(snap *Snapshot) {
 		snap.AddCohort(cohort.Name)
 		snap.Cohort(cohort.Name).ResourceNode = cohort.resourceNode.Clone()
 		snap.Cohort(cohort.Name).FairWeight = cohort.FairWeight
+		if cohort.FairSharingOverride != nil {
+			enabled := *cohort.FairSharingOverride
+			snap.Cohort(cohort.Name).FairSharingOverride = &enabled
+		}
 		if cohort.HasParent() {
 			snap.UpdateCohortEdge(cohort.Name, cohort.Parent().Name)
 		}

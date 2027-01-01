@@ -148,6 +148,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.ClusterSourceApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("Cohort"):
 		return &kueuev1beta2.CohortApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("CohortFairSharing"):
+		return &kueuev1beta2.CohortFairSharingApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("CohortSpec"):
 		return &kueuev1beta2.CohortSpecApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("CohortStatus"):

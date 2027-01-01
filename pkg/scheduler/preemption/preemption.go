@@ -318,7 +318,7 @@ func (p *Preemptor) GetPreemptionStrategyIterator(
 
 func (p *Preemptor) getPreemptionStrategyIterator(ctx context.Context, preemptionCtx *preemptionCtx) iter.Seq[PreemptionStrategy] {
 	var strategies iter.Seq[PreemptionStrategy]
-	if p.enableFairSharing {
+	if preemptionCtx.preemptorCQ.FairSharingEnabled(p.enableFairSharing) {
 		strategies = fairPreemptionStrategy(ctx, p, preemptionCtx, p.fsStrategies)
 	} else {
 		strategies = classicalPreemptionStrategy(ctx, p, preemptionCtx)

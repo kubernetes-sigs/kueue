@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilmath "sigs.k8s.io/kueue/pkg/util/math"
 )
@@ -237,4 +238,28 @@ func parseFairWeight(fs *kueue.FairSharing) float64 {
 	// https://github.com/kubernetes/apimachinery/blob/da5b06e2fb6698d6db8866899150ec2c1b4518d9/pkg/api/resource/quantity.go#L538-L539
 	weightDeepCopy := fs.Weight.DeepCopy()
 	return weightDeepCopy.AsFloat64Slow()
+}
+
+// resolveFairSharing preserves the global default while the alpha gate is off.
+func resolveFairSharing(globalDefault bool, override *bool) bool {
+	if features.Enabled(features.RootCohortFairSharing) && override != nil {
+		return *override
+	}
+	return globalDefault
+}
+
+// FairSharingEnabled resolves the effective policy from this scheduling snapshot.
+// Snapshots exclude cyclic Cohorts before constructing their hierarchy.
+func (c *ClusterQueueSnapshot) FairSharingEnabled(globalDefault bool) bool {
+	if !c.HasParent() {
+		return globalDefault
+	}
+	return resolveFairSharing(globalDefault, c.Parent().Root().FairSharingOverride)
+}
+
+func (c *clusterQueue) fairSharingEnabled(globalDefault bool) bool {
+	if !c.HasParent() {
+		return globalDefault
+	}
+	return c.Parent().fairSharingEnabled(globalDefault)
 }

@@ -345,7 +345,7 @@ func (r *ClusterQueueReconciler) NotifyCohortUpdate(oldCohort, newCohort *kueue.
 		return
 	}
 	cqs := r.cache.ClusterQueuesUsingCohort(cohortName)
-	if r.fairSharingEnabled {
+	if r.fairSharingEnabled || features.Enabled(features.RootCohortFairSharing) {
 		// The weighted share divides borrowing by the tree's lendable quota.
 		cqs = r.cache.ClusterQueuesInCohortTree(cohortName)
 	}
@@ -584,7 +584,7 @@ func (r *ClusterQueueReconciler) updateCqStatusIfChanged(
 		ObservedGeneration: cq.Generation,
 	})
 	requeueAfter := utildqo.SetActiveCondition(&cq.Status.Conditions, cq.Status.EffectiveQuotas, cq.Generation, r.clock.Now())
-	if r.fairSharingEnabled {
+	if stats.FairSharingEnabled {
 		if r.reportResourceMetrics {
 			weightedShare := stats.WeightedShare
 			if stats.ZeroWeightBorrows {
@@ -597,6 +597,7 @@ func (r *ClusterQueueReconciler) updateCqStatusIfChanged(
 		}
 		cq.Status.FairSharing.WeightedShare = WeightedShare(stats.WeightedShare)
 	} else {
+		metrics.ClearClusterQueueWeightedShare(kueue.ClusterQueueReference(cq.Name))
 		cq.Status.FairSharing = nil
 	}
 	if !equality.Semantic.DeepEqual(&cq.Status, oldStatus) {

@@ -106,6 +106,12 @@ const (
 	// when waitForPodsReady blocks admission.
 	FairSharingRefill featuregate.Feature = "FairSharingRefill"
 
+	// owner: @Joey0v0
+	// kep: https://github.com/kubernetes-sigs/kueue/issues/7598
+	//
+	// Allows a root Cohort to override global FairSharing for its whole tree.
+	RootCohortFairSharing featuregate.Feature = "RootCohortFairSharing"
+
 	// owner: @trasc
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/693-multikueue
 	//
@@ -1225,6 +1231,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	FairSharingPrioritizeNonBorrowing: {
 		{Version: version.MustParse("0.17"), Default: true, PreRelease: featuregate.Beta},
+	},
+	RootCohortFairSharing: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	FairSharingRefill: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},

@@ -62,10 +62,9 @@ type CohortSpecApplyConfiguration struct {
 	// Cohort has a parent.  Otherwise, the Cohort create/update
 	// will be rejected by the webhook.
 	ResourceGroups []ResourceGroupApplyConfiguration `json:"resourceGroups,omitempty"`
-	// fairSharing defines the properties of the Cohort when
-	// participating in FairSharing. The values are only relevant
-	// if FairSharing is enabled in the Kueue configuration.
-	FairSharing *FairSharingApplyConfiguration `json:"fairSharing,omitempty"`
+	// fairSharing defines the Cohort's weight and, for a root Cohort,
+	// an optional override of the global FairSharing configuration.
+	FairSharing *CohortFairSharingApplyConfiguration `json:"fairSharing,omitempty"`
 }
 
 // CohortSpecApplyConfiguration constructs a declarative configuration of the CohortSpec type for use with
@@ -98,7 +97,7 @@ func (b *CohortSpecApplyConfiguration) WithResourceGroups(values ...*ResourceGro
 // WithFairSharing sets the FairSharing field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the FairSharing field is set to the value of the last call.
-func (b *CohortSpecApplyConfiguration) WithFairSharing(value *FairSharingApplyConfiguration) *CohortSpecApplyConfiguration {
+func (b *CohortSpecApplyConfiguration) WithFairSharing(value *CohortFairSharingApplyConfiguration) *CohortSpecApplyConfiguration {
 	b.FairSharing = value
 	return b
 }

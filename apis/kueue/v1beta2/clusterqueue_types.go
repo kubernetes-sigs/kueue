@@ -169,8 +169,10 @@ type ClusterQueueSpec struct {
 	StopPolicy *StopPolicy `json:"stopPolicy,omitempty"`
 
 	// fairSharing defines the properties of the ClusterQueue when
-	// participating in FairSharing.  The values are only relevant
-	// if FairSharing is enabled in the Kueue configuration.
+	// participating in FairSharing. The values are relevant only when
+	// Fair Sharing is enabled for this ClusterQueue. The effective policy
+	// comes from its root Cohort's mode override, when set, or the global
+	// Kueue configuration.
 	// +optional
 	FairSharing *FairSharing `json:"fairSharing,omitempty"`
 
@@ -481,7 +483,8 @@ type ClusterQueueStatus struct {
 
 	// fairSharing contains the current state for this ClusterQueue
 	// when participating in Fair Sharing.
-	// This is recorded only when Fair Sharing is enabled in the Kueue configuration.
+	// This is recorded only when Fair Sharing is enabled for this ClusterQueue
+	// by its root Cohort's mode override, when set, or the global configuration.
 	// +optional
 	FairSharing *FairSharingStatus `json:"fairSharing,omitempty"`
 
