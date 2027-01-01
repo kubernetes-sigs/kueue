@@ -272,3 +272,25 @@ SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
   SCALABILITY_TAS_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/tas-contended/generator.yaml \
   SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-tas-performance-scheduler
 ```
+
+### Preemption-heavy scenarios for refill
+
+Three configs make preemption the dominant activity under Fair Sharing. Each has 5 cohorts of 20 ClusterQueues
+with a nominal quota of 20. They have no `rangespec.yaml` and no make target of their own; run them through
+`SCALABILITY_GENERATOR_CONFIG`:
+
+- `configs/preemption-reclaim-burst/generator.yaml`: half of the ClusterQueues borrow the whole cohort, then
+  the other half, which cannot borrow, reclaims its nominal quota. Only borrowed workloads are preempted.
+- `configs/preemption-fair-sharing/generator.yaml`: all workloads have the same priority. Two ClusterQueues
+  borrow the whole cohort, then three waves of ClusterQueues arrive with demand above their nominal quota.
+- `configs/preemption-high-priority-burst/generator.yaml`: no ClusterQueue can borrow. Low-priority workloads
+  fill the nominal quota, then high-priority workloads arrive in every ClusterQueue and preempt them.
+
+As in the TAS scenarios, workloads run longer than the batch period of the inadmissible requeue. The
+`num evictions` column of `wlStates.csv` gives the evictions of each workload.
+
+```bash
+SCALABILITY_ENABLE_FAIR_SHARING=1 SCALABILITY_ENABLE_FAIR_SHARING_REFILL=1 \
+  SCALABILITY_GENERATOR_CONFIG=$PWD/test/performance/scheduler/configs/preemption-reclaim-burst/generator.yaml \
+  SCALABILITY_EXTRA_ARGS="--qps=1000 --burst=2000" make run-performance-scheduler
+```
