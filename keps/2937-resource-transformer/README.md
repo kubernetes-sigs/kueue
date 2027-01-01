@@ -14,6 +14,8 @@
     - [Story 3](#story-3)
 - [Design Details](#design-details)
   - [Specifying the Transformation](#specifying-the-transformation)
+  - [Interaction with <code>excludeResourcePrefixes</code>](#interaction-with-excluderesourceprefixes)
+    - [Upgrade and Migration Notes](#upgrade-and-migration-notes)
   - [Observability](#observability)
   - [Test Plan](#test-plan)
       - [Prerequisite testing updates](#prerequisite-testing-updates)
@@ -73,7 +75,8 @@ configured transformations functions changes after its resource requests are com
 
 * Add a configuration mechanism that enables a cluster admin to specify a `ResourceTransformation`.
 * Extend `workload.NewInfo` to apply the resource mapping when computing the resources
-needed to admit the workload immediately after it applies `dropExcludedResources`.
+needed to admit the workload before `dropExcludedResources` removes excluded resources
+from the final quota request set.
 * Extend the `Status` field of Workload to make the transformed resources directly observable.
 
 ### User Stories (Optional)
@@ -401,6 +404,55 @@ resources:
 input's own name, so with `Retain` here the effective request above would also
 carry `nvidia.com/gpumem: 1024` and the ClusterQueue would have to cover it.
 
+### Interaction with `excludeResourcePrefixes`
+
+When both `resources.excludeResourcePrefixes` and `resources.transformations` are configured,
+transformations are evaluated **before** `dropExcludedResources` strips excluded resources
+from the Workload's effective resource requests. This ensures that excluded resources can still
+be consumed as scaling multipliers (`multiplyBy`) or replaced into tracked quota resources
+(`strategy: Replace`), while preventing silent misconfigurations.
+
+To fail fast on contradictory or ineffective configurations, follow-up work will extend
+`ConfigAPI` validation (`validateResourceTransformations`) to enforce the following proposed
+rules (currently, `ConfigAPI` does not validate `resources.transformations` against
+`resources.excludeResourcePrefixes`):
+
+| Transformation Field | Matches `excludeResourcePrefixes` | Validation Result | Rationale |
+| --- | --- | --- | --- |
+| `outputs` | Any output resource name matches a prefix | **Rejected** | Producing an output resource that is excluded is always a misconfiguration, as the output would be dropped from quota tracking. |
+| `input` (`strategy: Retain` or unset) | Input resource name matches a prefix | **Rejected** | Contradictory configuration: `Retain` instructs Kueue to keep the input resource for quota, while `excludeResourcePrefixes` instructs Kueue to drop it. |
+| `input` (`strategy: Replace`) | Input resource name matches a prefix | **Allowed** | Valid when excluding a broad prefix (e.g., `nvidia.com/`) while mapping a specific resource (e.g., `nvidia.com/gpu`) into a non-excluded quota resource. |
+| `multiplyBy` | Multiplier resource name matches a prefix | **Allowed** | An excluded resource may be used purely as a scaling factor without being tracked as quota itself. |
+
+Example of a valid configuration combining `excludeResourcePrefixes` with `strategy: Replace` and `multiplyBy`:
+
+```yaml
+resources:
+  excludeResourcePrefixes:
+    - nvidia.com/
+  transformations:
+    - input: nvidia.com/gpumem
+      strategy: Replace
+      multiplyBy: nvidia.com/gpu
+      outputs:
+        example.com/total-gpumem: 1
+```
+
+In this example, all `nvidia.com/` resources are excluded from ClusterQueue quota tracking,
+except that `nvidia.com/gpumem` (scaled by `nvidia.com/gpu`) is transformed into
+`example.com/total-gpumem` before `dropExcludedResources` removes the remaining `nvidia.com/` entries.
+
+#### Upgrade and Migration Notes
+
+Because this KEP is already GA, enforcing these validation rules affects existing installations
+that configure a transformation whose `outputs` match `excludeResourcePrefixes`, or whose `input`
+matches `excludeResourcePrefixes` with `strategy` set to `Retain` or unset. After the validation
+changes are introduced, those configurations will fail startup validation.
+
+Before upgrading, cluster admins must update any affected configuration—for example, by narrowing
+`excludeResourcePrefixes`, switching `strategy` to `Replace` where appropriate, or removing the
+conflicting transformation—so startup is not blocked.
+
 ### Observability
 
 Let's return to the first user story with MIG and look in more detail at how it works.
@@ -612,11 +664,10 @@ tests against it.
 
 ### Graduation Criteria
 
-We should implement additional verification to flag overlaps between `resources.excludeResourcePrefixes`
-and `resources.transformations`.  The implementation applies the exclusions before
-the transformations, so if a resource both matches an exclusion prefix and is an input resource
-to a transformation the transformation will never apply.  This could be detected when validating
-the configuration and reported as a configuration error.
+`ConfigAPI` validation must enforce the overlap rules defined in
+[Interaction with `excludeResourcePrefixes`](#interaction-with-excluderesourceprefixes)
+so that invalid combinations (`outputs` matching an excluded prefix, or `input` matching
+an excluded prefix with `strategy: Retain`) are rejected at startup as configuration errors.
 
 #### GA
 
@@ -627,6 +678,7 @@ the configuration and reported as a configuration error.
 
 2024-09-30: KEP Merged
 2025-09-08: Promoted to GA.
+2026-12-01: Clarified interaction and validation rules between `resources.transformations` and `resources.excludeResourcePrefixes`.
 
 ## Drawbacks
 
