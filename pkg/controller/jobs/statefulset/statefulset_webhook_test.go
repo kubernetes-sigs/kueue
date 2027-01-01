@@ -463,6 +463,20 @@ func TestValidateCreate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"slice size greater than the replicas is rejected": {
+			sts: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Replicas(3).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "spec.template.metadata.annotations[" + kueue.PodSetSliceSizeAnnotation + "]",
+				},
+			}.ToAggregate(),
+		},
 		"slice size is not checked when TAS is disabled": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
@@ -485,6 +499,7 @@ func TestValidateCreate(t *testing.T) {
 					Obj(),
 			},
 			sts: testingstatefulset.MakeStatefulSet("test-lws", "test-ns").
+				Queue("test-queue").
 				OwnerReference("test-lws", leaderworkersetv1.GroupVersion.WithKind("LeaderWorkerSet")).
 				Replicas(1).
 				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
@@ -1586,6 +1601,26 @@ func TestValidateUpdate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"increasing the slice size above the replicas is rejected": {
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Replicas(3).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "3").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Replicas(3).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "spec.template.metadata.annotations[" + kueue.PodSetSliceSizeAnnotation + "]",
+				},
+			}.ToAggregate(),
+		},
 		"scaling up from zero with invalid slices is rejected": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
@@ -1655,6 +1690,23 @@ func TestValidateUpdate(t *testing.T) {
 				PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyConstraintsAnnotation, `[{"topology":"cloud.com/rack","size":2},{"topology":"kubernetes.io/hostname","size":1}]`).
 				Obj(),
+		},
+		"removing a finalizer while terminating is accepted when the queue name is defaulted and SkipAncestorCheckForDeletedWorkloads is disabled": {
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Replicas(3).
+				DeletionTimestamp(now).
+				Finalizers(metav1.FinalizerDeleteDependents).
+				PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyConstraintsAnnotation, `[{"topology":"cloud.com/rack","size":2},{"topology":"kubernetes.io/hostname","size":1}]`).
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("default").
+				Replicas(3).
+				DeletionTimestamp(now).
+				PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyConstraintsAnnotation, `[{"topology":"cloud.com/rack","size":2},{"topology":"kubernetes.io/hostname","size":1}]`).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.SkipAncestorCheckForDeletedWorkloads: false},
 		},
 		"scaling down to zero with multi-layer slices is accepted": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
