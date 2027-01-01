@@ -38,6 +38,7 @@ import (
 	kueuemetrics "sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
@@ -1529,3 +1530,214 @@ func expectParentAdmissionCheck(parent *kueue.Workload, check kueue.AdmissionChe
 		}}, ignoreVolatileCheckFields))
 	}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 }
+
+var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels", func() {
+	var (
+		ns                *corev1.Namespace
+		flavorReservation *kueue.ResourceFlavor
+		flavorSpot        *kueue.ResourceFlavor
+		cq                *kueue.ClusterQueue
+		lq                *kueue.LocalQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConcurrentAdmission, true)
+		configuration := &configapi.Configuration{}
+		configuration.Metrics.CustomLabels = []configapi.ControllerMetricsCustomLabel{
+			utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(configapi.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
+		}
+		ginkgo.DeferCleanup(func() { kueuemetrics.InitMetricVectors(nil) })
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(configuration))
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "concurrent-labels-")
+
+		flavorReservation = utiltestingapi.MakeResourceFlavor("reservation").Obj()
+		behavioral.MustCreate(ctx, k8sClient, flavorReservation)
+		flavorSpot = utiltestingapi.MakeResourceFlavor("spot").Obj()
+		behavioral.MustCreate(ctx, k8sClient, flavorSpot)
+
+		// The preferred reservation flavor has no quota.
+		// So a Parent that fits is admitted on spot, while its reservation Variant stays pending.
+		cq = utiltestingapi.MakeClusterQueue("cq-custom-labels").
+			ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors).
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas(flavorReservation.Name).Resource(corev1.ResourceCPU, "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas(flavorSpot.Name).Resource(corev1.ResourceCPU, "5").Obj(),
+			).Obj()
+		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+		lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorSpot, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorReservation, true)
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("Should count the parent workload once in the pending workloads metrics for its label", func() {
+		parentWl := utiltestingapi.MakeWorkload("parent-wl-custom-labels", ns.Name).
+			Request(corev1.ResourceCPU, "100").
+			Queue(kueue.LocalQueueName(lq.Name)).
+			Label("team", "a").
+			ParentVariant().
+			Obj()
+
+		ginkgo.By("Creating the parent workload requiring more quota than available", func() {
+			behavioral.MustCreate(ctx, k8sClient, parentWl)
+		})
+
+		var variantKeys []client.ObjectKey
+		ginkgo.By("Verifying variants are created with the label of the parent", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				list := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				keys := make([]client.ObjectKey, 0, 2)
+				for _, flavor := range []string{flavorReservation.Name, flavorSpot.Name} {
+					variant := getVariantByFlavor(list, parentWl.Name, flavor)
+					g.Expect(variant).ToNot(gomega.BeNil(), "Variant for %s not found", flavor)
+					g.Expect(variant.Labels).To(gomega.HaveKeyWithValue("team", "a"))
+					keys = append(keys, client.ObjectKeyFromObject(variant))
+				}
+				variantKeys = keys
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		// Before the scheduler has tried both Variants, counting each Variant can still read 1.
+		ginkgo.By("Waiting for the scheduler to evaluate both variants", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				for _, key := range variantKeys {
+					variant := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, key, variant)).To(gomega.Succeed())
+					// Neither Variant fits in the quota of its flavor, so the scheduler has evaluated it once it reports so.
+					g.Expect(variant.Status.Conditions).
+						To(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonExceedsMaxQuota), "Variant %s", key)
+				}
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Verifying the pending workloads metrics count the parent once for its label", func() {
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "a")
+			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "a")
+			// The helpers above pass on the first matching value.
+			// Counting each Variant reads 1 for a moment before it reads 2, so check that the counts stay put.
+			gomega.Consistently(func(g gomega.Gomega) {
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/a": 1}), name)
+				}
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Changing the label of one variant", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				variant := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, variantKeys[1], variant)).To(gomega.Succeed())
+				variant.Labels["team"] = "b"
+				g.Expect(k8sClient.Update(ctx, variant)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Changing the label of the parent", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				parent := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parentWl), parent)).To(gomega.Succeed())
+				parent.Labels["team"] = "c"
+				g.Expect(k8sClient.Update(ctx, parent)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Verifying the parent counts once under its own label only", func() {
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
+			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
+			// Whichever of the two label updates the queue manager handles last, the parent counts once under its own label, so the counts no longer change.
+			gomega.Consistently(func(g gomega.Gomega) {
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/c": 1}), name)
+				}
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("Should count the parent under its new label when the label changes after a variant is admitted", func() {
+		parentWl := utiltestingapi.MakeWorkload("parent-wl-admitted-relabel", ns.Name).
+			Request(corev1.ResourceCPU, "1").
+			Queue(kueue.LocalQueueName(lq.Name)).
+			Label("team", "a").
+			ParentVariant().
+			Obj()
+
+		ginkgo.By("Creating the parent workload", func() {
+			behavioral.MustCreate(ctx, k8sClient, parentWl)
+		})
+
+		ginkgo.By("Verifying the parent is admitted on spot while the reservation variant is still pending", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parentWl), parentWl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(parentWl)).To(gomega.BeTrue())
+				g.Expect(parentWl.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]).To(gomega.Equal(kueue.ResourceFlavorReference(flavorSpot.Name)))
+
+				list := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				variant := getVariantByFlavor(list, parentWl.Name, flavorReservation.Name)
+				g.Expect(variant).ToNot(gomega.BeNil(), "Variant for %s not found", flavorReservation.Name)
+				g.Expect(workload.IsActive(variant)).To(gomega.BeTrue())
+				g.Expect(variant.Status.Conditions).To(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonExceedsMaxQuota))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "a")
+			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "a")
+		})
+
+		// The admitted Parent no longer takes the pending branch of the update handler.
+		ginkgo.By("Changing the label of the admitted parent", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				parent := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parentWl), parent)).To(gomega.Succeed())
+				parent.Labels["team"] = "c"
+				g.Expect(k8sClient.Update(ctx, parent)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("Verifying the pending variant counts its parent under the new label only", func() {
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1, "c")
+			behavioral.ExpectLQPendingWorkloadsMetric(lq, 0, 1, "c")
+			gomega.Consistently(func(g gomega.Gomega) {
+				for name, points := range map[string][]testingmetrics.MetricDataPoint{
+					"pending_workloads":             testingmetrics.CollectFilteredGaugeVec(kueuemetrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name}),
+					"local_queue_pending_workloads": testingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{"name": lq.Name, "namespace": lq.Namespace}),
+				} {
+					// A label set that nothing counts under any more keeps a zero series, so only the non-zero series are compared.
+					got := make(map[string]float64)
+					for _, point := range points {
+						if point.Value != 0 {
+							got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+						}
+					}
+					g.Expect(got).To(gomega.Equal(map[string]float64{kueuemetrics.PendingStatusInadmissible + "/c": 1}), name)
+				}
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+	})
+})

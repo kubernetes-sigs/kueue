@@ -197,6 +197,14 @@ type Manager struct {
 	// Once the Evicted condition is observed by scheduler the expectation
 	// can be removed - the expectation is satisfied.
 	preemptionExpectations *expectations.Store
+
+	// parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents, for the pending metrics.
+	parentLabels *parentLabels
+	// variantsOfParent and parentsOfVariant index the ConcurrentAdmission Variants under their Parents while they have a LocalQueue in workloadAssignedQueues.
+	// A Parent label change recounts the LocalQueues of its Variants, which can differ from the LocalQueue of the Parent, for example after the Parent moved while Kueue was not running.
+	// They are kept only with Workload custom labels, because only the pending breakdown needs them.
+	variantsOfParent map[workload.Reference]sets.Set[workload.Reference]
+	parentsOfVariant map[workload.Reference][]workload.Reference
 }
 
 // NewManager is a factory for cache.queue.Manager. For tests,
@@ -221,6 +229,9 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		AfsUsageLedger:         queueafs.NewAfsUsageLedger(),
 		requeuer:               requeuer,
 		resourceFormatter:      resources.NewResourceFormatter(),
+		parentLabels:           newParentLabels(),
+		variantsOfParent:       make(map[workload.Reference]sets.Set[workload.Reference]),
+		parentsOfVariant:       make(map[workload.Reference][]workload.Reference),
 	}
 	for _, option := range options {
 		option(m)
@@ -357,7 +368,7 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 	if afs.Enabled(m.admissionFairSharingConfig) {
 		afsUsageLedger = m.AfsUsageLedger
 	}
-	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger)
+	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger, withParentLabels(m.parentLabels))
 	if err != nil {
 		return err
 	}
@@ -565,7 +576,7 @@ func (m *Manager) addLocalQueueLocked(ctx context.Context, q *kueue.LocalQueue) 
 	}
 	var draWorkloads []*kueue.Workload
 	for _, w := range workloads.Items {
-		m.assignWorkload(workload.Key(&w), qImpl.Key)
+		m.assignWorkload(&w, qImpl.Key)
 
 		if features.Enabled(features.UnadmittedWorkloadsObservability) {
 			m.updateUnadmittedWorkloadWithoutLock(ctrl.LoggerFrom(ctx), &w)
@@ -830,6 +841,69 @@ func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.L
 	return nil
 }
 
+// UpdateConcurrentAdmissionParentLabels records the Workload custom label values of the Parent wl, under which the pending metrics count its Variants.
+// When they change, it reports the pending workloads of the queues that hold a Variant of wl.
+// A Workload that is no longer a Parent loses its recorded values, as on deletion.
+func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
+	if !features.Enabled(features.ConcurrentAdmission) || !m.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	if !concurrentadmission.IsParent(wl) {
+		// Disabling ConcurrentAdmission for a ClusterQueue removes the Parent marker before it deletes the Variants.
+		// Until then the Variants count like those of a deleted Parent, so a later label change of the former Parent does not apply to them.
+		// The read-locked lookup keeps the updates of every other Workload off the write lock.
+		key := workload.Key(wl)
+		if _, known := m.parentLabels.get(key); !known || !m.parentLabels.delete(key) {
+			return
+		}
+		m.Lock()
+		defer m.Unlock()
+		m.reportParentQueues(key)
+		return
+	}
+	// parentLabels has its own lock, so an update that leaves the label values unchanged, such as a status update, does not take the manager lock.
+	// Storing before the manager lock is safe: every recount reads the stored values and replaces what the Parent was counted under,
+	// so a recount that runs in between already uses the new values, and the one below repeats it.
+	if !m.parentLabels.store(m.customLabels, wl) {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	m.reportParentQueues(workload.Key(wl))
+}
+
+// reportParentQueues recounts the Parent key after its label values changed, and reports the pending workloads, in the LocalQueues of its Variants and their ClusterQueues.
+// A deleted LocalQueue, and a ClusterQueue that counts no pending Variant of the Parent, are skipped, so the first sight of a Parent only recounts the Variants seen before it, as after a restart.
+// Must be called with the lock held.
+func (m *Manager) reportParentQueues(key workload.Reference) {
+	queues := sets.New[queue.LocalQueueReference]()
+	for variant := range m.variantsOfParent[key] {
+		queues.Insert(m.workloadAssignedQueues[variant])
+	}
+	for lqRef := range queues {
+		// A Variant stays assigned to its LocalQueue after the LocalQueue is deleted.
+		q := m.localQueues[lqRef]
+		if q == nil {
+			continue
+		}
+		cq := m.hm.ClusterQueue(q.ClusterQueue)
+		if cq == nil {
+			// A LocalQueue whose ClusterQueue does not exist yet reports from its own items.
+			if q.variantsPerParent[key] != 0 {
+				reportLQPendingWorkloads(m, q)
+			}
+			continue
+		}
+		// The ClusterQueue counts the inflight Variants too, which may have left the LocalQueue items.
+		if !cq.hasPendingVariantsOf(key) {
+			continue
+		}
+		cq.refreshParent(key, lqRef)
+		reportCQPendingWorkloads(m, cq)
+		reportLQPendingWorkloads(m, q)
+	}
+}
+
 // RequeueWorkload requeues the workload ensuring that the queue and the
 // workload still exist in the client cache and not admitted. It won't
 // requeue if the workload is already in the queue (possible if the workload was updated).
@@ -984,12 +1058,19 @@ func (m *Manager) DeleteAndForgetWorkload(log logr.Logger, wlKey workload.Refere
 	m.Lock()
 	defer m.Unlock()
 	m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
+	// Only a deleted Parent forgets its label values, not one that moved to another LocalQueue.
+	// A Parent is not queued, so the deletion above reports at most the queue it is assigned to, and before its label values are forgotten.
+	// The queues that count its Variants are reported here.
+	if m.parentLabels.delete(wlKey) {
+		m.reportParentQueues(wlKey)
+	}
 }
 
 // Deletes the workload from local/cluster queue and purges queue assignment caching.
 func (m *Manager) deleteAndForgetWorkloadWithoutLock(log logr.Logger, wlKey workload.Reference) {
 	m.deleteWorkloadWithoutLock(log, wlKey)
 	delete(m.workloadAssignedQueues, wlKey)
+	m.unindexVariant(wlKey)
 	m.deleteFinishedWorkloadWithoutLock(wlKey)
 	if features.Enabled(features.UnadmittedWorkloadsObservability) {
 		m.removeUnadmittedWorkloadWithoutLock(log, wlKey)
@@ -997,12 +1078,45 @@ func (m *Manager) deleteAndForgetWorkloadWithoutLock(log logr.Logger, wlKey work
 }
 
 func (m *Manager) addWorkload(wlInfo *workload.Info, q *LocalQueue) {
-	m.assignWorkload(workload.Key(wlInfo.Obj), q.Key)
+	m.assignWorkload(wlInfo.Obj, q.Key)
 	q.AddOrUpdate(wlInfo)
 }
 
-func (m *Manager) assignWorkload(wlKey workload.Reference, qKey queue.LocalQueueReference) {
+func (m *Manager) assignWorkload(wl *kueue.Workload, qKey queue.LocalQueueReference) {
+	wlKey := workload.Key(wl)
 	m.workloadAssignedQueues[wlKey] = qKey
+	m.indexVariant(wlKey, wl)
+}
+
+// indexVariant indexes wl under its Parent when wl is a ConcurrentAdmission Variant.
+// A Variant stays indexed under the Parents it had before, until it is forgotten.
+// Its ClusterQueue keeps a checked out copy as it was popped, so it can still count the Variant under an earlier Parent after its owner reference changed.
+// Must be called with the lock held.
+func (m *Manager) indexVariant(wlKey workload.Reference, wl *kueue.Workload) {
+	if !m.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	parent := parentKeyOfVariant(wl)
+	if parent == "" || slices.Contains(m.parentsOfVariant[wlKey], parent) {
+		return
+	}
+	m.parentsOfVariant[wlKey] = append(m.parentsOfVariant[wlKey], parent)
+	if m.variantsOfParent[parent] == nil {
+		m.variantsOfParent[parent] = sets.New[workload.Reference]()
+	}
+	m.variantsOfParent[parent].Insert(wlKey)
+}
+
+// unindexVariant removes wlKey from the index, and does nothing when wlKey is not indexed.
+// Must be called with the lock held.
+func (m *Manager) unindexVariant(wlKey workload.Reference) {
+	for _, parent := range m.parentsOfVariant[wlKey] {
+		m.variantsOfParent[parent].Delete(wlKey)
+		if m.variantsOfParent[parent].Len() == 0 {
+			delete(m.variantsOfParent, parent)
+		}
+	}
+	delete(m.parentsOfVariant, wlKey)
 }
 
 func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Reference) {
