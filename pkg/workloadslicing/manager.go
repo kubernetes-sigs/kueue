@@ -61,6 +61,17 @@ func (r *Manager) EnsureWorkloadSlices(
 		return nil, true, fmt.Errorf("failed to find active workload slices: %w", err)
 	}
 
+	workloads, err = dropCancelledProbes(ctx, r.Client, workloads)
+	if err != nil {
+		return nil, true, err
+	}
+
+	// dropCancelledProbes runs first, because a probe that is already being deleted is still a pending replacement.
+	// This call would otherwise delete it again and drop it, so its finalizer would stay while the slice stays deactivated.
+	if workloads, err = deleteReplacementsOfDeactivatedSlices(ctx, r.Client, workloads); err != nil {
+		return nil, true, err
+	}
+
 	if wl := evictedSliceOwningPods(workloads); wl != nil {
 		return wl, true, nil
 	}
@@ -93,6 +104,10 @@ func (r *Manager) EnsureWorkloadSlices(
 	if len(workloads) == 1 && isPartiallyAdmitted(wl, wlCounts) {
 		if workload.HasPendingPreemptionRetainedCount(wl) {
 			klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+			return wl, true, nil
+		}
+		if !workload.IsActive(wl) {
+			// A deactivated slice is not scaled up until it is reactivated.
 			return wl, true, nil
 		}
 		// The workload was partially admitted, create the full scale up probe
@@ -147,12 +162,64 @@ func (r *Manager) resizeExistingSlice(
 		return wl, nil
 	}
 
+	if !workload.IsActive(wl) {
+		// A deactivated slice is not scaled up until it is reactivated.
+		return wl, nil
+	}
+
 	// Scale-up on an admitted workload -> create a new slice.
 	return nil, nil
+}
+
+// deleteReplacementsOfDeactivatedSlices deletes the pending scale-up replacements of deactivated slices and returns the other workloads.
+// Left in the queue, such a replacement could be admitted into the quota that the deactivated slice releases, and replace that slice.
+// The deactivated slice stays the job's workload, so reactivating it requeues the job.
+// A replacement that already reserved quota is kept.
+// The deletion is conditioned on the listed copy, see deletePendingReplacement, so a reservation that lands after the list keeps the replacement.
+// The deleted replacement keeps its finalizer until dropCancelledProbes removes it, on the reconcile that its deletion timestamp triggers.
+// A Conflict means the replacement changed after the list, so the error is returned and the next reconcile decides from a fresh copy.
+func deleteReplacementsOfDeactivatedSlices(ctx context.Context, clnt client.Client, workloads []kueue.Workload) ([]kueue.Workload, error) {
+	remaining := make([]kueue.Workload, 0, len(workloads))
+	for i := range workloads {
+		wl := &workloads[i]
+		if key := ReplacementForKey(wl); IsPendingReplacement(wl) && slices.ContainsFunc(workloads, func(candidate kueue.Workload) bool {
+			return workload.Key(&candidate) == *key && !workload.IsActive(&candidate)
+		}) {
+			klog.FromContext(ctx).V(3).Info("Deleting the pending replacement of a deactivated workload slice", "workload", klog.KObj(wl), "replacementFor", *key)
+			if err := deletePendingReplacement(ctx, clnt, wl); client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("failed to delete the pending replacement of a deactivated workload slice: %w", err)
+			}
+			continue
+		}
+		remaining = append(remaining, *wl)
+	}
+	return remaining, nil
 }
 
 // isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
 func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool {
 	return workload.IsAdmitted(wl) &&
 		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
+}
+
+// dropCancelledProbes finishes the cancellation of pending scale-up probes and returns the other workloads.
+// A pending probe that is already being deleted, by the job reconciler or by anyone else, has its finalizer removed.
+// That finishes a deletion that deletePendingReplacement started with the finalizer kept.
+// Such a probe is not returned, so the job never takes a probe that is being deleted as its workload.
+func dropCancelledProbes(ctx context.Context, clnt client.Client, workloads []kueue.Workload) ([]kueue.Workload, error) {
+	log := klog.FromContext(ctx)
+	remaining := make([]kueue.Workload, 0, len(workloads))
+	for i := range workloads {
+		wl := &workloads[i]
+		switch {
+		case IsPendingReplacementBeingDeleted(wl):
+			log.V(4).Info("Removing the finalizer of a deleted scale-up probe", "workload", klog.KObj(wl))
+			if err := workload.RemoveFinalizer(ctx, clnt, wl); client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("failed to remove the finalizer of a deleted scale-up probe: %w", err)
+			}
+		default:
+			remaining = append(remaining, *wl)
+		}
+	}
+	return remaining, nil
 }
