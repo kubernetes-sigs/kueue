@@ -36,9 +36,9 @@ The existing candidate comparator could be extended with partial-preemption-spec
    effective used count exceeds its `partialPreemption.minCount`, capped by any in-flight target,
    rather than its raw used count.
 
-These criteria interact with the existing priority and queue ordering. Alpha deliberately leaves the
-existing ordering unchanged; a future cost model should make the trade-offs explicit rather than
-implicitly changing priority semantics.
+These criteria interact with the existing priority and queue ordering. Alpha supports the second
+and the third criteria and leaves the rest of the existing ordering unchanged; a future cost model
+should make the trade-offs explicit rather than implicitly changing priority semantics.
 
 ### A cost function
 

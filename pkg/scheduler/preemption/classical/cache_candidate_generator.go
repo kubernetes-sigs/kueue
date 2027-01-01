@@ -26,6 +26,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilheap "sigs.k8s.io/kueue/pkg/util/heap"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -53,6 +54,7 @@ type cacheCandidateIterator struct {
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
+	noShrinkableCandidate             bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
 }
 
@@ -62,6 +64,10 @@ func (c *cacheCandidateIterator) NoCandidateFromOtherQueues() bool {
 
 func (c *cacheCandidateIterator) NoCandidateForHierarchicalReclaim() bool {
 	return c.noCandidateForHierarchicalReclaim
+}
+
+func (c *cacheCandidateIterator) NoShrinkableCandidate() bool {
+	return c.noShrinkableCandidate
 }
 
 // bucket is a single ClusterQueue's contribution to one segment: its
@@ -141,20 +147,24 @@ func newBucket(cc classifiedClusterQueue, sortedWorkloads []*workload.Info) *buc
 }
 
 // noRealCandidate reports whether none of these classes holds a preemptible
-// workload, i.e. every workload classifies as Never.
-func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedClusterQueue) bool {
+// workload, i.e. every workload classifies as Never, and whether none of them
+// holds a workload that partial preemption may shrink.
+func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedClusterQueue, partialPreemption bool) (noPreemptible, noShrinkable bool) {
+	noPreemptible, noShrinkable = true, true
 	for _, cc := range classes {
 		for _, cachedWl := range cc.sortedWorkloads {
 			wl, ok := cc.cq.Workloads[workload.Key(cachedWl.Obj)]
 			if !ok {
 				continue
 			}
-			if classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) != Never {
-				return false
+			noPreemptible = noPreemptible && classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) == Never
+			noShrinkable = noShrinkable && !canShrink(wl)
+			if !noPreemptible && (!partialPreemption || !noShrinkable) {
+				return false, false
 			}
 		}
 	}
-	return true
+	return noPreemptible, noShrinkable
 }
 
 func newCacheCandidateIterator(
@@ -181,7 +191,18 @@ func newCacheCandidateIterator(
 	evictedPriority, nonEvictedPriority := buildBuckets(priorityClasses)
 	evictedSameQueue, nonEvictedSameQueue := buildBuckets(sameQueueClasses)
 
-	noHierarchyCandidate := noRealCandidate(hierarchicalReclaimCtx, hierarchyClasses)
+	partialPreemption := features.Enabled(features.PartialPreemption)
+	noHierarchyCandidate, noHierarchyShrinkable := noRealCandidate(hierarchicalReclaimCtx, hierarchyClasses, partialPreemption)
+	// The other groups are walked only while they can still change an answer:
+	// the hierarchy classes holding a preemptible workload that can shrink
+	// settles both.
+	noPriorityCandidate, noPriorityShrinkable, noSameQueueShrinkable := true, true, true
+	if noHierarchyCandidate || noHierarchyShrinkable {
+		noPriorityCandidate, noPriorityShrinkable = noRealCandidate(hierarchicalReclaimCtx, priorityClasses, partialPreemption)
+	}
+	if partialPreemption && noHierarchyShrinkable && noPriorityShrinkable {
+		_, noSameQueueShrinkable = noRealCandidate(hierarchicalReclaimCtx, sameQueueClasses, partialPreemption)
+	}
 
 	return &cacheCandidateIterator{
 		segments: [numSegments][]*bucket{
@@ -190,8 +211,9 @@ func newCacheCandidateIterator(
 		},
 		cmp:                               cmp,
 		frsNeedPreemption:                 frsNeedPreemption,
-		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
+		noCandidateFromOtherQueues:        noHierarchyCandidate && noPriorityCandidate,
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
+		noShrinkableCandidate:             noHierarchyShrinkable && noPriorityShrinkable && noSameQueueShrinkable,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
 	}
 }

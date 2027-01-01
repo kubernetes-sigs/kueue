@@ -57,6 +57,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		preemptor.clock,
 		policy.CandidatesOrdering,
 	)
+	preemptionCtx.noShrinkableCandidates = candidatesGenerator.NoShrinkableCandidate()
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
 	// We have three types of candidates:

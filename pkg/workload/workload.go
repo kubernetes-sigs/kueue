@@ -189,6 +189,9 @@ type Info struct {
 	EffectivePodSpecs []corev1.PodSpec
 	// list of total resources requested by the podsets.
 	TotalRequests []PodSetResources
+	// PartialPreemptionUsedCount is the number of Pods above the retention
+	// floors, excluding pending releases. It is a sorting key, not eligibility.
+	PartialPreemptionUsedCount int64
 	// Populated from the queue during admission or from the admission field if
 	// already admitted.
 	ClusterQueue kueue.ClusterQueueReference
@@ -334,6 +337,7 @@ func (i *Info) Update(log logr.Logger, wl *kueue.Workload, opts ...InfoOption) {
 	prev := i.snapshotHashInputs()
 	i.Obj = wl
 	i.rebuildTotalRequests(&options)
+	i.PartialPreemptionUsedCount = partialPreemptionUsedCount(wl, i.TotalRequests)
 	if i.shouldUpdateDerivedFields(prev) {
 		i.updateDerivedFields(log, options.skipSchedulingHash)
 	}

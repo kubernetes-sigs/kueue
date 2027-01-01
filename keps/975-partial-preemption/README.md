@@ -494,8 +494,11 @@ whole.
 
 #### Candidate ordering
 
-Alpha uses today's candidate ordering. This ordering is independent of partial-preemption cost and
-has no priority-band behavior guarantee. A future cost model may compare candidates by priority,
+Alpha keeps today's candidate ordering and adds one partial-preemption criterion: after the
+effective priority, candidates with more Pods left to shrink (used count minus
+`partialPreemption.minRetainedCount`) come first, before the quota reservation time. The ordering
+is otherwise independent of partial-preemption cost and has no priority-band behavior guarantee.
+A future cost model may compare candidates by priority,
 queue relationships, and the amount of quota reclaimed (see [Cost model and candidate ordering](FUTURE_WORK.md#cost-model-and-candidate-ordering)).
 
 #### Shrink and evict passes
