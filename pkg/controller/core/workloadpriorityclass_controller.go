@@ -39,6 +39,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/features"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
@@ -196,7 +197,7 @@ func (r *WorkloadPriorityClassReconciler) SetupWithManager(mgr ctrl.Manager, cfg
 			MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[kueue.SchemeGroupVersion.WithKind("WorkloadPriorityClass").GroupKind().String()],
 			LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "workloadpriorityclass-reconciler"),
 		}).
-		Complete(WithLeadingManager(mgr, r, &kueue.WorkloadPriorityClass{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.WorkloadPriorityClass{}, cfg))
 }
 
 // wpcWorkloadHandler requeues the WorkloadPriorityClass of a Workload whose

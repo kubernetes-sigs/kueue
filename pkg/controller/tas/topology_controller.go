@@ -39,7 +39,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
-	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -89,7 +89,7 @@ func (r *topologyReconciler) setupWithManager(mgr ctrl.Manager, cfg *configapi.C
 		}).
 		WithLogConstructor(roletracker.NewLogConstructor(r.roleTracker, "tas-topology-reconciler")).
 		Watches(&kueue.ResourceFlavor{}, &resourceFlavorHandler{}).
-		Complete(core.WithLeadingManager(mgr, r, &kueue.Topology{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.Topology{}, cfg))
 }
 
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=topologies,verbs=get;list;watch;update

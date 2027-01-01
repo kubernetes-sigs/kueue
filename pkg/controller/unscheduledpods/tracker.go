@@ -42,7 +42,7 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
-	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -311,5 +311,5 @@ func (t *Tracker) SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuratio
 			MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[kueue.SchemeGroupVersion.WithKind("Workload").GroupKind().String()],
 		}).
 		WithLogConstructor(roletracker.NewLogConstructor(t.roleTracker, controllerName)).
-		Complete(core.WithLeadingManager(mgr, t, &kueue.Workload{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, t, &kueue.Workload{}, cfg))
 }
