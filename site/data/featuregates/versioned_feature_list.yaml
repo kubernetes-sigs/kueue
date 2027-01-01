@@ -483,6 +483,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: MultiKueueMetricForClusterByStatus
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.22"
 - name: MultiKueueOrchestratedPreemption
   versionedSpecs:
   - default: false
