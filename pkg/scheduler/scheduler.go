@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/plannerfactory"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
@@ -338,7 +339,19 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.candidateSearchFailed)
+	e.inadmissibleMsg = appendPreemptionDiagnosticsMessage(e.inadmissibleMsg, r.preemptionDiagnostics)
 	e.FlavorScanState = &e.assignment.FlavorScanState
+}
+
+func appendPreemptionDiagnosticsMessage(msg string, report diagnostics.PreemptionDiagnosticReport) string {
+	diagnostic := report.Message()
+	if diagnostic == "" {
+		return msg
+	}
+	if msg == "" {
+		return diagnostic
+	}
+	return msg + "; " + diagnostic
 }
 
 func appendCandidateSearchMessage(msg string, searchFailed bool) string {
@@ -1891,6 +1904,9 @@ type assignmentResult struct {
 	blockingLimit *policy.BlockingPreemptionLimit
 	// candidateSearchFailed is reported only when no assignment plan can fit.
 	candidateSearchFailed bool
+	// preemptionDiagnostics holds user-facing diagnostics explaining why
+	// preemption candidates were skipped. It is set only when the workload cannot fit.
+	preemptionDiagnostics diagnostics.PreemptionDiagnosticReport
 }
 
 // getAssignments computes the assignment of the workload, and adds what the
@@ -1905,6 +1921,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
 	blockingLimit := s.preemptor.TakeBlockingLimit()
 	candidateSearchFailed := s.preemptor.TakeCandidateSearchFailed()
+	preemptionDiagnostics := s.preemptor.TakePreemptionDiagnostics()
 	if err != nil {
 		result.candidateSearchFailed = candidateSearchFailed
 		return result, err
@@ -1915,6 +1932,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	if !plan.CanFit() {
 		result.blockingLimit = blockingLimit
 		result.candidateSearchFailed = candidateSearchFailed
+		result.preemptionDiagnostics = preemptionDiagnostics
 	}
 	return result, nil
 }

@@ -50,6 +50,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	configurable "sigs.k8s.io/kueue/pkg/scheduler/preemption/config"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/diagnostics"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
@@ -89,6 +90,9 @@ type Preemptor struct {
 	blockingLimit *policy.BlockingPreemptionLimit
 	// candidateSearchFailed records whether any candidate search failed since the last reset.
 	candidateSearchFailed bool
+	// preemptionDiagnostics holds user-facing diagnostics recorded across
+	// exhausted strategy iterations until TakePreemptionDiagnostics clears it.
+	preemptionDiagnostics diagnostics.PreemptionDiagnosticReport
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -332,6 +336,7 @@ func (p *Preemptor) getPreemptionStrategyIterator(ctx context.Context, preemptio
 		// Early exit means a strategy was accepted, so nothing needs a retry.
 		p.retryAt = cmputil.EarliestTime(p.retryAt, preemptionCtx.configurableEvaluator.RetryAt())
 		p.blockingLimit = p.blockingLimit.Earlier(preemptionCtx.configurableEvaluator.BlockingLimit())
+		p.preemptionDiagnostics.Merge(preemptionCtx.configurableEvaluator.Diagnostics())
 	}
 }
 
@@ -429,6 +434,14 @@ func (p *Preemptor) TakeCandidateSearchFailed() bool {
 	failed := p.candidateSearchFailed
 	p.candidateSearchFailed = false
 	return failed
+}
+
+// TakePreemptionDiagnostics returns and clears any user-facing diagnostics
+// recorded while evaluating preemption candidates since the last call.
+func (p *Preemptor) TakePreemptionDiagnostics() diagnostics.PreemptionDiagnosticReport {
+	diags := p.preemptionDiagnostics
+	p.preemptionDiagnostics = diagnostics.PreemptionDiagnosticReport{}
+	return diags
 }
 
 // quotaToAdd returns the usage that admitting wl adds to the snapshot. A preemptor
