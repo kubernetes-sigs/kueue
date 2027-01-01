@@ -1832,10 +1832,11 @@ func TestScheduleErrorHandling(t *testing.T) {
 		high := wl1Base.Clone().Name("high")
 		low := wl1Base.Clone().Name("low-admitted").Priority(1).ReserveQuotaAt(&wl1Admission, now).AdmittedAt(true, now)
 		return tasScheduleTestCase{
-			nodes:           singleNode,
-			topologies:      []kueue.Topology{defaultSingleLevelTopology},
-			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
-			clusterQueues:   []kueue.ClusterQueue{*cq},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
+			nodes:                        singleNode,
+			topologies:                   []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:              []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:                []kueue.ClusterQueue{*cq},
 			simulatorOverride: func() simulator.SchedulerSimulator {
 				return &mockWorkloadScheduler{
 					placementNode: "x1",
@@ -1894,8 +1895,9 @@ func TestScheduleErrorHandling(t *testing.T) {
 			},
 		),
 		"virtualization error on initial getAssignments for a workload without a TAS flavor": {
-			nodes:           singleNode,
-			resourceFlavors: []kueue.ResourceFlavor{*utiltestingapi.MakeResourceFlavor("non-tas").Obj()},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
+			nodes:                        singleNode,
+			resourceFlavors:              []kueue.ResourceFlavor{*utiltestingapi.MakeResourceFlavor("non-tas").Obj()},
 			clusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("tas-main").
 					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
@@ -1949,6 +1951,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 			featureGates: deepIntegrationGates,
 		},
 		"error on recomputing assignments after a TAS conflict within the cycle": {
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
 			// This test case simulates an error being thrown by ScheduleWorkload
 			// during a call to wasPlanner.Plan
 			// upon recomputing the assignment (inside processEntry).
