@@ -733,6 +733,82 @@ func TestPartialPreemption(t *testing.T) {
 			wantTargets:        []planTarget{shrink("victim", 2)},
 			deletedAfterSearch: []string{"victim"},
 		},
+		"an in-flight shrink alone makes room": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("x", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("main", 4).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "default", "4").
+							Count(4).
+							PartialPreemptionRetainedCount(2).
+							Obj()).
+						Obj(), now).
+					Condition(alreadyShrinking).
+					Obj(),
+				utiltestingapi.MakeWorkload("y", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 4).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("standalone", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "2").Obj(),
+			wantTargets: []planTarget{shrink("x", 2)},
+		},
+		"an in-flight shrink is kept while another victim shrinks": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("x", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("main", 4).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "default", "4").
+							Count(4).
+							PartialPreemptionRetainedCount(2).
+							Obj()).
+						Obj(), now).
+					Condition(alreadyShrinking).
+					Obj(),
+				utiltestingapi.MakeWorkload("y", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 6).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						Obj()).
+					SimpleReserveQuota("standalone", "default", now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{shrink("y", 4), shrink("x", 2)},
+		},
 		"gate on: reduces the victim to free only what the incoming workload needs": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			clusterQueues: []*kueue.ClusterQueue{
