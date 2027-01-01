@@ -74,11 +74,13 @@ function version_less_than() {
 
 # Prints the first release version that no longer ships the image,
 # or nothing if Kueue still releases it.
-# The kueue-populator moved to kubernetes-sigs/kueue-addons after v0.21.
+# The kueue-populator and kueue-priority-booster moved to
+# kubernetes-sigs/kueue-addons after v0.21.
 # $1 - image name
 function image_removed_version() {
   case "$1" in
     kueue-populator | charts/kueue-populator) echo "0.22.0" ;;
+    kueue-priority-booster | charts/kueue-priority-booster) echo "0.22.0" ;;
   esac
 }
 

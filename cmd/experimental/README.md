@@ -11,8 +11,6 @@ where they will be maintained long term.
 
 ### Existing integrations
 
-- `kueue-priority-booster`
-
 ### Adding new integrations
 
 If you would like to contribute with an integration, please start by opening an issue in

@@ -78,8 +78,6 @@ aliases:
     - vladikkuzn
   webhooks-approvers:
     - mbobrovskyi
-  kueue-priority-booster-reviewers:
-    - vladikkuzn
   dependency-approvers:
     - mbobrovskyi
     - kannon92

@@ -15,10 +15,9 @@ limitations under the License.
 */
 
 // Package helm tests how configuration values and image tags carry across Helm
-// upgrades of charts/kueue, the experimental Kueue Priority Booster chart and
-// a wrapper chart that depends on charts/kueue. It runs Helm's install and
-// upgrade actions with in-memory release storage and a fake Kubernetes client,
-// so no cluster is needed.
+// upgrades of charts/kueue and a wrapper chart that depends on charts/kueue.
+// It runs Helm's install and upgrade actions with in-memory release storage
+// and a fake Kubernetes client, so no cluster is needed.
 package helm
 
 import (
@@ -55,7 +54,7 @@ const (
 )
 
 // Staged copies of the charts, set by TestMain.
-var kueueDir, priorityBoosterDir string
+var kueueDir string
 
 // TestMain copies the charts to a temporary directory before the tests run.
 // `make verify` packages the charts in parallel, which rewrites their
@@ -72,10 +71,8 @@ func runWithStagedCharts(m *testing.M) int {
 	}
 	defer os.RemoveAll(dir)
 	kueueDir = filepath.Join(dir, "kueue")
-	priorityBoosterDir = filepath.Join(dir, "kueue-priority-booster")
 	for src, dst := range map[string]string{
 		filepath.Join("..", "..", "charts", "kueue"): kueueDir,
-		filepath.Join("..", "..", "cmd", "experimental", "kueue-priority-booster", "charts", "kueue-priority-booster"): priorityBoosterDir,
 	} {
 		if err := copyChart(src, dst); err != nil {
 			fmt.Fprintf(os.Stderr, "Staging %s: %v\n", src, err)
@@ -149,18 +146,6 @@ func newDefaultChart(t *testing.T) *chart.Chart {
 			f.Data = []byte(strings.Replace(string(f.Data), "burst: 500", "burst: 501", 1))
 		}
 	}
-	return c
-}
-
-// priorityBoosterChart attaches the Kueue chart from this repository as the
-// Priority Booster's dependency, so the test needs no `helm dependency build`.
-func priorityBoosterChart(t *testing.T) *chart.Chart {
-	t.Helper()
-	c, err := loader.Load(priorityBoosterDir)
-	if err != nil {
-		t.Fatalf("Loading the Priority Booster chart: %v", err)
-	}
-	c.SetDependencies(kueueChart(t))
 	return c
 }
 

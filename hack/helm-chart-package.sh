@@ -46,12 +46,10 @@ readonly WORK_DIR
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 KUEUE_CHART_DIR="${WORK_DIR}/charts/kueue"
-PRIORITY_BOOSTER_CHART_DIR="${WORK_DIR}/cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster"
-readonly KUEUE_CHART_DIR PRIORITY_BOOSTER_CHART_DIR
+readonly KUEUE_CHART_DIR
 
-mkdir -p "${WORK_DIR}/charts" "${WORK_DIR}/cmd/experimental/kueue-priority-booster/charts"
+mkdir -p "${WORK_DIR}/charts"
 cp -R charts/kueue "${KUEUE_CHART_DIR}"
-cp -R cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster "${PRIORITY_BOOSTER_CHART_DIR}"
 
 # Update the image repo, tag and policy
 ${YQ}  e  ".controllerManager.manager.image.repository = \"${IMAGE_REGISTRY}/kueue\" | .controllerManager.manager.image.tag = \"\" | .controllerManager.manager.image.pullPolicy = \"IfNotPresent\"" -i "${KUEUE_CHART_DIR}/values.yaml"
@@ -60,23 +58,13 @@ ${YQ}  e  ".controllerManager.manager.image.repository = \"${IMAGE_REGISTRY}/kue
 ${YQ}  e  ".kueueViz.backend.image.repository = \"${IMAGE_REGISTRY}/kueueviz-backend\" | .kueueViz.backend.image.tag = \"\" | .kueueViz.backend.image.pullPolicy = \"IfNotPresent\"" -i "${KUEUE_CHART_DIR}/values.yaml"
 ${YQ}  e  ".kueueViz.frontend.image.repository = \"${IMAGE_REGISTRY}/kueueviz-frontend\" | .kueueViz.frontend.image.tag = \"\" | .kueueViz.frontend.image.pullPolicy = \"IfNotPresent\"" -i "${KUEUE_CHART_DIR}/values.yaml"
 
-# Update the kueue-priority-booster repo, tag and policy
-${YQ}  e  ".kueuePriorityBooster.image.repository = \"${IMAGE_REGISTRY}/kueue-priority-booster\" | .kueuePriorityBooster.image.tag = \"\" | .kueuePriorityBooster.image.pullPolicy = \"IfNotPresent\"" -i "${PRIORITY_BOOSTER_CHART_DIR}/values.yaml"
-
 # TODO: consider signing it
-rm -Rf "${PRIORITY_BOOSTER_CHART_DIR}/charts"
-rm -f "${PRIORITY_BOOSTER_CHART_DIR}/Chart.lock"
 ${HELM} package --version "${chart_version}" --app-version "${GIT_TAG}" "${KUEUE_CHART_DIR}" -d "${DEST_CHART_DIR}"
-${HELM} dependency build "${PRIORITY_BOOSTER_CHART_DIR}"
-${HELM} package --app-version "${GIT_TAG}" "${KUEUE_CHART_DIR}" -d "${PRIORITY_BOOSTER_CHART_DIR}/charts"
-${HELM} package --version "${chart_version}" --app-version "${GIT_TAG}" "${PRIORITY_BOOSTER_CHART_DIR}" -d "${DEST_CHART_DIR}"
 
 if [ "$HELM_CHART_PUSH" = "true" ]; then
   : "${REGISTRY_RETRIABLE_ERRORS:?must be set and nonempty when pushing}"
-  for chart in kueue kueue-priority-booster; do
-    ./hack/testing/retry.sh \
-      --stream \
-      --continue-if "grep -qiE '(${REGISTRY_RETRIABLE_ERRORS})' {output}" \
-      -- "${HELM}" push "${DEST_CHART_DIR}/${chart}-${chart_version}.tgz" "oci://${HELM_CHART_REPO}"
-  done
+  ./hack/testing/retry.sh \
+    --stream \
+    --continue-if "grep -qiE '(${REGISTRY_RETRIABLE_ERRORS})' {output}" \
+    -- "${HELM}" push "${DEST_CHART_DIR}/kueue-${chart_version}.tgz" "oci://${HELM_CHART_REPO}"
 fi

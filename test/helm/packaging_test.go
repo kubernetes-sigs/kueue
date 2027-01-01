@@ -46,7 +46,6 @@ func TestChartPackaging(t *testing.T) {
 
 	sourceFiles := []string{
 		"charts/kueue/values.yaml",
-		"cmd/experimental/kueue-priority-booster/charts/kueue-priority-booster/values.yaml",
 	}
 	before := map[string][]byte{}
 	for _, path := range sourceFiles {
@@ -89,9 +88,8 @@ func TestChartPackaging(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		archive            string
-		tagPaths           [][]string
-		hasKueueDependency bool
+		archive  string
+		tagPaths [][]string
 	}{
 		"Kueue": {
 			archive: "kueue-0.20.6.tgz",
@@ -100,11 +98,6 @@ func TestChartPackaging(t *testing.T) {
 				{"kueueViz", "backend", "image", "tag"},
 				{"kueueViz", "frontend", "image", "tag"},
 			},
-		},
-		"Priority Booster": {
-			archive:            "kueue-priority-booster-0.20.6.tgz",
-			tagPaths:           [][]string{{"kueuePriorityBooster", "image", "tag"}},
-			hasKueueDependency: true,
 		},
 	}
 	for name, tc := range cases {
@@ -122,15 +115,6 @@ func TestChartPackaging(t *testing.T) {
 					t.Errorf("Image tag at %v is %q, found=%v, err=%v; want an empty value", path, value, found, err)
 				}
 			}
-			if !tc.hasKueueDependency {
-				return
-			}
-			for _, dependency := range chart.Dependencies() {
-				if dependency.Name() == "kueue" && dependency.Metadata.AppVersion == "v0.20.6" {
-					return
-				}
-			}
-			t.Errorf("No embedded Kueue chart with appVersion v0.20.6 in %s", tc.archive)
 		})
 	}
 }

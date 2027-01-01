@@ -31,12 +31,6 @@ func packagedKueueChart(appVersion, imageTag string) chartBuilder {
 	)
 }
 
-func packagedPriorityBoosterChart(appVersion, imageTag string) chartBuilder {
-	return releaseChart(priorityBoosterChart, appVersion, imageTag,
-		[]string{"kueuePriorityBooster", "image", "tag"},
-	)
-}
-
 func releaseChart(base chartBuilder, appVersion, imageTag string, tagPaths ...[]string) chartBuilder {
 	return func(t *testing.T) *chart.Chart {
 		t.Helper()
@@ -64,15 +58,6 @@ func TestImageTagsAcrossUpgrades(t *testing.T) {
 				"kueue-kueueviz-frontend.frontend": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-frontend:v0.20.6",
 			},
 		},
-		"Priority Booster default tag follows the new appVersion with --reuse-values": {
-			steps: []step{
-				install(packagedPriorityBoosterChart("v0.20.5", ""), ""),
-				reuseValues(packagedPriorityBoosterChart("v0.20.6", ""), ""),
-			},
-			images: map[string]string{
-				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:v0.20.6",
-			},
-		},
 		"Kueue preserves explicit image tags": {
 			steps: []step{
 				install(packagedKueueChart("v0.20.6", ""), `enableKueueViz: true
@@ -87,23 +72,6 @@ kueueViz:
 				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:custom-manager",
 				"kueue-kueueviz-backend.backend":   "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-backend:custom-backend",
 				"kueue-kueueviz-frontend.frontend": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-frontend:custom-frontend",
-			},
-		},
-		"Priority Booster preserves an explicit image tag": {
-			steps: []step{
-				install(packagedPriorityBoosterChart("v0.20.6", ""), `kueuePriorityBooster: {image: {tag: custom}}`),
-				reuseValues(packagedPriorityBoosterChart("v0.20.7", ""), ""),
-			},
-			images: map[string]string{
-				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:custom",
-			},
-		},
-		"Priority Booster preserves a zero image tag": {
-			steps: []step{
-				install(packagedPriorityBoosterChart("v0.20.6", ""), `kueuePriorityBooster: {image: {tag: 0}}`),
-			},
-			images: map[string]string{
-				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:0",
 			},
 		},
 		"Kueue preserves zero image tags": {
