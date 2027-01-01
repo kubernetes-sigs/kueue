@@ -54,6 +54,10 @@ linters:
     govet:
       enable:
         - nilness
+      settings:
+        printf:
+          funcs:
+            - Eventf
     importas:
       # Aliases that most of the code already uses.
       no-unaliased: true
