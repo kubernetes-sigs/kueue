@@ -71,6 +71,7 @@ jobs:
             "hack/releasing/authorize_release_actor_test.py"
             "hack/releasing/log_to_issue.py"
             "hack/releasing/mark_step_done.py"
+            "hack/releasing/milestone_pull.sh"
             "hack/releasing/requirements.txt"
             "hack/releasing/select_release_command.py"
           )
