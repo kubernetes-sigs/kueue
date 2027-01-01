@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -374,11 +375,24 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	// Resync the pod set counts before the hold is released, otherwise a scale-up to a
 	// different size is re-admitted with the count captured at creation. The same applies
 	// to a deactivated workload, even if it is activated again before this reconcile.
+	// A Workload on hold always gets the new count, because it can be admitted once the
+	// hold is released. Otherwise do not lower the count while a Pod has a larger group
+	// total count. The deletion of that Pod triggers a reconcile.
 	if canSyncPodSetCount(wl, replicas) {
 		desiredCounts := workload.PodSetsCounts{kueue.DefaultPodSetName: replicas}
-		if !desiredCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
-			workload.ApplyPodSetCounts(wl, desiredCounts)
-			shouldUpdate = true
+		currentCounts := workload.ExtractPodSetCountsFromWorkload(wl)
+		if !desiredCounts.EqualTo(currentCounts) {
+			keepCount := false
+			if !shouldClearOnHold && replicas < currentCounts[kueue.DefaultPodSetName] {
+				keepCount, err = r.hasPodWithLargerGroupTotal(ctx, sts, replicas)
+				if err != nil {
+					return 0, err
+				}
+			}
+			if !keepCount {
+				workload.ApplyPodSetCounts(wl, desiredCounts)
+				shouldUpdate = true
+			}
 		}
 	}
 
@@ -455,6 +469,25 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	return 0, nil
+}
+
+// hasPodWithLargerGroupTotal returns whether a Pod of the StatefulSet has a group
+// total count above the replicas. Terminating Pods count too, because the Pod
+// controller can still compare their group total count with the Workload.
+func (r *Reconciler) hasPodWithLargerGroupTotal(ctx context.Context, sts *appsv1.StatefulSet, replicas int32) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.client.List(ctx, pods, client.InNamespace(sts.Namespace), client.MatchingFields{
+		coreindexer.OwnerReferenceIndexKey(gvk): sts.Name,
+	}); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		total, err := strconv.Atoi(pods.Items[i].Annotations[podconstants.GroupTotalCountAnnotation])
+		if err == nil && total > int(replicas) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *Reconciler) hasActiveOwnedPods(ctx context.Context, sts *appsv1.StatefulSet, now time.Time) (bool, time.Duration, error) {

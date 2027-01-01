@@ -139,6 +139,7 @@ func TestReconciler(t *testing.T) {
 	noReservation := metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
 		Reason: kueue.WorkloadAdmittedReasonNoReservation, Message: "The workload has no reservation"}
 	topologyUpdateError := errors.New("workload update failed")
+	podListError := errors.New("pod list failed")
 	workloadConflict := apierrors.NewConflict(kueue.Resource("workloads"), GetWorkloadName("sts-uid", "sts"), errors.New("conflict"))
 	failWorkloadUpdate := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 		if _, isWorkload := obj.(*kueue.Workload); isWorkload {
@@ -352,6 +353,274 @@ func TestReconciler(t *testing.T) {
 			wantWorkloads: []kueue.Workload{*baseWl.Clone().
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
 				Condition(deactivated).Obj()},
+		},
+		"scale down keeps the replica count of a pending workload while a pod has a larger group total count": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					Obj(),
+			},
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+		},
+		"scale down keeps the replica count of a pending workload while a terminating pod has a larger group total count": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					NodeName("node1").
+					StatusPhase(corev1.PodRunning).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					NodeName("node1").
+					StatusPhase(corev1.PodRunning).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+		},
+		"scale down lowers the replica count of a pending workload when the pods have the new group total count": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("3").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					Obj(),
+				*testingjobspod.MakePod("pod2", "ns").
+					OwnerReferenceWithUID("other-sts", gvk, "other-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("other-sts-uid", "other-sts")).
+					GroupTotalCount("5").
+					Obj(),
+				*testingjobspod.MakePod("pod1", "other-ns").
+					OwnerReferenceWithUID("sts", gvk, "other-ns-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("other-ns-sts-uid", "sts")).
+					GroupTotalCount("5").
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("3").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					Obj(),
+				*testingjobspod.MakePod("pod2", "ns").
+					OwnerReferenceWithUID("other-sts", gvk, "other-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("other-sts-uid", "other-sts")).
+					GroupTotalCount("5").
+					Obj(),
+				*testingjobspod.MakePod("pod1", "other-ns").
+					OwnerReferenceWithUID("sts", gvk, "other-ns-sts-uid").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("other-ns-sts-uid", "sts")).
+					GroupTotalCount("5").
+					Obj(),
+			},
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(pendingEvaluation).Obj()},
+		},
+		"scale up raises the replica count of a pending workload while a terminating pod has a larger group total count": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Condition(pendingEvaluation).Obj()},
+		},
+		"scale down keeps the replica count of a pending workload when listing the pods fails": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(pendingEvaluation).Obj()},
+			wantErr: podListError,
+			interceptors: interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				// The test itself lists all Pods without options.
+				if _, isPodList := list.(*corev1.PodList); isPodList && len(opts) > 0 {
+					return podListError
+				}
+				return cl.List(ctx, list, opts...)
+			}},
+		},
+		"resume lowers the replica count of a workload on hold while an old pod is terminating": {
+			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
+			statefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
+				UID("sts-uid").
+				Queue("lq").
+				Replicas(3).
+				Obj(),
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod("pod1", "ns").
+					OwnerReferenceWithUID("sts", gvk, "sts-uid").
+					Gate(podconstants.SchedulingGateName).
+					Queue("lq").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(GetWorkloadName("sts-uid", "sts")).
+					GroupTotalCount("5").
+					PrebuiltWorkloadAnnotation(GetWorkloadName("sts-uid", "sts")).
+					KueueFinalizer().
+					DeletionTimestamp(now).
+					Obj(),
+			},
+			workloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).PodIndexLabel(new(appsv1.PodIndexLabel)).Obj()).
+				Condition(onHold).Obj()},
+			wantWorkloads: []kueue.Workload{*baseWl.Clone().
+				PodSets(*indexedPodSet.Clone().Obj()).
+				Conditions(pendingEvaluation, noReservation).Obj()},
 		},
 		"resume keeps the replica count of a deactivated workload that still holds quota": {
 			stsKey: client.ObjectKey{Name: "sts", Namespace: "ns"},
