@@ -285,6 +285,12 @@ If you disable `TASReplaceNodeOnPodTermination`, the node is assumed to have fai
 soon as its `conditions.Status.Ready` is not `True`, regardless of Pod state.
 
 Note that finding a replacement node that meets all the requirements (e.g. the same type of machine placed in the rack that Kueue had previously assigned to the workload) may not always be possible.
+For indexed PodSets, Kueue uses the original Pod ranks to identify slices that
+lost only some of their Pods. Replacements for those Pods must stay in the
+original slice domain, even with a preferred overall topology request. If Kueue
+cannot identify that domain, it rejects the replacement attempt.
+An entire slice, including a shorter final slice, can move to another slice
+domain allowed by the overall topology request, but cannot be split across domains.
 If a workload is big enough to cover the whole topology domain (e.g. block or rack) it's inevitable that there will be no replacement within the same domain.
 Hence, we recommend using FailFast mode described below or [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/)
 and configuring `waitForPodsReady.recoveryTimeout`, to prevent the workloads from
