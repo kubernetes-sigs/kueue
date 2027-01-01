@@ -1559,7 +1559,8 @@ func TestShouldApplyEntryPenalty(t *testing.T) {
 	}
 }
 
-// TestFailedAdmissionWriteRemovesEntryPenalty checks that a failed admission write takes back the entry penalty pushed by the assume.
+// TestFailedAdmissionWriteRemovesEntryPenalty checks that a failed admission write
+// takes back the entry penalty pushed by the assume and rebuilds the active heap.
 func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, false)
 	afsConfig := &config.AdmissionFairSharing{
@@ -1577,20 +1578,44 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
 		Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	// Lower priority than wl-b-pending so requeuing wl after the failed write does
+	// not sift past a stale wl-b-pending root if the penalty rollback forgot to
+	// rebuild the active heap.
 	wl := utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
 		Queue(kueue.LocalQueueName(lq.Name)).
+		Priority(-10).
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 			Request(corev1.ResourceCPU, "1").
 			Obj()).
 		Creation(now).
+		Obj()
+	wlAPending := utiltestingapi.MakeWorkload("wl-a-pending", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lq.Name)).
+		Priority(100).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		Creation(now.Add(time.Second)).
+		UID("uid-a-pending").
+		Obj()
+	wlBPending := utiltestingapi.MakeWorkload("wl-b-pending", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lqB.Name)).
+		Priority(0).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		Creation(now.Add(2 * time.Second)).
+		UID("uid-b-pending").
 		Obj()
 
 	lqKey := utilqueue.NewLocalQueueReference(lq.Namespace, kueue.LocalQueueName(lq.Name))
 	var qManager *qcache.Manager
 	var statusWrites int
 	var penaltyDuringWrite bool
+	var addPendingErr error
 	cl := utiltesting.NewClientBuilder().
-		WithObjects(ns, rf, cq, lq, wl).
+		WithObjects(ns, rf, cq, lq, lqB, wl).
 		WithStatusSubresource(&kueue.Workload{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
@@ -1598,6 +1623,12 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 					statusWrites++
 					// The assume must have pushed the penalty before the write, or there is nothing to take back.
 					penaltyDuringWrite = qManager.AfsUsageLedger.HasPendingPenalty(lqKey)
+					// Enqueue pending Workloads while lq carries the entry penalty so
+					// wl-b-pending sits at the active heap root before rollback.
+					addPendingErr = errors.Join(
+						qManager.AddOrUpdateWorkload(ctx, log, wlBPending),
+						qManager.AddOrUpdateWorkload(ctx, log, wlAPending),
+					)
 					return apierrors.NewInternalError(errors.New("injected admission write failure"))
 				}
 				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
@@ -1607,8 +1638,11 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 
 	fakeClock := testingclock.NewFakeClock(now)
 	cqCache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithAdmissionFairSharing(afsConfig))
+	preemptExpectations := preemptexpectations.New()
 	qManager = qcache.NewManagerForUnitTests(cl, cqCache,
-		qcache.WithClock(fakeClock), qcache.WithAdmissionFairSharing(afsConfig))
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptExpectations))
 
 	cqCache.AddOrUpdateResourceFlavor(log, rf)
 	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
@@ -1617,14 +1651,16 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
 		t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
 	}
-	if err := qManager.AddLocalQueue(ctx, lq); err != nil {
-		t.Fatalf("Inserting queue %s/%s in manager: %v", lq.Namespace, lq.Name, err)
+	for _, q := range []*kueue.LocalQueue{lq, lqB} {
+		if err := qManager.AddLocalQueue(ctx, q); err != nil {
+			t.Fatalf("Inserting queue %s/%s in manager: %v", q.Namespace, q.Name, err)
+		}
 	}
 
 	scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
 		WithAdmissionFairSharing(afsConfig),
 		WithClock(t, fakeClock),
-		WithPreemptionExpectations(preemptexpectations.New()))
+		WithPreemptionExpectations(preemptExpectations))
 	wg := sync.WaitGroup{}
 	scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
 		func() { wg.Add(1) },
@@ -1638,6 +1674,9 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 	scheduler.schedule(ctx)
 	wg.Wait()
 
+	if addPendingErr != nil {
+		t.Fatalf("Adding pending workloads during admission write: %v", addPendingErr)
+	}
 	if statusWrites != 1 {
 		t.Errorf("got %d workload status writes, want 1", statusWrites)
 	}
@@ -1649,6 +1688,13 @@ func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
 	}
 	if !cqCache.ClusterQueueEmpty(kueue.ClusterQueueReference(cq.Name)) {
 		t.Error("the workload is still in the ClusterQueue cache")
+	}
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlAPending); got != want {
+		t.Errorf("Heads() popped %q after rolled-back admission, want %q", got, want)
 	}
 }
 

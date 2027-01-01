@@ -49,6 +49,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -1665,7 +1666,7 @@ func TestLocalQueueReconcileConsumedUsageClampsFutureLastUpdate(t *testing.T) {
 		WithAdmissionFairSharingConfig(afsConfig))
 
 	lq := localQueue.DeepCopy()
-	reconciler.initializeAfsIfNeeded(lq)
+	reconciler.initializeAfsIfNeeded(ctx, lq)
 	if err := reconciler.reconcileConsumedUsage(ctx, lq); err != nil {
 		t.Fatalf("reconcileConsumedUsage() error: %v", err)
 	}
@@ -2126,5 +2127,94 @@ func TestLocalQueueDeleteWithConcurrentFinish(t *testing.T) {
 				t.Errorf("Unexpected finished workloads counter after Delete: %v", got)
 			}
 		})
+	}
+}
+
+// Merging persisted AFS consumed usage into an un-accounted ledger entry during
+// initializeAfsIfNeeded can return early under the sampling interval without
+// running reconcileConsumedUsage. The ClusterQueue active heap must still be
+// rebuilt so pending workloads immediately reflect the restored usage.
+func TestInitializeAfsSeedRebuildsActiveHeap(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	afsConfig := &config.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+	fakeClock := testingclock.NewFakeClock(now)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		Active(metav1.ConditionTrue).
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	lqA := utiltestingapi.MakeLocalQueue("lq-a", "default").
+		ClusterQueue("cq").
+		FairSharingStatus(&kueue.LocalQueueFairSharingStatus{
+			AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
+				ConsumedResources: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+				},
+				LastUpdate: metav1.NewTime(now.Add(-time.Minute)),
+			},
+		}).
+		Obj()
+	lqB := utiltestingapi.MakeLocalQueue("lq-b", "default").
+		ClusterQueue("cq").
+		Obj()
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lqA, lqB).
+		WithStatusSubresource(cq, lqA, lqB).
+		Build()
+	cqCache := schdcache.New(cl)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding clusterQueue to cache: %v", err)
+	}
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock),
+		qcache.WithAdmissionFairSharing(afsConfig),
+		qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Adding clusterQueue to manager: %v", err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lqA); err != nil {
+		t.Fatalf("Adding lq-a to manager: %v", err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lqB); err != nil {
+		t.Fatalf("Adding lq-b to manager: %v", err)
+	}
+
+	// Simulate post-restart state: an entry exists with StatusAccounted=false and
+	// LastUpdate=now (created before the first LocalQueue reconcile), while both
+	// pending workloads were queued with zero usage so higher-priority wl-a sits
+	// at the root of the active heap.
+	qManager.AfsUsageLedger.Update(utilqueue.Key(lqA), func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry {
+		return queueafs.UsageLedgerEntry{
+			LastUpdate:      now,
+			StatusAccounted: false,
+		}
+	})
+	wlA := utiltestingapi.MakeWorkload("wl-a", "default").Queue("lq-a").Priority(100).Creation(now).UID("uid-a").Obj()
+	wlB := utiltestingapi.MakeWorkload("wl-b", "default").Queue("lq-b").Priority(0).Creation(now.Add(time.Second)).UID("uid-b").Obj()
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlA); err != nil {
+		t.Fatalf("Adding wl-a: %v", err)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, wlB); err != nil {
+		t.Fatalf("Adding wl-b: %v", err)
+	}
+
+	r := NewLocalQueueReconciler(cl, qManager, cqCache,
+		WithClock(fakeClock),
+		WithAdmissionFairSharingConfig(afsConfig))
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(lqA)}); err != nil {
+		t.Fatalf("Reconcile() error: %v", err)
+	}
+
+	heads := qManager.Heads(ctx)
+	if len(heads) != 1 {
+		t.Fatalf("got %d heads, want 1", len(heads))
+	}
+	if got, want := workload.Key(heads[0].Obj), workload.Key(wlB); got != want {
+		t.Errorf("Heads() popped %q after seeding persisted AFS status, want %q (lower usage lq-b)", got, want)
 	}
 }
