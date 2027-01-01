@@ -516,8 +516,6 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
-			features.SetFeatureGateDuringTest(t, features.RayServiceValidateUpgradeStrategy, true)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
 			cqCache := schdcache.New(cli)
