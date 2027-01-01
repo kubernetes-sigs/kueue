@@ -59,6 +59,7 @@ const placeholderImage = "kueue.x-k8s.io/placeholder-image:placeholder"
 var (
 	errInvalidPodTemplate         = errors.New("invalid PodTemplate error")
 	errGetResourceFlavor          = errors.New("get ResourceFlavor error")
+	errRequestChanged             = errors.New("ProvisioningRequest changed before its deletion")
 	errGetPodTemplate             = errors.New("get PodTemplate error")
 	errListWorkloads              = errors.New("list Workloads error")
 	errInvalidProvisioningRequest = errors.New("invalid ProvisioningRequest error")
@@ -610,6 +611,197 @@ func TestPodSetUpdates(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("unexpected PodSetUpdates (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCanKeepPodSets(t *testing.T) {
+	now := time.Now()
+	// wl replaces wl-prev, which holds one ps1 pod and two ps2 pods, so a new request
+	// asks for two more ps1 pods.
+	wl := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, TestNamespace+"/wl-prev").
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+		).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+			utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+			utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+		).Obj(), now).
+		Obj()
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		slices       []*kueue.Workload
+		listErr      error
+		podTemplate  string
+		count        int32
+		want         bool
+	}{
+		"request created against the slice that is still admitted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true},
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			podTemplate: "ppt-wl-check1-1-ps1",
+			count:       2,
+			want:        true,
+		},
+		"request whose count differs from merging against that slice": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true},
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			podTemplate: "ppt-wl-check1-1-ps1",
+			count:       3,
+			want:        false,
+		},
+		"request whose PodTemplate is named after another PodSet": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true},
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			podTemplate: "ppt-wl-check1-1-ps2",
+			count:       2,
+			want:        false,
+		},
+		"slice the request was created against is gone": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true},
+			// Counted from wl-older, ps1 and ps2 would add three pods.
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-older", TestNamespace).
+					Creation(now.Add(-2*time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			podTemplate: "ppt-wl-check1-1-ps1",
+			count:       2,
+			want:        true,
+		},
+		"request created with the gate off, against all pods of the Workload": {
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			podTemplate: "ppt-wl-check1-1-ps1",
+			count:       5,
+			want:        true,
+		},
+		"listing the slices fails": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForProvisioningRequests: true},
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			listErr:     errListWorkloads,
+			podTemplate: "ppt-wl-check1-1-ps1",
+			count:       3,
+			want:        true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			for featureGate, enabled := range tc.featureGates {
+				features.SetFeatureGateDuringTest(t, featureGate, enabled)
+			}
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder, ctx := getClientBuilder(ctx)
+			builder = builder.WithObjects(utiltestingapi.MakeResourceFlavor("flv1").Obj())
+			for _, slice := range tc.slices {
+				builder = builder.WithObjects(slice)
+			}
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, client client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*kueue.WorkloadList); ok && tc.listErr != nil {
+						return tc.listErr
+					}
+					return client.List(ctx, list, opts...)
+				},
+			})
+			c := &Controller{client: builder.Build()}
+			prc := utiltestingapi.MakeProvisioningRequestConfig("config1").PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()
+			req := utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet(tc.podTemplate, tc.count).
+				ProvisioningClass("class1").
+				Obj()
+			if diff := cmp.Diff(tc.want, c.canKeepPodSets(ctx, wl, req, prc)); diff != "" {
+				t.Errorf("canKeepPodSets() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1273,6 +1465,15 @@ func TestReconcile(t *testing.T) {
 		ProvisioningClass("class1").
 		WithParameter("p1", "v1")
 
+	// ps1 and ps2 merged into one PodSet, which the current merge keeps apart.
+	staleMergedRequest := utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+		Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+		OwnerReference(workloadOwnerGVK, "wl", "").
+		PodSet("ppt-wl-check1-1-ps1", 7).
+		ProvisioningClass("class1").
+		WithParameter("p1", "v1").
+		Obj()
+
 	baseRequestAttempt2 := utiltestingapi.MakeProvisioningRequest("wl-check1-2", TestNamespace).
 		Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
 		OwnerReference(workloadOwnerGVK, "wl", "").
@@ -1406,6 +1607,8 @@ func TestReconcile(t *testing.T) {
 		BackoffBaseSeconds: new(backoffBaseSeconds),
 		BackoffMaxSeconds:  new(int32(1800)),
 	})
+
+	mergingConfig := baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalWorkloadSchedulingRequirements)
 
 	baseConfigWithPodSetUpdates := baseConfigWithRetryStrategy.Clone().PodSetUpdate(kueue.ProvisioningRequestPodSetUpdates{
 		NodeSelector: []kueue.ProvisioningRequestPodSetUpdatesNodeSelector{
@@ -1605,6 +1808,7 @@ func TestReconcile(t *testing.T) {
 		interceptorFuncsGet    func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
 		interceptorFuncsCreate func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.CreateOption) error
 		interceptorFuncsUpdate func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.UpdateOption) error
+		interceptorFuncsDelete func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.DeleteOption) error
 
 		requests             []autoscaling.ProvisioningRequest
 		templates            []corev1.PodTemplate
@@ -1918,6 +2122,219 @@ func TestReconcile(t *testing.T) {
 					Reason:    "UpdatedAdmissionCheck",
 					Message:   "Admission check check1 updated state from Pending to Ready with message: " + AdmittedBeforeCheckMessage,
 				},
+			},
+		},
+		"replaces a request in progress whose PodSets were merged differently": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{*staleMergedRequest.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: baseRequest.DeepCopy(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				baseTemplate1.Name: baseTemplate1.Clone().
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+				baseTemplate2.Name: baseTemplate2.Clone().
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "ProvisioningRequestCreated",
+					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+				},
+			},
+		},
+		"keeps a provisioned request whose PodSets were merged differently": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(staleMergedRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						Message: "By test",
+						State:   kueue.CheckStateReady,
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: requestWithCondition(staleMergedRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"keeps retrying a failed request whose PodSets were merged differently": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.Clone().RetryLimit(2).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(staleMergedRequest, autoscaling.Failed, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:                "check1",
+						State:               kueue.CheckStateRetry,
+						Message:             "Retrying after failure: By test",
+						RequeueAfterSeconds: new(backoffBaseSeconds),
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: requestWithCondition(staleMergedRequest, autoscaling.Failed, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after failure: By test`,
+				},
+			},
+		},
+		"keeps retrying a request whose booking expired and whose PodSets were merged differently": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.Clone().RetryLimit(2).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(staleMergedRequest, autoscaling.BookingExpired, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:                "check1",
+						State:               kueue.CheckStateRetry,
+						Message:             "Retrying after booking expired: By test",
+						RequeueAfterSeconds: new(backoffBaseSeconds),
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: requestWithCondition(staleMergedRequest, autoscaling.BookingExpired, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Retry with message: Retrying after booking expired: By test`,
+				},
+			},
+		},
+		"rejects the check of a request whose capacity was revoked and whose PodSets were merged differently": {
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(staleMergedRequest, autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateRejected,
+						Message: "By test",
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: requestWithCondition(staleMergedRequest, autoscaling.CapacityRevoked, metav1.ConditionTrue),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Pending to Rejected with message: By test",
+				},
+			},
+		},
+		"keeps a request in progress whose PodSets cannot be merged again": {
+			interceptorFuncsGet: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*kueue.ResourceFlavor); ok {
+					return errGetResourceFlavor
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*mergingConfig.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{*staleMergedRequest.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: staleMergedRequest.DeepCopy(),
+			},
+		},
+		"keeps a request in progress that is provisioned before Kueue deletes it": {
+			interceptorFuncsDelete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if req, ok := obj.(*autoscaling.ProvisioningRequest); ok {
+					// The autoscaler provisions the request after Kueue read it.
+					if err := cl.Update(ctx, requestWithCondition(req, autoscaling.Provisioned, metav1.ConditionTrue)); err != nil {
+						return err
+					}
+				}
+				err := cl.Delete(ctx, obj, opts...)
+				if apierrors.IsConflict(err) {
+					return errRequestChanged
+				}
+				return err
+			},
+			workload:           baseWorkload.DeepCopy(),
+			checks:             []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:            []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:            []kueue.ProvisioningRequestConfig{*mergingConfig.DeepCopy()},
+			requests:           []autoscaling.ProvisioningRequest{*staleMergedRequest.DeepCopy()},
+			wantReconcileError: errRequestChanged,
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): baseWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				staleMergedRequest.Name: requestWithCondition(staleMergedRequest, autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 		},
 		"creates ProvisioningRequest for a previously stuck Workload with ephemeral containers": {
@@ -5839,6 +6256,9 @@ func TestReconcile(t *testing.T) {
 				}
 				if tc.interceptorFuncsCreate != nil {
 					interceptorFuncs.Create = tc.interceptorFuncsCreate
+				}
+				if tc.interceptorFuncsDelete != nil {
+					interceptorFuncs.Delete = tc.interceptorFuncsDelete
 				}
 				podTemplateUpdates := map[string]int{}
 				interceptorFuncs.Update = func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {

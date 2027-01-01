@@ -2077,6 +2077,57 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 		})
 
+		ginkgo.It("Should replace a ProvisioningRequest in progress whose PodSets were merged differently", func() {
+			ptName := "ppt-" + provReqKey.Name + "-master"
+			var staleRequest *autoscaling.ProvisioningRequest
+
+			ginkgo.By("Creating a request whose PodSets differ from the current merge", func() {
+				gomega.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				staleRequest = utiltestingapi.MakeProvisioningRequest(provReqKey.Name, provReqKey.Namespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(kueue.SchemeGroupVersion.WithKind("Workload"), updatedWl.Name, string(updatedWl.UID)).
+					PodSet(ptName, 1).
+					PodSet("ppt-"+provReqKey.Name+"-worker", 2).
+					ProvisioningClass("provisioning-class").
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, staleRequest)
+			})
+
+			ginkgo.By("Creating a PodTemplate of that request", func() {
+				template := utiltesting.MakePodTemplate(ptName, ns.Name).
+					Containers(corev1.Container{Name: "c", Image: "image"}).
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), staleRequest.Name, string(staleRequest.UID)).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, template)
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			ginkgo.By("Checking that a new request with the merged PodSet replaces it", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).To(gomega.Succeed())
+					g.Expect(createdRequest.UID).NotTo(gomega.Equal(staleRequest.UID))
+					g.Expect(createdRequest.Spec.PodSets).To(gomega.HaveLen(1))
+					g.Expect(createdRequest.Spec.PodSets[0].PodTemplateRef.Name).To(gomega.Equal(ptName))
+					g.Expect(createdRequest.Spec.PodSets[0].Count).To(gomega.Equal(int32(3)))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the new request owns the PodTemplate", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					template := &corev1.PodTemplate{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: ptName}, template)).To(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(template, &createdRequest)).To(gomega.BeTrue())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Removing the quota reservation from the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, nil)
+			})
+		})
+
 		expectNodeSelector := func(podSet autoscaling.PodSet, want map[string]string) {
 			ginkgo.GinkgoHelper()
 			template := &corev1.PodTemplate{}
