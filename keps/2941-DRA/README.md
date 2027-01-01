@@ -2327,15 +2327,7 @@ A_node         = A_count + A_beside
 
 Attempts_count = sum of A_count + sum of A_beside
                  over each PodSet check that does not reuse its feasible nodes,
-                 and each candidate node.
-                 A PodSet that does not fit is checked again on the empty
-                 cluster in the same cycle when the Workload has no
-                 unhealthy nodes, so one such PodSet can be checked
-                 twice per flavor.
-                 A Workload with unhealthy nodes, as when it is placed
-                 again after a node failure, is not checked on the empty
-                 cluster.
-                 A cached A_count or A_beside adds 0
+                 and each candidate node
 
 Attempts_take  = sum of A_place + sum of A_admit + sum of A_preempt + sum of A_bound
                  over groups placed in the cycle,
@@ -2345,6 +2337,12 @@ Attempts_take  = sum of A_place + sum of A_admit + sum of A_preempt + sum of A_b
                  and admitted Workloads whose Pods are not bound yet
 ```
 
+A PodSet that does not fit is checked again on the empty cluster in the same cycle
+when the Workload has no unhealthy nodes, so one such PodSet can be checked
+twice per flavor.
+A Workload with unhealthy nodes, as when it is placed again after a node failure,
+is not checked on the empty cluster.
+A cached `A_count` or `A_beside` adds `0`.
 A candidate node is a node that reached the device check.
 Recording a take is a separate allocation from counting.
 [Counting](#counting) defines `A_count` and `A_beside`.
@@ -2457,33 +2455,18 @@ Checking or taking that Pod's devices still counts.
 | `A_bound` | Admitted, the assignment names nodes, Pods not bound yet, each later cycle that runs the check | `P_unbound` |
 
 `A_admit` and `A_preempt` do not both apply to one Workload.
-`A_admit` is two passes when the first device-fit check succeeds, no recomputation
-runs, and the Workload is booked with no preemption.
-One pass checks that the devices are still free after Workloads booked earlier in the
-cycle, and one pass takes them.
-When that check fails and `TASRecomputeAssignmentWithinSchedulingCycle` is on, the
-default, and the assignment is not recomputed for overlapping targets or preemption
-limits, Kueue assigns again, checks the new assignment, and can take its devices.
-Those are three passes.
-`A_preempt` is those passes for a Workload that preempts.
 Victims are removed only while the assignment is in Preempt mode.
-Enabling `ConfigurablePreemptionLimits` alone does not add a pass.
-A successful first check does not stop a limits recomputation.
-That recomputation runs when the gate is on, the targets do not overlap another
-Workload's, and they exceed the remaining preemption limits.
-If the recomputed assignment is Fit, the simulated removals are restored before
-that check, so it keeps the victims' devices.
-If that check fails, the Workload enters DeferredFit.
-If it succeeds, Kueue checks once more.
-When that check also succeeds, it takes the devices with no preemption, so these
-passes are `A_admit`, four in all, and the bound is `4 × P_admit`.
-A Workload already in DeferredFit skips the device-fit check and takes the free
-devices, one pass.
-Checks made before it entered DeferredFit still count.
-On an overlap recomputation, Kueue checks the original assignment, and that check
-counts.
-It changes the recomputed Fit assignment to DeferredFit before the next device-fit
-check, so that check is skipped, and then takes the free devices.
+
+| Case | Passes |
+|---|---|
+| The first device-fit check succeeds, no recomputation runs, and the Workload is booked with no preemption | `A_admit`: 2. One pass checks that the devices are still free after Workloads booked earlier in the cycle, and one pass takes them |
+| The first check fails, `TASRecomputeAssignmentWithinSchedulingCycle` is on, the default, and the assignment is not recomputed for overlapping targets or preemption limits | 3. Kueue assigns again, checks the new assignment, and can take its devices |
+| The Workload preempts | `A_preempt` is the passes in the two rows above |
+| `ConfigurablePreemptionLimits` is enabled alone | no pass is added |
+| A limits recomputation runs: the gate is on, the targets do not overlap another Workload's, and they exceed the remaining preemption limits. A successful first check does not stop it | If the recomputed assignment is Fit, the simulated removals are restored before that check, so it keeps the victims' devices. If that check fails, the Workload enters DeferredFit. If it succeeds, Kueue checks once more. When that check also succeeds, it takes the devices with no preemption, so these passes are `A_admit`, four in all, and the bound is `4 × P_admit` |
+| The Workload is already in DeferredFit | 1. It skips the device-fit check and takes the free devices. Checks made before it entered DeferredFit still count |
+| An overlap recomputation runs | Kueue checks the original assignment, and that check counts. It changes the recomputed Fit assignment to DeferredFit before the next device-fit check, so that check is skipped, and then takes the free devices |
+
 A Workload with several PodSet groups adds `A_place` for each group that a later group
 follows, and adds `A_admit` or `A_preempt` when its devices are checked or taken.
 
