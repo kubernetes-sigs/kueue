@@ -106,8 +106,8 @@ var _ jobframework.ElasticWorkloadNameProvider = (*RayJob)(nil)
 var _ jobframework.JobWithCustomEquivalenceOptions = (*RayJob)(nil)
 var _ jobframework.JobWithPartialPreemption = (*RayJob)(nil)
 
-func (j *RayJob) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
-	return raycluster.EquivalenceOptions()
+func (j *RayJob) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
+	return raycluster.EquivalenceOptions(), nil
 }
 
 func (j *RayJob) Object() client.Object {

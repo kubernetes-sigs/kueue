@@ -144,8 +144,8 @@ func (t *TrainJob) Object() client.Object {
 // (kubeflow/trainer#4301). Without this, Workloads of MPI TrainJobs created by earlier
 // Kueue versions no longer match their TrainJobs, and running TrainJobs are suspended
 // and requeued after a Kueue upgrade.
-func (t *TrainJob) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
-	return []equality.ComparePodSetsOption{equality.WithIgnoreContainerImages()}
+func (t *TrainJob) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
+	return []equality.ComparePodSetsOption{equality.WithIgnoreContainerImages()}, nil
 }
 
 func (t *TrainJob) IsSuspended() bool {

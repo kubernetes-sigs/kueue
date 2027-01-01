@@ -933,7 +933,10 @@ func TestCustomEquivalenceOptions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			cluster := &RayCluster{}
-			opts := cluster.CustomEquivalenceOptions(t.Context(), nil, nil)
+			opts, err := cluster.CustomEquivalenceOptions(t.Context(), nil, nil)
+			if err != nil {
+				t.Fatalf("CustomEquivalenceOptions() unexpected error: %v", err)
+			}
 			if tc.wantEmpty && len(opts) != 0 {
 				t.Errorf("CustomEquivalenceOptions() = %v, want nil", opts)
 			}

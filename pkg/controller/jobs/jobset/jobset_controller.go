@@ -19,8 +19,12 @@ package jobset
 import (
 	"context"
 	"fmt"
+	"maps"
+	stdslices "slices"
 
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,7 +40,10 @@ import (
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/slices"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 var (
@@ -78,6 +85,7 @@ type JobSet jobsetapi.JobSet
 var _ jobframework.GenericJob = (*JobSet)(nil)
 var _ jobframework.JobWithReclaimablePods = (*JobSet)(nil)
 var _ jobframework.JobWithManagedBy = (*JobSet)(nil)
+var _ jobframework.JobWithCustomEquivalenceOptions = (*JobSet)(nil)
 
 func fromObject(obj runtime.Object) *JobSet {
 	return (*JobSet)(obj.(*jobsetapi.JobSet))
@@ -121,11 +129,7 @@ func (j *JobSet) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, 
 			Count:    podsCount(&replicatedJob),
 		}
 		if features.Enabled(features.TopologyAwareScheduling) {
-			topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(
-				&replicatedJob.Template.Spec.Template.ObjectMeta).PodIndexLabel(
-				new(batchv1.JobCompletionIndexAnnotation)).SubGroup(
-				new(jobsetapi.JobIndexKey),
-				new(replicatedJob.Replicas)).Build()
+			topologyRequest, err := podSetTopologyRequest(j.Spec.Scheduling, j.Spec.ReplicatedJobs, &replicatedJob, j.IsSuspended())
 			if err != nil {
 				return nil, err
 			}
@@ -133,6 +137,191 @@ func (j *JobSet) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, 
 		}
 	}
 	return podSets, nil
+}
+
+func podSetTopologyRequest(
+	scheduling *jobsetapi.JobSetScheduling,
+	replicatedJobs []jobsetapi.ReplicatedJob,
+	replicatedJob *jobsetapi.ReplicatedJob,
+	suspended bool,
+) (*kueue.PodSetTopologyRequest, error) {
+	topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(
+		&replicatedJob.Template.Spec.Template.ObjectMeta).PodIndexLabel(
+		new(batchv1.JobCompletionIndexAnnotation)).SubGroup(
+		new(jobsetapi.JobIndexKey),
+		new(replicatedJob.Replicas)).Build()
+	if err != nil {
+		return nil, err
+	}
+	if topologyRequest != nil && topologyRequest.Required == nil && topologyRequest.Preferred == nil {
+		if topologyRequest.Unconstrained == nil {
+			if key := representableNativeTopology(scheduling, replicatedJobs, replicatedJob.Name); key != "" {
+				topologyRequest.Required = new(key)
+			}
+		} else if suspended && *topologyRequest.Unconstrained {
+			// A suspended pre-upgrade JobSet may retain unconstrained=true on its
+			// template; derive Required so it cannot resume across domains.
+			if key := representableNativeTopology(scheduling, replicatedJobs, replicatedJob.Name); key != "" {
+				topologyRequest.Unconstrained = nil
+				topologyRequest.Required = new(key)
+			}
+		}
+	}
+	return topologyRequest, nil
+}
+
+// PodSetTopologyRequest.Required is limited to 63 characters.
+const maxRequiredTopologyKeyLength = 63
+
+// Keep the pre-upgrade PodSet representation for native keys that the
+// Workload API cannot store. The webhook validates new keys before admission.
+func representableNativeTopology(scheduling *jobsetapi.JobSetScheduling, replicatedJobs []jobsetapi.ReplicatedJob, name string) string {
+	key := nativeRequiredTopologyForReplicatedJob(scheduling, replicatedJobs, name)
+	if len(key) > maxRequiredTopologyKeyLength {
+		return ""
+	}
+	return key
+}
+
+func nativeRequiredTopologyForReplicatedJob(scheduling *jobsetapi.JobSetScheduling, replicatedJobs []jobsetapi.ReplicatedJob, name string) string {
+	if scheduling == nil {
+		return ""
+	}
+	if len(scheduling.ReplicatedJobs) == 0 {
+		if scheduling.SchedulingConstraints != nil && len(scheduling.SchedulingConstraints.Topology) > 0 && len(replicatedJobs) == 1 && replicatedJobs[0].Name == name {
+			return scheduling.SchedulingConstraints.Topology[0].Key
+		}
+		return ""
+	}
+	for i := range scheduling.ReplicatedJobs {
+		rjSched := &scheduling.ReplicatedJobs[i]
+		if len(rjSched.TargetReplicatedJobs) == 1 && rjSched.TargetReplicatedJobs[0] == name && rjSched.SchedulingConstraints != nil && len(rjSched.SchedulingConstraints.Topology) > 0 {
+			return rjSched.SchedulingConstraints.Topology[0].Key
+		}
+	}
+	return ""
+}
+
+// CustomEquivalenceOptions preserves a pre-upgrade reserved Workload whose
+// legacy PodSet lacked a derived native TopologyRequest.Required, provided its
+// TopologyAssignment already satisfies the native constraint and no other
+// PodSet's TopologyRequest changed.
+func (j *JobSet) CustomEquivalenceOptions(ctx context.Context, c client.Client, wl *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
+	if j.Spec.Scheduling == nil || !features.Enabled(features.TopologyAwareScheduling) || !workload.HasQuotaReservation(wl) || wl.Status.Admission == nil {
+		return nil, nil
+	}
+	if len(wl.Spec.PodSets) != len(j.Spec.ReplicatedJobs) {
+		return nil, nil
+	}
+	hasLegacyCompatible := false
+	for i := range j.Spec.ReplicatedJobs {
+		rj := &j.Spec.ReplicatedJobs[i]
+		currentTR, err := podSetTopologyRequest(j.Spec.Scheduling, j.Spec.ReplicatedJobs, rj, j.IsSuspended())
+		if err != nil {
+			return nil, err
+		}
+		stored := &wl.Spec.PodSets[i]
+		if apiequality.Semantic.DeepEqual(currentTR, stored.TopologyRequest) {
+			continue
+		}
+		nativeKey := representableNativeTopology(j.Spec.Scheduling, j.Spec.ReplicatedJobs, rj.Name)
+		// FromAssignment adds unconstrained=true to implicit TAS PodSets on admission.
+		// Compare the rest of the request so genuine sibling changes still invalidate it.
+		if workload.IsAdmitted(wl) && utiltas.IsUnconstrainedByDefault(stored.TopologyRequest) &&
+			currentTR != nil && ptr.Deref(currentTR.Unconstrained, false) {
+			if stdslices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(a kueue.PodSetAssignment) bool {
+				return a.Name == stored.Name && a.TopologyAssignment != nil
+			}) {
+				currentTR.Unconstrained = nil
+				if nativeKey != "" {
+					currentTR.Required = new(nativeKey)
+				}
+			}
+			if apiequality.Semantic.DeepEqual(currentTR, stored.TopologyRequest) {
+				continue
+			}
+		}
+		if nativeKey == "" || utiltas.HasTopologyConstraint(stored.TopologyRequest) || currentTR == nil || currentTR.Required == nil || *currentTR.Required != nativeKey {
+			return nil, nil
+		}
+		if stored.TopologyRequest == nil {
+			return nil, nil
+		}
+		expectedTR := stored.TopologyRequest.DeepCopy()
+		expectedTR.Required = new(nativeKey)
+		if !apiequality.Semantic.DeepEqual(expectedTR, currentTR) {
+			return nil, nil
+		}
+		ok, err := assignmentSatisfiesTopology(ctx, c, wl.Status.Admission.PodSetAssignments, stored.Name, nativeKey)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, nil
+		}
+		hasLegacyCompatible = true
+	}
+	if !hasLegacyCompatible {
+		return nil, nil
+	}
+	return []equality.ComparePodSetsOption{equality.WithIgnoreTopologyRequest()}, nil
+}
+
+func assignmentSatisfiesTopology(ctx context.Context, c client.Client, assignments []kueue.PodSetAssignment, podSetName kueue.PodSetReference, requiredKey string) (bool, error) {
+	for i := range assignments {
+		if assignments[i].Name != podSetName {
+			continue
+		}
+		ta := assignments[i].TopologyAssignment
+		if ta == nil {
+			return false, nil
+		}
+		levelIdx := stdslices.Index(ta.Levels, requiredKey)
+		if levelIdx < 0 {
+			// TAS can compact an assignment to just the hostname. Resolve each
+			// assigned node and verify all share the same non-empty domain value.
+			if c != nil && len(ta.Levels) == 1 && ta.Levels[0] == corev1.LabelHostname {
+				var firstVal string
+				for hostname := range utiltas.LowestLevelValues(ta) {
+					if hostname == "" {
+						return false, nil
+					}
+					var nodes corev1.NodeList
+					if err := c.List(ctx, &nodes, client.MatchingLabels{corev1.LabelHostname: hostname}); err != nil {
+						return false, err
+					}
+					if len(nodes.Items) != 1 {
+						return false, nil
+					}
+					val := nodes.Items[0].Labels[requiredKey]
+					if val == "" {
+						return false, nil
+					}
+					if firstVal == "" {
+						firstVal = val
+					} else if val != firstVal {
+						return false, nil
+					}
+				}
+				return firstVal != "", nil
+			}
+			return false, nil
+		}
+		var firstPrefix []string
+		for d := range utiltas.InternalSeqFrom(ta) {
+			if len(d.Values) <= levelIdx || d.Values[levelIdx] == "" {
+				return false, nil
+			}
+			prefix := d.Values[:levelIdx+1]
+			if firstPrefix == nil {
+				firstPrefix = stdslices.Clone(prefix)
+			} else if !stdslices.Equal(firstPrefix, prefix) {
+				return false, nil
+			}
+		}
+		return firstPrefix != nil, nil
+	}
+	return false, nil
 }
 
 // NeverReplacesSucceededPods reports whether no Pod of the replicated job runs in
@@ -172,6 +361,23 @@ func (j *JobSet) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSet
 	for index := range j.Spec.ReplicatedJobs {
 		template := &j.Spec.ReplicatedJobs[index].Template.Spec.Template
 		info := podSetsInfo[index]
+		if features.Enabled(features.TopologyAwareScheduling) {
+			if nativeKey := representableNativeTopology(j.Spec.Scheduling, j.Spec.ReplicatedJobs, j.Spec.ReplicatedJobs[index].Name); nativeKey != "" {
+				if template.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] == "true" {
+					delete(template.Annotations, kueue.PodSetUnconstrainedTopologyAnnotation)
+				}
+				if info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] == "true" {
+					// Preserved pre-upgrade Workloads lacked derived TopologyRequest.Required, so
+					// FromAssignment injected unconstrained=true. Replace it with the native required
+					// topology so the webhook accepts the update and TAS ungating recognizes the Pods.
+					info.Annotations = maps.Clone(info.Annotations)
+					delete(info.Annotations, kueue.PodSetUnconstrainedTopologyAnnotation)
+					if _, ok := template.Annotations[kueue.PodSetRequiredTopologyAnnotation]; !ok {
+						info.Annotations[kueue.PodSetRequiredTopologyAnnotation] = nativeKey
+					}
+				}
+			}
+		}
 		if err := podset.Merge(log, &template.ObjectMeta, &template.Spec, info); err != nil {
 			return err
 		}

@@ -84,8 +84,8 @@ var _ jobframework.JobWithManagedBy = (*RayCluster)(nil)
 var _ jobframework.JobWithCustomEquivalenceOptions = (*RayCluster)(nil)
 var _ jobframework.JobWithPartialPreemption = (*RayCluster)(nil)
 
-func (j *RayCluster) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
-	return EquivalenceOptions()
+func (j *RayCluster) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) ([]equality.ComparePodSetsOption, error) {
+	return EquivalenceOptions(), nil
 }
 
 func (j *RayCluster) Object() client.Object {

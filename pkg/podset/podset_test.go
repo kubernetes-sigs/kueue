@@ -19,10 +19,12 @@ package podset
 import (
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/component-base/featuregate"
@@ -81,11 +83,12 @@ func TestFromAssignment(t *testing.T) {
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 
-		assignment   *kueue.PodSetAssignment
-		defaultCount int32
-		flavors      []kueue.ResourceFlavor
-		wantError    error
-		wantInfo     PodSetInfo
+		assignment      *kueue.PodSetAssignment
+		topologyRequest *kueue.PodSetTopologyRequest
+		defaultCount    int32
+		flavors         []kueue.ResourceFlavor
+		wantError       error
+		wantInfo        PodSetInfo
 	}{
 		"single flavor": {
 			assignment: &kueue.PodSetAssignment{
@@ -274,6 +277,45 @@ func TestFromAssignment(t *testing.T) {
 				},
 			},
 		},
+		"with topology assignment and derived required topology without template annotation": {
+			assignment: &kueue.PodSetAssignment{
+				Name: "name",
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: kueue.ResourceFlavorReference(flavor1.Name),
+				},
+				TopologyAssignment: tas.V1Beta2From(&tas.TopologyAssignment{
+					Levels: []string{"cloud.com/rack"},
+					Domains: []tas.TopologyDomainAssignment{
+						{
+							Values: []string{"rack1"},
+							Count:  4,
+						},
+					},
+				}),
+			},
+			topologyRequest: &kueue.PodSetTopologyRequest{
+				Required: new("cloud.com/rack"),
+			},
+			defaultCount: 4,
+			flavors:      []kueue.ResourceFlavor{*flavor1.DeepCopy()},
+			wantInfo: PodSetInfo{
+				Name:  "name",
+				Count: 4,
+				Annotations: map[string]string{
+					kueue.PodSetRequiredTopologyAnnotation: "cloud.com/rack",
+				},
+				NodeSelector: map[string]string{
+					"f1l1": "f1v1",
+					"f1l2": "f1v2",
+				},
+				Tolerations: []corev1.Toleration{*toleration1.DeepCopy(), *toleration2.DeepCopy()},
+				SchedulingGates: []corev1.PodSchedulingGate{
+					{
+						Name: kueue.TopologySchedulingGate,
+					},
+				},
+			},
+		},
 		"with topology assignment; TopologyAwareScheduling disabled - no scheduling gate added": {
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
 			assignment: &kueue.PodSetAssignment{
@@ -311,7 +353,8 @@ func TestFromAssignment(t *testing.T) {
 			client := utiltesting.NewClientBuilder().WithLists(&kueue.ResourceFlavorList{Items: tc.flavors}).Build()
 
 			podSet := kueue.PodSet{
-				Count: tc.defaultCount,
+				Count:           tc.defaultCount,
+				TopologyRequest: tc.topologyRequest,
 			}
 			gotInfo, gotError := FromAssignment(ctx, client, tc.assignment, &podSet)
 
@@ -322,6 +365,30 @@ func TestFromAssignment(t *testing.T) {
 			if tc.wantError == nil {
 				if diff := cmp.Diff(tc.wantInfo, gotInfo, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected info (-want/+got):\n%s", diff)
+				}
+				if tc.topologyRequest != nil && tc.topologyRequest.Required != nil {
+					var meta metav1.ObjectMeta
+					var spec corev1.PodSpec
+					origMeta := meta.DeepCopy()
+					origSpec := spec.DeepCopy()
+					if err := Merge(logr.Discard(), &meta, &spec, gotInfo); err != nil {
+						t.Fatalf("Merge failed: %v", err)
+					}
+					if !tas.IsTAS(&corev1.Pod{ObjectMeta: meta, Spec: spec}) {
+						t.Errorf("expected merged Pod to satisfy tas.IsTAS, got annotations=%v", meta.Annotations)
+					}
+					if !RestorePodSpec(&meta, &spec, PodSetInfo{}) {
+						t.Errorf("expected RestorePodSpec to revert injected annotations and gates")
+					}
+					if tas.IsTAS(&corev1.Pod{ObjectMeta: meta, Spec: spec}) {
+						t.Errorf("expected restored Pod not to satisfy tas.IsTAS, got annotations=%v", meta.Annotations)
+					}
+					if diff := cmp.Diff(*origMeta, meta, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Restored ObjectMeta mismatch (-want/+got):\n%s", diff)
+					}
+					if diff := cmp.Diff(*origSpec, spec, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Restored PodSpec mismatch (-want/+got):\n%s", diff)
+					}
 				}
 			}
 		})

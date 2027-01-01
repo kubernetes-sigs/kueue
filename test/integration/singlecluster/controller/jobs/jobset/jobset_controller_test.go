@@ -25,6 +25,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1448,6 +1449,68 @@ var _ = ginkgo.Describe("JobSet controller with TopologyAwareScheduling", ginkgo
 				g.Expect(wl.Status.Admission.PodSetAssignments[1].Name).Should(gomega.Equal(kueue.NewPodSetReference("job-b")))
 				g.Expect(wl.Status.Admission.PodSetAssignments[1].Count).Should(gomega.Equal(new(int32(1))))
 				g.Expect(wl.Status.Admission.PodSetAssignments[1].TopologyAssignment).ShouldNot(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("should admit jobset with native-only topology constraints", framework.SlowSpec, func() {
+		jobSet := testingjobset.MakeJobSet("tas-native-only-jobset", ns.Name).
+			Queue(localQueue.Name).
+			ReplicatedJobs(
+				testingjobset.ReplicatedJobRequirements{
+					Name:        "rj1",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+			).
+			Scheduling(&jobsetapi.JobSetScheduling{
+				SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+					Topology: []schedulingv1alpha3.TopologyConstraint{{Key: utiltesting.DefaultRackTopologyLevel}},
+				},
+			}).
+			Request("rj1", corev1.ResourceCPU, "100m").
+			Obj()
+		ginkgo.By("creating a JobSet with native-only topology", func() {
+			behavioral.MustCreate(ctx, k8sClient, jobSet)
+		})
+
+		wl := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{
+			Name:      workloadjobset.GetWorkloadNameForJobSet(jobSet.Name, jobSet.UID),
+			Namespace: ns.Name,
+		}
+
+		ginkgo.By("verify the workload is created with derived required topology", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlLookupKey, wl)).Should(gomega.Succeed())
+				g.Expect(wl.Spec.PodSets).Should(gomega.BeComparableTo([]kueue.PodSet{
+					{
+						Name:  "rj1",
+						Count: 1,
+						TopologyRequest: &kueue.PodSetTopologyRequest{
+							Required:           new(utiltesting.DefaultRackTopologyLevel),
+							PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+							SubGroupIndexLabel: new(jobsetapi.JobIndexKey),
+							SubGroupCount:      new(int32(1)),
+						},
+					},
+				}, cmpopts.IgnoreFields(kueue.PodSet{}, "Template")))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("verify the workload is admitted", func() {
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+		})
+
+		ginkgo.By("verify the jobset is unsuspended with required topology annotation", func() {
+			createdJobSet := &jobsetapi.JobSet{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(jobSet), createdJobSet)).Should(gomega.Succeed())
+				g.Expect(createdJobSet.Spec.Suspend).Should(gomega.Equal(new(false)))
+				annotations := createdJobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
+				g.Expect(annotations).Should(gomega.HaveKeyWithValue(kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultRackTopologyLevel))
+				g.Expect(annotations).ShouldNot(gomega.HaveKey(kueue.PodSetUnconstrainedTopologyAnnotation))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})

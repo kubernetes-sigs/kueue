@@ -22,9 +22,12 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	jobset "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
@@ -46,9 +49,12 @@ var (
 
 func TestValidateCreate(t *testing.T) {
 	testCases := map[string]struct {
-		job          *jobset.JobSet
-		wantErr      error
-		featureGates map[featuregate.Feature]bool
+		job                          *jobset.JobSet
+		wantErr                      error
+		featureGates                 map[featuregate.Feature]bool
+		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
+		initObjects                  []client.Object
 	}{
 		"simple": {
 			job:     testingutil.MakeJobSet("job", "default").Queue("queue").Obj(),
@@ -285,13 +291,211 @@ func TestValidateCreate(t *testing.T) {
 				),
 			}.ToAggregate(),
 		},
+		"valid native top-level topology constraint on single replicatedJob": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"valid native top-level topology constraint with matching Kueue annotation": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+					},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"invalid native top-level topology constraint with conflicting Kueue annotation": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{
+						kueue.PodSetRequiredTopologyAnnotation: "kubernetes.io/hostname",
+					},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "replicatedJobs").Index(0).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetRequiredTopologyAnnotation),
+					"kubernetes.io/hostname",
+					`conflicts with native topology constraint "topology.kubernetes.io/rack"`,
+				),
+			}.ToAggregate(),
+		},
+		"invalid native top-level topology constraint across multiple replicatedJobs": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack"},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack"},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "scheduling", "schedulingConstraints", "topology"),
+					[]schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					"group-wide native topology constraints across multiple replicatedJobs are not supported with Topology Aware Scheduling",
+				),
+			}.ToAggregate(),
+		},
+		"unmanaged jobset allows native top-level topology constraint across multiple replicatedJobs": {
+			job: testingutil.MakeJobSet("job", "default").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"invalid per-replicatedJob native topology constraint targeting multiple replicatedJobs": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"master", "worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "scheduling", "replicatedJobs").Index(0).Child("schedulingConstraints", "topology"),
+					[]schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					"group-wide native topology constraints across multiple replicatedJobs are not supported with Topology Aware Scheduling",
+				),
+			}.ToAggregate(),
+		},
+		"valid 1+2 shared group with native top-level topology constraint": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"supported 1+2 targeted group alongside unrelated replicatedJob": {
+			job: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "sidecar", Replicas: 1, Parallelism: 1, Completions: 1,
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"master", "worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+		},
+		"excluded namespace skips native topology validation when manageJobsWithoutQueueName is enabled": {
+			manageJobsWithoutQueueName:   true,
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"managed": "true"}),
+			initObjects:                  []client.Object{utiltesting.MakeNamespace("excluded-ns")},
+			job: testingutil.MakeJobSet("job", "excluded-ns").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"excluded namespace with explicit queue skips native topology validation": {
+			managedJobsNamespaceSelector: labels.SelectorFromSet(labels.Set{"managed": "true"}),
+			initObjects:                  []client.Object{utiltesting.MakeNamespace("excluded-ns")},
+			job: testingutil.MakeJobSet("job", "excluded-ns").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 
-			jsw := &JobSetWebhook{}
+			jsw := &JobSetWebhook{
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+			}
+			if len(tc.initObjects) > 0 {
+				jsw.client = utiltesting.NewClientBuilder().WithObjects(tc.initObjects...).Build()
+			}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warns, gotErr := jsw.ValidateCreate(ctx, tc.job)
 
@@ -364,6 +568,473 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			},
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"unchanged unsupported group-wide native topology constraint is allowed on update": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"changed unsupported group-wide native topology constraint is rejected on update": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "scheduling", "schedulingConstraints", "topology"),
+					[]schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					unsupportedGroupNativeTopologyMsg,
+				),
+			},
+		},
+		"unmanaged suspended jobset becoming managed with unsupported group-wide native topology is rejected": {
+			oldJob: testingutil.MakeJobSet("job", "default").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "scheduling", "schedulingConstraints", "topology"),
+					[]schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					unsupportedGroupNativeTopologyMsg,
+				),
+			},
+		},
+		"unmanaged jobset remaining unmanaged with group-wide native topology is accepted": {
+			oldJob: testingutil.MakeJobSet("job", "default").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Suspend(true).Label("foo", "bar").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"supported single-replicatedJob native topology becoming managed is accepted": {
+			oldJob: testingutil.MakeJobSet("job", "default").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+		},
+		"unchanged conflicting required topology annotation is allowed on metadata update": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Label("foo", "bar").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+		},
+		"unchanged conflicting preferred topology annotation is allowed on finalizer removal": {
+			oldJob: func() *jobset.JobSet {
+				js := testingutil.MakeJobSet("job", "default").Queue("queue").
+					ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetPreferredTopologyAnnotation: "topology.example.com/rack"},
+					}).Obj()
+				js.Finalizers = []string{"kueue.x-k8s.io/finalizer"}
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}
+				return js
+			}(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetPreferredTopologyAnnotation: "topology.example.com/rack"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+		},
+		"unchanged conflicting unconstrained topology annotation is allowed on update": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 1, Completions: 1},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Label("foo", "bar").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 1, Completions: 1},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+		},
+		"compatible annotation changed to conflicting annotation is rejected": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.example.com/rack"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "replicatedJobs").Index(0).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetRequiredTopologyAnnotation),
+					"topology.kubernetes.io/zone",
+					`conflicts with native topology constraint "topology.example.com/rack"`,
+				),
+			},
+		},
+		"existing conflicting annotation corrected to match native constraint is accepted": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.example.com/rack"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+		},
+		"existing conflicting annotation changed to a different conflict is rejected": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/region"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "replicatedJobs").Index(0).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetRequiredTopologyAnnotation),
+					"topology.kubernetes.io/region",
+					`conflicts with native topology constraint "topology.example.com/rack"`,
+				),
+			},
+		},
+		"existing conflict on one replicatedJob does not allow new conflict on another": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+					},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"master"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+						{
+							TargetReplicatedJobs: []string{"worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{kueue.PodSetPreferredTopologyAnnotation: "topology.example.com/rack"},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"master"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+						{
+							TargetReplicatedJobs: []string{"worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "replicatedJobs").Index(1).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetPreferredTopologyAnnotation),
+					"topology.example.com/rack",
+					`conflicts with native topology constraint "topology.example.com/rack"`,
+				),
+			},
+		},
+		"existing unmanaged conflicting jobset entering management is rejected": {
+			oldJob: testingutil.MakeJobSet("job", "default").Suspend(true).
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Suspend(true).
+				ReplicatedJobs(testingutil.ReplicatedJobRequirements{
+					Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2,
+					PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+				}).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "replicatedJobs").Index(0).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetRequiredTopologyAnnotation),
+					"topology.kubernetes.io/zone",
+					`conflicts with native topology constraint "topology.example.com/rack"`,
+				),
+			},
+		},
+		"unchanged grandfathered group-wide constraint with reordered targetReplicatedJobs is accepted": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"master", "worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 2, Completions: 2},
+					testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"worker", "master"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}).Obj(),
+		},
+		"valid 1+2 grouped native topology becoming 2+2 is rejected on update": {
+			oldJob: testingutil.MakeJobSet("job", "default").Queue("queue").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			newJob: testingutil.MakeJobSet("job", "default").Queue("queue").Suspend(true).
+				ReplicatedJobs(
+					testingutil.ReplicatedJobRequirements{
+						Name: "master", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+					testingutil.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 1, Parallelism: 2, Completions: 2,
+						PodAnnotations: map[string]string{
+							kueue.PodSetGroupName:                  "same-rack",
+							kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/rack",
+						},
+					},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).Obj(),
+			wantValidationErrs: field.ErrorList{
+				field.Invalid(
+					field.NewPath("spec", "scheduling", "schedulingConstraints", "topology"),
+					[]schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					unsupportedGroupNativeTopologyMsg,
+				),
+				field.Invalid(
+					replicatedJobsPath.Index(0).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetGroupName),
+					"same-rack",
+					"can only define groups where at least one pod set has only 1 replica, got: 2 replica(s) and 2 replica(s) in the group",
+				),
+				field.Invalid(
+					replicatedJobsPath.Index(1).Child("template", "spec", "template", "metadata", "annotations").Key(kueue.PodSetGroupName),
+					"same-rack",
+					"can only define groups where at least one pod set has only 1 replica, got: 2 replica(s) and 2 replica(s) in the group",
+				),
+			},
 		},
 	}
 
@@ -625,5 +1296,82 @@ func TestDefault(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativeTopologyRepresentation(t *testing.T) {
+	js := fromObject(testingutil.MakeJobSet("job", "ns").ReplicatedJobs(testingutil.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2}).Obj())
+	const rack = "example.com/rack"
+	js.Spec.Scheduling = &jobset.JobSetScheduling{ReplicatedJobs: []jobset.ReplicatedJobScheduling{{
+		TargetReplicatedJobs: []string{"worker"},
+		Job:                  &jobset.JobScheduling{SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{Topology: []schedulingv1alpha3.TopologyConstraint{{Key: rack}}}},
+	}}}
+	if errs := validateNativeSchedulingTopology(nil, js); len(errs) != 1 || errs[0].Type != field.ErrorTypeForbidden {
+		t.Fatalf("expected unsupported per-job constraint, got %v", errs)
+	}
+	if errs := validateNativeSchedulingTopology(js, js); len(errs) != 0 {
+		t.Fatalf("unchanged legacy constraint: %v", errs)
+	}
+	js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations = map[string]string{kueue.PodSetRequiredTopologyAnnotation: rack}
+	if errs := validateNativeSchedulingTopology(nil, js); len(errs) != 0 {
+		t.Fatalf("matching annotation: %v", errs)
+	}
+	js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations = nil
+	const longKey = "topology.example.com/this-is-a-valid-label-key-but-too-long-for-the-workload"
+	js.Spec.Scheduling = &jobset.JobSetScheduling{SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+		Topology: []schedulingv1alpha3.TopologyConstraint{{Key: longKey}},
+	}}
+	if errs := validateNativeSchedulingTopology(nil, js); len(errs) != 1 || errs[0].Type != field.ErrorTypeTooLong {
+		t.Fatalf("expected oversized topology key, got %v", errs)
+	}
+	// Per-job constraints cannot bypass the 63-character key limit.
+	js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations = map[string]string{kueue.PodSetRequiredTopologyAnnotation: longKey}
+	js.Spec.Scheduling = &jobset.JobSetScheduling{ReplicatedJobs: []jobset.ReplicatedJobScheduling{{
+		TargetReplicatedJobs: []string{"worker"},
+		Job: &jobset.JobScheduling{
+			SchedulingConstraints: &schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: longKey}},
+			},
+		},
+	}}}
+	if errs := validateNativeSchedulingTopology(nil, js); len(errs) != 1 || errs[0].Type != field.ErrorTypeTooLong {
+		t.Fatalf("expected oversized per-job topology key, got %v", errs)
+	}
+	// Metadata-only updates for existing per-job constraints with >63 char keys are preserved.
+	if errs := validateNativeSchedulingTopology(js, js); len(errs) != 0 {
+		t.Fatalf("expected unchanged oversized per-job topology key to be allowed, got %v", errs)
+	}
+	// Grouped constraints (top-level and per-replicatedJob) cannot bypass the 63-character key limit.
+	groupedJS := fromObject(testingutil.MakeJobSet("job", "ns").ReplicatedJobs(
+		testingutil.ReplicatedJobRequirements{
+			Name: "master", Replicas: 1, Parallelism: 1, Completions: 1,
+			PodAnnotations: map[string]string{kueue.PodSetGroupName: "g", kueue.PodSetRequiredTopologyAnnotation: longKey},
+		},
+		testingutil.ReplicatedJobRequirements{
+			Name: "worker", Replicas: 2, Parallelism: 1, Completions: 1,
+			PodAnnotations: map[string]string{kueue.PodSetGroupName: "g", kueue.PodSetRequiredTopologyAnnotation: longKey},
+		},
+	).Scheduling(&jobset.JobSetScheduling{
+		SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: longKey}},
+		},
+	}).Obj())
+	if errs := validateNativeSchedulingTopology(nil, groupedJS); len(errs) != 1 || errs[0].Type != field.ErrorTypeTooLong {
+		t.Fatalf("expected oversized top-level grouped topology key, got %v", errs)
+	}
+	if errs := validateNativeSchedulingTopology(groupedJS, groupedJS); len(errs) != 0 {
+		t.Fatalf("expected unchanged oversized top-level grouped topology key to be allowed, got %v", errs)
+	}
+	groupedJS.Spec.Scheduling = &jobset.JobSetScheduling{ReplicatedJobs: []jobset.ReplicatedJobScheduling{{
+		TargetReplicatedJobs: []string{"master", "worker"},
+		SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: longKey}},
+		},
+	}}}
+	if errs := validateNativeSchedulingTopology(nil, groupedJS); len(errs) != 1 || errs[0].Type != field.ErrorTypeTooLong {
+		t.Fatalf("expected oversized replicatedJobs grouped topology key, got %v", errs)
+	}
+	if errs := validateNativeSchedulingTopology(groupedJS, groupedJS); len(errs) != 0 {
+		t.Fatalf("expected unchanged oversized replicatedJobs grouped topology key to be allowed, got %v", errs)
 	}
 }

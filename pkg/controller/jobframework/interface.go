@@ -236,7 +236,7 @@ type JobWithCustomWorkloadConditions interface {
 // by generic jobs when custom ComparePodSetsOption need to be passed to EquivalentToWorkload.
 type JobWithCustomEquivalenceOptions interface {
 	// CustomEquivalenceOptions returns custom ComparePodSetsOption for checking job equivalency.
-	CustomEquivalenceOptions(ctx context.Context, c client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption
+	CustomEquivalenceOptions(ctx context.Context, c client.Client, wl *kueue.Workload) ([]equality.ComparePodSetsOption, error)
 }
 
 // JobWithCustomWorkloadActivation is an optional interface that should be implemented

@@ -128,6 +128,12 @@ func (j *JobSetWrapper) Suspend(s bool) *JobSetWrapper {
 	return j
 }
 
+// Scheduling sets the scheduling configuration on the JobSet.
+func (j *JobSetWrapper) Scheduling(s *jobsetapi.JobSetScheduling) *JobSetWrapper {
+	j.Spec.Scheduling = s
+	return j
+}
+
 // Label sets a label to the JobSet.
 func (j *JobSetWrapper) Label(k, v string) *JobSetWrapper {
 	if j.Labels == nil {

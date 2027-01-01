@@ -47,7 +47,7 @@ func (m *IntegrationManager) ApplyDefaultForSuspend(ctx context.Context, job Gen
 	// The job reconciler skips every job in a namespace that
 	// managedJobsNamespaceSelector doesn't match, even with a queue name, so a
 	// job suspended there would stay suspended.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func (m *IntegrationManager) ApplyDefaultLocalQueue(
 	}
 	// Reached only when the label is about to be set, so an object that is not a
 	// candidate costs no Namespace read.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -133,7 +133,7 @@ func (m *IntegrationManager) ApplyDefaultWorkloadPriorityClass(
 	}
 	// Reached only when the label is about to be set, so an object that is not a
 	// candidate costs no Namespace read.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -174,7 +174,7 @@ func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, cache *schdca
 		if admissionCheck.Controller != kueue.MultiKueueControllerName {
 			continue
 		}
-		managed, err := namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+		managed, err := NamespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
 		if err != nil || !managed {
 			return err
 		}

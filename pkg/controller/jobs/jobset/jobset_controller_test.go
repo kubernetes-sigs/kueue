@@ -17,6 +17,8 @@ limitations under the License.
 package jobset
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"testing"
 	"time"
@@ -25,8 +27,10 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,9 +44,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 )
 
 func TestPodsReady(t *testing.T) {
@@ -338,6 +344,84 @@ func TestPodSets(t *testing.T) {
 					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[2].Name), 6).
 						PodSpec(*jobSet.Spec.ReplicatedJobs[2].Template.Spec.Template.Spec.DeepCopy()).
 						Annotations(map[string]string{kueue.PodSetPreferredTopologyAnnotation: "cloud.com/block"}).
+						Obj(),
+				}
+			},
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+		},
+		"with top-level native scheduling topology on single replicatedJob": {
+			jobSet: (*JobSet)(jobSetTemplate.Clone().
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).
+				Obj()),
+			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
+				return []kueue.PodSet{
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 4).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+						RequiredTopologyRequest("topology.kubernetes.io/rack").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+						SubGroupIndexLabel(new(jobset.JobIndexKey)).
+						SubGroupCount(new(int32(2))).
+						Obj(),
+				}
+			},
+		},
+		"with per-replicatedJob native scheduling topology on single target": {
+			jobSet: (*JobSet)(jobSetTemplate.Clone().
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "master", Replicas: 1, Parallelism: 1, Completions: 1},
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"worker"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}).
+				Obj()),
+			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
+				return []kueue.PodSet{
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 1).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+						SubGroupIndexLabel(new(jobset.JobIndexKey)).
+						SubGroupCount(new(int32(1))).
+						Obj(),
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[1].Name), 4).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.DeepCopy()).
+						RequiredTopologyRequest("topology.kubernetes.io/rack").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+						SubGroupIndexLabel(new(jobset.JobIndexKey)).
+						SubGroupCount(new(int32(2))).
+						Obj(),
+				}
+			},
+		},
+		"without native scheduling topology if TAS is disabled": {
+			jobSet: (*JobSet)(jobSetTemplate.Clone().
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 2, Completions: 2},
+				).
+				Scheduling(&jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}).
+				Obj()),
+			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
+				return []kueue.PodSet{
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 4).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
 						Obj(),
 				}
 			},
@@ -1010,6 +1094,399 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
+		"preserves compatible pre-upgrade reserved legacy workload with native topology": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			workloads: []kueue.Workload{
+				func() kueue.Workload {
+					js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+						testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+					).Obj()
+					return *utiltestingapi.MakeWorkload("legacy-wl", "ns").
+						Queue("lq").
+						PodSets(
+							*utiltestingapi.MakePodSet("worker", 4).
+								PodSpec(*js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+								PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+								SubGroupIndexLabel(new(jobset.JobIndexKey)).
+								SubGroupCount(new(int32(2))).
+								Obj(),
+						).
+						ReserveQuotaAt(
+							utiltestingapi.MakeAdmission("cq").PodSets(
+								kueue.PodSetAssignment{
+									Name: "worker",
+									TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+										Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+										Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 4}},
+									}),
+								},
+							).Obj(),
+							time.Now(),
+						).
+						AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStatePending}).
+						Obj()
+				}(),
+			},
+			wantJob: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("legacy-wl", "ns").
+					Queue("lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("worker", 4).
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+							SubGroupIndexLabel(new(jobset.JobIndexKey)).
+							SubGroupCount(new(int32(2))).
+							Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").PodSets(
+							kueue.PodSetAssignment{
+								Name: "worker",
+								TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+									Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+									Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 4}},
+								}),
+							},
+						).Obj(),
+						time.Now(),
+					).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStatePending}).
+					Obj(),
+			},
+		},
+		"replaces incompatible pre-upgrade cross-rack reserved legacy workload": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			workloads: []kueue.Workload{
+				func() kueue.Workload {
+					js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+						testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+					).Obj()
+					return *utiltestingapi.MakeWorkload("legacy-wl", "ns").
+						Queue("lq").
+						PodSets(
+							*utiltestingapi.MakePodSet("worker", 4).
+								PodSpec(*js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+								PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+								SubGroupIndexLabel(new(jobset.JobIndexKey)).
+								SubGroupCount(new(int32(2))).
+								Obj(),
+						).
+						ReserveQuotaAt(
+							utiltestingapi.MakeAdmission("cq").PodSets(
+								kueue.PodSetAssignment{
+									Name: "worker",
+									TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+										Levels: []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+										Domains: []utiltas.TopologyDomainAssignment{
+											{Values: []string{"rack-1", "node-1"}, Count: 2},
+											{Values: []string{"rack-2", "node-2"}, Count: 2},
+										},
+									}),
+								},
+							).Obj(),
+							time.Now(),
+						).
+						AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStatePending}).
+						Obj()
+				}(),
+			},
+			wantErr: jobframework.ErrNoMatchingWorkloads,
+			wantJob: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			wantWorkloads: nil,
+		},
+		"updates unreserved legacy workload in-place with derived native topology": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("legacy-wl", "ns").
+					Queue("lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("worker", 4).
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+							SubGroupIndexLabel(new(jobset.JobIndexKey)).
+							SubGroupCount(new(int32(2))).
+							Obj(),
+					).
+					Obj(),
+			},
+			wantJob: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("legacy-wl", "ns").
+					Queue("lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("worker", 4).
+							RequiredTopologyRequest("topology.kubernetes.io/rack").
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+							SubGroupIndexLabel(new(jobset.JobIndexKey)).
+							SubGroupCount(new(int32(2))).
+							Obj(),
+					).
+					Obj(),
+			},
+		},
+		"replaces pre-upgrade reserved legacy workload when sibling podset topology changes": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "a", Replicas: 2, Completions: 1, Parallelism: 1},
+					testingjobset.ReplicatedJobRequirements{
+						Name: "b", Replicas: 1, Completions: 1, Parallelism: 1,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+					},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"a"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}
+				return js
+			}(),
+			workloads: []kueue.Workload{
+				func() kueue.Workload {
+					js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+						testingjobset.ReplicatedJobRequirements{Name: "a", Replicas: 2, Completions: 1, Parallelism: 1},
+						testingjobset.ReplicatedJobRequirements{Name: "b", Replicas: 1, Completions: 1, Parallelism: 1},
+					).Obj()
+					return *utiltestingapi.MakeWorkload("legacy-wl", "ns").
+						Queue("lq").
+						PodSets(
+							*utiltestingapi.MakePodSet("a", 2).
+								PodSpec(*js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+								PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+								SubGroupIndexLabel(new(jobset.JobIndexKey)).
+								SubGroupCount(new(int32(2))).
+								Obj(),
+							*utiltestingapi.MakePodSet("b", 1).
+								PodSpec(*js.Spec.ReplicatedJobs[1].Template.Spec.Template.Spec.DeepCopy()).
+								PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+								SubGroupIndexLabel(new(jobset.JobIndexKey)).
+								SubGroupCount(new(int32(1))).
+								Obj(),
+						).
+						ReserveQuotaAt(
+							utiltestingapi.MakeAdmission("cq").PodSets(
+								kueue.PodSetAssignment{
+									Name: "a",
+									TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+										Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+										Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 2}},
+									}),
+								},
+								kueue.PodSetAssignment{
+									Name: "b",
+									TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+										Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+										Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 1}},
+									}),
+								},
+							).Obj(),
+							time.Now(),
+						).
+						AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStatePending}).
+						Obj()
+				}(),
+			},
+			wantJob: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "a", Replicas: 2, Completions: 1, Parallelism: 1},
+					testingjobset.ReplicatedJobRequirements{
+						Name: "b", Replicas: 1, Completions: 1, Parallelism: 1,
+						PodAnnotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: "topology.kubernetes.io/zone"},
+					},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+						{
+							TargetReplicatedJobs: []string{"a"},
+							SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+								Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+							},
+						},
+					},
+				}
+				return js
+			}(),
+			wantWorkloads: nil,
+			wantErr:       jobframework.ErrNoMatchingWorkloads,
+		},
+		"admits preserved pre-upgrade reserved legacy workload with native required topology": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+				).Obj()
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			workloads: []kueue.Workload{
+				func() kueue.Workload {
+					js := testingjobset.MakeJobSet("jobset", "ns").ReplicatedJobs(
+						testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2},
+					).Obj()
+					return *utiltestingapi.MakeWorkload("legacy-wl", "ns").
+						Queue("lq").
+						PodSets(
+							*utiltestingapi.MakePodSet("worker", 4).
+								PodSpec(*js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+								PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+								SubGroupIndexLabel(new(jobset.JobIndexKey)).
+								SubGroupCount(new(int32(2))).
+								Obj(),
+						).
+						ReserveQuotaAt(
+							utiltestingapi.MakeAdmission("cq").PodSets(
+								kueue.PodSetAssignment{
+									Name: "worker",
+									TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+										Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+										Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 4}},
+									}),
+								},
+							).Obj(),
+							time.Now(),
+						).
+						AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStateReady}).
+						AdmittedAt(true, time.Now()).
+						Obj()
+				}(),
+			},
+			wantJob: func() *jobset.JobSet {
+				js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(false).ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{
+						Name: "worker", Replicas: 2, Completions: 2, Parallelism: 2,
+						PodAnnotations: map[string]string{
+							kueue.WorkloadAnnotation:                          "legacy-wl",
+							kueue.PodSetRequiredTopologyAnnotation:            "topology.kubernetes.io/rack",
+							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: "Keep",
+						},
+						PodLabels: map[string]string{
+							constants.PodSetLabel:       "worker",
+							constants.LocalQueueLabel:   "lq",
+							constants.ClusterQueueLabel: "cq",
+						},
+					},
+				).Obj()
+				js.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}
+				js.Spec.Scheduling = &jobset.JobSetScheduling{
+					SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+						Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.kubernetes.io/rack"}},
+					},
+				}
+				return js
+			}(),
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("legacy-wl", "ns").
+					Queue("lq").
+					PodSets(
+						*utiltestingapi.MakePodSet("worker", 4).
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+							SubGroupIndexLabel(new(jobset.JobIndexKey)).
+							SubGroupCount(new(int32(2))).
+							Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").PodSets(
+							kueue.PodSetAssignment{
+								Name: "worker",
+								TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+									Levels:  []string{"topology.kubernetes.io/rack", corev1.LabelHostname},
+									Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 4}},
+								}),
+							},
+						).Obj(),
+						time.Now(),
+					).
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac", State: kueue.CheckStateReady}).
+					AdmittedAt(true, time.Now()).
+					Obj(),
+			},
+		},
 	}
 
 	for name, tc := range cases {
@@ -1064,5 +1541,296 @@ func TestReconciler(t *testing.T) {
 				t.Errorf("Workloads after reconcile (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestAssignmentSatisfiesTopology(t *testing.T) {
+	const rackKey = "topology.kubernetes.io/rack"
+	const zoneKey = "topology.kubernetes.io/zone"
+	listErr := errors.New("transient node list error")
+	cases := map[string]struct {
+		assignment *utiltas.TopologyAssignment
+		listErr    error
+		want       bool
+		wantErr    error
+	}{
+		"hostname resolves to a node with the required label": {
+			assignment: &utiltas.TopologyAssignment{Levels: []string{corev1.LabelHostname}, Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"host"}, Count: 4}}},
+			want:       true,
+		},
+		"multiple hostnames in the same rack": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels: []string{corev1.LabelHostname},
+				Domains: []utiltas.TopologyDomainAssignment{
+					{Values: []string{"host"}, Count: 2},
+					{Values: []string{"host-2"}, Count: 2},
+				},
+			},
+			want: true,
+		},
+		"multiple hostnames across different racks": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels: []string{corev1.LabelHostname},
+				Domains: []utiltas.TopologyDomainAssignment{
+					{Values: []string{"host"}, Count: 2},
+					{Values: []string{"host-r2"}, Count: 2},
+				},
+			},
+			want: false,
+		},
+		"unknown hostname": {
+			assignment: &utiltas.TopologyAssignment{Levels: []string{corev1.LabelHostname}, Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"missing"}, Count: 4}}},
+		},
+		"node list error propagates": {
+			assignment: &utiltas.TopologyAssignment{Levels: []string{corev1.LabelHostname}, Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"host"}, Count: 4}}},
+			listErr:    listErr,
+			wantErr:    listErr,
+		},
+		"single rack domain": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels:  []string{rackKey, corev1.LabelHostname},
+				Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"rack-1", "node-1"}, Count: 4}},
+			},
+			want: true,
+		},
+		"multiple racks": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels: []string{rackKey, corev1.LabelHostname},
+				Domains: []utiltas.TopologyDomainAssignment{
+					{Values: []string{"rack-1", "node-1"}, Count: 2},
+					{Values: []string{"rack-2", "node-2"}, Count: 2},
+				},
+			},
+			want: false,
+		},
+		"zone only single domain does not prove rack compatibility": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels:  []string{zoneKey},
+				Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"zone-1"}, Count: 4}},
+			},
+			want: false,
+		},
+		"same rack name across different parent zones": {
+			assignment: &utiltas.TopologyAssignment{
+				Levels: []string{zoneKey, rackKey},
+				Domains: []utiltas.TopologyDomainAssignment{
+					{Values: []string{"zone-1", "rack-1"}, Count: 2},
+					{Values: []string{"zone-2", "rack-1"}, Count: 2},
+				},
+			},
+			want: false,
+		},
+		"nil assignment": {
+			assignment: nil,
+			want:       false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var assignments []kueue.PodSetAssignment
+			if tc.assignment != nil {
+				assignments = []kueue.PodSetAssignment{{
+					Name:               "worker",
+					TopologyAssignment: utiltas.V1Beta2From(tc.assignment),
+				}}
+			}
+			ctx, _ := utiltesting.ContextWithLog(t)
+			nodes := []client.Object{
+				testingnode.MakeNode("node").Label(corev1.LabelHostname, "host").Label(rackKey, "r1").Obj(),
+				testingnode.MakeNode("node-2").Label(corev1.LabelHostname, "host-2").Label(rackKey, "r1").Obj(),
+				testingnode.MakeNode("node-r2").Label(corev1.LabelHostname, "host-r2").Label(rackKey, "r2").Obj(),
+			}
+			builder := utiltesting.NewClientBuilder().WithObjects(nodes...)
+			if tc.listErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						return tc.listErr
+					},
+				})
+			}
+			cl := builder.Build()
+			got, err := assignmentSatisfiesTopology(ctx, cl, assignments, "worker", rackKey)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("assignmentSatisfiesTopology() error mismatch (-want,+got):\n%s", diff)
+			}
+			if got != tc.want {
+				t.Errorf("assignmentSatisfiesTopology() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLegacyJobSetImplicitSibling(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	const rack = "example.com/rack"
+	js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+		testingjobset.ReplicatedJobRequirements{Name: "master", Replicas: 1, Completions: 1, Parallelism: 1},
+		testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 1, Parallelism: 1},
+	).Obj()
+	j := fromObject(js)
+	sets, err := j.PodSets(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js.Spec.Scheduling = &jobset.JobSetScheduling{ReplicatedJobs: []jobset.ReplicatedJobScheduling{
+		{TargetReplicatedJobs: []string{"master"}},
+		{
+			TargetReplicatedJobs: []string{"worker"},
+			SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+				Topology: []schedulingv1alpha3.TopologyConstraint{{Key: rack}},
+			},
+		},
+	}}
+	var assignments []kueue.PodSetAssignment
+	var infos []podset.PodSetInfo
+	for i := range sets {
+		ps := &sets[i]
+		assignment := kueue.PodSetAssignment{Name: ps.Name, TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+			Levels: []string{rack}, Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"r1"}, Count: ps.Count}},
+		})}
+		assignments = append(assignments, assignment)
+		info, err := podset.FromAssignment(ctx, nil, &assignment, ps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infos = append(infos, info)
+	}
+	wl := utiltestingapi.MakeWorkload("legacy", "ns").Queue("lq").
+		ControllerReference(j.GVK(), js.Name, string(js.UID)).PodSets(sets...).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(assignments...).Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).Obj()
+	// A manually suspended legacy worker can retain the old injected annotation.
+	worker := &js.Spec.ReplicatedJobs[1].Template.Spec.Template
+	worker.Annotations = map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"}
+	if ok, err := jobframework.EquivalentToWorkload(ctx, nil, j, wl); err != nil || !ok {
+		t.Fatalf("suspended JobSet lost its legacy reservation: equivalent=%v, err=%v", ok, err)
+	}
+	if err := j.RunWithPodSetsInfo(ctx, nil, infos); err != nil {
+		t.Fatal(err)
+	}
+	master := &js.Spec.ReplicatedJobs[0].Template.Spec.Template
+	if master.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] != "true" {
+		t.Fatalf("missing implicit TAS marker: %v", master.Annotations)
+	}
+	if _, found := worker.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation]; found || worker.Annotations[kueue.PodSetRequiredTopologyAnnotation] != rack {
+		t.Fatalf("unexpected worker topology annotations: %v", worker.Annotations)
+	}
+	if ok, err := jobframework.EquivalentToWorkload(ctx, nil, j, wl); err != nil || !ok {
+		t.Fatalf("running JobSet lost its legacy reservation: equivalent=%v, err=%v", ok, err)
+	}
+	delete(master.Annotations, kueue.PodSetUnconstrainedTopologyAnnotation)
+	master.Annotations[kueue.PodSetRequiredTopologyAnnotation] = "example.com/zone"
+	if ok, err := jobframework.EquivalentToWorkload(ctx, nil, j, wl); err != nil || ok {
+		t.Fatalf("changed sibling topology: equivalent=%v, err=%v", ok, err)
+	}
+}
+
+func TestLegacyOversizedTopologyKey(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	j := fromObject(testingjobset.MakeJobSet("job", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+		testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Completions: 1, Parallelism: 1},
+	).Obj())
+	legacy, err := j.PodSets(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Spec.Scheduling = &jobset.JobSetScheduling{SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+		Topology: []schedulingv1alpha3.TopologyConstraint{{Key: "topology.example.com/this-is-a-valid-label-key-but-too-long-for-the-workload"}},
+	}}
+	old := fromObject((*jobset.JobSet)(j).DeepCopy())
+	if errs := validateNativeSchedulingTopology(old, j); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	wl := utiltestingapi.MakeWorkload("legacy", "ns").Queue("lq").
+		ControllerReference(j.GVK(), j.Name, string(j.UID)).PodSets(legacy...).Obj()
+	if ok, err := jobframework.EquivalentToWorkload(ctx, nil, j, wl); err != nil || !ok {
+		t.Fatalf("pending legacy Workload: equivalent=%v, err=%v", ok, err)
+	}
+	if err := j.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{{Annotations: map[string]string{kueue.PodSetUnconstrainedTopologyAnnotation: "true"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if errs := validateNativeSchedulingTopology(old, j); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got := j.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations[kueue.PodSetRequiredTopologyAnnotation]; got != "" {
+		t.Fatalf("unexpected derived requirement %q", got)
+	}
+	j.Spec.Scheduling.SchedulingConstraints.Topology[0].Key += "x"
+	if errs := validateNativeSchedulingTopology(old, j); len(errs) == 0 || errs[0].Type != field.ErrorTypeTooLong {
+		t.Fatalf("expected changed key to be rejected, got %v", errs)
+	}
+}
+
+func TestLegacySuspendedUnconstrainedCrossRackAndNodeListError(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	const rack = "example.com/rack"
+	js := testingjobset.MakeJobSet("jobset", "ns").Queue("lq").Suspend(true).ReplicatedJobs(
+		testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Completions: 1, Parallelism: 1},
+	).Obj()
+	j := fromObject(js)
+	sets, err := j.PodSets(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js.Spec.Scheduling = &jobset.JobSetScheduling{
+		SchedulingConstraints: &schedulingv1alpha3.WorkloadCompositePodGroupSchedulingConstraints{
+			Topology: []schedulingv1alpha3.TopologyConstraint{{Key: rack}},
+		},
+	}
+
+	// Cross-rack assignment on a suspended JobSet with unconstrained=true must not be treated as equivalent.
+	crossRackAssignment := kueue.PodSetAssignment{
+		Name: sets[0].Name,
+		TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+			Levels: []string{rack, corev1.LabelHostname},
+			Domains: []utiltas.TopologyDomainAssignment{
+				{Values: []string{"r1", "node-1"}, Count: 1},
+				{Values: []string{"r2", "node-2"}, Count: 1},
+			},
+		}),
+	}
+	crossRackWl := utiltestingapi.MakeWorkload("legacy-cross-rack", "ns").Queue("lq").
+		ControllerReference(j.GVK(), js.Name, string(js.UID)).PodSets(sets...).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(crossRackAssignment).Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).Obj()
+	js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations = map[string]string{
+		kueue.PodSetUnconstrainedTopologyAnnotation: "true",
+	}
+	if ok, err := jobframework.EquivalentToWorkload(ctx, nil, j, crossRackWl); err != nil || ok {
+		t.Fatalf("suspended cross-rack JobSet with unconstrained=true should not be equivalent: equivalent=%v, err=%v", ok, err)
+	}
+	// Resuming with a replacement Workload that injects PodSetRequiredTopologyAnnotation must clear the stale unconstrained=true.
+	if err := j.RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{{Annotations: map[string]string{kueue.PodSetRequiredTopologyAnnotation: rack}}}); err != nil {
+		t.Fatal(err)
+	}
+	annotations := js.Spec.ReplicatedJobs[0].Template.Spec.Template.Annotations
+	if _, found := annotations[kueue.PodSetUnconstrainedTopologyAnnotation]; found || annotations[kueue.PodSetRequiredTopologyAnnotation] != rack {
+		t.Fatalf("unexpected annotations after resuming with replacement workload: %v", annotations)
+	}
+	if errs := validateNativeSchedulingTopology(j, j); len(errs) != 0 {
+		t.Fatalf("resumed jobset failed native topology validation: %v", errs)
+	}
+
+	// Transient Node List error during hostname-compacted assignment check must propagate the error.
+	hostnameAssignment := kueue.PodSetAssignment{
+		Name: sets[0].Name,
+		TopologyAssignment: utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+			Levels:  []string{corev1.LabelHostname},
+			Domains: []utiltas.TopologyDomainAssignment{{Values: []string{"node-1"}, Count: 2}},
+		}),
+	}
+	hostnameWl := utiltestingapi.MakeWorkload("legacy-hostname", "ns").Queue("lq").
+		ControllerReference(j.GVK(), js.Name, string(js.UID)).PodSets(sets...).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(hostnameAssignment).Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).Obj()
+	listErr := errors.New("transient node list failure")
+	errClient := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return listErr
+		},
+	}).Build()
+	if ok, err := jobframework.EquivalentToWorkload(ctx, errClient, j, hostnameWl); !errors.Is(err, listErr) || ok {
+		t.Fatalf("expected transient list error to propagate, got equivalent=%v, err=%v", ok, err)
 	}
 }

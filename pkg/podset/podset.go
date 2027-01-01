@@ -75,6 +75,10 @@ func FromAssignment(ctx context.Context, client client.Client, assignment *kueue
 		// For implicit TAS we inject the "unconstrained" topology by default, even if unspecified.
 		if utiltas.IsUnconstrainedByDefault(podSet.TopologyRequest) {
 			info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
+		} else if podSet.TopologyRequest != nil && podSet.TopologyRequest.Required != nil {
+			if _, ok := podSet.Template.Annotations[kueue.PodSetRequiredTopologyAnnotation]; !ok {
+				info.Annotations[kueue.PodSetRequiredTopologyAnnotation] = *podSet.TopologyRequest.Required
+			}
 		}
 		info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{
 			Name: kueue.TopologySchedulingGate,
