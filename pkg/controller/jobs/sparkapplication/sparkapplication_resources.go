@@ -176,6 +176,9 @@ func (c *sparkRoleConf) cpuRequest() (resource.Quantity, error) {
 		if err != nil {
 			return resource.Quantity{}, fmt.Errorf("failed to parse CPU requests %s: %w", *requestCores, err)
 		}
+		if q.Sign() < 0 {
+			return resource.Quantity{}, fmt.Errorf("invalid CPU requests %s: must not be negative", *requestCores)
+		}
 		return q, nil
 	}
 
@@ -186,6 +189,10 @@ func (c *sparkRoleConf) cpuRequest() (resource.Quantity, error) {
 		var err error
 		if cores, err = strconv.ParseInt(v, 10, 32); err != nil {
 			return resource.Quantity{}, fmt.Errorf("failed to parse %s=%s: %w", c.coresKey, v, err)
+		}
+		// The typed cores field has a CRD minimum of 1; sparkConf has no schema.
+		if cores < 1 {
+			return resource.Quantity{}, fmt.Errorf("invalid %s=%s: must be at least 1", c.coresKey, v)
 		}
 	}
 	return *resource.NewQuantity(cores, resource.DecimalSI), nil
@@ -265,7 +272,8 @@ func (c *sparkRoleConf) memoryOverheadFactor() (float64, error) {
 		return sparkcommon.DefaultJVMMemoryOverheadFactor, nil
 	}
 	f, err := strconv.ParseFloat(factor, 64)
-	if err != nil || f < 0 {
+	// ParseFloat accepts "NaN" and "Inf", and NaN < 0 is false.
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("invalid memory overhead factor %q: must be a non-negative number", factor)
 	}
 	return f, nil
