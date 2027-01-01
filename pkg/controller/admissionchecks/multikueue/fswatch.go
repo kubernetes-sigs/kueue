@@ -31,6 +31,12 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
+const (
+	// kubeletVolumeDataLink is the symlink kubelet atomically replaces when
+	// rotating mounted Secret or ConfigMap volumes.
+	kubeletVolumeDataLink = "..data"
+)
+
 var (
 	errNotStarted = errors.New("not started")
 )
@@ -95,10 +101,17 @@ func (w *KubeConfigFSWatcher) Start(ctx context.Context) error {
 	}
 }
 
-func (w *KubeConfigFSWatcher) clustersForPath(path string) []string {
+func (w *KubeConfigFSWatcher) clustersForPath(p string) []string {
 	w.lock.RLock()
 	defer w.lock.RUnlock()
-	return w.fileToClusters[path].UnsortedList()
+	if path.Base(p) == kubeletVolumeDataLink {
+		clusters := set.New[string]()
+		for filePath := range w.parentDirToFiles[path.Dir(p)] {
+			clusters.Insert(w.fileToClusters[filePath].UnsortedList()...)
+		}
+		return clusters.UnsortedList()
+	}
+	return w.fileToClusters[p].UnsortedList()
 }
 
 func (w *KubeConfigFSWatcher) notifyPathWrite(ctx context.Context, path string) {

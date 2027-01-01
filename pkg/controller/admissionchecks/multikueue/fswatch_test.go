@@ -132,6 +132,43 @@ func TestFSWatch(t *testing.T) {
 			},
 			wantEventsForClusters: set.New("c1"),
 		},
+		"kubelet atomic volume rotation via ..data": {
+			// On Darwin/kqueue, os.Rename("..data_tmp", "..data") emits RENAME on
+			// "..data_tmp" rather than CREATE on "..data" (Linux/inotify).
+			// TestClustersForPath covers the "..data" lookup cross-platform.
+			skipOnDarwin: true,
+			prepareFnc: func(basePath string) error {
+				ts1 := filepath.Join(basePath, "..2026_12_30_00_00_01")
+				if err := os.Mkdir(ts1, 0755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(ts1, "c1.kubeconfig"), []byte("v1"), 0666); err != nil {
+					return err
+				}
+				if err := os.Symlink("..2026_12_30_00_00_01", filepath.Join(basePath, "..data")); err != nil {
+					return err
+				}
+				return os.Symlink(filepath.Join("..data", "c1.kubeconfig"), filepath.Join(basePath, "c1.kubeconfig"))
+			},
+			clusters: map[string]string{
+				"c1": "c1.kubeconfig",
+			},
+			opFnc: func(basePath string) error {
+				ts2 := filepath.Join(basePath, "..2026_12_30_00_00_02")
+				if err := os.Mkdir(ts2, 0755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(ts2, "c1.kubeconfig"), []byte("v2"), 0666); err != nil {
+					return err
+				}
+				tmpLink := filepath.Join(basePath, "..data_tmp")
+				if err := os.Symlink("..2026_12_30_00_00_02", tmpLink); err != nil {
+					return err
+				}
+				return os.Rename(tmpLink, filepath.Join(basePath, "..data"))
+			},
+			wantEventsForClusters: set.New("c1"),
+		},
 	}
 
 	for name, tc := range cases {
@@ -527,6 +564,65 @@ func TestFSWatchAddRm(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWatchList, w.watcher.WatchList(), cmpopts.EquateEmpty(), cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
 					t.Errorf("unexpected watch list(-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestClustersForPath(t *testing.T) {
+	w := newKubeConfigFSWatcher()
+	w.clusterToFile = map[string]string{
+		"c1": "/etc/multikueue/kubeconfigs/c1.kubeconfig",
+		"c2": "/etc/multikueue/kubeconfigs/c1.kubeconfig",
+		"c3": "/etc/multikueue/kubeconfigs/c3.kubeconfig",
+		"c4": "/etc/multikueue/other/c4.kubeconfig",
+	}
+	w.fileToClusters = map[string]set.Set[string]{
+		"/etc/multikueue/kubeconfigs/c1.kubeconfig": set.New("c1", "c2"),
+		"/etc/multikueue/kubeconfigs/c3.kubeconfig": set.New("c3"),
+		"/etc/multikueue/other/c4.kubeconfig":       set.New("c4"),
+	}
+	w.parentDirToFiles = map[string]set.Set[string]{
+		"/etc/multikueue/kubeconfigs": set.New(
+			"/etc/multikueue/kubeconfigs/c1.kubeconfig",
+			"/etc/multikueue/kubeconfigs/c3.kubeconfig",
+		),
+		"/etc/multikueue/other": set.New(
+			"/etc/multikueue/other/c4.kubeconfig",
+		),
+	}
+
+	cases := map[string]struct {
+		eventPath    string
+		wantClusters set.Set[string]
+	}{
+		"exact file match": {
+			eventPath:    "/etc/multikueue/kubeconfigs/c1.kubeconfig",
+			wantClusters: set.New("c1", "c2"),
+		},
+		"atomic rotation via ..data notifies all clusters in dir": {
+			eventPath:    "/etc/multikueue/kubeconfigs/..data",
+			wantClusters: set.New("c1", "c2", "c3"),
+		},
+		"atomic rotation in another dir only notifies that dir": {
+			eventPath:    "/etc/multikueue/other/..data",
+			wantClusters: set.New("c4"),
+		},
+		"unrelated file returns empty": {
+			eventPath:    "/etc/multikueue/kubeconfigs/other.kubeconfig",
+			wantClusters: set.New[string](),
+		},
+		"..data in unwatched dir returns empty": {
+			eventPath:    "/etc/multikueue/unwatched/..data",
+			wantClusters: set.New[string](),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := set.New(w.clustersForPath(tc.eventPath)...)
+			if diff := cmp.Diff(tc.wantClusters, got); diff != "" {
+				t.Errorf("unexpected clusters (-want/+got):\n%s", diff)
 			}
 		})
 	}

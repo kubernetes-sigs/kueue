@@ -2059,9 +2059,10 @@ func (c *clustersReconciler) Create(e event.CreateEvent) bool {
 		log := c.logger().WithValues("multiKueueCluster", klog.KObj(cluster))
 		log.V(3).Info("MultiKueueCluster create event")
 		if cluster.Spec.ClusterSource.KubeConfig != nil && cluster.Spec.ClusterSource.KubeConfig.LocationType == kueue.PathLocationType {
-			if validated, err := validateKubeConfigPath(c.rootContext, cluster.Spec.ClusterSource.KubeConfig.Location, c.kubeConfigPathPrefix); err != nil {
+			rawPath := cluster.Spec.ClusterSource.KubeConfig.Location
+			if _, err := validateKubeConfigPath(c.rootContext, rawPath, c.kubeConfigPathPrefix); err != nil {
 				log.Error(err, "Rejecting FS watch for invalid path")
-			} else if err := c.fsWatcher.AddOrUpdate(cluster.Name, validated); err != nil {
+			} else if err := c.fsWatcher.AddOrUpdate(cluster.Name, filepath.Clean(rawPath)); err != nil {
 				log.Error(err, "Failed to add or update kubeconfig FS watch")
 			}
 		}
@@ -2088,9 +2089,10 @@ func (c *clustersReconciler) Update(e event.UpdateEvent) bool {
 	}
 
 	if clusterNewHasKubeConfigPath {
-		if validated, err := validateKubeConfigPath(c.rootContext, clusterNew.Spec.ClusterSource.KubeConfig.Location, c.kubeConfigPathPrefix); err != nil {
+		rawPath := clusterNew.Spec.ClusterSource.KubeConfig.Location
+		if _, err := validateKubeConfigPath(c.rootContext, rawPath, c.kubeConfigPathPrefix); err != nil {
 			log.Error(err, "Rejecting FS watch for invalid path")
-		} else if err := c.fsWatcher.AddOrUpdate(clusterNew.Name, validated); err != nil {
+		} else if err := c.fsWatcher.AddOrUpdate(clusterNew.Name, filepath.Clean(rawPath)); err != nil {
 			log.Error(err, "Failed to add or update kubeconfig FS watch")
 		}
 	}

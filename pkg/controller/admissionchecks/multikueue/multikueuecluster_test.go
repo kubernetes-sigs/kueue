@@ -2136,6 +2136,140 @@ func TestClustersReconcilerEventFilters(t *testing.T) {
 	}
 }
 
+func TestClustersReconcilerWatchPath(t *testing.T) {
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to resolve temp dir symlinks: %v", err)
+	}
+	mountDir := filepath.Join(baseDir, "kubeconfigs")
+	tsDir := filepath.Join(mountDir, "..2026_12_31_00_00_01")
+	if err := os.MkdirAll(tsDir, 0o755); err != nil {
+		t.Fatalf("failed to create timestamped dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tsDir, "worker1.kubeconfig"), []byte("v1"), 0o600); err != nil {
+		t.Fatalf("failed to write kubeconfig: %v", err)
+	}
+	if err := os.Symlink("..2026_12_31_00_00_01", filepath.Join(mountDir, "..data")); err != nil {
+		t.Fatalf("failed to create ..data symlink: %v", err)
+	}
+	kubeconfigPath := filepath.Join(mountDir, "worker1.kubeconfig")
+	if err := os.Symlink(filepath.Join("..data", "worker1.kubeconfig"), kubeconfigPath); err != nil {
+		t.Fatalf("failed to create kubeconfig symlink: %v", err)
+	}
+
+	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to resolve outside temp dir symlinks: %v", err)
+	}
+	outsideFile := filepath.Join(outsideDir, "escaped.kubeconfig")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("failed to write outside file: %v", err)
+	}
+	escapedPath := filepath.Join(mountDir, "escaped.kubeconfig")
+	if err := os.Symlink(outsideFile, escapedPath); err != nil {
+		t.Fatalf("failed to create escaping symlink: %v", err)
+	}
+
+	cases := map[string]struct {
+		pathValidationGate bool
+		invoke             func(r *clustersReconciler)
+		wantWatchPath      string
+		wantWatchDir       string
+		wantRegistered     bool
+	}{
+		"create watches symlink path instead of timestamped dir": {
+			pathValidationGate: true,
+			invoke: func(r *clustersReconciler) {
+				cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, kubeconfigPath).Generation(1).Obj()
+				r.Create(event.CreateEvent{Object: cluster})
+			},
+			wantWatchPath:  kubeconfigPath,
+			wantWatchDir:   mountDir,
+			wantRegistered: true,
+		},
+		"update watches symlink path instead of timestamped dir": {
+			pathValidationGate: true,
+			invoke: func(r *clustersReconciler) {
+				oldCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "secret1").Generation(1).Obj()
+				newCluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, kubeconfigPath).Generation(2).Obj()
+				r.Update(event.UpdateEvent{ObjectOld: oldCluster, ObjectNew: newCluster})
+			},
+			wantWatchPath:  kubeconfigPath,
+			wantWatchDir:   mountDir,
+			wantRegistered: true,
+		},
+		"create rejects symlink escaping allowed prefix": {
+			pathValidationGate: true,
+			invoke: func(r *clustersReconciler) {
+				cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, escapedPath).Generation(1).Obj()
+				r.Create(event.CreateEvent{Object: cluster})
+			},
+			wantRegistered: false,
+		},
+		"create watches symlink path when path validation gate is disabled": {
+			pathValidationGate: false,
+			invoke: func(r *clustersReconciler) {
+				cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.PathLocationType, kubeconfigPath).Generation(1).Obj()
+				r.Create(event.CreateEvent{Object: cluster})
+			},
+			wantWatchPath:  kubeconfigPath,
+			wantWatchDir:   mountDir,
+			wantRegistered: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueKubeConfigPathValidation, tc.pathValidationGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			ctx, cancel := context.WithCancel(ctx)
+			w := newKubeConfigFSWatcher()
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				_ = w.Start(ctx)
+			})
+			<-w.ready
+			defer func() {
+				cancel()
+				wg.Wait()
+			}()
+
+			c := getClientBuilder(ctx).Build()
+			recorder := &utiltesting.EventRecorder{}
+			reconciler := newClustersReconciler(c, TestNamespace,
+				withFSWatcher(w),
+				withEventRecorder(recorder),
+			)
+			reconciler.kubeConfigPathPrefix = mountDir
+			reconciler.rootContext = ctx
+
+			tc.invoke(reconciler)
+
+			gotPath, gotFound := w.getClusterPath("worker1")
+			if gotFound != tc.wantRegistered {
+				t.Fatalf("unexpected registration state: want %v, got %v (path=%q)", tc.wantRegistered, gotFound, gotPath)
+			}
+			if !tc.wantRegistered {
+				if diff := cmp.Diff([]string{}, w.watcher.WatchList(), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected watch list (-want/+got):\n%s", diff)
+				}
+				return
+			}
+			if gotPath != tc.wantWatchPath {
+				t.Errorf("unexpected watched path: want %q, got %q", tc.wantWatchPath, gotPath)
+			}
+			if diff := cmp.Diff([]string{tc.wantWatchDir}, w.watcher.WatchList(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected watch list (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestEstablishWatch(t *testing.T) {
 	ctx, _ := utiltesting.ContextWithLog(t)
 
