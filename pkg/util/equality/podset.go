@@ -34,6 +34,8 @@ type ComparePodSetsOptions struct {
 	ignoreContainerImages     bool
 	ignoreInitContainers      bool
 	ignoreRuntimeClassName    bool
+	compareVolumes            bool
+	legacyTemplates           func() []corev1.PodTemplateSpec
 }
 
 type ComparePodSetsOption func(*ComparePodSetsOptions)
@@ -68,6 +70,16 @@ func WithIgnoreInitContainers() ComparePodSetsOption {
 	}
 }
 
+func WithCompareVolumes() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) { options.compareVolumes = true }
+}
+
+// WithLegacyPodSetTemplates allows an integration to reconstruct the templates
+// it used at admission. All PodSets must match the same version.
+func WithLegacyPodSetTemplates(build func() []corev1.PodTemplateSpec) ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) { options.legacyTemplates = build }
+}
+
 func WithIgnoreRuntimeClassName() ComparePodSetsOption {
 	return func(options *ComparePodSetsOptions) {
 		options.ignoreRuntimeClassName = true
@@ -87,14 +99,14 @@ func CompareProvisioningPodTemplates(existing, desired *corev1.PodTemplate) bool
 		return false
 	}
 
-	if ComparePodTemplate(a, b) {
+	if ComparePodTemplate(a, b, WithCompareVolumes()) {
 		return true
 	}
 
 	defaulted := desired.DeepCopy()
 	corev1defaults.SetObjectDefaults_PodTemplate(defaulted)
 
-	return ComparePodTemplate(a, &defaulted.Template.Spec)
+	return ComparePodTemplate(a, &defaulted.Template.Spec, WithCompareVolumes())
 }
 
 // TODO: Revisit this, maybe we should extend the check to everything that could potentially impact
@@ -103,6 +115,9 @@ func ComparePodTemplate(a, b *corev1.PodSpec, options ...ComparePodSetsOption) b
 	opts := &ComparePodSetsOptions{}
 	for _, opt := range options {
 		opt(opts)
+	}
+	if opts.compareVolumes && !compareVolumes(a.Volumes, b.Volumes) {
+		return false
 	}
 	// The class decides the overhead the Pods will carry.
 	if !opts.ignoreRuntimeClassName && ptr.Deref(a.RuntimeClassName, "") != ptr.Deref(b.RuntimeClassName, "") {
@@ -135,6 +150,23 @@ func compareContainers(a, b []corev1.Container, opts *ComparePodSetsOptions) boo
 		aContainer, bContainer := a[i], b[i]
 		aContainer.Image, bContainer.Image = "", ""
 		if !equality.Semantic.DeepEqual(aContainer, bContainer) {
+			return false
+		}
+	}
+	return true
+}
+
+// Volume order is immaterial: containers refer to volumes by name.
+func compareVolumes(a, b []corev1.Volume) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	byName := utilslices.ToMap(b, func(i int) (string, *corev1.Volume) { return b[i].Name, &b[i] })
+	for i := range a {
+		if !equality.Semantic.DeepEqual(&a[i], byName[a[i].Name]) {
 			return false
 		}
 	}
@@ -213,14 +245,31 @@ func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	return ComparePodTemplate(&a.Template.Spec, &b.Template.Spec, options...)
 }
 
-func ComparePodSetSlices(a, b []kueue.PodSet, options ...ComparePodSetsOption) bool {
-	if len(a) != len(b) {
+func ComparePodSetSlices(desired, stored []kueue.PodSet, options ...ComparePodSetsOption) bool {
+	if len(desired) != len(stored) {
 		return false
 	}
-	for i := range a {
-		if !ComparePodSets(&a[i], &b[i], options...) {
-			return false
+	matches := func(templates []corev1.PodTemplateSpec) bool {
+		for i, ps := range desired {
+			if templates != nil {
+				ps.Template = templates[i]
+			}
+			if !ComparePodSets(&ps, &stored[i], options...) {
+				return false
+			}
 		}
+		return true
 	}
-	return true
+	if matches(nil) {
+		return true
+	}
+	opts := &ComparePodSetsOptions{}
+	for _, opt := range options {
+		opt(opts)
+	}
+	if opts.legacyTemplates == nil {
+		return false
+	}
+	templates := opts.legacyTemplates()
+	return len(templates) == len(desired) && matches(templates)
 }
