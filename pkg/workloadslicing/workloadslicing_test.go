@@ -1885,6 +1885,14 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 		"pending replacement retains the predecessor": {
 			workloads: []*kueue.Workload{old.Obj(), pending.Obj()},
 		},
+		"pending replacements in a chain retain every slice": {
+			workloads: []*kueue.Workload{
+				old.Obj(),
+				pending.Clone().Name("mid").Obj(),
+				pending.Clone().Name("last").
+					Annotation(WorkloadSliceReplacementFor, "ns/mid").Obj(),
+			},
+		},
 		"evicted replacement is not evidence": {
 			workloads: []*kueue.Workload{old.Obj(), admitted.Clone().EvictedAt(now).Obj()},
 		},
