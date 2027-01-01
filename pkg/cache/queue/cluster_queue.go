@@ -37,6 +37,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
@@ -184,6 +185,10 @@ type ClusterQueue struct {
 	// Cleared when queueInadmissibleWorkloads runs.
 	hashToBulkMoveReason map[workload.EquivalenceHash]QuotaReservedReason
 
+	// preemptionConfig is nil when ConfigurablePreemptions is disabled
+	// or the ClusterQueue references no PreemptionConfig.
+	preemptionConfig *preemptionConfigState
+
 	finishedWorkloads sets.Set[workload.Reference]
 
 	// popCycle identifies the current evaluation epoch. popCycle and
@@ -275,7 +280,7 @@ func newClusterQueue(
 		withEnableAdmissionFs(enableAdmissionFs),
 		withAfsUsageLedger(afsUsageLedger),
 	)
-	err := cqImpl.Update(cq)
+	err := cqImpl.Update(ctrl.LoggerFrom(ctx), cq, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -333,8 +338,11 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 	}
 }
 
-// Update updates the properties of this ClusterQueue.
-func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
+// Update updates the properties of this ClusterQueue. When it starts
+// referencing another PreemptionConfig, or none, the scheduling hashes of its
+// queued workloads include the PreemptorHashFields hashFieldsOf returns for
+// it, nil if hashFieldsOf is nil.
+func (c *ClusterQueue) Update(log logr.Logger, apiCQ *kueue.ClusterQueue, hashFieldsOf func(configName string) *workload.PreemptorHashFields) error {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	c.name = kueue.ClusterQueueReference(apiCQ.Name)
@@ -344,6 +352,23 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 		return err
 	}
 	c.namespaceSelector = nsSelector
+	configName, usesConfig := apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation]
+	if !features.Enabled(features.ConfigurablePreemptions) {
+		configName, usesConfig = "", false
+	}
+	if oldName, oldUsesConfig := c.preemptionConfigNameLocked(); usesConfig != oldUsesConfig || configName != oldName {
+		c.preemptionConfig = nil
+		var fields *workload.PreemptorHashFields
+		if usesConfig {
+			if hashFieldsOf != nil {
+				fields = hashFieldsOf(configName)
+			}
+			c.preemptionConfig = &preemptionConfigState{configName: configName, hashFields: fields}
+		}
+		c.updatePreemptorHashFieldsLocked(log, fields)
+		// The bulk moves recorded so far were decided under other rules.
+		c.hashToBulkMoveReason = make(map[workload.EquivalenceHash]QuotaReservedReason)
+	}
 	c.active = apimeta.IsStatusConditionTrue(apiCQ.Status.Conditions, kueue.ClusterQueueActive)
 	if features.Enabled(features.ConcurrentAdmission) {
 		c.ConcurrentAdmissionPolicy = apiCQ.Spec.ConcurrentAdmissionPolicy
@@ -352,10 +377,82 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 	return nil
 }
 
+// preemptionConfigState is the state of a ClusterQueue referencing a
+// PreemptionConfig with ConfigurablePreemptions enabled.
+type preemptionConfigState struct {
+	configName string
+	// hashFields are the PreemptorHashFields of the PreemptionConfig, which the
+	// scheduling hashes of the workloads in the ClusterQueue include. Nil while
+	// the Manager does not have the PreemptionConfig, see
+	// Manager.AddOrUpdatePreemptionConfig: the scheduler then skips configurable
+	// preemption, so the scheduling shape is all it reads.
+	hashFields *workload.PreemptorHashFields
+}
+
+// preemptionConfigName returns the name of the PreemptionConfig the
+// ClusterQueue uses, and whether it uses one.
+func (c *ClusterQueue) preemptionConfigName() (string, bool) {
+	c.rwm.RLock()
+	defer c.rwm.RUnlock()
+	return c.preemptionConfigNameLocked()
+}
+
+func (c *ClusterQueue) preemptionConfigNameLocked() (string, bool) {
+	if c.preemptionConfig == nil {
+		return "", false
+	}
+	return c.preemptionConfig.configName, true
+}
+
+// preemptorHashFieldsLocked returns the PreemptorHashFields the scheduling hashes
+// of the workloads in the ClusterQueue include, or nil if there are none.
+func (c *ClusterQueue) preemptorHashFieldsLocked() *workload.PreemptorHashFields {
+	if c.preemptionConfig == nil {
+		return nil
+	}
+	return c.preemptionConfig.hashFields
+}
+
+// PreemptorHashFields returns the PreemptorHashFields the scheduling hashes of
+// the workloads in the ClusterQueue include, or nil if there are none.
+func (c *ClusterQueue) PreemptorHashFields() *workload.PreemptorHashFields {
+	c.rwm.RLock()
+	defer c.rwm.RUnlock()
+	return c.preemptorHashFieldsLocked()
+}
+
+// setPreemptorHashFields sets the PreemptorHashFields of the PreemptionConfig
+// with the given name, if the ClusterQueue references it and has other ones.
+func (c *ClusterQueue) setPreemptorHashFields(log logr.Logger, configName string, fields *workload.PreemptorHashFields) {
+	c.rwm.Lock()
+	defer c.rwm.Unlock()
+	if c.preemptionConfig == nil || c.preemptionConfig.configName != configName || c.preemptionConfig.hashFields == fields {
+		return
+	}
+	c.preemptionConfig.hashFields = fields
+	c.updatePreemptorHashFieldsLocked(log, fields)
+	// The bulk moves recorded so far were decided under other rules, which
+	// may read the same fields, so the scheduling hashes can stay the same.
+	c.hashToBulkMoveReason = make(map[workload.EquivalenceHash]QuotaReservedReason)
+}
+
+// updatePreemptorHashFieldsLocked recomputes the scheduling hashes of the
+// queued workloads with the given PreemptorHashFields. The inflight workloads
+// are recomputed when they are requeued.
+//
+// The caller holds c.rwm. c.workloads is guarded by its own mutex, which
+// updateSchedulingHashes takes, as the other PendingWorkloads methods called
+// with c.rwm held do; the update callback must not call back into c.workloads.
+func (c *ClusterQueue) updatePreemptorHashFieldsLocked(log logr.Logger, fields *workload.PreemptorHashFields) {
+	c.workloads.updateSchedulingHashes(func(wInfo *workload.Info) {
+		wInfo.SetPreemptorHashFields(log, fields)
+	})
+}
+
 // AddFromLocalQueue pushes all workloads belonging to this queue to
 // the ClusterQueue. If at least one workload is added, returns true,
 // otherwise returns false.
-func (c *ClusterQueue) AddFromLocalQueue(q *LocalQueue, roleTracker *roletracker.RoleTracker, cl *metrics.CustomLabels) bool {
+func (c *ClusterQueue) AddFromLocalQueue(log logr.Logger, q *LocalQueue, roleTracker *roletracker.RoleTracker, cl *metrics.CustomLabels) bool {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	added := false
@@ -364,12 +461,16 @@ func (c *ClusterQueue) AddFromLocalQueue(q *LocalQueue, roleTracker *roletracker
 			// Parent Workloads are not pushed onto heap
 			continue
 		}
+		key := workloadKey(info)
+		tracked := c.workloads.GetTracked(key) != nil
+		if !tracked {
+			info.SetPreemptorHashFields(log, c.preemptorHashFieldsLocked())
+		}
 		// A workload already tracked as inadmissible stays there; retrying it
 		// is owned by the requeue paths, which respect the backoff time.
 		// As in PushOrUpdate, park an untracked workload until backoffWaitingTimeExpired.
 		if !c.backoffWaitingTimeExpired(info) {
-			key := workload.Key(info.Obj)
-			if c.workloads.GetTracked(key) == nil {
+			if !tracked {
 				c.workloads.InsertInadmissible(key, info)
 			}
 			continue
@@ -396,6 +497,8 @@ func (c *ClusterQueue) ConcurrentAdmissionEnabled() bool {
 
 // PushOrUpdate pushes the workload to ClusterQueue.
 // If the workload is already present, updates with the new one.
+// The scheduling hash of wInfo must include the PreemptorHashFields of the
+// ClusterQueue, see workload.WithPreemptorHashFields.
 func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsParent(wInfo.Obj) {
 		// Parent Workloads are not pushed onto heap
@@ -418,7 +521,8 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		if !specChangedSinceEval &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
 			!admissibilityStatusChanged(oldInfo.Obj, wInfo.Obj) &&
-			!draRequestsChanged(oldInfo, wInfo) {
+			!draRequestsChanged(oldInfo, wInfo) &&
+			!c.preemptorHashFieldsChanged(oldInfo, wInfo) {
 			c.workloads.UpdateInadmissible(key, oldInfo, wInfo)
 			return
 		}
@@ -456,6 +560,14 @@ func admissibilityStatusChanged(oldWl, newWl *kueue.Workload) bool {
 			apimeta.FindStatusCondition(newWl.Status.Conditions, kueue.WorkloadRequeued),
 		) ||
 		(workload.HasClosedPreemptionGate(oldWl) && !workload.HasClosedPreemptionGate(newWl))
+}
+
+// preemptorHashFieldsChanged returns true if a field of the workload read by
+// the rules of the PreemptionConfig changed, such as a label, so they may
+// treat the workload differently.
+func (c *ClusterQueue) preemptorHashFieldsChanged(oldInfo, newInfo *workload.Info) bool {
+	fields := c.preemptorHashFieldsLocked()
+	return fields != nil && fields.Differ(oldInfo.Obj, newInfo.Obj)
 }
 
 // draRequestsChanged returns true if DRA preprocessing changed TotalRequests.
@@ -597,6 +709,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 		}
 	}
 	c.workloads.ForgetInflightByKey(key)
+	wInfo.SetPreemptorHashFields(log, c.preemptorHashFieldsLocked())
 
 	inadmissibleWl := c.workloads.GetInadmissible(key)
 
@@ -625,7 +738,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 	log.V(3).Info(logMsg, "clusterQueue", klog.KRef("", string(c.name)), "workload", klog.KObj(wInfo.Obj))
 
 	if features.Enabled(features.SchedulingEquivalenceHashing) && wInfo.SchedulingHash != workload.SchedulingHashUnknown &&
-		(reason == RequeueReasonNoFit || reason == RequeueReasonPreemptionNoCandidates) {
+		triggersBulkMove(reason) {
 		if moved := c.handleInadmissibleHash(wInfo.SchedulingHash, resolveQuotaReservedReason(quotaReservedReason)); moved > 0 {
 			log.V(3).Info("Bulk-moved equivalent workloads to inadmissible", "clusterQueue", klog.KRef("", string(c.name)), "hash", wInfo.SchedulingHash, "movedCount", moved)
 		}
@@ -646,6 +759,12 @@ func (c *ClusterQueue) hasQueuedWorkloads() bool {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
 	return c.workloads.hasActive()
+}
+
+// triggersBulkMove reports whether a workload requeued for the given reason
+// takes the workloads with its scheduling hash to inadmissible.
+func triggersBulkMove(reason RequeueReason) bool {
+	return reason == RequeueReasonNoFit || reason == RequeueReasonPreemptionNoCandidates
 }
 
 // handleInadmissibleHash bulk-moves all heap workloads matching the given
