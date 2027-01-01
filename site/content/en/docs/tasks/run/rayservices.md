@@ -66,6 +66,16 @@ Kueue controls the `spec.rayClusterConfig.suspend` field of the RayService. When
 
 - Limited Worker Groups: Because a Kueue workload can have a maximum of 18 PodSets, the maximum number of `spec.rayClusterConfig.workerGroupSpecs` is 17.
 
+### e. Partial preemption
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+A RayService supports [partial preemption](/docs/concepts/preemption/partial_preemption) in the same way as a
+[RayCluster](/docs/tasks/run/rayclusters/#f-partial-preemption). Set the `kueue.x-k8s.io/elastic-job: "true"` and
+`kueue.x-k8s.io/partial-preemption: "true"` annotations on the RayService, and the
+`kueue.x-k8s.io/podset-partial-preemption-min-retained-count` annotation on the Pod template of a worker group in
+`spec.rayClusterConfig.workerGroupSpecs`.
+
 ## Autoscaling (a.k.a InTreeAutoscaling)
 
 [Ray Autoscaling](https://docs.ray.io/en/latest/cluster/kubernetes/user-guides/configuring-autoscaling.html) can automatically add or remove Ray worker pods based on resource demand.

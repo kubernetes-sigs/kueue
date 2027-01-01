@@ -34,7 +34,9 @@ While scaling **down** a workload is relatively straightforward and does not req
 1. **Initial Admission**: A job is submitted and its first `Workload` is created and admitted.
 2. **Scaling Up**: If the job requests more parallelism, a new slice is created with the **increased** replicas count. Once admitted, the new slice replaces the original workload by marking the old one as `Finished`.
 3. **Scaling Down**: If the job reduces its parallelism, the updated pod count is recorded directly into the existing workload.
-4. **Preemption**: Follows the existing workload preemption mechanism.
+4. **Preemption**: Follows the existing workload preemption mechanism. With
+   [partial preemption](/docs/concepts/preemption/partial_preemption), Kueue can evict some of the Pods of a job
+   that opts in, instead of evicting the whole Workload.
 5. **Completion**: Follows the existing workload completion behavior.
 
 ## Example
