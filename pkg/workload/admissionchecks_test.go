@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 
@@ -714,6 +715,31 @@ func TestUpdateAdmissionCheckRequeueState(t *testing.T) {
 
 			if diff := cmp.Diff(&tc.wantRequeueAfterSeconds, acState.RequeueAfterSeconds); diff != "" {
 				t.Errorf("Unexpected RequeueAfterSeconds (- want/+ got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSyncReservationChecks(t *testing.T) {
+	retry := kueue.AdmissionCheckState{Name: "scale", State: kueue.CheckStatePending, RetryCount: new(int32(1))}
+	pending := kueue.AdmissionCheckState{Name: "other", State: kueue.CheckStatePending}
+	cases := map[string]struct {
+		required    sets.Set[kueue.AdmissionCheckReference]
+		wantChecks  []kueue.AdmissionCheckState
+		wantPresent bool
+	}{
+		"required pending retry counts as present":  {required: sets.New[kueue.AdmissionCheckReference]("scale"), wantChecks: []kueue.AdmissionCheckState{retry, pending}, wantPresent: true},
+		"only unneeded pending retries are removed": {wantChecks: []kueue.AdmissionCheckState{pending}, wantPresent: true},
+		"missing required check prevents admission": {required: sets.New[kueue.AdmissionCheckReference]("missing"), wantChecks: []kueue.AdmissionCheckState{pending}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").AdmissionCheck(retry).AdmissionCheck(pending).Obj()
+			if got := SyncReservationChecks(wl, tc.required); got != tc.wantPresent {
+				t.Errorf("SyncReservationChecks() = %t, want %t", got, tc.wantPresent)
+			}
+			if diff := cmp.Diff(tc.wantChecks, wl.Status.AdmissionChecks); diff != "" {
+				t.Errorf("Unexpected admission checks (-want +got):\n%s", diff)
 			}
 		})
 	}

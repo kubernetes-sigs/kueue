@@ -17,9 +17,9 @@ limitations under the License.
 package workload
 
 import (
+	"slices"
 	"time"
 
-	"github.com/go-logr/logr"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -136,24 +136,22 @@ func HasAllChecksReady(wl *kueue.Workload) bool {
 	return true
 }
 
-// HasAllRequiredChecks returns true if all the relevant checks are present in the workload.
-// (They don't have to be in the Ready state; for that, see HasAllChecksReady).
-// The workload is expected to have an admission.
-func HasAllRequiredChecks(log logr.Logger, wl *kueue.Workload, allChecks AdmissionChecks) bool {
-	mustHaveChecks := admissionChecksForAdmission(log, allChecks, *wl.Status.Admission)
+func isPendingRetry(check kueue.AdmissionCheckState) bool {
+	return check.State == kueue.CheckStatePending && ptr.Deref(check.RetryCount, 0) > 0
+}
 
-	if mustHaveChecks.Len() == 0 {
-		return true
-	}
-
-	if mustHaveChecks.Len() > len(wl.Status.AdmissionChecks) {
-		return false
-	}
-
-	for i := range wl.Status.AdmissionChecks {
-		mustHaveChecks.Delete(wl.Status.AdmissionChecks[i].Name)
-	}
-	return mustHaveChecks.Len() == 0
+// SyncReservationChecks drops pending retries that no longer apply and reports
+// whether every required check is present, regardless of readiness.
+func SyncReservationChecks(wl *kueue.Workload, required sets.Set[kueue.AdmissionCheckReference]) bool {
+	present := 0
+	wl.Status.AdmissionChecks = slices.DeleteFunc(wl.Status.AdmissionChecks, func(check kueue.AdmissionCheckState) bool {
+		if required.Has(check.Name) {
+			present++
+			return false
+		}
+		return isPendingRetry(check)
+	})
+	return present == required.Len()
 }
 
 // HasRetryChecks returns true if any of the workloads checks is Retry
