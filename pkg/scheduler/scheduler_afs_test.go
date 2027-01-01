@@ -1054,12 +1054,20 @@ func TestScheduleForAFS(t *testing.T) {
 				"cq-p": {"default/preemptor"},
 			},
 		},
-		// lq-a starts below lq-b (0 < 100Mi) and wl-a2 is older than wl-b1, so a
-		// regression that skips rebuilding the active heap before a mid-cycle pop
-		// would admit wl-a2 instead of wl-b1 after wl-a1's ~274Mi memory (plus ~267m CPU) entry penalty.
-		"mid-cycle refill sees entry penalty from earlier admission": {
+		// Each admission must count toward its LocalQueue's usage before the next
+		// pick, so the LocalQueues take turns even though wl-a2 and wl-b2 are older
+		// than the workloads admitted instead of them.
+		"mid-cycle refill sees entry penalties from earlier admissions in the cycle": {
 			featureGates: map[featuregate.Feature]bool{features.FairSharingRefill: true},
 			singleCycle:  true,
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("cq1").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "12").
+						Resource(corev1.ResourceMemory, "12Gi").Obj()).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					Obj(),
+			},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {
 					corev1.ResourceCPU:    resource.MustParse("0"),
@@ -1068,6 +1076,10 @@ func TestScheduleForAFS(t *testing.T) {
 				"lq-b": {
 					corev1.ResourceCPU:    resource.MustParse("0"),
 					corev1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				"lq-c": {
+					corev1.ResourceCPU:    resource.MustParse("0"),
+					corev1.ResourceMemory: resource.MustParse("200Mi"),
 				},
 			},
 			workloads: []kueue.Workload{
@@ -1094,6 +1106,22 @@ func TestScheduleForAFS(t *testing.T) {
 						Request(corev1.ResourceMemory, "4Gi").
 						Obj()).
 					Creation(now.Add(2 * time.Second)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-b2", "default").
+					Queue("lq-b").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "4").
+						Request(corev1.ResourceMemory, "4Gi").
+						Obj()).
+					Creation(now.Add(3 * time.Second)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-c1", "default").
+					Queue("lq-c").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "4").
+						Request(corev1.ResourceMemory, "4Gi").
+						Obj()).
+					Creation(now.Add(4 * time.Second)).
 					Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
@@ -1171,9 +1199,50 @@ func TestScheduleForAFS(t *testing.T) {
 							Obj(),
 					).
 					Obj(),
+				*utiltestingapi.MakeWorkload("wl-b2", "default").
+					Queue("lq-b").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "4").
+						Request(corev1.ResourceMemory, "4Gi").
+						Obj()).
+					Creation(now.Add(3 * time.Second)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-c1", "default").
+					Queue("lq-c").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "4").
+						Request(corev1.ResourceMemory, "4Gi").
+						Obj()).
+					Creation(now.Add(4 * time.Second)).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             "QuotaReserved",
+						Message:            "Quota reserved in ClusterQueue cq1",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Admitted",
+						Message:            "The workload is admitted",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Admission(
+						utiltestingapi.MakeAdmission("cq1").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment("one").
+									Assignment(corev1.ResourceCPU, "default", "4").
+									Assignment(corev1.ResourceMemory, "default", "4Gi").
+									Count(1).
+									Obj(),
+							).
+							Obj(),
+					).
+					Obj(),
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq1": {"default/wl-a2"},
+				"cq1": {"default/wl-a2", "default/wl-b2"},
 			},
 		},
 		"without refill only the head is admitted in a single cycle": {
