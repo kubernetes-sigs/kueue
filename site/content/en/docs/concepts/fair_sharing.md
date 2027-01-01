@@ -85,6 +85,15 @@ B, then workload B will not be able to preempt Workload A afterwards.
 * This results generalizes to a chain of preemptions: If A->B->C, then
   DRS_A_admitted < DRS_B_admitted < DRS_C_admitted. Therefore C cannot preempt A.
 
-#### Limitations
-A proof that a chain of preemptions won't cause
-a cycle is needed for the Hierarchical case.
+#### Hierarchical cohorts and within-ClusterQueue priority
+The pairwise proof above compares shares at a single Lowest Common Ancestor and
+covers cross-ClusterQueue fair-sharing preemptions only. In hierarchical cohorts
+(where a workload's share is weighted by its ClusterQueue at a lower level and
+by an ancestor Cohort at a higher level) or when within-ClusterQueue priority
+preemption increases a ClusterQueue's borrowed usage, a preemption confined to a
+subtree could otherwise inflate an ancestor's share above a waiting sibling
+workload and cause a preemption cycle. Kueue prevents such cycles when
+`FairSharingVerifyFinalTargets` is enabled by rejecting subtree-local
+preemptions (and deprioritizing hierarchical tournament nominations) that would
+inflate an ancestor's borrowed share into an immediate counter-preemption by a
+runnable waiting sibling workload.

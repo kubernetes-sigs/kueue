@@ -256,6 +256,9 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		refillBudget:                        options.refillBudget,
 		failedTASReplacementRecoveryTimeout: options.failedTASReplacementRecoveryTimeout,
 	}
+	if queues != nil {
+		s.preemptor.WithPendingWorkloads(queues.PendingWorkloadsForPreemption, options.quotaCheckStrategy, options.resourceFormatter)
+	}
 	return s
 }
 
@@ -433,7 +436,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	log.V(3).Info("Nomination done", "entries", len(entries), "inadmissibleEntries", len(inadmissibleEntries), "duration", s.clock.Since(phaseStartTime))
 
 	// 4. Create iterator which returns ordered entries.
-	iterator := makeIterator(ctx, entries, s.workloadOrdering, fairsharing.Enabled(s.fairSharing))
+	iterator := makeIterator(ctx, entries, s.workloadOrdering, fairsharing.Enabled(s.fairSharing), withPreemptionCounterCheck(s.preemptor, snapshot))
 
 	// 5. Admit entries in the iterator's order. Usage booked in the snapshot
 	// by earlier entries counts against later ones.
@@ -1462,9 +1465,9 @@ type entryIterator interface {
 	hasNext() bool
 }
 
-func makeIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering, enableFairSharing bool) entryIterator {
+func makeIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering, enableFairSharing bool, fsOpts ...fairSharingIteratorOption) entryIterator {
 	if enableFairSharing {
-		return makeFairSharingIterator(ctx, entries, workloadOrdering)
+		return makeFairSharingIterator(ctx, entries, workloadOrdering, fsOpts...)
 	}
 	return makeClassicalIterator(ctrl.LoggerFrom(ctx), entries, workloadOrdering)
 }
@@ -1949,30 +1952,74 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
 	assignmentPlan := planner.Plan(ctx, &initialAssignment)
 
-	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
+	needsFairSharingReduction := assignmentPlan.CanFit() &&
+		assignmentPlan.Error == nil &&
+		workload.MinCountsUsable(wl.Obj) &&
+		fairsharing.Enabled(s.fairSharing) &&
+		assignmentPlan.Assignment.RepresentativeMode() == flavorassigner.Fit &&
+		s.preemptor.HasStrongerWaitingSibling(ctx, log, *wl, cq, *assignmentPlan.Assignment, assignmentPlan.Assignment.Usage, snap, replaceableWorkloadSlice)
+
+	if (!assignmentPlan.CanFit() || needsFairSharingReduction) && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
+		// Only an admitted predecessor can already be running these PodSets. A predecessor
+		// that only holds quota may still be waiting for admission checks and needs the baseline back.
+		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
+		effectivePodSets := effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow)
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
 		// the counts Reduce returns.
 		var bestPartialPlan *assignment.Plan
-		fitsFn := func(nextCounts workload.PodSetsCounts) bool {
+		var smallestFittingPlan *assignment.Plan
+		sawFairSharingRejectedFit := false
+		evalPartialPlan := func(nextCounts workload.PodSetsCounts) (assignment.Plan, bool) {
 			initialAssignment := flvAssigner.AssignFlavors(ctx, log, nextCounts)
-			if partialPlan := planner.Plan(ctx, &initialAssignment); partialPlan.CanFit() {
-				// A reduced count may fit only by evicting another victim. Keep
-				// waiting for residual Pods unless it fits without preemption.
-				if assignmentPlan.Assignment.WaitingForResidualTASPods &&
-					partialPlan.Assignment.RepresentativeMode() == flavorassigner.Preempt {
+			partialPlan := planner.Plan(ctx, &initialAssignment)
+			if !partialPlan.CanFit() {
+				return partialPlan, false
+			}
+			// A reduced count may fit only by evicting another victim. Keep
+			// waiting for residual Pods unless it fits without preemption.
+			if assignmentPlan.Assignment.WaitingForResidualTASPods &&
+				partialPlan.Assignment.RepresentativeMode() == flavorassigner.Preempt {
+				return partialPlan, false
+			}
+			return partialPlan, true
+		}
+		fitsFn := func(nextCounts workload.PodSetsCounts) bool {
+			partialPlan, ok := evalPartialPlan(nextCounts)
+			if !ok {
+				return false
+			}
+			if fairsharing.Enabled(s.fairSharing) &&
+				partialPlan.Assignment.RepresentativeMode() == flavorassigner.Fit &&
+				s.preemptor.HasStrongerWaitingSibling(ctx, log, *wl, cq, *partialPlan.Assignment, partialPlan.Assignment.Usage, snap, replaceableWorkloadSlice) {
+				sawFairSharingRejectedFit = true
+				if !mustGrow || countsAboveBaseline(effectivePodSets, nextCounts) {
+					smallestFittingPlan = &partialPlan
+				}
+				return false
+			}
+			bestPartialPlan = &partialPlan
+			return true
+		}
+		reducer := flavorassigner.NewOrderedPodSetReducer(effectivePodSets, fitsFn)
+		if _, found := reducer.Reduce(mustGrow); found {
+			assignmentPlan = *bestPartialPlan
+		} else if smallestFittingPlan != nil {
+			assignmentPlan = *smallestFittingPlan
+		} else if mustGrow && sawFairSharingRejectedFit {
+			// Binary search may skip a growing count when every probed count is
+			// rejected by fair-sharing lookahead. Fall back to a plain reduction
+			// that still enforces mustGrow.
+			plainReducer := flavorassigner.NewOrderedPodSetReducer(effectivePodSets, func(nextCounts workload.PodSetsCounts) bool {
+				partialPlan, ok := evalPartialPlan(nextCounts)
+				if !ok {
 					return false
 				}
 				bestPartialPlan = &partialPlan
 				return true
+			})
+			if _, found := plainReducer.Reduce(mustGrow); found {
+				assignmentPlan = *bestPartialPlan
 			}
-			return false
-		}
-		// Only an admitted predecessor can already be running these PodSets. A predecessor
-		// that only holds quota may still be waiting for admission checks and needs the baseline back.
-		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
-		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), fitsFn)
-		if _, found := reducer.Reduce(mustGrow); found {
-			assignmentPlan = *bestPartialPlan
 		}
 	}
 
@@ -1983,6 +2030,16 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 		assignmentPlan.Assignment.ResolveNoFitReason(cq)
 	}
 	return assignmentPlan, assignmentPlan.Error
+}
+
+func countsAboveBaseline(podSets []kueue.PodSet, counts workload.PodSetsCounts) bool {
+	for i := range podSets {
+		ps := &podSets[i]
+		if counts[ps.Name] > ptr.Deref(ps.MinCount, ps.Count) {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the

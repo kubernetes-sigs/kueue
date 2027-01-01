@@ -29,14 +29,26 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
+
+type fairSharingIteratorOption func(*fairSharingIterator)
+
+func withPreemptionCounterCheck(preemptor *preemption.Preemptor, snapshot *schdcache.Snapshot) fairSharingIteratorOption {
+	return func(f *fairSharingIterator) {
+		f.entryComparer.preemptor = preemptor
+		f.entryComparer.snapshot = snapshot
+	}
+}
 
 // fairSharingIterator orders candidates in a "fair" manner for
 // consideration by scheduling when FairSharing is enabled. See
 // runTournament for description of algorithm.
 type fairSharingIterator struct {
+	ctx context.Context
 	// cqToEntries holds each ClusterQueue's remaining entries in the cycle
 	// (e.g. its second-pass workloads and its head), in compareEntries order.
 	// Slices are non-empty; the first entry is the nominee.
@@ -47,15 +59,21 @@ type fairSharingIterator struct {
 
 // makeFairSharingIterator groups the entries by ClusterQueue, keeping every
 // entry, and orders each group with compareEntries.
-func makeFairSharingIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering) *fairSharingIterator {
+func makeFairSharingIterator(ctx context.Context, entries []entry, workloadOrdering workload.Ordering, opts ...fairSharingIteratorOption) *fairSharingIterator {
 	log := ctrl.LoggerFrom(ctx)
 	f := fairSharingIterator{
+		ctx:         ctx,
 		cqToEntries: make(map[*schdcache.ClusterQueueSnapshot][]*entry, len(entries)),
 		entryComparer: entryComparer{
 			log:              log,
 			workloadOrdering: workloadOrdering,
 		},
 		log: log,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&f)
+		}
 	}
 	for i := range entries {
 		cq := entries[i].clusterQueueSnapshot
@@ -118,7 +136,7 @@ func (f *fairSharingIterator) pop() *entry {
 	log := f.log.WithValues("rootCohort", klog.KRef("", string(root.GetName())))
 
 	log.V(5).Info("Computing DominantResourceShare for tournament")
-	f.entryComparer.computeDRS(root, f.cqToEntries)
+	f.entryComparer.computeDRS(f.ctx, root, f.cqToEntries)
 
 	log.V(5).Info("Running tournament to decide next workload to consider in scheduling cycle")
 	entry := runTournament(root, f.entryComparer, f.cqToEntries)
@@ -204,11 +222,16 @@ type drsKey struct {
 type entryComparer struct {
 	log       logr.Logger
 	drsValues map[drsKey]schdcache.DRS
+	// vulnerableAtCohort records whether nominating a workload at parentCohort
+	// would inflate an enclosing ancestor Cohort into an immediate counter-preemption.
+	vulnerableAtCohort map[drsKey]bool
 	// requestedFRs stores the FlavorResources each workload's
 	// assignment uses. Bounded by the number of ClusterQueues
 	// (one head-of-line workload per CQ), not total workloads.
 	requestedFRs     map[workload.Reference]resources.FlavorResourceQuantities
 	workloadOrdering workload.Ordering
+	preemptor        *preemption.Preemptor
+	snapshot         *schdcache.Snapshot
 }
 
 func (e *entryComparer) less(a, b *entry, parentCohort kueue.CohortReference) bool {
@@ -219,8 +242,10 @@ func (e *entryComparer) less(a, b *entry, parentCohort kueue.CohortReference) bo
 		}
 	}
 
-	aDrs := e.drsValues[drsKey{parentCohort: parentCohort, workloadKey: workload.Key(a.Obj)}]
-	bDrs := e.drsValues[drsKey{parentCohort: parentCohort, workloadKey: workload.Key(b.Obj)}]
+	aKey := drsKey{parentCohort: parentCohort, workloadKey: workload.Key(a.Obj)}
+	bKey := drsKey{parentCohort: parentCohort, workloadKey: workload.Key(b.Obj)}
+	aDrs := e.drsValues[aKey]
+	bDrs := e.drsValues[bKey]
 
 	if features.Enabled(features.FairSharingPrioritizeNonBorrowing) {
 		// 2: Nominal — prefer workloads whose subtree at this
@@ -234,6 +259,14 @@ func (e *entryComparer) less(a, b *entry, parentCohort kueue.CohortReference) bo
 		bBorrowing := bDrs.IsBorrowingOn(e.requestedFRs[workload.Key(b.Obj)])
 		if aBorrowing != bBorrowing {
 			return !aBorrowing
+		}
+	}
+
+	if e.vulnerableAtCohort != nil {
+		aVuln := e.vulnerableAtCohort[aKey]
+		bVuln := e.vulnerableAtCohort[bKey]
+		if aVuln != bVuln {
+			return !aVuln
 		}
 	}
 
@@ -254,7 +287,10 @@ func (e *entryComparer) less(a, b *entry, parentCohort kueue.CohortReference) bo
 	// 5: FIFO
 	aComparisonTimestamp := e.workloadOrdering.GetQueueOrderTimestamp(a.Obj)
 	bComparisonTimestamp := e.workloadOrdering.GetQueueOrderTimestamp(b.Obj)
-	return aComparisonTimestamp.Before(bComparisonTimestamp)
+	if !aComparisonTimestamp.Equal(bComparisonTimestamp) {
+		return aComparisonTimestamp.Before(bComparisonTimestamp)
+	}
+	return workload.Key(a.Obj) < workload.Key(b.Obj)
 }
 
 // computeDRS calculates DominantResourceShare (DRS) for each node
@@ -262,8 +298,12 @@ func (e *entryComparer) less(a, b *entry, parentCohort kueue.CohortReference) bo
 // root-1.  During the tournament, these values are used to compare
 // all children the parentCohort, to select the child with the lowest
 // DRS after admission of its nominated workload.
-func (e *entryComparer) computeDRS(rootCohort *schdcache.CohortSnapshot, cqToEntries map[*schdcache.ClusterQueueSnapshot][]*entry) {
+func (e *entryComparer) computeDRS(ctx context.Context, rootCohort *schdcache.CohortSnapshot, cqToEntries map[*schdcache.ClusterQueueSnapshot][]*entry) {
 	e.drsValues = make(map[drsKey]schdcache.DRS)
+	e.vulnerableAtCohort = nil
+	if features.Enabled(features.FairSharingVerifyFinalTargets) && e.preemptor != nil && e.snapshot != nil && len(rootCohort.ChildCohorts()) > 0 {
+		e.vulnerableAtCohort = make(map[drsKey]bool)
+	}
 	if features.Enabled(features.FairSharingPrioritizeNonBorrowing) {
 		e.requestedFRs = make(map[workload.Reference]resources.FlavorResourceQuantities)
 	}
@@ -299,6 +339,13 @@ func (e *entryComparer) computeDRS(rootCohort *schdcache.CohortSnapshot, cqToEnt
 		}
 
 		revert()
+
+		if e.vulnerableAtCohort != nil {
+			_, replacedSlice := workloadslicing.ReplacedWorkloadSlice(&entry.Info, e.snapshot)
+			for cohortName := range e.preemptor.VulnerableAncestors(ctx, log, entry.Info, cq, entry.assignment, usage, e.snapshot, replacedSlice) {
+				e.vulnerableAtCohort[drsKey{parentCohort: cohortName, workloadKey: wlKey}] = true
+			}
+		}
 	}
 }
 

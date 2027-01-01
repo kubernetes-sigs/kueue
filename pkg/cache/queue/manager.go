@@ -1213,6 +1213,14 @@ func (m *Manager) PendingWorkloadsInfo(cqName kueue.ClusterQueueReference) []*wo
 	return cq.Snapshot()
 }
 
+func (m *Manager) PendingWorkloadsForPreemption(cqName kueue.ClusterQueueReference) ([]*workload.Info, kueue.QueueingStrategy) {
+	cq := m.getClusterQueue(cqName)
+	if cq == nil {
+		return nil, ""
+	}
+	return cq.Snapshot(), cq.QueueingStrategy()
+}
+
 // ClusterQueueFromLocalQueue returns ClusterQueue name and whether it's found,
 // given a QueueKey(namespace/localQueueName) as the parameter
 func (m *Manager) ClusterQueueFromLocalQueue(localQueueKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
