@@ -1724,6 +1724,17 @@ and requeued after the backoff delay.
 Defaults to the value of timeout. Setting to &quot;0s&quot; disables recovery timeout checking.</p>
 </td>
 </tr>
+<tr><td><code>nodeFailureRecoveryGracePeriod</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Duration</code></a>
+</td>
+<td>
+   <p>NodeFailureRecoveryGracePeriod is the time a previously ready non-TAS
+Job can recover after losing readiness before Kueue may requeue it early
+using confirmed local dynamic quota. It must be shorter than the
+recovery timeout. When unset, early recovery is disabled.
+Requires the NonTASNodeFailureRecovery feature gate.</p>
+</td>
+</tr>
 <tr><td><code>unscheduledTimeout</code><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Duration</code></a>
 </td>

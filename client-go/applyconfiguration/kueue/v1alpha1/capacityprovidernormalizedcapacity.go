@@ -21,6 +21,10 @@ package v1alpha1
 // CapacityProviderNormalizedCapacityApplyConfiguration represents a declarative configuration of the CapacityProviderNormalizedCapacity type for use
 // with apply.
 type CapacityProviderNormalizedCapacityApplyConfiguration struct {
+	// nodeListResourceVersion is the opaque resource version of the Node list
+	// used by the built-in local capacity provider to compute these flavors.
+	// An unset value means this capacity has no verifiable Node snapshot.
+	NodeListResourceVersion *string `json:"nodeListResourceVersion,omitempty"`
 	// flavors reports capacity for each flavor and resource.
 	// The list must contain at least one flavor.
 	// It should contain the same flavors as spec.orchestratedFlavors.
@@ -32,6 +36,14 @@ type CapacityProviderNormalizedCapacityApplyConfiguration struct {
 // apply.
 func CapacityProviderNormalizedCapacity() *CapacityProviderNormalizedCapacityApplyConfiguration {
 	return &CapacityProviderNormalizedCapacityApplyConfiguration{}
+}
+
+// WithNodeListResourceVersion sets the NodeListResourceVersion field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NodeListResourceVersion field is set to the value of the last call.
+func (b *CapacityProviderNormalizedCapacityApplyConfiguration) WithNodeListResourceVersion(value string) *CapacityProviderNormalizedCapacityApplyConfiguration {
+	b.NodeListResourceVersion = &value
+	return b
 }
 
 // WithFlavors adds the given value to the Flavors field in the declarative configuration

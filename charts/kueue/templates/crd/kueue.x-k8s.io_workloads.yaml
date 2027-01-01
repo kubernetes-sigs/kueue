@@ -9334,6 +9334,37 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
+                nodeFailureRecovery:
+                  description: |-
+                    nodeFailureRecovery records the node that caused an early eviction
+                    until the scheduler reserves quota for the workload again.
+                  properties:
+                    failedSince:
+                      description: failedSince identifies the Ready transition for this failure.
+                      format: date-time
+                      type: string
+                    nodeName:
+                      description: nodeName identifies the failed node.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    nodeUID:
+                      description: nodeUID identifies the failed node instance.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    recoveryDeadline:
+                      description: |-
+                        recoveryDeadline is the deadline at which the ordinary recovery
+                        timeout would have allowed the workload to requeue.
+                      format: date-time
+                      type: string
+                  required:
+                    - failedSince
+                    - nodeName
+                    - nodeUID
+                    - recoveryDeadline
+                  type: object
                 nominatedClusterNames:
                   description: |-
                     nominatedClusterNames specifies the list of cluster names that have been nominated for scheduling.

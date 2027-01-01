@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -36,6 +37,35 @@ import (
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
+
+func TestEffectiveQuotaUpdatePlanLocalCapacityObservation(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, true)
+	oldObservation := &kueue.LocalCapacityObservation{NodeListResourceVersion: "10"}
+	newObservation := &kueue.LocalCapacityObservation{NodeListResourceVersion: "11"}
+	flavor := utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()
+	oldQuotas := utiltestingapi.MakeEffectiveQuotaStatus().ResourceGroups(utiltestingapi.ResourceGroup(*flavor)).Obj()
+	oldQuotas.LocalCapacityObservation = oldObservation
+	queue := utiltestingapi.MakeClusterQueue("local").ResourceGroup(*flavor).EffectiveQuotaStatus(oldQuotas).Obj()
+	allocations := map[quotaKey]map[string]resource.Quantity{
+		{flavor: "default", resource: corev1.ResourceCPU}: {"ClusterQueue/local": resource.MustParse("8")},
+	}
+
+	plans := planEffectiveQuotasUpdates("dqo", []kueue.ClusterQueue{*queue}, nil, allocations, newObservation)
+	if len(plans) != 1 {
+		t.Fatalf("planned %d updates, want 1", len(plans))
+	}
+	plan := &plans[0]
+	if diff := cmp.Diff(newObservation, plan.final.LocalCapacityObservation); diff != "" {
+		t.Errorf("Final quota observation (-want,+got):\n%s", diff)
+	}
+	renewal := plan.renewableQuotas()
+	if renewal == nil {
+		t.Fatal("expected renewal of the active quota")
+	}
+	if diff := cmp.Diff(oldQuotas, renewal); diff != "" {
+		t.Errorf("Renewal must preserve the existing quota and observation (-want,+got):\n%s", diff)
+	}
+}
 
 func TestDynamicQuotaOrchestratorEffectiveQuotaUpdateOrder(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, true)
