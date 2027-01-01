@@ -51,6 +51,11 @@ type UsageLedgerEntry struct {
 	// LastUpdate anchors the decay clock: when Usage was last decayed,
 	// or when the entry was created.
 	LastUpdate time.Time
+	// LastSample anchors the sampling interval clock: when the LocalQueue
+	// status and metrics were last sampled by LocalQueueReconciler. Keeping
+	// this separate from LastUpdate ensures penalty settlements during
+	// continuous workload admissions do not postpone usage sampling.
+	LastSample time.Time
 	// StatusAccounted records whether the LocalQueue's persisted fair-sharing
 	// status has been folded into this entry; once history is merged, the
 	// entry's existence alone cannot tell.
