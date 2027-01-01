@@ -185,6 +185,24 @@ func TestValidateCreate(t *testing.T) {
 				field.Required(field.NewPath("spec", "rayClusterSpec", "headGroupSpec", "template", "spec", "containers"), "must have at least one container"),
 			}.ToAggregate(),
 		},
+		"invalid unmanaged - head pod has no containers": {
+			job: testingrayutil.MakeJob("job", "ns").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithHeadGroupSpec(rayv1.HeadGroupSpec{}).
+				Obj(),
+			wantErr: field.Required(field.NewPath("spec", "rayClusterSpec", "headGroupSpec", "template", "spec", "containers"), "must have at least one container"),
+		},
+		"unmanaged - head pod has no containers and a submitter template is set": {
+			job: testingrayutil.MakeJob("job", "ns").
+				WithSubmissionMode(rayv1.K8sJobMode).
+				WithHeadGroupSpec(rayv1.HeadGroupSpec{}).
+				WithSubmitterPodTemplate(corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "submitter"}},
+					},
+				}).
+				Obj(),
+		},
 		"invalid unmanaged - local queue default": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			job: testingrayutil.MakeJob("job", "ns").
@@ -1057,7 +1075,6 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
 			cqCache := schdcache.New(cli)
