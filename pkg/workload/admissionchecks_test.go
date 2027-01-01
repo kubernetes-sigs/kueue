@@ -718,3 +718,94 @@ func TestUpdateAdmissionCheckRequeueState(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingOrNotReadyChecksExcept(t *testing.T) {
+	now := time.Now()
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		cq   *kueue.ClusterQueue
+		want []kueue.AdmissionCheckReference
+	}{
+		"no checks and nil cq": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"only excluded check is pending": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "mk", State: kueue.CheckStatePending}).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateReady}).
+				Obj(),
+		},
+		"other check is not ready": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "mk", State: kueue.CheckStatePending}).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+				Obj(),
+			want: []kueue.AdmissionCheckReference{"ac1"},
+		},
+		"missing onFlavors check matching admitted flavor is reported": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "mk", State: kueue.CheckStatePending}).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "default", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("mk").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-default", "default").Obj(),
+				).
+				Obj(),
+			want: []kueue.AdmissionCheckReference{"on-default"},
+		},
+		"missing onFlavors check for another flavor is ignored": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "mk", State: kueue.CheckStatePending}).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "default", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("mk").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-second", "second").Obj(),
+				).
+				Obj(),
+		},
+		"combines pending and missing checks": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "mk", State: kueue.CheckStatePending}).
+				AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateRetry}).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "default", "1").
+						Obj()).
+					Obj(), now).
+				Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("mk").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("ac1").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-default", "default").Obj(),
+				).
+				Obj(),
+			want: []kueue.AdmissionCheckReference{"ac1", "on-default"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, log := utiltesting.ContextWithLog(t)
+			got := MissingOrNotReadyChecksExcept(log, tc.wl, tc.cq, "mk")
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}

@@ -821,7 +821,11 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		reportErr = fmt.Errorf("syncing quota reservation failures: %w", err)
 	}
 
-	if err := w.nominateAndSynchronizeWorkers(ctx, group); err != nil {
+	retryAfter, err := w.nominateAndSynchronizeWorkers(ctx, group)
+	if retryAfter > 0 && (requeueAfterSynchronize == 0 || retryAfter < requeueAfterSynchronize) {
+		requeueAfterSynchronize = retryAfter
+	}
+	if err != nil {
 		return reconcile.Result{}, errors.Join(resetErr, reportErr, err)
 	}
 	return reconcile.Result{RequeueAfter: requeueAfterSynchronize}, errors.Join(resetErr, reportErr)
@@ -1402,19 +1406,37 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, 
 	return errors.Join(errs...)
 }
 
-func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group *wlGroup) error {
+func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group *wlGroup) (time.Duration, error) {
 	log := ctrl.LoggerFrom(ctx).WithValues("op", "nominateAndSynchronizeWorkers")
 	log.V(3).Info("Nominate and Synchronize Worker Clusters")
 
-	componentWorkloads, err := listComponentWorkloads(ctx, w.client, group.local)
-	if err != nil {
-		return err
+	var cq *kueue.ClusterQueue
+	if cqName := admittedClusterQueue(group.local); cqName != "" {
+		cq = &kueue.ClusterQueue{}
+		if err := w.client.Get(ctx, client.ObjectKey{Name: string(cqName)}, cq); err != nil {
+			return 0, fmt.Errorf("getting ClusterQueue %q: %w", cqName, err)
+		}
 	}
 
 	// check nonMK AdmissionChecks are Ready before nominating clusters, to avoid nominating clusters for workloads that are not fully admitted yet.
-	if ready, ac := allNonMKAdmissionChecksReady(group.local, group.acName); !ready {
-		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", ac)
-		return nil
+	if notReady := workload.MissingOrNotReadyChecksExcept(log, group.local, cq, group.acName); len(notReady) > 0 {
+		log.V(3).Info("Waiting for all non-MultiKueue admission checks to be ready before nominating clusters", "admissionCheck", notReady)
+		// A ClusterQueue update can remove a missing check without a Workload event.
+		for _, name := range notReady {
+			if admissioncheck.FindAdmissionCheck(group.local.Status.AdmissionChecks, name) == nil {
+				return syncDeferredRequeueAfter, nil
+			}
+		}
+		return 0, nil
+	}
+	return 0, w.nominateReadyWorkload(ctx, group)
+}
+
+func (w *wlReconciler) nominateReadyWorkload(ctx context.Context, group *wlGroup) error {
+	log := ctrl.LoggerFrom(ctx).WithValues("op", "nominateAndSynchronizeWorkers")
+	componentWorkloads, err := listComponentWorkloads(ctx, w.client, group.local)
+	if err != nil {
+		return err
 	}
 
 	if group.jobHasMultipleWorkloads() && componentWorkloads != nil {
@@ -2055,17 +2077,4 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 	}
 
 	return remoteWl
-}
-
-func allNonMKAdmissionChecksReady(wl *kueue.Workload, mkACName kueue.AdmissionCheckReference) (bool, []kueue.AdmissionCheckReference) {
-	var notReady []kueue.AdmissionCheckReference
-	for _, ac := range wl.Status.AdmissionChecks {
-		if ac.Name == mkACName {
-			continue
-		}
-		if ac.State != kueue.CheckStateReady {
-			notReady = append(notReady, ac.Name)
-		}
-	}
-	return len(notReady) == 0, notReady
 }

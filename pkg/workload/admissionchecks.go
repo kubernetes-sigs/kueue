@@ -17,6 +17,7 @@ limitations under the License.
 package workload
 
 import (
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -134,6 +135,35 @@ func HasAllChecksReady(wl *kueue.Workload) bool {
 		}
 	}
 	return true
+}
+
+// MissingOrNotReadyChecksExcept returns the names of admission checks that are not Ready
+// on wl, excluding excludedCheck. When cq is non-nil, any check required by
+// AdmissionChecksForWorkload that is not yet present in wl.Status.AdmissionChecks
+// is also included.
+func MissingOrNotReadyChecksExcept(log logr.Logger, wl *kueue.Workload, cq *kueue.ClusterQueue, excludedCheck kueue.AdmissionCheckReference) []kueue.AdmissionCheckReference {
+	var notReady []kueue.AdmissionCheckReference
+	present := sets.New[kueue.AdmissionCheckReference]()
+	for i := range wl.Status.AdmissionChecks {
+		ac := &wl.Status.AdmissionChecks[i]
+		present.Insert(ac.Name)
+		if ac.Name == excludedCheck {
+			continue
+		}
+		if ac.State != kueue.CheckStateReady {
+			notReady = append(notReady, ac.Name)
+		}
+	}
+	if cq != nil {
+		for acName := range AdmissionChecksForWorkload(log, wl, cq) {
+			if acName == excludedCheck || present.Has(acName) {
+				continue
+			}
+			notReady = append(notReady, acName)
+		}
+	}
+	slices.Sort(notReady)
+	return notReady
 }
 
 // HasAllRequiredChecks returns true if all the relevant checks are present in the workload.

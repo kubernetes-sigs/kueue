@@ -4423,6 +4423,7 @@ func TestWlReconcile(t *testing.T) {
 				managerBuilder = managerBuilder.WithStatusSubresource(utilslices.Map(tc.managersWorkloads, func(w *kueue.Workload) client.Object { return w })...)
 				managerBuilder = managerBuilder.WithStatusSubresource(utilslices.Map(tc.managersJobs, func(w *batchv1.Job) client.Object { return w })...)
 				managerBuilder = managerBuilder.WithObjects(
+					utiltestingapi.MakeClusterQueue("q1").Obj(),
 					utiltestingapi.MakeMultiKueueConfig("config1").Clusters(workerClusters...).Obj(),
 					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
@@ -4907,6 +4908,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				WithLists(&kueue.WorkloadList{Items: []kueue.Workload{tc.managersWorkload}}, &batchv1.JobList{Items: []batchv1.Job{*baseJob.DeepCopy()}}).
 				WithStatusSubresource(&tc.managersWorkload).
 				WithObjects(
+					utiltestingapi.MakeClusterQueue("q1").Obj(),
 					utiltestingapi.MakeMultiKueueConfig("config1").Clusters("worker1").Obj(),
 					utiltestingapi.MakeAdmissionCheck("ac1").ControllerName(kueue.MultiKueueControllerName).
 						Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config1").
@@ -5971,10 +5973,15 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 		unavailableClusters       []string
 		nominatedWorkers          []string
 		localClusterName          *string
+		admission                 *kueue.Admission
+		admissionChecks           []kueue.AdmissionCheckState
+		clusterQueue              *kueue.ClusterQueue
 		cond                      *metav1.Condition
 		createErr                 error
 		wantCreated               []string
 		wantErr                   bool
+		wantErrIsNotFound         bool
+		wantRetryAfter            time.Duration
 		wantNominatedClusterNames []string // if non-nil, asserts NominatedClusterNames after reconcile
 	}{
 		"AllClusters: clone to all remotes, nominates all": {
@@ -6042,6 +6049,87 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 			wantErr:                   true,
 			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]},
 		},
+		"AllClusters: waits when onFlavors admission check for admitted flavor is missing from workload": {
+			wantRetryAfter: syncDeferredRequeueAfter,
+			dispatcherMode: config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:        map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
+			admission: utiltestingapi.MakeAdmission("cq1").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment("cpu", "default", "1").
+					Obj()).
+				Obj(),
+			admissionChecks: []kueue.AdmissionCheckState{
+				{Name: "ac1", State: kueue.CheckStatePending},
+			},
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq1").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("ac1").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-default", "default").Obj(),
+				).
+				Obj(),
+			wantCreated:               nil,
+			wantNominatedClusterNames: []string{},
+		},
+		"AllClusters: nominates when onFlavors admission check for admitted flavor is Ready": {
+			dispatcherMode: config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:        map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
+			admission: utiltestingapi.MakeAdmission("cq1").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment("cpu", "default", "1").
+					Obj()).
+				Obj(),
+			admissionChecks: []kueue.AdmissionCheckState{
+				{Name: "ac1", State: kueue.CheckStatePending},
+				{Name: "on-default", State: kueue.CheckStateReady},
+			},
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq1").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("ac1").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-default", "default").Obj(),
+				).
+				Obj(),
+			wantCreated:               []string{remoteNames[0], remoteNames[1]},
+			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]},
+		},
+		"AllClusters: nominates when missing onFlavors admission check is for a different flavor": {
+			dispatcherMode: config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:        map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
+			admission: utiltestingapi.MakeAdmission("cq1").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment("cpu", "default", "1").
+					Obj()).
+				Obj(),
+			admissionChecks: []kueue.AdmissionCheckState{
+				{Name: "ac1", State: kueue.CheckStatePending},
+			},
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq1").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj(), *utiltestingapi.MakeFlavorQuotas("second").Obj()).
+				AdmissionCheckStrategy(
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("ac1").Obj(),
+					*utiltestingapi.MakeAdmissionCheckStrategyRule("on-second", "second").Obj(),
+				).
+				Obj(),
+			wantCreated:               []string{remoteNames[0], remoteNames[1]},
+			wantNominatedClusterNames: []string{remoteNames[0], remoteNames[1]},
+		},
+		"AllClusters: returns NotFound error when admitted ClusterQueue is missing": {
+			dispatcherMode: config.MultiKueueDispatcherModeAllAtOnce,
+			remotes:        map[string]*kueue.Workload{remoteNames[0]: nil, remoteNames[1]: nil},
+			admission: utiltestingapi.MakeAdmission("missing-cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment("cpu", "default", "1").
+					Obj()).
+				Obj(),
+			admissionChecks: []kueue.AdmissionCheckState{
+				{Name: "ac1", State: kueue.CheckStatePending},
+			},
+			wantErr:                   true,
+			wantErrIsNotFound:         true,
+			wantCreated:               nil,
+			wantNominatedClusterNames: []string{},
+		},
 	}
 
 	for name, tt := range tests {
@@ -6052,6 +6140,8 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 				Name: "wl", Namespace: "ns",
 				Status: kueue.WorkloadStatus{
 					Conditions:            make([]metav1.Condition, 0, 1),
+					Admission:             tt.admission,
+					AdmissionChecks:       tt.admissionChecks,
 					NominatedClusterNames: tt.nominatedWorkers,
 					ClusterName:           tt.localClusterName,
 				},
@@ -6068,6 +6158,9 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 				}
 			}
 			objs := []client.Object{local}
+			if tt.clusterQueue != nil {
+				objs = append(objs, tt.clusterQueue)
+			}
 			wlClientBuilder := utiltesting.NewClientBuilder().WithObjects(objs...).WithStatusSubresource(objs...)
 
 			remoteClientBuilders := make(map[string]*fake.ClientBuilder, len(tt.remotes))
@@ -6102,9 +6195,15 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			err := wlRec.nominateAndSynchronizeWorkers(ctx, group)
+			retryAfter, err := wlRec.nominateAndSynchronizeWorkers(ctx, group)
+			if retryAfter != tt.wantRetryAfter {
+				t.Errorf("retry after = %v, want %v", retryAfter, tt.wantRetryAfter)
+			}
 			if (err != nil) != tt.wantErr {
 				t.Errorf("expected error: %v, got: %v", tt.wantErr, err)
+			}
+			if tt.wantErrIsNotFound && !apierrors.IsNotFound(err) {
+				t.Errorf("expected NotFound error, got: %v", err)
 			}
 
 			var gotCreated []string
@@ -6115,7 +6214,7 @@ func TestNominateAndSynchronizeWorkers_MoreCases(t *testing.T) {
 				t.Errorf("unexpected created remotes (-want/+got):\n%s", diff)
 			}
 			if tt.wantNominatedClusterNames != nil {
-				if diff := cmp.Diff(tt.wantNominatedClusterNames, local.Status.NominatedClusterNames); diff != "" {
+				if diff := cmp.Diff(tt.wantNominatedClusterNames, local.Status.NominatedClusterNames, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("unexpected NominatedClusterNames (-want/+got):\n%s", diff)
 				}
 			}
