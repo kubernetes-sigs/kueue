@@ -150,6 +150,9 @@ by running the SparkApplication as an [elastic workload](/docs/concepts/elastic_
        kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"
    ```
 
+   To also let Kueue start the SparkApplication with fewer executors than initially requested, set
+   `kueue.x-k8s.io/partial-scale-up-podset-min-start-count` on the executor pod template.
+
 Kueue then admits the executors that the Spark driver adds or removes while the driver keeps running:
 
 - Kueue adds the `kueue.x-k8s.io/elastic-job` scheduling gate to the executor Pod template, so the executors
@@ -166,9 +169,12 @@ Kueue then admits the executors that the Spark driver adds or removes while the 
 - By default, each Workload slice is admitted atomically: its new executors stay gated until all of them fit
   in the quota. The driver creates executors one by one, so a larger scale-up may be admitted in several slices.
   With the `partial` scale-up strategy, Kueue admits as many new executors as fit and removes the scheduling gate
-  from those only. The rest stay gated until more quota is available. The first admission is all-or-nothing,
-  as for other elastic jobs: the SparkApplication stays suspended, without holding quota, until all its
-  initial executors fit.
+  from those only. The rest stay gated until more quota is available.
+  The first admission and the readmission after eviction are all-or-nothing, as for other elastic jobs.
+  The SparkApplication stays suspended, without holding quota, until all its initial executors fit.
+  With the `partial` strategy and `kueue.x-k8s.io/partial-scale-up-podset-min-start-count` on the
+  executor pod template, Kueue may start it with as few executors as the annotation value, capped at
+  the requested executor count.
 
 Dynamic allocation with Kueue has the following limitations:
 
