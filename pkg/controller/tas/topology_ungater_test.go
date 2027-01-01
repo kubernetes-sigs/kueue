@@ -5558,14 +5558,14 @@ func TestUngatePodsNodeNameAffinity(t *testing.T) {
 		nodeLabels     map[string]string
 		wantPod        *testingpod.PodWrapper
 	}{
-		"feature disabled": {
+		"affinity is not added when the feature is disabled": {
 			disableFeature: true,
 			nodes:          []client.Object{node.Obj()},
 			pod:            basePod.Clone(),
 			nodeLabels:     map[string]string{corev1.LabelHostname: "node-a"},
 			wantPod:        assignedPod.Clone(),
 		},
-		"no affinity": {
+		"affinity is added to a Pod without one": {
 			nodes:      []client.Object{node.Obj()},
 			pod:        basePod.Clone(),
 			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
@@ -5597,19 +5597,19 @@ func TestUngatePodsNodeNameAffinity(t *testing.T) {
 				{},
 			}),
 		},
-		"assignment above the hostname level": {
+		"affinity is not added when the assignment is above the hostname level": {
 			nodes:      []client.Object{node.Obj()},
 			pod:        basePod.Clone(),
 			nodeLabels: map[string]string{tasRackLabel: "rack-a"},
 			wantPod:    basePod.Clone().NodeSelector(tasRackLabel, "rack-a"),
 		},
-		"hostname differs from the Node name": {
+		"affinity is not added when the hostname differs from the Node name": {
 			nodes:      []client.Object{testingnode.MakeNode("other").Label(corev1.LabelHostname, "node-a").Obj()},
 			pod:        basePod.Clone(),
 			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
 			wantPod:    assignedPod.Clone(),
 		},
-		"hostname is shared by two Nodes": {
+		"affinity is not added when two Nodes share the hostname": {
 			nodes: []client.Object{
 				node.Obj(),
 				testingnode.MakeNode("other").Label(corev1.LabelHostname, "node-a").Obj(),
@@ -5618,7 +5618,7 @@ func TestUngatePodsNodeNameAffinity(t *testing.T) {
 			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
 			wantPod:    assignedPod.Clone(),
 		},
-		"Node not found": {
+		"affinity is not added when the Node is not found": {
 			pod:        basePod.Clone(),
 			nodeLabels: map[string]string{corev1.LabelHostname: "node-a"},
 			wantPod:    assignedPod.Clone(),
