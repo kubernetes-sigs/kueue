@@ -57,7 +57,6 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
-	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -2433,15 +2432,11 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			if candidateName == prevWl.Name {
 				extra = disambiguateProbeExtra(extra, prevWl)
 			} else {
-				var existingWorkloads kueue.WorkloadList
-				if err := c.List(ctx, &existingWorkloads, client.InNamespace(object.GetNamespace()), indexer.OwnerReferenceIndexFieldMatcher(job.GVK(), object.GetName())); err != nil {
+				err := c.Get(ctx, types.NamespacedName{Namespace: object.GetNamespace(), Name: candidateName}, &kueue.Workload{})
+				if err == nil {
+					extra = disambiguateProbeExtra(extra, prevWl)
+				} else if !apierrors.IsNotFound(err) {
 					return "", err
-				}
-				for i := range existingWorkloads.Items {
-					if existingWorkloads.Items[i].Name == candidateName {
-						extra = disambiguateProbeExtra(extra, prevWl)
-						break
-					}
 				}
 			}
 		}

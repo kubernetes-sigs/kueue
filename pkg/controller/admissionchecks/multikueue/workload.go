@@ -1932,10 +1932,10 @@ func needsDelayedTopologyUpdate(local, remote *kueue.Workload) bool {
 func (w *wlReconciler) syncAdmittingRemoteState(ctx context.Context, group *wlGroup, admittingRemote string, acs *kueue.AdmissionCheckState) error {
 	remoteWl := group.remotes[admittingRemote]
 	needsTopologyUpdate := needsDelayedTopologyUpdate(group.local, remoteWl)
-	needsPartialGrantUpdate := needsPartialGrantReconciliation(group.local, remoteWl)
 	wasReady := acs.State == kueue.CheckStateReady
 	needsACUpdate := acs.State == kueue.CheckStatePending ||
 		(wasReady && ptr.Deref(group.local.Status.ClusterName, "") != admittingRemote)
+	needsPartialGrantUpdate := (wasReady || needsACUpdate) && needsPartialGrantReconciliation(group.local, remoteWl)
 
 	if !needsTopologyUpdate && !needsPartialGrantUpdate && !needsACUpdate {
 		return nil
@@ -2085,17 +2085,18 @@ func hasOversizedRemoteGrant(local, remote *kueue.Workload) bool {
 		return false
 	}
 
-	// Compare against the manager's stored admission counts rather than
-	// spec-capped counts so an ordinary in-place elastic scale-down on the
-	// manager spec is not mistaken for an oversized remote admission.
+	// Compare stored admission counts on both sides rather than spec-capped
+	// counts so an ordinary in-place elastic scale-down is not mistaken for
+	// grant divergence, while an oversized remote admission is still caught
+	// even if the remote spec was scaled down.
 	localStored := storedPodSetAssignmentCounts(local)
-	remoteGranted := workload.ExtractGrantedPodSetCounts(remote)
+	remoteStored := storedPodSetAssignmentCounts(remote)
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
 		localCount, ok := localStored[remotePSA.Name]
 		if !ok {
 			continue
 		}
-		if remoteGranted[remotePSA.Name] > localCount {
+		if remoteStored[remotePSA.Name] > localCount {
 			return true
 		}
 	}
@@ -2108,12 +2109,12 @@ func needsPartialGrantReconciliation(local, remote *kueue.Workload) bool {
 	}
 
 	localStored := storedPodSetAssignmentCounts(local)
-	remoteGranted := workload.ExtractGrantedPodSetCounts(remote)
+	remoteStored := storedPodSetAssignmentCounts(remote)
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
 		if findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name) == nil {
 			continue
 		}
-		if remoteGranted[remotePSA.Name] < localStored[remotePSA.Name] {
+		if remoteStored[remotePSA.Name] < localStored[remotePSA.Name] {
 			return true
 		}
 	}
@@ -2125,11 +2126,12 @@ func reconcilePartialAdmissionGrants(local, remote *kueue.Workload) {
 		return
 	}
 
-	// Divide stored ResourceUsage by the stored PodSetAssignment count (not
-	// the spec-capped count) so per-pod usage stays accurate even if the
-	// manager spec was scaled down in place.
+	// Compare and scale using stored PodSetAssignment counts (not spec-capped
+	// counts) so normal in-place elastic scale-downs leave local admission
+	// untouched and per-pod usage stays accurate when reconciling a smaller
+	// remote grant.
 	localStored := storedPodSetAssignmentCounts(local)
-	remoteGranted := workload.ExtractGrantedPodSetCounts(remote)
+	remoteStored := storedPodSetAssignmentCounts(remote)
 	formatter := resources.NewResourceFormatter()
 	for _, remotePSA := range remote.Status.Admission.PodSetAssignments {
 		localPSA := findPodSetAssignment(local.Status.Admission.PodSetAssignments, remotePSA.Name)
@@ -2137,7 +2139,7 @@ func reconcilePartialAdmissionGrants(local, remote *kueue.Workload) {
 			continue
 		}
 		localCount := localStored[remotePSA.Name]
-		remoteCount := remoteGranted[remotePSA.Name]
+		remoteCount := remoteStored[remotePSA.Name]
 		if remoteCount >= localCount {
 			continue
 		}

@@ -4564,7 +4564,7 @@ func TestWlReconcile(t *testing.T) {
 			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
 			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 6, "1500m").Obj()},
-			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 3, "750m", true).Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(3, 1, 6, "1500m", true).Obj()},
 			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 6, "1500m").Obj()},
 			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
@@ -4580,6 +4580,39 @@ func TestWlReconcile(t *testing.T) {
 			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(3, 1, true, 2, "500m").Obj()},
 			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+		},
+		"partial scale-up reconciles zero remote grant and zeroes manager resource usage": {
+			compareAdmission:      true,
+			featureGates:          partialScaleUpGates(true),
+			reconcileFor:          "wl1",
+			managersWorkloads:     []kueue.Workload{*makeElasticManagerWL(6, 0, 6, "1500m", false).Obj()},
+			managersJobs:          []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads:      []kueue.Workload{*makeElasticWorkerWL(6, 0, true, 0, "0").Obj()},
+			wantManagersWorkloads: []kueue.Workload{*makeElasticManagerWL(6, 0, 0, "0", true).Obj()},
+			wantManagersJobs:      []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads:  []kueue.Workload{*makeElasticWorkerWL(6, 0, true, 0, "0").Obj()},
+			wantWorker1Jobs:       []batchv1.Job{worker1SyncedJob},
+			wantEvents:            []utiltesting.EventRecord{worker1AdmittedEvent},
+		},
+		"partial scale-up skips grant reconciliation when admission check is Retry": {
+			compareAdmission: true,
+			featureGates:     partialScaleUpGates(true),
+			reconcileFor:     "wl1",
+			managersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
+					AdmissionChecks(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateRetry}).
+					Obj(),
+			},
+			managersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			worker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantManagersWorkloads: []kueue.Workload{
+				*makeElasticManagerWL(6, 1, 6, "1500m", false).
+					AdmissionChecks(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateRetry}).
+					Obj(),
+			},
+			wantManagersJobs:     []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantWorker1Workloads: []kueue.Workload{*makeElasticWorkerWL(6, 1, true, 2, "500m").Obj()},
+			wantWorker1Jobs:      []batchv1.Job{worker1SyncedJob},
 		},
 	}
 

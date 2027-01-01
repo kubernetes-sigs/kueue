@@ -2665,7 +2665,7 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 	admissionPath := field.NewPath("status", "admission")
 	now := time.Now().Truncate(time.Second)
 
-	makeWL := func(elastic, setMinCount bool, clusterName string, nominated []string, count int32, cpuMilli int64) *kueue.Workload {
+	makeWL := func(elastic, setMinCount bool, clusterName *string, nominated []string, count int32, cpuMilli int64) *kueue.Workload {
 		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6)
 		if setMinCount {
 			ps = ps.SetMinimumCount(1)
@@ -2685,8 +2685,8 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 		if elastic {
 			b = b.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 		}
-		if clusterName != "" {
-			b = b.ClusterName(clusterName)
+		if clusterName != nil {
+			b = b.ClusterName(*clusterName)
 		}
 		if len(nominated) > 0 {
 			b = b.NominatedClusterNames(nominated...)
@@ -2695,31 +2695,53 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		gateEnabled bool
-		elastic     bool
-		setMinCount bool
-		clusterName string
-		oldCount    int32
-		oldMilli    int64
-		newCount    int32
-		newMilli    int64
-		wantErr     field.ErrorList
+		gateEnabled    bool
+		elastic        bool
+		setMinCount    bool
+		oldClusterName *string
+		clusterName    *string
+		oldCount       int32
+		oldMilli       int64
+		newCount       int32
+		newMilli       int64
+		wantErr        field.ErrorList
 	}{
 		"proportional decrease on admitting MultiKueue elastic workload is allowed": {
 			gateEnabled: true,
 			elastic:     true,
 			setMinCount: true,
-			clusterName: "worker1",
+			clusterName: new("worker1"),
 			oldCount:    6,
 			oldMilli:    1500,
 			newCount:    2,
 			newMilli:    500,
 		},
+		"proportional decrease to zero on admitting MultiKueue elastic workload is allowed": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new("worker1"),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    0,
+			newMilli:    0,
+		},
+		"proportional decrease on already-ready MultiKueue elastic workload is allowed": {
+			gateEnabled:    true,
+			elastic:        true,
+			setMinCount:    true,
+			oldClusterName: new("worker1"),
+			clusterName:    new("worker1"),
+			oldCount:       6,
+			oldMilli:       1500,
+			newCount:       2,
+			newMilli:       500,
+		},
 		"non-proportional decrease is rejected": {
 			gateEnabled: true,
 			elastic:     true,
 			setMinCount: true,
-			clusterName: "worker1",
+			clusterName: new("worker1"),
 			oldCount:    6,
 			oldMilli:    1500,
 			newCount:    2,
@@ -2730,7 +2752,7 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 			gateEnabled: true,
 			elastic:     true,
 			setMinCount: true,
-			clusterName: "worker1",
+			clusterName: new("worker1"),
 			oldCount:    2,
 			oldMilli:    500,
 			newCount:    4,
@@ -2741,18 +2763,32 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 			gateEnabled: true,
 			elastic:     true,
 			setMinCount: true,
-			clusterName: "",
+			clusterName: nil,
 			oldCount:    6,
 			oldMilli:    1500,
 			newCount:    2,
 			newMilli:    500,
 			wantErr:     field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
+		"rejected when ClusterName is empty string": {
+			gateEnabled: true,
+			elastic:     true,
+			setMinCount: true,
+			clusterName: new(""),
+			oldCount:    6,
+			oldMilli:    1500,
+			newCount:    2,
+			newMilli:    500,
+			wantErr: field.ErrorList{
+				field.Invalid(admissionPath, nil, ""),
+				field.Invalid(field.NewPath("status", "clusterName"), nil, ""),
+			},
+		},
 		"rejected when partial scale-up feature gate is off": {
 			gateEnabled: false,
 			elastic:     true,
 			setMinCount: false,
-			clusterName: "worker1",
+			clusterName: new("worker1"),
 			oldCount:    6,
 			oldMilli:    1500,
 			newCount:    2,
@@ -2763,7 +2799,7 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 			gateEnabled: true,
 			elastic:     false,
 			setMinCount: true,
-			clusterName: "worker1",
+			clusterName: new("worker1"),
 			oldCount:    6,
 			oldMilli:    1500,
 			newCount:    2,
@@ -2779,10 +2815,10 @@ func TestValidateWorkloadUpdateMultiKueuePartialScaleUp(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, false)
 
 			var nominated []string
-			if tc.clusterName != "" {
-				nominated = []string{tc.clusterName}
+			if tc.oldClusterName == nil && tc.clusterName != nil && *tc.clusterName != "" {
+				nominated = []string{*tc.clusterName}
 			}
-			before := makeWL(tc.elastic, tc.setMinCount, "", nominated, tc.oldCount, tc.oldMilli)
+			before := makeWL(tc.elastic, tc.setMinCount, tc.oldClusterName, nominated, tc.oldCount, tc.oldMilli)
 			after := makeWL(tc.elastic, tc.setMinCount, tc.clusterName, nil, tc.newCount, tc.newMilli)
 
 			errList := ValidateWorkloadUpdate(after, before)

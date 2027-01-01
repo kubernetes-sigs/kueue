@@ -506,7 +506,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
 		partialPreemptionEnabled := features.Enabled(features.PartialPreemption)
 		allowMultiKueuePartialGrantShrink := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 			workloadslicing.IsElasticWorkload(newObj) &&
-			newObj.Status.ClusterName != nil
+			workload.ClusterName(newObj) != ""
 		var oldSpecCounts workload.PodSetsCounts
 		if allowMultiKueuePartialGrantShrink {
 			oldSpecCounts = workload.ExtractPodSetCountsFromWorkload(oldObj)

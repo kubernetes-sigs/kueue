@@ -1817,6 +1817,62 @@ func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
 				Priority(50).
 				Obj(),
 		},
+		"partial admission grant shrinks on quota-reserved workload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			oldWl: reserved.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(6).Obj(),
+				).Obj(), now).
+				Obj(),
+			newWl: reserved.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"partial admission grant shrinks on admitted workload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			oldWl: admitted.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(6).Obj(),
+				).Obj(), now).
+				Obj(),
+			newWl: admitted.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"partial admission grant shrinks with ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			oldWl: reserved.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(6).Obj(),
+				).Obj(), now).
+				Obj(),
+			newWl: reserved.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
