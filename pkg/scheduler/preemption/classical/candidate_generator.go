@@ -45,12 +45,11 @@ type CandidateIterator interface {
 }
 
 type candidateIterator struct {
-	candidates []*candidateElem
-	// borrowCandidates holds the order used by the borrowing pass when
-	// AdmissionFairSharing is enabled. A nil value means the borrowing pass uses
-	// the same order as candidates.
-	borrowCandidates                  []*candidateElem
-	runIndex                          int
+	// groups holds the candidates in the order in which the groups are consumed.
+	// The output of a group is the ordered merge of its queues.
+	groups                            [][]*candidateQueue
+	groupIndex                        int
+	cmp                               func(a, b *candidateElem) int
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
@@ -64,6 +63,12 @@ func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
 
 func (c *candidateIterator) NoCandidateForHierarchicalReclaim() bool {
 	return c.noCandidateForHierarchicalReclaim
+}
+
+// candidateQueue is a sorted list of candidates with a forward cursor.
+type candidateQueue struct {
+	candidates []*candidateElem
+	idx        int
 }
 
 type candidateElem struct {
@@ -129,120 +134,101 @@ func newCandidateIterator(
 	cmp := func(a, b *candidateElem) int {
 		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, preemptorCQ, now)
 	}
-	sortCandidates := func(candidates []*candidateElem) []*candidateElem {
-		return sortCandidateGroup(candidates, enabledAfs, cmp)
-	}
 
 	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
 	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
 
-	candidates := evictedFirst(
-		sortCandidates(hierarchyCandidates),
-		sortCandidates(priorityCandidates),
-		sortCandidates(sameQueueCandidates),
-	)
-	var borrowCandidates []*candidateElem
-	if enabledAfs {
-		// Only priorityCandidates can be ReclaimWithoutBorrowing: same-CQ
-		// candidates are WithinCQ and hierarchy candidates are
-		// HierarchicalReclaim. The cache-backed iterator skips them before
-		// comparing the heads of the per-ClusterQueue buckets, so do the same
-		// here, otherwise an ineligible head hides the next eligible candidate
-		// of its ClusterQueue during the merge. Most cycles have no such
-		// candidate, so avoid building a second order unless one is present.
-		borrowPriorityCandidates := slices.DeleteFunc(slices.Clone(priorityCandidates), func(c *candidateElem) bool {
-			return c.preemptionVariant == ReclaimWithoutBorrowing
-		})
-		if len(borrowPriorityCandidates) != len(priorityCandidates) {
-			borrowCandidates = evictedFirst(
-				hierarchyCandidates,
-				sortCandidates(borrowPriorityCandidates),
-				sameQueueCandidates,
-			)
-		}
+	// All evicted candidates come first, in the same order of categories.
+	var evicted, nonEvicted [][]*candidateQueue
+	for _, candidates := range [][]*candidateElem{hierarchyCandidates, priorityCandidates, sameQueueCandidates} {
+		evictedQueues, nonEvictedQueues := buildCandidateQueues(candidates, enabledAfs, cmp)
+		evicted = append(evicted, evictedQueues)
+		nonEvicted = append(nonEvicted, nonEvictedQueues)
 	}
 
 	return &candidateIterator{
-		runIndex:                          0,
+		groups:                            append(evicted, nonEvicted...),
+		cmp:                               cmp,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
-		candidates:                        candidates,
-		borrowCandidates:                  borrowCandidates,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
 	}
 }
 
-// evictedFirst concatenates the groups with all evicted candidates first,
-// preserving the relative order of the groups within each part.
-func evictedFirst(groups ...[]*candidateElem) []*candidateElem {
-	var evicted, nonEvicted []*candidateElem
-	for _, group := range groups {
-		evictedPrefix, rest := splitEvicted(group)
-		evicted = append(evicted, evictedPrefix...)
-		nonEvicted = append(nonEvicted, rest...)
-	}
-	return append(evicted, nonEvicted...)
-}
-
-// sortCandidateGroup orders one group of candidates for a single iterator pass.
+// buildCandidateQueues sorts one category of candidates and splits it into the
+// queues of its evicted and of its non-evicted group.
 // With AdmissionFairSharing the comparator is not transitive across
-// ClusterQueues, so the candidates are merged per ClusterQueue instead of being
-// sorted as one flat list. Otherwise a plain sort is enough.
-func sortCandidateGroup(candidates []*candidateElem, enabledAfs bool, cmp func(a, b *candidateElem) int) []*candidateElem {
+// ClusterQueues, so every ClusterQueue gets its own queue.
+// Otherwise one queue is enough.
+func buildCandidateQueues(candidates []*candidateElem, enabledAfs bool, cmp func(a, b *candidateElem) int) (evicted, nonEvicted []*candidateQueue) {
+	lists := [][]*candidateElem{candidates}
 	if enabledAfs {
-		sortPerClusterQueue(candidates, cmp)
-		return candidates
+		lists = splitPerClusterQueue(candidates)
 	}
-	slices.SortFunc(candidates, cmp)
-	return candidates
+	for _, list := range lists {
+		slices.SortFunc(list, cmp)
+		evictedPrefix, rest := splitEvicted(list)
+		if len(evictedPrefix) > 0 {
+			evicted = append(evicted, &candidateQueue{candidates: evictedPrefix})
+		}
+		if len(rest) > 0 {
+			nonEvicted = append(nonEvicted, &candidateQueue{candidates: rest})
+		}
+	}
+	return evicted, nonEvicted
 }
 
-// sortPerClusterQueue orders candidates across ClusterQueues while keeping the
-// LocalQueue usage ordering within each of them. ClusterQueue names break ties
-// between heads, so the merge is independent of map iteration order.
-func sortPerClusterQueue(candidates []*candidateElem, cmp func(a, b *candidateElem) int) {
+// splitPerClusterQueue groups the candidates by ClusterQueue.
+// The lists are ordered by ClusterQueue name, so the merge is independent of map
+// iteration order.
+func splitPerClusterQueue(candidates []*candidateElem) [][]*candidateElem {
 	byCQ := make(map[kueue.ClusterQueueReference][]*candidateElem, len(candidates))
 	for _, candidate := range candidates {
 		byCQ[candidate.wl.ClusterQueue] = append(byCQ[candidate.wl.ClusterQueue], candidate)
 	}
-	queues := make([][]*candidateElem, 0, len(byCQ))
+	lists := make([][]*candidateElem, 0, len(byCQ))
 	for _, cq := range slices.Sorted(maps.Keys(byCQ)) {
-		slices.SortFunc(byCQ[cq], cmp)
-		queues = append(queues, byCQ[cq])
+		lists = append(lists, byCQ[cq])
 	}
-	for i := range candidates {
-		best := 0
-		for j := range queues {
-			if cmp(queues[j][0], queues[best][0]) < 0 {
-				best = j
-			}
+	return lists
+}
+
+// popFirst removes and returns the first valid candidate across the queues, or
+// nil if there is none.
+// Invalid candidates are skipped before the heads are compared, like in the
+// cache-backed iterator, otherwise an invalid head hides the next valid
+// candidate of its ClusterQueue during the merge.
+func popFirst(queues []*candidateQueue, cmp func(a, b *candidateElem) int, isValid func(*candidateElem) bool) *candidateElem {
+	var first *candidateElem
+	var firstQueue *candidateQueue
+	for _, q := range queues {
+		for q.idx < len(q.candidates) && !isValid(q.candidates[q.idx]) {
+			q.idx++
 		}
-		candidates[i] = queues[best][0]
-		queues[best] = queues[best][1:]
-		if len(queues[best]) == 0 {
-			queues = slices.Delete(queues, best, best+1)
+		if q.idx < len(q.candidates) && (first == nil || cmp(q.candidates[q.idx], first) < 0) {
+			first, firstQueue = q.candidates[q.idx], q
 		}
 	}
+	if first != nil {
+		firstQueue.idx++
+	}
+	return first
 }
 
 // Next allows to iterate over the ordered sequence of candidates, with the reason
 // for eviction returned together with a candidate.
 func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
-	candidates := c.candidates
-	if borrow && c.borrowCandidates != nil {
-		candidates = c.borrowCandidates
+	isValid := func(candidate *candidateElem) bool {
+		return c.candidateIsValid(candidate, borrow)
 	}
-	if c.runIndex >= len(candidates) {
-		return nil, ""
+	for ; c.groupIndex < len(c.groups); c.groupIndex++ {
+		if candidate := popFirst(c.groups[c.groupIndex], c.cmp, isValid); candidate != nil {
+			return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+		}
 	}
-	candidate := candidates[c.runIndex]
-	c.runIndex++
-	if !c.candidateIsValid(candidate, borrow) {
-		return c.Next(borrow)
-	}
-	return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+	return nil, ""
 }
 
 // candidateIsValid checks if candidate is valid,
@@ -256,9 +242,47 @@ func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bo
 		return false
 	}
 	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
-	// The candidate cannot be preempted once its ClusterQueue, or a cohort
-	// between it and the lca, is back within its nominal quota.
-	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
+	return isReclaimable(cq, candidate.lca, candidate.wl, c.frsNeedPreemption)
+}
+
+// isReclaimable tells whether wl, admitted in cq, uses at least one of the given
+// resources in which cq is above its nominal quota.
+// The same has to hold for every cohort between cq and its ancestor.
+// Each of these levels is checked on its own, so the resource may differ between them.
+func isReclaimable(cq *schdcache.ClusterQueueSnapshot, ancestor *schdcache.CohortSnapshot, wl *workload.Info, frs sets.Set[resources.FlavorResource]) bool {
+	if !usesBorrowedResource(wl, cq, frs) {
+		return false
+	}
+	for node := range cq.PathParentToRoot() {
+		if node == ancestor {
+			break
+		}
+		if !usesBorrowedResource(wl, node, frs) {
+			return false
+		}
+	}
+	return true
+}
+
+// usesBorrowedResource tells whether wl uses at least one of the given resources
+// in which node is above its nominal quota.
+// The flavors stay assigned after all pods of a PodSet become reclaimable, so
+// only a positive request counts as usage.
+func usesBorrowedResource(wl *workload.Info, node interface {
+	Borrowing(resources.FlavorResource) bool
+}, frs sets.Set[resources.FlavorResource]) bool {
+	for _, ps := range wl.TotalRequests {
+		if ps.Requests == nil {
+			continue
+		}
+		for res, flv := range ps.Flavors {
+			fr := resources.FlavorResource{Flavor: flv, Resource: res}
+			if frs.Has(fr) && ps.Requests.ResourceValue(res).Sign() > 0 && node.Borrowing(fr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isAnyNodeBelowAncestorWithinNominal tells whether cq, or a cohort between cq
@@ -283,5 +307,10 @@ func isAnyNodeBelowAncestorWithinNominal(cq *schdcache.ClusterQueueSnapshot, anc
 // Reset moves the candidate iterator back to the starting position.
 // It is required to reset the iterator before each run.
 func (c *candidateIterator) Reset() {
-	c.runIndex = 0
+	c.groupIndex = 0
+	for _, queues := range c.groups {
+		for _, q := range queues {
+			q.idx = 0
+		}
+	}
 }

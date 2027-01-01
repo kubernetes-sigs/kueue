@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
@@ -202,5 +203,206 @@ func TestAdmissionFairSharingClassicalPreemptionVictimStability(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestAdmissionFairSharingClassicalReclaimMergesReclaimableHeads pins that a
+// workload which stops being reclaimable does not hide the next workload of its
+// ClusterQueue from the merge across ClusterQueues.
+func TestAdmissionFairSharingClassicalReclaimMergesReclaimableHeads(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	const gpu = corev1.ResourceName("example.com/gpu")
+	preemptorCQ := utiltestingapi.MakeClusterQueue("p").Cohort("all").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+			Resource(gpu, "1").Resource(corev1.ResourceCPU, "2").Obj()).
+		Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny}).
+		Obj()
+	cases := map[string]struct {
+		clusterQueues []*kueue.ClusterQueue
+		cohorts       []*kueue.Cohort
+		localQueues   []kueue.LocalQueue
+		admitted      []kueue.Workload
+		wantTargets   []string
+	}{
+		// q1 is above its nominal quota for GPU and CPU, and q2 only for CPU.
+		// In q1 the usage of lq1 puts its workloads before the one of lq2.
+		// Removing gpu-low brings q1 back within its GPU quota, so gpu-high is not reclaimable anymore.
+		// The next workload of q1 is then cpu-low, which goes before cpu-mid of q2.
+		"the ClusterQueue of the victim is back within its quota": {
+			clusterQueues: []*kueue.ClusterQueue{
+				preemptorCQ,
+				utiltestingapi.MakeClusterQueue("q1").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "1").Resource(corev1.ResourceCPU, "0").Obj()).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q2").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("lq1", "default").ClusterQueue("q1").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq2", "default").ClusterQueue("q1").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq3", "default").ClusterQueue("q2").Obj(),
+			},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("gpu-low", "default").UID("gpu-low").Queue("lq1").Priority(0).
+					Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("gpu-high", "default").UID("gpu-high").Queue("lq1").Priority(5).
+					Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-low", "default").UID("cpu-low").Queue("lq2").Priority(1).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-mid", "default").UID("cpu-mid").Queue("lq3").Priority(3).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q2", "default", now).Obj(),
+			},
+			wantTargets: []string{"cpu-low", "gpu-low"},
+		},
+		// Removing gpu-low of q1 brings the parent Cohort of q1 and q2 back within its GPU quota.
+		// So gpu-high of q2 is not reclaimable anymore, although no workload of q2 was removed.
+		// The next workload of q2 is then cpu-low, which goes before cpu-mid of q3.
+		"the parent Cohort of the victim is back within its quota": {
+			clusterQueues: []*kueue.ClusterQueue{
+				preemptorCQ,
+				utiltestingapi.MakeClusterQueue("q1").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q2").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q3").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("team").Parent("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "1").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("lq1", "default").ClusterQueue("q2").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq2", "default").ClusterQueue("q2").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq3", "default").ClusterQueue("q1").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq4", "default").ClusterQueue("q3").Obj(),
+			},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("gpu-low", "default").UID("gpu-low").Queue("lq3").Priority(0).
+					Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("gpu-high", "default").UID("gpu-high").Queue("lq1").Priority(5).
+					Request(gpu, "1").SimpleReserveQuota("q2", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-low", "default").UID("cpu-low").Queue("lq2").Priority(1).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q2", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-mid", "default").UID("cpu-mid").Queue("lq4").Priority(3).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q3", "default", now).Obj(),
+			},
+			wantTargets: []string{"cpu-low", "gpu-low"},
+		},
+		// Removing gpu-low of q1 brings the parent Cohort of q1 and q2 back within its GPU quota.
+		// gpu-high is the only workload of q2, so nothing in q2 is reclaimable anymore.
+		"no workload is left in the sibling ClusterQueue of the victim": {
+			clusterQueues: []*kueue.ClusterQueue{
+				preemptorCQ,
+				utiltestingapi.MakeClusterQueue("q1").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q2").Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q3").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q4").Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "0").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("team").Parent("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(gpu, "1").Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("lq1", "default").ClusterQueue("q1").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq2", "default").ClusterQueue("q2").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq3", "default").ClusterQueue("q3").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq4", "default").ClusterQueue("q4").Obj(),
+			},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("gpu-low", "default").UID("gpu-low").Queue("lq1").Priority(0).
+					Request(gpu, "1").SimpleReserveQuota("q1", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("gpu-high", "default").UID("gpu-high").Queue("lq2").Priority(5).
+					Request(gpu, "1").SimpleReserveQuota("q2", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-1", "default").UID("cpu-1").Queue("lq3").Priority(1).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q3", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("cpu-2", "default").UID("cpu-2").Queue("lq4").Priority(2).
+					Request(corev1.ResourceCPU, "1").SimpleReserveQuota("q4", "default", now).Obj(),
+			},
+			wantTargets: []string{"cpu-1", "gpu-low"},
+		},
+	}
+
+	for name, tc := range cases {
+		for _, cacheEnabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/ClassicalPreemptionCandidateOrderCache=%t", name, cacheEnabled), func(t *testing.T) {
+				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+					features.AdmissionFairSharing:                   true,
+					features.ClassicalPreemptionCandidateOrderCache: cacheEnabled,
+				})
+				ctx, log := utiltesting.ContextWithLog(t)
+				cl := utiltesting.NewClientBuilder().
+					WithLists(&kueue.WorkloadList{Items: tc.admitted}, &kueue.LocalQueueList{Items: tc.localQueues}).
+					Build()
+				afsConfig := &config.AdmissionFairSharing{}
+				cqCache := schdcache.New(cl, schdcache.WithAdmissionFairSharing(afsConfig))
+				cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+				for _, cohort := range tc.cohorts {
+					if err := cqCache.AddOrUpdateCohort(cohort); err != nil {
+						t.Fatalf("Couldn't add Cohort to cache: %v", err)
+					}
+				}
+				for _, cq := range tc.clusterQueues {
+					if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+						t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+					}
+				}
+				ledger := queueafs.NewAfsUsageLedger()
+				ledger.SetForTest(utilqueue.LocalQueueReference("default/lq1"),
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}, now)
+				ledger.SetForTest(utilqueue.LocalQueueReference("default/lq2"),
+					corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, now)
+				snapshot, err := cqCache.Snapshot(ctx, schdcache.WithAfsUsageLedger(ledger))
+				if err != nil {
+					t.Fatalf("unexpected error while building snapshot: %v", err)
+				}
+				preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil,
+					afs.Enabled(afsConfig), clocktesting.NewFakeClock(now), nil,
+					preemptexpectations.New(), nil, nil)
+
+				wlInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+					Request(gpu, "1").Request(corev1.ResourceCPU, "1").Obj())
+				wlInfo.ClusterQueue = "p"
+				assignment := singlePodSetAssignment(flavorassigner.ResourceAssignment{
+					gpu:                &flavorassigner.FlavorAssignment{Name: "default", Mode: flavorassigner.Preempt},
+					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: "default", Mode: flavorassigner.Preempt},
+				})
+				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment)
+				got := utilslices.Map(preemptor.GetTargetsWithStrategy(ctx, strategies), func(t **Target) string {
+					return (*t).WorkloadInfo.Obj.Name
+				})
+				slices.Sort(got)
+				if diff := cmp.Diff(tc.wantTargets, got); diff != "" {
+					t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+				}
+			})
+		}
 	}
 }

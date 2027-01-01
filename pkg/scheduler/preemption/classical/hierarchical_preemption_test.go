@@ -146,7 +146,8 @@ func TestClassifyPreemptionVariant(t *testing.T) {
 
 // TestNoRealCandidate covers the deduped helper feeding both
 // NoCandidateFromOtherQueues and NoCandidateForHierarchicalReclaim: it reports
-// true only when every workload of every class classifies as Never.
+// true only when every workload of every class classifies as Never or uses no
+// resource in which its ClusterQueue is above nominal quota.
 func TestNoRealCandidate(t *testing.T) {
 	ctx := preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyAny, nil)
 
@@ -156,9 +157,13 @@ func TestNoRealCandidate(t *testing.T) {
 	for i := range fake.TotalRequests {
 		fake.TotalRequests[i].Flavors = nil
 	}
+	// The ClusterQueue has no quota, so any CPU usage is above nominal.
 	class := func(infos ...*workload.Info) classifiedClusterQueue {
 		cq := makeWorkloadCQ(infos)
 		cq.Name = otherCQName
+		cq.ResourceNode.Usage = resources.FlavorResourceQuantities{
+			{Flavor: testFlavor, Resource: corev1.ResourceCPU}: resources.NewAmount(1),
+		}
 		return classifiedClusterQueue{cq: cq, sortedWorkloads: infos}
 	}
 
@@ -178,6 +183,14 @@ func TestNoRealCandidate(t *testing.T) {
 				class(fake, real1),
 			},
 			want: false,
+		},
+		"candidate in a ClusterQueue within nominal quota": {
+			classes: func() []classifiedClusterQueue {
+				cc := class(real1)
+				cc.cq.ResourceNode.Usage = nil
+				return []classifiedClusterQueue{cc}
+			}(),
+			want: true,
 		},
 		"real candidate short-circuits across classes": {
 			classes: []classifiedClusterQueue{
@@ -200,11 +213,8 @@ func TestNoRealCandidate(t *testing.T) {
 				for i := range reduced.TotalRequests {
 					reduced.TotalRequests[i].Flavors = nil
 				}
-				cc := classifiedClusterQueue{
-					cq:              makeWorkloadCQ([]*workload.Info{reduced}),
-					sortedWorkloads: []*workload.Info{real1},
-				}
-				cc.cq.Name = otherCQName
+				cc := class(real1)
+				cc.cq.Workloads = makeWorkloadCQ([]*workload.Info{reduced}).Workloads
 				return []classifiedClusterQueue{cc}
 			}(),
 			want: true,

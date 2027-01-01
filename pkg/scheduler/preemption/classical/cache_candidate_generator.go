@@ -47,13 +47,20 @@ type cacheCandidateIterator struct {
 	cmp          schdcache.CandidateOrderComparator
 	// pending is the last returned bucket, whose next eligible head must be
 	// found after the caller has updated the snapshot. Callers remove yielded
-	// workloads; quota changes in other buckets are checked when they are popped.
+	// workloads; quota changes in other buckets are checked when they are popped,
+	// and by refreshHeads if they can reorder the buckets.
 	pending *bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
+
+	// staleLCA is the common ancestor of the last returned candidate if a cohort
+	// below it, which other ClusterQueues can share, lost usage, and nil otherwise.
+	staleLCA *schdcache.CohortSnapshot
+	// enabledAfs tells whether the ordering uses AdmissionFairSharing.
+	enabledAfs bool
 }
 
 func (c *cacheCandidateIterator) NoCandidateFromOtherQueues() bool {
@@ -140,8 +147,9 @@ func newBucket(cc classifiedClusterQueue, sortedWorkloads []*workload.Info) *buc
 	}
 }
 
-// noRealCandidate reports whether none of these classes holds a preemptible
-// workload, i.e. every workload classifies as Never.
+// noRealCandidate reports whether none of these classes, which belong to other
+// ClusterQueues, holds a preemptible workload.
+// A workload is not preemptible if it classifies as Never or is not reclaimable.
 func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedClusterQueue) bool {
 	for _, cc := range classes {
 		for _, cachedWl := range cc.sortedWorkloads {
@@ -149,7 +157,8 @@ func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedCluster
 			if !ok {
 				continue
 			}
-			if classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) != Never {
+			if classifyPreemptionVariant(ctx, wl, cc.hasHierarchicalAdvantage) != Never &&
+				isReclaimable(cc.cq, cc.lca, wl, ctx.FrsNeedPreemption) {
 				return false
 			}
 		}
@@ -189,6 +198,7 @@ func newCacheCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		cmp:                               cmp,
+		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
@@ -211,6 +221,10 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 			c.segmentHeap.PushOrUpdate(c.pending)
 		}
 		c.pending = nil
+	}
+	if c.staleLCA != nil {
+		c.refreshHeads(c.staleLCA, borrow)
+		c.staleLCA = nil
 	}
 	for c.segmentIndex < numSegments {
 		if len(c.segments[c.segmentIndex]) == 0 {
@@ -236,6 +250,9 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 
 			wl := b.top()
 			b.advance()
+			if c.enabledAfs && !b.isSameQueue && b.cq.Parent() != b.lca {
+				c.staleLCA = b.lca
+			}
 			if !b.empty() {
 				// Push the bucket back in the next Next(), keyed by its next eligible
 				// head. With AFS, the ordering is not transitive across ClusterQueues,
@@ -248,6 +265,30 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 		c.segmentHeap = nil
 	}
 	return nil, ""
+}
+
+// refreshHeads moves the buckets of the current segment below lca to their next
+// eligible head.
+// Removing a candidate can bring a cohort shared by several ClusterQueues back
+// within nominal quota, and then the heads of its other ClusterQueues are not
+// eligible anymore.
+// With AdmissionFairSharing the next head can go before the current one, so a
+// bucket keyed by an ineligible head would be popped too late.
+func (c *cacheCandidateIterator) refreshHeads(lca *schdcache.CohortSnapshot, borrow bool) {
+	if c.segmentHeap == nil {
+		return
+	}
+	for _, b := range c.segments[c.segmentIndex] {
+		if b.empty() || b.lca != lca {
+			continue
+		}
+		head := b.idx
+		if _, ok := c.advanceToEligible(b, borrow); !ok {
+			c.segmentHeap.Delete(bucketHeapOrder(b))
+		} else if b.idx != head {
+			c.segmentHeap.PushOrUpdate(b)
+		}
+	}
 }
 
 func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
@@ -269,6 +310,8 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	// Whole-bucket pruning: once a target CQ (or a node on its path up
 	// to the lca) is back within nominal, none of its remaining
 	// candidates can be preempted, so drop the entire bucket.
+	// This covers all resources needing preemption, because a workload further
+	// down the bucket can use a resource that the current head does not use.
 	if !b.isSameQueue && isAnyNodeBelowAncestorWithinNominal(b.cq, b.lca, c.frsNeedPreemption) {
 		b.drain()
 		return Never, false
@@ -281,7 +324,8 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 			continue
 		}
 		variant := classifyPreemptionVariant(c.hierarchicalReclaimCtx, cachedWorkload, b.hasHierarchicalAdvantage)
-		if variant != Never && (!borrow || variant != ReclaimWithoutBorrowing) {
+		if variant != Never && (!borrow || variant != ReclaimWithoutBorrowing) &&
+			(b.isSameQueue || isReclaimable(b.cq, b.lca, cachedWorkload, c.frsNeedPreemption)) {
 			return variant, true
 		}
 		b.advance()
@@ -293,6 +337,7 @@ func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
 	c.segmentHeap = nil
 	c.pending = nil
+	c.staleLCA = nil
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
