@@ -18,8 +18,12 @@ package workload
 
 import (
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/component-base/featuregate"
+	"k8s.io/klog/v2"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
@@ -56,6 +60,58 @@ func TestIsPartialPreemptionJob(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gateEnabled)
 			if got := IsPartialPreemptionJob(tc.wl); got != tc.want {
 				t.Errorf("IsPartialPreemptionJob() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPartialPreemptionUsedCount(t *testing.T) {
+	base := utiltestingapi.MakeWorkload("wl", "ns").
+		Annotation(constants.PartialPreemptionAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 15).PartialPreemptionMinRetainedCount(10).Obj())
+	assignment := func(count int32) *utiltestingapi.PodSetAssignmentWrapper {
+		return utiltestingapi.MakePodSetAssignment("main").Count(count)
+	}
+	cases := map[string]struct {
+		gateOff bool
+		wl      *kueue.Workload
+		want    int64
+	}{
+		"not admitted": {wl: base.Clone().Obj()},
+		"disabled": {
+			gateOff: true,
+			wl:      base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(15).Obj()).Obj()).Obj(),
+		},
+		"eviction in progress": {
+			wl: base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(15).Obj()).Obj()).EvictedAt(time.Now()).Obj(),
+		},
+		"partial admission": {
+			wl:   base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(13).Obj()).Obj()).Obj(),
+			want: 3,
+		},
+		"pending release above the floor": {
+			wl:   base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(15).PartialPreemptionRetainedCount(12).Obj()).Obj()).Obj(),
+			want: 2,
+		},
+		"pending release to the floor": {
+			wl: base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(11).PartialPreemptionRetainedCount(10).Obj()).Obj()).Obj(),
+		},
+		"reclaimable Pods reduce usage below the retained count": {
+			wl: base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(15).PartialPreemptionRetainedCount(12).Obj()).Obj()).
+				ReclaimablePods(kueue.ReclaimablePod{Name: "main", Count: 4}).Obj(),
+			want: 1,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.PartialPreemption: !tc.gateOff,
+				features.ReclaimablePods:   true,
+			})
+			info := NewInfo(klog.Background(), base.Clone().Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignment(15).Obj()).Obj()).Obj())
+			info.Update(klog.Background(), tc.wl)
+			if diff := cmp.Diff(tc.want, info.PartialPreemptionUsedCount); diff != "" {
+				t.Errorf("Unexpected remaining shrink capacity (-want,+got): %s", diff)
 			}
 		})
 	}

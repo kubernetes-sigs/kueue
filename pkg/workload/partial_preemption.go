@@ -38,6 +38,30 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 		wl.GetAnnotations()[constants.PartialPreemptionAnnotation] == "true"
 }
 
+func partialPreemptionUsedCount(wl *kueue.Workload, requests []PodSetResources) int64 {
+	if wl.Status.Admission == nil {
+		return 0
+	}
+	podSet, ok := PartialPreemptionPodSet(wl, requests)
+	if !ok {
+		return 0
+	}
+	for i := range requests {
+		ps := &requests[i]
+		if ps.Name != podSet {
+			continue
+		}
+		// TotalRequests already accounts for partial admission and reclaimable Pods.
+		used := ps.Count
+		if retained, ok := PreemptionRetainedCount(wl, ps.Name); ok {
+			used = min(used, retained)
+		}
+		floor, _ := PreemptionMinRetainedCount(wl, podSet)
+		return max(int64(used)-int64(floor), 0)
+	}
+	return 0
+}
+
 // PartialPreemptionPodSet returns the single PodSet that can be shrunk.
 //
 // In Alpha, two kinds of Workloads are evicted whole:

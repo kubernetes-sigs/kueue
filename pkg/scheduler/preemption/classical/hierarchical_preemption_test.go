@@ -212,7 +212,7 @@ func TestNoRealCandidate(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := noRealCandidate(ctx, tc.classes); got != tc.want {
+			if got, _ := noRealCandidate(ctx, tc.classes); got != tc.want {
 				t.Errorf("noRealCandidate() = %v, want %v", got, tc.want)
 			}
 		})

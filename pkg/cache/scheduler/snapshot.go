@@ -85,6 +85,14 @@ type Snapshot struct {
 	// reservation covers them. Retained only for this scheduling cycle so the
 	// planner can distinguish eventual release from capacity to preempt.
 	residualTASPods []tasPodUsageValue
+
+	// pendingRelease holds, per quota node, the usage that the in-flight
+	// preemptions of its tree still hold and that the snapshot dropped.
+	pendingRelease map[flatResourceNode]resources.FlavorResourceQuantities
+
+	// inFlightPreemptionsExcluded tells that the snapshot dropped the in-flight
+	// preemptions, so that the preemption search may rely on it.
+	inFlightPreemptionsExcluded bool
 }
 
 func (s *Snapshot) CandidateOrder() *CandidateOrderCache {
@@ -359,6 +367,8 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, keepInTree, opts.afsUsageLedger, tasSnapshots); err != nil {
 		return nil, err
 	}
+
+	snap.excludeInFlightPreemptions()
 
 	// Shallow copy is enough
 	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)

@@ -38,7 +38,8 @@ import (
 // same ClusterQueue as the preemptor.
 // 2. (AdmissionFairSharing only) Workloads with higher LocalQueue's usage first
 // 3. Workloads with lower priority first.
-// 4. Workloads admitted more recently first.
+// 4. With partial preemption, workloads with more Pods left to shrink first.
+// 5. Workloads admitted more recently first.
 func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time) int {
 	return cmputil.LazyOr(
 		func() int {
@@ -69,6 +70,9 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
 				priority.EffectivePriority(log, a.Obj),
 				priority.EffectivePriority(log, b.Obj),
 			)
+		},
+		func() int {
+			return cmp.Compare(b.PartialPreemptionUsedCount, a.PartialPreemptionUsedCount)
 		},
 		func() int {
 			return quotaReservationTime(b.Obj, now).Compare(quotaReservationTime(a.Obj, now))

@@ -579,6 +579,10 @@ func (s *Scheduler) processEntry(
 		return
 	}
 	preemptedWorkloads.Insert(e.preemptionTargets)
+	if mode == flavorassigner.Fit && !fitsChargedUsage(ctx, log, e, snapshot, cq, preemptedWorkloads) {
+		waitForInFlightPreemptions(ctx, log, e, snapshot, cq)
+		return
+	}
 	bookUsage(ctx, log, snapshot, cq, e)
 
 	// Filter out the old workload slice from the preemption targets.
@@ -690,6 +694,42 @@ func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entr
 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 	e.requeueReason = qcache.RequeueReasonPendingPreemption
 	bookUsage(ctx, log, snapshot, cq, e)
+}
+
+// fitsChargedUsage adds back the quota that the preemptions in flight still
+// hold, and reports whether the assignment fits then. The snapshot leaves that
+// quota out, so a workload that fits the snapshot may still not fit while those
+// preemptions hold their quota. It is admitted only when it fits with the quota
+// added back.
+func fitsChargedUsage(
+	ctx context.Context,
+	log logr.Logger,
+	e *entry,
+	snapshot *schdcache.Snapshot,
+	cq *schdcache.ClusterQueueSnapshot,
+	preemptedWorkloads preemption.PreemptedWorkloads,
+) bool {
+	// The snapshot still counts the preemptions in flight, so nothing is to be added back.
+	if !snapshot.InFlightPreemptionsExcluded() {
+		return true
+	}
+	var fitsCheck schdcache.FitsCheck
+	snapshot.WithChargedUsage(func() {
+		fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	})
+	return fitsCheck == schdcache.FitsCheckOk
+}
+
+// waitForInFlightPreemptions books the quota the workload will need once the
+// preemptions that are already in flight complete, and asks for no new victim.
+func waitForInFlightPreemptions(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
+	e.inadmissibleMsg = "Workload will fit after in-flight preemptions complete"
+	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
+	e.requeueReason = qcache.RequeueReasonPendingPreemption
+	// The quota it will get is not there yet, so retry every flavor next cycle.
+	e.FlavorScanState = nil
+	bookUsage(ctx, log, snapshot, cq, e)
+	log.V(3).Info("Waiting for in-flight preemptions without new targets")
 }
 
 // setDeferredFitMessage sets the inadmissible message for an entry in

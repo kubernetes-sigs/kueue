@@ -1128,6 +1128,15 @@ const (
 	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
 	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
+
+	// owner: @zhengchenyu
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/21623
+	//
+	// InFlightPreemptionFit drops the Workloads that already requested an
+	// eviction or a partial preemption from the scheduling snapshot, so that a
+	// preemptor which fits once they complete waits instead of searching for
+	// preemption targets again.
+	InFlightPreemptionFit featuregate.Feature = "InFlightPreemptionFit"
 )
 
 func init() {
@@ -1739,6 +1748,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	RayJobRetainQuotaUntilClusterShutdown: {
 		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	InFlightPreemptionFit: {
+		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 

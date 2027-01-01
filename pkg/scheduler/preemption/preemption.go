@@ -244,6 +244,9 @@ type preemptionCtx struct {
 	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
 	// shrink.
 	shrinkingPlan *partialPlan
+	// noShrinkableCandidates tells that the candidates of the strategies cannot
+	// shrink, so a partial plan has nothing to take from them.
+	noShrinkableCandidates bool
 }
 
 type strategyOptions struct {
