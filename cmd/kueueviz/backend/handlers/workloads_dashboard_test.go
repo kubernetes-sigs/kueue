@@ -242,6 +242,27 @@ func TestFetchWorkloadsDashboardDataMatchesPodGroupPods(t *testing.T) {
 			},
 			wantPods: []string{"sts-0"},
 		},
+		"JobSet Pods carry the UID of their child Job": {
+			workload: makeDashboardWorkload("jobset-wl", "ns-1", "wl-uid-1", "jobset-uid-1"),
+			pods: []corev1.Pod{
+				{
+					Name: "train-workers-0-0", Namespace: "ns-1",
+					Labels:      map[string]string{"controller-uid": "child-job-uid-1"},
+					Annotations: map[string]string{"kueue.x-k8s.io/workload": "jobset-wl"},
+				},
+				{
+					Name: "train-workers-1-0", Namespace: "ns-1",
+					Labels:      map[string]string{"controller-uid": "child-job-uid-3"},
+					Annotations: map[string]string{"kueue.x-k8s.io/workload": "jobset-wl"},
+				},
+				{
+					Name: "other-workers-0-0", Namespace: "ns-1",
+					Labels:      map[string]string{"controller-uid": "child-job-uid-2"},
+					Annotations: map[string]string{"kueue.x-k8s.io/workload": "other-wl"},
+				},
+			},
+			wantPods: []string{"train-workers-0-0", "train-workers-1-0"},
+		},
 	}
 
 	for name, tc := range cases {
