@@ -1553,6 +1553,29 @@ func TestCohortAdmittedWorkloadsCustomLabelsCountMatchingClusterQueues(t *testin
 				{labels: cohortOnly("a"), value: 1},
 			},
 		},
+		"weight change under an implicit parent with no other child keeps its count": {
+			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Parent("implicit").Obj()},
+			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				baseWorkload.Clone().Name("wl1").Obj(),
+				baseWorkload.Clone().Name("wl2").Obj(),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("a").Parent("implicit").FairWeight(resource.MustParse("2")).Obj()); err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantValues: []struct {
+				labels map[string]string
+				value  float64
+			}{
+				{labels: teamLabels("a", "alpha"), value: 1},
+				{labels: teamLabels("implicit", "alpha"), value: 1},
+			},
+		},
 		"ancestor subtree counts only matching cluster queues": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("root").Obj(),
