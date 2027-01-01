@@ -1460,7 +1460,6 @@ var _ = ginkgo.Describe("RayCluster controller with TopologyAwareScheduling", gi
 
 	ginkgo.AfterEach(func() {
 		startManager()
-		gomega.Expect(k8sClient.DeleteAllOf(ctx, &rayv1.RayCluster{}, client.InNamespace(ns.Name))).To(gomega.Succeed())
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
