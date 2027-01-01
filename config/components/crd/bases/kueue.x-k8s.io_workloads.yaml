@@ -9901,6 +9901,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lastVariantPreemptionTime:
+                description: |-
+                  lastVariantPreemptionTime is the most recent time a Variant was preempted
+                  by another Workload. Concurrent Admission records it on the parent when
+                  explicit Variants have creation delays, so their delays survive restarts.
+                format: date-time
+                type: string
               nominatedClusterNames:
                 description: |-
                   nominatedClusterNames specifies the list of cluster names that have been nominated for scheduling.

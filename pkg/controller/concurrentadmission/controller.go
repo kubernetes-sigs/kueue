@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -52,9 +53,11 @@ import (
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/util/csv"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
@@ -202,14 +205,15 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	cqResourceGroups := resourcegroups.EffectiveResourceGroups(cq)
-	var cqFlavors []kueue.FlavorQuotas
+	var cqFlavors []kueue.ResourceFlavorReference
 	if len(cqResourceGroups) > 0 {
-		cqFlavors = cqResourceGroups[0].Flavors
+		cqFlavors = utilslices.Map(cqResourceGroups[0].Flavors, func(f *kueue.FlavorQuotas) kueue.ResourceFlavorReference { return f.Name })
 	}
 
+	desiredVariants := concurrentadmission.Variants(cq.Spec.ConcurrentAdmissionPolicy, cqFlavors)
 	flavorOrder := make(map[kueue.ResourceFlavorReference]int, len(cqFlavors))
-	for i, flavor := range cqFlavors {
-		flavorOrder[flavor.Name] = i
+	for i, flavor := range concurrentadmission.VariantFlavors(cq.Spec.ConcurrentAdmissionPolicy, cqFlavors) {
+		flavorOrder[flavor] = i
 	}
 	variants = sortVariantsByFlavorOrder(variants, flavorOrder)
 
@@ -228,7 +232,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	if cq.Spec.ConcurrentAdmissionPolicy == nil {
-		return r.cleanupParentAndVariants(ctx, log, parent, variants, flavorOrder)
+		return r.cleanupParentAndVariants(ctx, log, parent, variants, cqFlavors)
 	}
 	if workload.IsFinished(parent) {
 		return ctrl.Result{}, r.syncFinished(ctx, parent, variants)
@@ -239,10 +243,23 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	}
 
 	log.V(3).Info("Reconciling variants against ClusterQueue flavors", "desired", len(flavorOrder), "actual", len(variants))
-	if err := r.createVariants(ctx, parent, variants, cqFlavors); err != nil {
+	waiting, deadline, err := r.syncCreationDelays(ctx, parent, variants, desiredVariants)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("syncing variant creation delays: %w", err)
+	}
+	if !deadline.IsZero() {
+		defer func() {
+			// RequeueAfter starts when Reconcile returns, after the API writes.
+			remaining := max(deadline.Sub(r.clock.Now()), time.Nanosecond)
+			if retErr == nil && (result.RequeueAfter == 0 || remaining < result.RequeueAfter) {
+				result.RequeueAfter = remaining
+			}
+		}()
+	}
+	if err := r.createVariants(ctx, parent, variants, desiredVariants, waiting); err != nil {
 		return ctrl.Result{}, err
 	}
-	variants, err = r.deleteStaleVariants(ctx, parent, variants, flavorOrder)
+	variants, err = r.deleteStaleVariants(ctx, parent, variants, desiredVariants)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("deleting stale variants: %w", err)
 	}
@@ -255,6 +272,16 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 	if parentEvicted {
 		return ctrl.Result{}, nil
 	}
+	if len(waiting) > 0 {
+		// Held Variants still participate in eviction cleanup above, but cannot
+		// activate, transfer admission or block another Variant's preemption gate.
+		variants = slices.DeleteFunc(variants, func(v kueue.Workload) bool {
+			return waiting.Has(concurrentadmission.GetVariantFlavor(&v))
+		})
+		for flavor := range waiting {
+			delete(flavorOrder, flavor)
+		}
+	}
 
 	log.V(5).Info("Deactivating variants if needed")
 	if err := r.deactivateVariants(ctx, parent, variants, cq, flavorOrder); err != nil {
@@ -266,7 +293,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		return ctrl.Result{}, fmt.Errorf("activating variants: %w", err)
 	}
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmission", "No variant is running"); err != nil {
+	if err := r.syncAdmissionStatus(ctx, parent, variants, cqFlavors, "ConcurrentAdmission", "No variant is running"); err != nil {
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 	}
 
@@ -292,11 +319,11 @@ func (r *variantReconciler) cleanupParentAndVariants(
 	log logr.Logger,
 	parent *kueue.Workload,
 	variants []kueue.Workload,
-	flavorOrder map[kueue.ResourceFlavorReference]int,
+	cqFlavors []kueue.ResourceFlavorReference,
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
+	if err := r.syncAdmissionStatus(ctx, parent, variants, cqFlavors, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 	}
 
@@ -372,14 +399,21 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 	return cq, nil
 }
 
-func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) error {
+func (r *variantReconciler) createVariants(
+	ctx context.Context, parent *kueue.Workload, variants []kueue.Workload,
+	desiredVariants []kueue.ConcurrentAdmissionExplicitVariant, waiting sets.Set[kueue.ResourceFlavorReference],
+) error {
 	log := ctrl.LoggerFrom(ctx)
-	for _, flavorQuota := range resourceFlavors {
-		if r.hasVariantWithFlavor(ctx, variants, flavorQuota.Name) {
+	for _, desired := range desiredVariants {
+		if waiting.Has(desired.AllowedResourceFlavors[0]) || r.hasVariantWithFlavor(ctx, variants, desired.AllowedResourceFlavors[0]) {
 			continue
 		}
 
-		variant := generateVariant(parent, flavorQuota.Name)
+		variant := generateVariant(parent, desired)
+		if ptr.Deref(desired.CreateDelaySeconds, 0) > 0 && getAdmittedVariant(variants) != nil {
+			// Let the migration policy decide whether to activate this late arrival.
+			variant.Spec.Active = new(false)
+		}
 
 		// Set the owner reference to the parent workload
 		if err := ctrl.SetControllerReference(parent, variant, r.client.Scheme()); err != nil {
@@ -394,20 +428,36 @@ func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Wo
 			err = fmt.Errorf("creating variant %s: %w", klog.KObj(variant), err)
 			return utillogging.ErrorWithValues(err, "variant", klog.KObj(variant))
 		}
-		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavor", flavorQuota.Name)
+		log.V(3).Info("Created variant", "variant", klog.KObj(variant), "resourceFlavors", desired.AllowedResourceFlavors)
 		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonCreatedVariant, ReasonCreatedVariant, "Variant Workload %q created", klog.KObj(variant))
 	}
 	return nil
 }
 
-func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) ([]kueue.Workload, error) {
+func (r *variantReconciler) deleteStaleVariants(
+	ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, desiredVariants []kueue.ConcurrentAdmissionExplicitVariant,
+) ([]kueue.Workload, error) {
+	desiredAllowedFlavors := make(map[kueue.ResourceFlavorReference]string, len(desiredVariants))
+	for _, desired := range desiredVariants {
+		desiredAllowedFlavors[desired.AllowedResourceFlavors[0]] = allowedFlavorsAnnotation(desired)
+	}
 	freshVariants := make([]kueue.Workload, 0, len(variants))
 	for i := range variants {
 		v := &variants[i]
 		flavor := concurrentadmission.GetVariantFlavor(v)
-		_, flavorExists := flavorOrder[flavor]
+		allowedFlavors, flavorExists := desiredAllowedFlavors[flavor]
 		// Keep finalizing removed flavors, but do not reuse a deleting candidate.
 		if flavorExists && !v.DeletionTimestamp.IsZero() {
+			continue
+		}
+		// A Variant can keep an old list of flavors, for example when the ClusterQueue
+		// is re-created with other explicitVariants. Replace it with the current list.
+		if gotAllowedFlavors := v.Annotations[controllerconsts.WorkloadAllowedResourceFlavorAnnotation]; flavorExists && gotAllowedFlavors != allowedFlavors {
+			if _, err := workload.Delete(ctx, r.client, v); err != nil && !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("deleting variant with outdated flavors %s: %w", klog.KObj(v), err)
+			}
+			r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
+				"Variant Workload %q deleted; allowed flavors %q no longer match the ClusterQueue", klog.KObj(v), gotAllowedFlavors)
 			continue
 		}
 		if flavorExists && !workload.HasQuotaReservation(parent) && workload.HasQuotaReservation(v) && !sameResourceRequest(parent, v) {
@@ -451,9 +501,9 @@ func sameResourceRequest(parent, variant *kueue.Workload) bool {
 		equality.Semantic.DeepEqual(parent.Spec.PodSets, variant.Spec.PodSets)
 }
 
-func generateVariant(parent *kueue.Workload, flavor kueue.ResourceFlavorReference) *kueue.Workload {
+func generateVariant(parent *kueue.Workload, desired kueue.ConcurrentAdmissionExplicitVariant) *kueue.Workload {
 	variant := &kueue.Workload{
-		Name:          jobframework.GetWorkloadNameForVariant(parent.Name, parent.UID, parent.GroupVersionKind(), string(flavor)),
+		Name:          jobframework.GetWorkloadNameForVariant(parent.Name, parent.UID, parent.GroupVersionKind(), desired.Name),
 		Namespace:     parent.Namespace,
 		Labels:        maps.Clone(parent.Labels),
 		Annotations:   maps.Clone(parent.Annotations),
@@ -464,8 +514,14 @@ func generateVariant(parent *kueue.Workload, flavor kueue.ResourceFlavorReferenc
 	variant.Spec.PreemptionGates = slices.Clone(variant.Spec.PreemptionGates)
 	workload.EnsurePreemptionGateOnSpec(variant, controllerconsts.ConcurrentAdmissionPreemptionGate)
 	delete(variant.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
-	metav1.SetMetaDataAnnotation(&variant.ObjectMeta, controllerconsts.WorkloadAllowedResourceFlavorAnnotation, string(flavor))
+	metav1.SetMetaDataAnnotation(&variant.ObjectMeta, controllerconsts.WorkloadAllowedResourceFlavorAnnotation, allowedFlavorsAnnotation(desired))
 	return variant
+}
+
+// allowedFlavorsAnnotation returns the value of the allowed flavors annotation of a Variant.
+// The first flavor identifies the Variant (see concurrentadmission.GetVariantFlavor).
+func allowedFlavorsAnnotation(desired kueue.ConcurrentAdmissionExplicitVariant) string {
+	return csv.Serialize(utilslices.Map(desired.AllowedResourceFlavors, func(f *kueue.ResourceFlavorReference) string { return string(*f) }))
 }
 
 func (r *variantReconciler) hasVariantWithFlavor(ctx context.Context, variants []kueue.Workload, flavor kueue.ResourceFlavorReference) bool {
@@ -482,7 +538,7 @@ func (r *variantReconciler) hasVariantWithFlavor(ctx context.Context, variants [
 
 func sortVariantsByFlavorOrder(variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) []kueue.Workload {
 	slices.SortFunc(variants, func(a, b kueue.Workload) int {
-		aFlavor := concurrentadmission.GetVariantFlavor(&a) // we only support one flavor per variant for now
+		aFlavor := concurrentadmission.GetVariantFlavor(&a)
 		bFlavor := concurrentadmission.GetVariantFlavor(&b)
 		return flavorOrder[aFlavor] - flavorOrder[bFlavor]
 	})
@@ -742,14 +798,14 @@ func (r *variantReconciler) syncPodsReadyCond(parent, variant *kueue.Workload) b
 
 // hasRemovedAdmissionFlavor reports whether an assigned flavor is no longer
 // available for concurrent admission in the ClusterQueue.
-func hasRemovedAdmissionFlavor(wl *kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) bool {
+func hasRemovedAdmissionFlavor(wl *kueue.Workload, cqFlavors []kueue.ResourceFlavorReference) bool {
 	if wl.Status.Admission == nil {
 		return false
 	}
 
 	for _, assignment := range wl.Status.Admission.PodSetAssignments {
 		for _, flavor := range assignment.Flavors {
-			if _, found := flavorOrder[flavor]; !found {
+			if !slices.Contains(cqFlavors, flavor) {
 				return true
 			}
 		}
@@ -761,7 +817,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	ctx context.Context,
 	parent *kueue.Workload,
 	variants []kueue.Workload,
-	flavorOrder map[kueue.ResourceFlavorReference]int,
+	cqFlavors []kueue.ResourceFlavorReference,
 	evictReason, evictMessage string,
 ) error {
 	log := ctrl.LoggerFrom(ctx)
@@ -783,7 +839,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 		if evicted {
 			log.V(3).Info("Evicted parent because no variant is admitted", "reason", evictReason)
 		}
-	case admittedVariant != nil && workload.IsAdmitted(parent) && hasRemovedAdmissionFlavor(parent, flavorOrder):
+	case admittedVariant != nil && workload.IsAdmitted(parent) && hasRemovedAdmissionFlavor(parent, cqFlavors):
 		// Preserve an existing eviction while waiting for the parent to release quota.
 		if workload.IsEvicted(parent) {
 			return nil

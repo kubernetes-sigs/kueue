@@ -97,10 +97,95 @@ spec:
       onFlavors: [zone-a, zone-b, zone-c]
 ```
 
+### 显式 Variant {#explicit-variants}
+
+默认情况下，Kueue 为每个 ResourceFlavor 创建一个 Variant，每个 Variant 只能使用对应的规格。
+因此，Workload 的所有 Pod 集合必须适配同一个规格。当 Pod 集合需要不同规格时，请使用 `explicitVariants`。
+
+设置 `explicitVariants` 后，Kueue 只创建列出的 Variant。每个条目包含以下字段：
+
+- `name` 标识 Variant。Kueue 在 Variant Workload 的名称中使用该值。
+- `allowedResourceFlavors` 列出该 Variant 的 Pod 集合可以使用的规格。
+  Kueue 按照 `resourceGroup` 中的顺序为每个 Pod 集合尝试这些规格。
+  第一个规格标识该 Variant。请先列出 Variant 之间竞争的规格，再列出共享规格。
+
+列表顺序决定迁移的偏好：第一个 Variant 优先级最高。另外，请注意以下规则：
+
+- 只有在 Kueue 准入某个 Variant 之后，共享配额才计为空闲。之后，更优先的 Variant
+  会将已准入 Variant 的配额计为空闲，因为迁移会驱逐该 Variant。在此之前，每个 Variant
+  都会占用共享配额。
+- `concurrentAdmissionPolicy` 不可变。因此，`resourceGroup` 必须保留 `explicitVariants`
+  使用的每个规格。要删除此类规格，请重新创建 `ClusterQueue`。
+
+例如，一个 RayJob 有一个 CPU head 和多个 GPU worker。只有 worker 容忍 GPU 规格的污点，
+并且 `cpu-flavor` 在 `resourceGroup` 中排在第一位。因此，Kueue 将 head 放到 `cpu-flavor`，
+将 worker 放到该 Variant 的 GPU 规格。如果 `gpu-a100` 没有容量，Workload 会在 `gpu-h100`
+上启动。当 `gpu-a100` 有容量时，Workload 会迁移到该规格：
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: gpu-a100
+spec:
+  nodeLabels:
+    gpu-type: a100
+  nodeTaints:
+  - key: nvidia.com/gpu
+    value: "present"
+    effect: NoSchedule
+---
+# gpu-h100 与 gpu-a100 相同，但节点标签为 gpu-type: h100。
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cluster-queue
+spec:
+  namespaceSelector: {}
+  concurrentAdmissionPolicy:
+    migration:
+      mode: TryPreferredFlavors
+    explicitVariants:
+    - name: a100
+      allowedResourceFlavors: [gpu-a100, cpu-flavor]
+    - name: h100
+      allowedResourceFlavors: [gpu-h100, cpu-flavor]
+  resourceGroups:
+  - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+    flavors:
+    - name: cpu-flavor
+      resources:
+      - name: cpu
+        nominalQuota: 16
+      - name: memory
+        nominalQuota: 64Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 0
+    - name: gpu-a100
+      resources:
+      - name: cpu
+        nominalQuota: 64
+      - name: memory
+        nominalQuota: 256Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 8
+    - name: gpu-h100
+      resources:
+      - name: cpu
+        nominalQuota: 64
+      - name: memory
+        nominalQuota: 256Gi
+      - name: nvidia.com/gpu
+        nominalQuota: 8
+```
+
+`ClusterQueue` 还必须覆盖 `memory`，因为 KubeRay 的 submitter Pod 会请求内存。
+
 ## Parent Workload 和 Variant Workload {#parent-and-variant-workloads}
 
 当 `ClusterQueue` 启用并发准入时，Kueue 会将原始 Workload 标记为 Parent，
-并创建由该 Parent 拥有的 Variant Workload。每个 Variant 都被限制到一个 ResourceFlavor。
+并创建由该 Parent 拥有的 Variant Workload。每个 Variant 都被限制到一个 ResourceFlavor，
+或者限制到其在 `explicitVariants` 中条目的规格。
 
 Parent Workload 带有 `kueue.x-k8s.io/concurrent-admission-parent` 标签，标签值为 `"true"`。
 Parent Workload 的元数据可以如下所示：
@@ -142,6 +227,10 @@ Parent Workload 是作业集成观察准入状态的对象。Variant Workload �
 - 该 `resourceGroup` 最多可以包含 16 个 ResourceFlavor。
 - 创建 `ClusterQueue` 后，`concurrentAdmissionPolicy` 字段不可变。
 - `TryPreferredFlavors` 是当前唯一支持的迁移模式。
+- 如果未设置 `explicitVariants`，每个 Variant 会将 Workload 的所有 Pod 集合准入到同一个
+  ResourceFlavor。如果 Workload 的 Pod 集合需要不同规格，例如一个带有 CPU head Pod
+  和 GPU worker Pod 的 RayJob，请使用[显式 Variant](#explicit-variants)。
+- `explicitVariants` 不能与 `lastAcceptableFlavorName` 同时设置。
 
 ## 接下来 {#whats-next}
 

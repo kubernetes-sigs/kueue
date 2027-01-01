@@ -19,6 +19,7 @@ limitations under the License.
 package v1beta2
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -83,6 +84,10 @@ type WorkloadStatusApplyConfiguration struct {
 	// preemptionGates is a list of states of gates governing whether the workload
 	// can trigger preemptions.
 	PreemptionGates []PreemptionGateStateApplyConfiguration `json:"preemptionGates,omitempty"`
+	// lastVariantPreemptionTime is the most recent time a Variant was preempted
+	// by another Workload. Concurrent Admission records it on the parent when
+	// explicit Variants have creation delays, so their delays survive restarts.
+	LastVariantPreemptionTime *metav1.Time `json:"lastVariantPreemptionTime,omitempty"`
 }
 
 // WorkloadStatusApplyConfiguration constructs a declarative configuration of the WorkloadStatus type for use with
@@ -216,5 +221,13 @@ func (b *WorkloadStatusApplyConfiguration) WithPreemptionGates(values ...*Preemp
 		}
 		b.PreemptionGates = append(b.PreemptionGates, *values[i])
 	}
+	return b
+}
+
+// WithLastVariantPreemptionTime sets the LastVariantPreemptionTime field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastVariantPreemptionTime field is set to the value of the last call.
+func (b *WorkloadStatusApplyConfiguration) WithLastVariantPreemptionTime(value metav1.Time) *WorkloadStatusApplyConfiguration {
+	b.LastVariantPreemptionTime = &value
 	return b
 }
