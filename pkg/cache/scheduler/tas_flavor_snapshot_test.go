@@ -2248,6 +2248,7 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 func TestFindAssignmentsForPodSetGroup(t *testing.T) {
 	const groupName = "training"
 	const oversizedGroupReason = "PodSet group has 3 PodSets, exceeding the TAS limit of 2"
+	const noLeaderReason = "PodSet group requires at least one PodSet with a single replica, got "
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	leader := TASPodSetRequests{
 		PodSet:            utiltestingapi.MakePodSet("leader", 1).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
@@ -2257,6 +2258,11 @@ func TestFindAssignmentsForPodSetGroup(t *testing.T) {
 	workers := TASPodSetRequests{
 		PodSet:            utiltestingapi.MakePodSet("workers", 2).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
 		Count:             2,
+		SinglePodRequests: oneCPU,
+	}
+	trainers := TASPodSetRequests{
+		PodSet:            utiltestingapi.MakePodSet("trainers", 3).RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+		Count:             3,
 		SinglePodRequests: oneCPU,
 	}
 	evaluator := TASPodSetRequests{
@@ -2284,6 +2290,64 @@ func TestFindAssignmentsForPodSetGroup(t *testing.T) {
 					Levels:  []string{corev1.LabelHostname},
 					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 2}},
 				}},
+			},
+		},
+		"two single-replica PodSets are placed together": {
+			requests: FlavorTASRequests{leader, evaluator},
+			want: TASAssignmentsResult{
+				"leader": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+				"evaluator": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+			},
+		},
+		"a PodSet reduced to one replica can be the leader": {
+			requests: FlavorTASRequests{trainers, {PodSet: workers.PodSet, Count: 1, SinglePodRequests: oneCPU}},
+			want: TASAssignmentsResult{
+				"trainers": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 3}},
+				}},
+				"workers": {TopologyAssignment: &tas.TopologyAssignment{
+					Levels:  []string{corev1.LabelHostname},
+					Domains: []tas.TopologyDomainAssignment{{Values: []string{"n1"}, Count: 1}},
+				}},
+			},
+		},
+		"two multi-replica PodSets receive a placement failure": {
+			requests: FlavorTASRequests{workers, trainers},
+			want: TASAssignmentsResult{
+				"workers":  {FailureReason: noLeaderReason + "2 and 3"},
+				"trainers": {FailureReason: noLeaderReason + "2 and 3"},
+			},
+		},
+		"two multi-replica PodSets in reverse order receive a placement failure": {
+			requests: FlavorTASRequests{trainers, workers},
+			want: TASAssignmentsResult{
+				"trainers": {FailureReason: noLeaderReason + "3 and 2"},
+				"workers":  {FailureReason: noLeaderReason + "3 and 2"},
+			},
+		},
+		"equal multi-replica PodSets with preferred topology receive a placement failure": {
+			requests: FlavorTASRequests{
+				{
+					PodSet:            utiltestingapi.MakePodSet("workers", 2).PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+					Count:             2,
+					SinglePodRequests: oneCPU,
+				},
+				{
+					PodSet:            utiltestingapi.MakePodSet("trainers", 2).PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup(groupName).Obj(),
+					Count:             2,
+					SinglePodRequests: oneCPU,
+				},
+			},
+			want: TASAssignmentsResult{
+				"workers":  {FailureReason: noLeaderReason + "2 and 2"},
+				"trainers": {FailureReason: noLeaderReason + "2 and 2"},
 			},
 		},
 		"three PodSets receive a placement failure": {
