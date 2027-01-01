@@ -104,7 +104,16 @@ the authorized namespace scope, so alerts remain independent of page selection.
 This summary grows with the number of preempted Workloads. UID links include
 visible Workloads and their referenced preemptors within the same scope.
 
-The backend scans cached Workloads to calculate totals and sort by namespace/name,
+Paginated requests can also filter by `search` (case-insensitive substring of
+the Workload name or owner kind/name), `status` (Pending, QuotaReserved,
+Admitted, Finished), `localQueue`, `clusterQueue` (the queue recorded in
+admission), and `preempted=true`. Filters combine before paging. The backend
+returns matching rows newest by creation time, breaking ties by namespace and
+name. `pagination.totalCount` counts matches; `workloads.totalCount`,
+`finishedCount`, and the queue choices in `workloads.filterOptions` cover the
+whole selected namespace scope.
+
+The backend scans cached Workloads to calculate totals and sort the matches,
 and lists pods in namespaces represented on the page. It uses the informer cache,
 not Kubernetes API continuation tokens. Pagination reduces response size and pod
 enrichment; it does not bound the cached Workload scan or namespace pod lists.

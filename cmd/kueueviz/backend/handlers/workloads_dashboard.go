@@ -17,12 +17,10 @@ limitations under the License.
 package handlers
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/http"
 	"regexp"
-	"slices"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -57,7 +55,12 @@ func (h *Handlers) WorkloadsDashboardWebSocketHandler() gin.HandlerFunc {
 			h.GenericWebSocketHandler(nil)(c)
 			return
 		}
-		pagination, err := parseDashboardPagination(c.Request.URL.Query())
+		query := c.Request.URL.Query()
+		pagination, err := parseDashboardPagination(query)
+		var filters workloadFilters
+		if pagination != nil && err == nil {
+			filters, err = parseWorkloadFilters(query)
+		}
 		if err != nil {
 			middleware.AbortWithWebSocketAwareStatus(c, http.StatusBadRequest, err.Error(), middleware.WSCloseBadRequest)
 			if !c.IsAborted() {
@@ -71,7 +74,7 @@ func (h *Handlers) WorkloadsDashboardWebSocketHandler() gin.HandlerFunc {
 		identity, _ := middleware.IdentityFromContext(c)
 		// Create a closure that captures the namespace parameter and identity
 		dataFetcher := func(ctx context.Context) (any, error) {
-			return h.fetchDashboardData(ctx, namespace, identity, pagination)
+			return h.fetchDashboardData(ctx, namespace, identity, pagination, filters)
 		}
 
 		gvks := h.gvksWithAuthorizedSecondaryWatches(c, identity, []schema.GroupVersionKind{WorkloadsGVK()},
@@ -84,7 +87,7 @@ func (h *Handlers) WorkloadsDashboardWebSocketHandler() gin.HandlerFunc {
 	}
 }
 
-func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, identity middleware.Identity, pagination *dashboardPagination) (map[string]any, error) {
+func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, identity middleware.Identity, pagination *dashboardPagination, filters workloadFilters) (map[string]any, error) {
 	var resourceFlavors any = []any{}
 	var clusterQueues any = []any{}
 	var localQueues any = []any{}
@@ -136,7 +139,7 @@ func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, ide
 		}
 	}
 
-	workloads, podsOmitted, err := h.fetchWorkloadsDashboardData(ctx, namespace, identity, pagination)
+	workloads, podsOmitted, err := h.fetchWorkloadsDashboardData(ctx, namespace, identity, pagination, filters)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +158,7 @@ func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, ide
 	return result, nil
 }
 
-func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace string, identity middleware.Identity, pagination *dashboardPagination) (any, bool, error) {
+func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace string, identity middleware.Identity, pagination *dashboardPagination, filters workloadFilters) (any, bool, error) {
 	wql := &kueue.WorkloadList{}
 	err := h.client.List(ctx, wql, ctrlclient.InNamespace(namespace))
 
@@ -167,6 +170,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	finishedCount := 0
 	preemptions := make([]dashboardPreemption, 0)
 	var pageInfo *dashboardPagination
+	var options workloadFilterOptions
 	if pagination != nil {
 		for i := range items {
 			if condition := apimeta.FindStatusCondition(items[i].Status.Conditions, kueue.WorkloadPreempted); condition != nil && condition.Status == metav1.ConditionTrue {
@@ -179,12 +183,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 				finishedCount++
 			}
 		}
-		slices.SortFunc(items, func(a, b kueue.Workload) int {
-			if order := cmp.Compare(a.Namespace, b.Namespace); order != 0 {
-				return order
-			}
-			return cmp.Compare(a.Name, b.Name)
-		})
+		items, options = filterDashboardWorkloads(items, filters)
 		items, pageInfo = pagination.selectPage(items)
 	}
 
@@ -220,6 +219,8 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 
 	if pageInfo != nil {
 		workloads["pagination"] = pageInfo
+		workloads["filterOptions"] = options
+		workloads["totalCount"] = len(wql.Items)
 		workloads["finishedCount"] = finishedCount
 		workloads["preemptions"] = preemptions
 	}

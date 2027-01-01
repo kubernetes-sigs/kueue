@@ -90,6 +90,7 @@ const payload = ({
       items: workloads,
       workloads_by_uid: byUid,
       pagination: { page, pageSize, totalCount },
+      filterOptions: { localQueues: ["lq"], clusterQueues: [] },
       finishedCount,
     },
   },
@@ -193,7 +194,7 @@ describe("Dashboard page", () => {
       },
     });
     const filter = screen.getByRole("combobox", { name: "Filter by namespace" });
-    expect(within(filter.closest("th")).getByRole("alert")).toHaveTextContent(
+    expect(within(filter.closest("form")).getByRole("alert")).toHaveTextContent(
       "namespace discovery failed"
     );
     expect(screen.getByRole("link", { name: "one" })).toBeVisible();
@@ -391,6 +392,23 @@ describe("Dashboard page", () => {
       expect(iconOf("done")).toBe("CheckCircleIcon");
       expect(iconOf("todo")).toBe("AccessTimeIcon");
     });
+
+    it("shows the earliest visible pod start", () => {
+      renderDashboard(
+        payload({
+          workloads: [
+            dashWorkload("ns-a", "started", {
+              pods: [
+                { status: { startTime: "2026-02-02T10:20:00Z" } },
+                { status: { startTime: "2026-02-02T09:30:00Z" } },
+              ],
+            }),
+          ],
+        })
+      );
+      const row = screen.getByRole("link", { name: "started" }).closest("tr");
+      expect(row.querySelector("time")).toHaveAttribute("datetime", "2026-02-02T09:30:00.000Z");
+    });
   });
 
   describe("expanding rows", () => {
@@ -475,7 +493,7 @@ describe("Dashboard page", () => {
 
       fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
       expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-        "All",
+        "All namespaces",
         "ns-a",
         "ns-b",
       ]);
@@ -646,11 +664,84 @@ describe("Dashboard pagination", () => {
     expect(screen.queryByRole("button", { name: "Go to next page" })).not.toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Filter by namespace" })).toBe(filter);
     fireEvent.mouseDown(filter);
-    fireEvent.click(screen.getByRole("option", { name: "All" }));
+    fireEvent.click(screen.getByRole("option", { name: "All namespaces" }));
     expect(screen.getByRole("link", { name: "old-row" })).toBeVisible();
     expect(screen.getByText("Total Workloads").nextElementSibling).toHaveTextContent("51");
     expect(screen.queryByText("forbidden: cannot list workloads")).not.toBeInTheDocument();
   });
+
+  it("searches from page zero while retaining namespace-wide summary totals", () => {
+    const filtered = payload({ totalCount: 1, workloads: [dashWorkload("ns-b", "result")] });
+    filtered.data.workloads.totalCount = 51;
+    renderDashboard(payload({ totalCount: 51 }), {
+      extra: {
+        "/ws/workloads/dashboard?page=1&pageSize=25": payload({ page: 1, totalCount: 51 }),
+        [DASHBOARD_URL + "&search=rayjob%2Ftrain"]: filtered,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Go to next page" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "rayjob/train" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.getByRole("link", { name: "result" })).toBeVisible();
+    expect(screen.getByText("Total Workloads").nextElementSibling).toHaveTextContent("51");
+    expect(screen.getByText("1–1 of 1")).toBeVisible();
+  });
+
+  it("resets expand-all when filters switch to another namespace", () => {
+    renderDashboard(payload({ workloads: [makeWorkload("ns-a", "pod-a")] }), {
+      extra: {
+        [DASHBOARD_URL + "&namespace=ns-b"]: payload({
+          workloads: [makeWorkload("ns-b", "pod-b")],
+        }),
+      },
+    });
+    const toggleAll = within(screen.getAllByRole("columnheader")[0]).getByRole("button");
+    fireEvent.click(toggleAll);
+    expect(screen.getByText("pod-a")).toBeVisible();
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+    fireEvent.click(screen.getByRole("option", { name: "ns-b" }));
+    expect(screen.queryByText("pod-b")).not.toBeInTheDocument();
+    fireEvent.click(toggleAll);
+    expect(screen.getByText("pod-b")).toBeVisible();
+  });
+
+  it.each([
+    ["batch", true],
+    ["other", false],
+  ])(
+    "validates the selected queue against the new namespace's options (%s)",
+    (destinationQueue, keep) => {
+      const source = payload({
+        workloads: [dashWorkload("ns-a", "source", { spec: { queueName: "batch" } })],
+      });
+      source.data.workloads.filterOptions.localQueues = ["batch"];
+      const destination = payload({
+        workloads: [dashWorkload("ns-b", "destination", { spec: { queueName: destinationQueue } })],
+      });
+      destination.data.workloads.filterOptions.localQueues = [destinationQueue];
+      const empty = payload();
+      empty.data.workloads.filterOptions.localQueues = [destinationQueue];
+      renderDashboard(source, {
+        extra: {
+          [DASHBOARD_URL + "&localQueue=batch"]: source,
+          [DASHBOARD_URL + "&namespace=ns-b&localQueue=batch"]: keep ? destination : empty,
+          [DASHBOARD_URL + "&namespace=ns-b"]: destination,
+        },
+      });
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Local queue" }));
+      fireEvent.click(screen.getByRole("option", { name: "batch" }));
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+      fireEvent.click(screen.getByRole("option", { name: "ns-b" }));
+
+      expect(screen.getByRole("link", { name: "destination" })).toBeVisible();
+      expect(screen.getByRole("combobox", { name: "Local queue" })).toHaveTextContent(
+        keep ? "batch" : "All"
+      );
+      expect(useWebSocket).toHaveBeenLastCalledWith(
+        DASHBOARD_URL + "&namespace=ns-b" + (keep ? "&localQueue=batch" : "")
+      );
+    }
+  );
 
   it("resets the page when the namespace changes", () => {
     renderDashboard(payload({ totalCount: 51 }), {

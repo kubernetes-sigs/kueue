@@ -41,6 +41,13 @@ export type Toleration = {
   tolerationSeconds?: number;
 };
 
+export type ObjectMeta = {
+  name: string;
+  namespace: string;
+  creationTimestamp?: string;
+  ownerReferences?: { kind: string; name: string }[];
+};
+
 export type ConditionStatus = "True" | "False" | "Unknown";
 
 export type Condition = {
@@ -48,4 +55,5 @@ export type Condition = {
   status: ConditionStatus;
   reason: string;
   message: string;
+  lastTransitionTime?: string;
 };

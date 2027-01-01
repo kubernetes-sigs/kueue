@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 import {
+  Alert,
   Grid,
   Paper,
   Table,
@@ -27,12 +28,8 @@ import {
   Typography,
   IconButton,
   Collapse,
-  FormControl,
-  MenuItem,
-  Select,
   TablePagination,
   LinearProgress,
-  FormHelperText,
 } from "@mui/material";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -46,6 +43,11 @@ import { AccessTime, CheckCircle } from "@mui/icons-material";
 import ErrorMessage, { errorToString } from "../components/ErrorMessage";
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from "../components/UsageBar";
 import { podCount } from "../utils/workloadStatus";
+import WorkloadFilters from "../components/WorkloadFilters";
+import WebSocketSubscription from "../components/WebSocketSubscription";
+import useLocalQueueOnNamespaceChange from "../hooks/useLocalQueueOnNamespaceChange";
+import { WorkloadTimeHeaders, WorkloadTimes } from "../components/WorkloadTimes";
+import { emptyFilters, selectWorkloads, workloadFilterOptions } from "../utils/workloadFilters";
 import { WorkloadConditionType } from "../types";
 
 // Matches the preemptor workload UID in an eviction message, which Kueue
@@ -72,16 +74,6 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
 export const workloadKey = (workload) =>
   `${workload.metadata?.namespace}/${workload.metadata?.name}`;
 
-// Only the subscription remounts when a page changes. The dashboard shell and
-// notifications keep their state while the next snapshot is loading.
-const DashboardSubscription = ({ url, onSnapshot }) => {
-  const { data, error } = useWebSocket(url);
-  useEffect(() => {
-    if (data || error) onSnapshot({ url, data, error });
-  }, [url, data, error, onSnapshot]);
-  return null;
-};
-
 const Dashboard = () => {
   const { token } = useAuth();
   // Retained snapshots and notification history must not cross identities.
@@ -91,7 +83,7 @@ const Dashboard = () => {
 const DashboardView = () => {
   const [expandedRows, setExpandedRows] = useState({});
   const [expandAll, setExpandAll] = useState(false);
-  const [selectedNamespace, setSelectedNamespace] = useState("");
+  const [filters, setFilters] = useState(emptyFilters);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
   const [snapshot, setSnapshot] = useState(null);
@@ -108,10 +100,12 @@ const DashboardView = () => {
     [namespacesData]
   );
   const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
-  if (selectedNamespace) params.set("namespace", selectedNamespace);
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, String(value));
+  }
   const dashboardUrl = `/ws/workloads/dashboard?${params}`;
   const subscription = (
-    <DashboardSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />
+    <WebSocketSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />
   );
   const loading = snapshot?.url !== dashboardUrl;
   const kueueError = !loading && snapshot?.error;
@@ -119,21 +113,28 @@ const DashboardView = () => {
   const queues = hasData ? kueueData.queues || [] : [];
   const clusterQueues = hasData ? kueueData.clusterQueues || [] : [];
   const pagination = hasData ? kueueData.workloads?.pagination : undefined;
-  const workloads = useMemo(() => {
-    const items = hasData ? kueueData.workloads?.items || [] : [];
-    if (pagination) return items;
-    // Legacy backends return cache order, which can change on every update.
-    return [...items].sort(
-      (a, b) =>
-        (a.metadata?.namespace || "").localeCompare(b.metadata?.namespace || "") ||
-        (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
-    );
-  }, [hasData, kueueData, pagination]);
+  const items = useMemo(
+    () => (hasData ? kueueData.workloads?.items || [] : []),
+    [hasData, kueueData]
+  );
+  const workloads = useMemo(
+    () => (pagination ? items : selectWorkloads(items, filters)),
+    [items, filters, pagination]
+  );
+  const options = useMemo(
+    () => (pagination ? kueueData.workloads.filterOptions : workloadFilterOptions(items)),
+    [items, pagination, kueueData]
+  );
+  useLocalQueueOnNamespaceChange(
+    filters,
+    setFilters,
+    !loading && hasData ? options?.localQueues : undefined
+  );
   const workloadsByUid = hasData ? kueueData.workloads?.workloads_by_uid || {} : {};
   const totalCount = pagination?.totalCount ?? workloads.length;
   const finishedCount =
     kueueData?.workloads?.finishedCount ??
-    workloads.filter((workload) =>
+    items.filter((workload) =>
       workload.status?.conditions?.some(
         (condition) =>
           condition.type === WorkloadConditionType.Finished && condition.status === "True"
@@ -241,7 +242,11 @@ const DashboardView = () => {
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Workloads</Typography>
-              <Typography variant="h3">{hasData ? totalCount : "—"}</Typography>
+              <Typography variant="h3">
+                {hasData
+                  ? (kueueData.workloads?.totalCount ?? pagination?.totalCount ?? items.length)
+                  : "—"}
+              </Typography>
             </Paper>
           </Grid>
 
@@ -335,6 +340,21 @@ const DashboardView = () => {
           Workloads
         </Typography>
 
+        <WorkloadFilters
+          filters={filters}
+          onChange={(next) => {
+            setFilters(next);
+            showPage(0);
+          }}
+          namespaces={namespaces}
+          options={options}
+          namespaceError={namespacesError && errorToString(namespacesError)}
+        />
+        {pagination && !options && (
+          <Alert severity="info">
+            Update the KueueViz backend to enable workload filters and newest-first ordering.
+          </Alert>
+        )}
         <TableContainer
           component={Paper}
           className="tableContainerWithBorder"
@@ -355,52 +375,9 @@ const DashboardView = () => {
                     {expandAll ? <KeyboardArrowUpIcon /> : <KeyboardArrowDownIcon />}
                   </IconButton>
                 </TableCell>
-                <TableCell className="name-column">
-                  <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                    <span>Namespace</span>
-                    <FormControl variant="standard" size="small">
-                      <Select
-                        value={selectedNamespace}
-                        onChange={(e) => {
-                          setSelectedNamespace(e.target.value);
-                          showPage(0);
-                        }}
-                        inputProps={{ "aria-label": "Filter by namespace" }}
-                        displayEmpty
-                        disableUnderline
-                        renderValue={() => ""}
-                        style={{
-                          width: "20px",
-                          minWidth: "20px",
-                          "& .MuiSelect-select": {
-                            padding: "0px",
-                            paddingRight: "16px !important",
-                            minHeight: "unset",
-                          },
-                        }}
-                        IconComponent={(props) => (
-                          <KeyboardArrowDownIcon
-                            {...props}
-                            style={{ fontSize: "14px", right: "2px", position: "absolute" }}
-                          />
-                        )}
-                      >
-                        <MenuItem value="">All</MenuItem>
-                        {namespaces.map((namespace) => (
-                          <MenuItem key={namespace} value={namespace}>
-                            {namespace}
-                          </MenuItem>
-                        ))}
-                      </Select>
-                      {namespacesError && (
-                        <FormHelperText error role="alert">
-                          {errorToString(namespacesError)}
-                        </FormHelperText>
-                      )}
-                    </FormControl>
-                  </div>
-                </TableCell>
+                <TableCell className="name-column">Namespace</TableCell>
                 <TableCell className="name-column">Name</TableCell>
+                <WorkloadTimeHeaders withPods newestFirst={!!options} />
                 <TableCell className="pods-count-column">Pods Count</TableCell>
                 <TableCell className="status-column">Status</TableCell>
                 <TableCell className="queue-name-column">Queue Name</TableCell>
@@ -414,9 +391,14 @@ const DashboardView = () => {
             <TableBody sx={{ opacity: loading ? 0.45 : 1 }} inert={loading}>
               {kueueError && (
                 <TableRow>
-                  <TableCell colSpan={11}>
+                  <TableCell colSpan={14}>
                     <ErrorMessage error={kueueError} />
                   </TableCell>
+                </TableRow>
+              )}
+              {!loading && !kueueError && !workloads.length && (
+                <TableRow>
+                  <TableCell colSpan={14}>No workloads match these filters.</TableCell>
                 </TableRow>
               )}
               {workloads.map((workload) => {
@@ -452,6 +434,7 @@ const DashboardView = () => {
                           {workload.metadata.name}
                         </Link>
                       </TableCell>
+                      <WorkloadTimes workload={workload} withPods />
                       <TableCell className="pods-count-column">{workloadPodCount}</TableCell>
                       <TableCell className="status-column">{statusIcon}</TableCell>
                       <TableCell className="queue-name-column">
@@ -493,7 +476,7 @@ const DashboardView = () => {
                       </TableCell>
                     </TableRow>
                     <TableRow>
-                      <TableCell colSpan={12} style={{ paddingBottom: 0, paddingTop: 0 }}>
+                      <TableCell colSpan={14} style={{ paddingBottom: 0, paddingTop: 0 }}>
                         <Collapse in={isExpanded} timeout="auto" unmountOnExit>
                           <Table size="small">
                             <TableHead>

@@ -18,6 +18,8 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { MemoryRouter } from "react-router-dom";
 import Workloads from "./Workloads";
 import useWebSocket from "../hooks/useWebSocket";
 import { mockWebSocket, renderWithRouter } from "../testing/helpers";
@@ -99,7 +101,7 @@ describe("Workloads", () => {
     renderPage(workloads, extra);
 
     expect(screen.getByText(message)).toBeInTheDocument();
-    expect(screen.getByRole("combobox")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /Filter by namespace/i })).toBeInTheDocument();
   });
 
   it("shows an empty message for all namespaces", () => {
@@ -168,25 +170,48 @@ describe("Workloads", () => {
     expect(within(row).getByText(reason)).toBeInTheDocument();
   });
 
-  it("groups workloads by namespace under one spanning cell", () => {
-    renderPage({
-      data: { workloads: { items: [wl("ns-1", "a"), wl("ns-2", "b"), wl("ns-1", "c")] } },
-      error: null,
-    });
+  it("puts recent pending workloads ahead of older admissions across namespaces", () => {
+    const first = wl("ns-1", "a");
+    first.metadata.creationTimestamp = "2026-02-01T10:00:00Z";
+    first.status.conditions = [
+      { type: "Admitted", status: "True", lastTransitionTime: "2026-02-01T10:05:00Z" },
+    ];
+    const newest = wl("ns-2", "z");
+    newest.metadata.creationTimestamp = "2026-02-02T10:00:00Z";
+    newest.status.conditions = [
+      { type: "Admitted", status: "False", lastTransitionTime: "2026-02-02T10:05:00Z" },
+    ];
+    renderPage({ data: { workloads: { items: [first, newest] } }, error: null });
+    const links = screen.getAllByRole("link", { name: /^[az]$/ });
+    expect(links.map((link) => link.textContent)).toEqual(["z", "a"]);
+    expect(links[0].closest("tr").querySelectorAll("time")).toHaveLength(1);
+    expect(links[1].closest("tr").querySelectorAll("time")[1]).toHaveAttribute(
+      "datetime",
+      "2026-02-01T10:05:00.000Z"
+    );
+  });
 
-    const order = screen.getAllByRole("link", { name: /^[abc]$/ }).map((link) => link.textContent);
-    expect(order).toEqual(["a", "c", "b"]);
-    expect(screen.getAllByText("ns-1")).toHaveLength(1);
-    expect(screen.getByText("ns-1").closest("td")).toHaveAttribute("rowspan", "2");
-    expect(screen.getByText("ns-2").closest("td")).toHaveAttribute("rowspan", "1");
+  it("combines owner search with status and resets an empty selection", () => {
+    const owned = wl("ns-1", "workload-a");
+    owned.metadata.ownerReferences = [{ kind: "RayJob", name: "training" }];
+    renderPage({ data: { workloads: { items: [owned, wl("ns-2", "unrelated")] } }, error: null });
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "RAYJOB/TRAIN" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(screen.getByRole("link", { name: "workload-a" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "unrelated" })).not.toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /^Status/ }));
+    fireEvent.click(screen.getByRole("option", { name: "Admitted" }));
+    expect(screen.getByText("No workloads match these filters.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByRole("link", { name: "unrelated" })).toBeVisible();
   });
 
   it("offers every namespace and requests the selected one", () => {
     renderPage({ data: { workloads: { items: [wl("ns-1", "a")] } }, error: null });
 
-    fireEvent.mouseDown(screen.getByRole("combobox"));
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /Filter by namespace/i }));
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "All Namespaces",
+      "All namespaces",
       "ns-1",
       "ns-2",
     ]);
@@ -195,13 +220,55 @@ describe("Workloads", () => {
     expect(vi.mocked(useWebSocket)).toHaveBeenLastCalledWith("/ws/workloads?namespace=ns-2");
   });
 
+  it.each([
+    ["lq", true],
+    ["other", false],
+  ])(
+    "waits for the new namespace before validating its local queue (%s)",
+    (destinationQueue, keep) => {
+      const responses = {
+        "/ws/namespaces": namespaceList.data,
+        "/ws/workloads": { workloads: { items: [wl("ns-1", "source")] } },
+      };
+      // The hook retains the last response until the new socket receives a message.
+      vi.mocked(useWebSocket).mockImplementation(function useRetainedResponse(url) {
+        const [previous, setPrevious] = useState(null);
+        const data = responses[url] ?? previous;
+        if (data !== previous) setPrevious(data);
+        return { data, error: null };
+      });
+      const { rerender } = renderWithRouter(<Workloads />);
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Local queue" }));
+      fireEvent.click(screen.getByRole("option", { name: "lq" }));
+      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Filter by namespace" }));
+      fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
+
+      expect(screen.getByRole("progressbar")).toBeVisible();
+      expect(screen.queryByText(/No workloads/)).not.toBeInTheDocument();
+      responses["/ws/workloads?namespace=ns-2"] = {
+        workloads: {
+          items: [wl("ns-2", "destination", { spec: { queueName: destinationQueue } })],
+        },
+      };
+      rerender(
+        <MemoryRouter>
+          <Workloads />
+        </MemoryRouter>
+      );
+      expect(screen.getByRole("link", { name: "destination" })).toBeVisible();
+      expect(screen.getByRole("combobox", { name: "Local queue" })).toHaveTextContent(
+        keep ? "lq" : "All"
+      );
+    }
+  );
+
   it("names the namespace in the empty message of a filtered view", () => {
     renderPage(
       { data: { workloads: { items: [wl("ns-1", "a")] } }, error: null },
       { "/ws/workloads?namespace=ns-2": { data: { workloads: { items: [] } }, error: null } }
     );
 
-    fireEvent.mouseDown(screen.getByRole("combobox"));
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: /Filter by namespace/i }));
     fireEvent.click(screen.getByRole("option", { name: "ns-2" }));
 
     expect(screen.getByText(/No workloads found in namespace "ns-2"/)).toBeInTheDocument();
