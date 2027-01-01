@@ -24,15 +24,70 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
 	kubetesting "k8s.io/client-go/testing"
 
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	cmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
+
+func TestUpdateWorkloadActivationOptionsComplete(t *testing.T) {
+	testCases := map[string]struct {
+		dryRun      string
+		wantOptions *UpdateWorkloadActivationOptions
+		wantErr     string
+	}{
+		"completes options with valid flags": {
+			dryRun: "client",
+			wantOptions: &UpdateWorkloadActivationOptions{
+				Active:           true,
+				DryRunStrategy:   dryrun.Client,
+				Name:             "wl1",
+				Namespace:        "ns1",
+				EnforceNamespace: true,
+			},
+		},
+		"returns error on invalid dry-run flag": {
+			dryRun:  "bogus",
+			wantErr: `invalid dry-run value (bogus). Must be "none", "server", or "client"`,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			streams, _, _, _ := genericiooptions.NewTestIOStreams()
+			opts := NewUpdateWorkloadActivationOptions(streams, "resumed", true)
+			cmd := &cobra.Command{Use: "workload"}
+			cmd.Flags().String("dry-run", tc.dryRun, "")
+
+			tcg := cmdtesting.NewTestClientGetter().WithNamespace("ns1")
+			err := opts.Complete(tcg, cmd, []string{"wl1"})
+			var gotErr string
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if diff := cmp.Diff(tc.wantErr, gotErr); diff != "" {
+				t.Errorf("Unexpected error (-want/+got):\n%s", diff)
+			}
+			if tc.wantErr != "" {
+				return
+			}
+
+			if diff := cmp.Diff(tc.wantOptions, opts, cmpopts.IgnoreFields(UpdateWorkloadActivationOptions{}, "PrintFlags", "Client", "PrintObj", "IOStreams")); diff != "" {
+				t.Errorf("Unexpected completed options (-want/+got):\n%s", diff)
+			}
+			if opts.Client == nil || opts.PrintObj == nil {
+				t.Fatal("expected Client and PrintObj to be initialized")
+			}
+		})
+	}
+}
 
 func TestUpdateWorkloadActivationOptionsRun(t *testing.T) {
 	type patchRequest struct {
