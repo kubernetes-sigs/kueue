@@ -17,6 +17,8 @@ limitations under the License.
 package dra
 
 import (
+	"time"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -558,6 +560,14 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", func() {
 					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
 				)))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// Let the reconciler error backoff grow beyond the admission timeout below.
+			ginkgo.By("Verifying workload stays inadmissible while no ResourceSlice exists")
+			gomega.Consistently(func(g gomega.Gomega) {
+				var updatedWl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeFalse())
+			}, 25*time.Second, behavioral.LongInterval).Should(gomega.Succeed())
 
 			ginkgo.By("Creating ResourceSlice — should trigger requeue")
 			slice := testingdra.MakeResourceSlice("cc-requeue-slice", "gpu.example.com").

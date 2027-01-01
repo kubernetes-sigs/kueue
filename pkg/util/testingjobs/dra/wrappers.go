@@ -355,6 +355,19 @@ func (w *ResourceSliceWrapper) AllNodes() *ResourceSliceWrapper {
 	return w
 }
 
+func (w *ResourceSliceWrapper) Generation(generation int64) *ResourceSliceWrapper {
+	w.SetGeneration(generation)
+	return w
+}
+
+func (w *ResourceSliceWrapper) Label(key, value string) *ResourceSliceWrapper {
+	if w.Labels == nil {
+		w.Labels = map[string]string{}
+	}
+	w.Labels[key] = value
+	return w
+}
+
 func (w *ResourceSliceWrapper) Obj() *resourcev1.ResourceSlice {
 	return &w.ResourceSlice
 }
