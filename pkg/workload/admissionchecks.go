@@ -136,6 +136,18 @@ func HasAllChecksReady(wl *kueue.Workload) bool {
 	return true
 }
 
+// NotReadyChecksExcept returns the checks of the workload, other than name,
+// that are not ready.
+func NotReadyChecksExcept(wl *kueue.Workload, name kueue.AdmissionCheckReference) []kueue.AdmissionCheckReference {
+	var notReady []kueue.AdmissionCheckReference
+	for _, ac := range wl.Status.AdmissionChecks {
+		if ac.Name != name && ac.State != kueue.CheckStateReady {
+			notReady = append(notReady, ac.Name)
+		}
+	}
+	return notReady
+}
+
 // HasAllRequiredChecks returns true if all the relevant checks are present in the workload.
 // (They don't have to be in the Ready state; for that, see HasAllChecksReady).
 // The workload is expected to have an admission.
