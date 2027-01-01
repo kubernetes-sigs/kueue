@@ -51,7 +51,7 @@ func (s *wasSimulator) potentialVictims(candidates iter.Seq[workload.Reference],
 			}
 			v := &preemptionVictim{
 				wlKey: wlKey,
-				pods:  s.pods.PodsForWorkload(wlKey),
+				pods:  s.podsForWorkload(wlKey),
 			}
 			if !yield(v) {
 				return
@@ -73,7 +73,7 @@ func (s *wasSimulator) committedVictims(victimWorkloads []workload.Reference) []
 		present.Insert(preemptedWlKey)
 		cv = append(cv, &preemptionVictim{
 			wlKey: preemptedWlKey,
-			pods:  s.pods.PodsForWorkload(preemptedWlKey),
+			pods:  s.podsForWorkload(preemptedWlKey),
 		})
 	}
 	return cv
