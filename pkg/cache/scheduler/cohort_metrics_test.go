@@ -32,6 +32,7 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	kueuemetrics "sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -732,7 +733,55 @@ func cqMetricInfoLabels(cqName kueue.ClusterQueueReference, parentCohort, rootCo
 		"root_cohort":                rootCohort,
 		"dynamic_quota_orchestrator": "",
 		"replica_role":               "standalone",
+		"planner":                    string(kueue.KueueNative),
 	}
+}
+
+func TestClusterQueueInfoPlannerLabel(t *testing.T) {
+	fixture := newCohortMetricsFixture(t)
+	clearClusterQueueInfoMetricsForTest(t, "cq-planner")
+
+	setupRecordMetricsHierarchy(fixture.ctx, t, fixture.log, fixture.cache,
+		[]*kueue.ResourceFlavor{
+			utiltestingapi.MakeResourceFlavor("default").Obj(),
+		},
+		nil,
+		[]*kueue.ClusterQueue{
+			utiltestingapi.MakeClusterQueue("cq-planner").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+					Resource(corev1.ResourceCPU, "5").Obj()).
+				Obj(),
+		},
+	)
+
+	// The default planner is reported on the info metric.
+	expectGaugeValue(t, kueuemetrics.ClusterQueueInfo, cqMetricInfoLabels("cq-planner", "", ""), 1)
+
+	// Changing the planner annotation replaces the stale series.
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+	updated := utiltestingapi.MakeClusterQueue("cq-planner").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+			Resource(corev1.ResourceCPU, "5").Obj()).
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+		Obj()
+	if err := fixture.cache.UpdateClusterQueue(fixture.log, updated); err != nil {
+		t.Fatalf("updating cq-planner: %v", err)
+	}
+	deepLabels := cqMetricInfoLabels("cq-planner", "", "")
+	deepLabels["planner"] = string(kueue.KubeSchedulerDeepIntegration)
+	expectGaugeValue(t, kueuemetrics.ClusterQueueInfo, deepLabels, 1)
+	expectGaugeCount(t, kueuemetrics.ClusterQueueInfo, 0, map[string]string{"cluster_queue": "cq-planner", "planner": string(kueue.KueueNative)})
+
+	// An unrecognized annotation value stays bounded, keeping cardinality safe
+	// when the validating webhook is not installed.
+	updated.Annotations[kueue.PreferredAssignmentPlannerAnnotation] = "not-a-planner"
+	if err := fixture.cache.UpdateClusterQueue(fixture.log, updated); err != nil {
+		t.Fatalf("updating cq-planner with unknown planner: %v", err)
+	}
+	unknownLabels := cqMetricInfoLabels("cq-planner", "", "")
+	unknownLabels["planner"] = "Unknown"
+	expectGaugeValue(t, kueuemetrics.ClusterQueueInfo, unknownLabels, 1)
+	expectGaugeCount(t, kueuemetrics.ClusterQueueInfo, 0, map[string]string{"cluster_queue": "cq-planner", "planner": "not-a-planner"})
 }
 
 func expectGaugeCount(t *testing.T, collector prometheus.Collector, want int, labels map[string]string) {
