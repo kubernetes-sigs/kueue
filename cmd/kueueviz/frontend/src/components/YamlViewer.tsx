@@ -28,15 +28,22 @@ import { Close as CloseIcon } from "@mui/icons-material";
 import ReactAce from "react-ace";
 
 // CJS default interop under Vite: ensure we pass the component, not a module object.
-const AceEditor = typeof ReactAce === "function" ? ReactAce : (ReactAce?.default ?? ReactAce);
-import { buildResourceUrl } from "../utils/urlHelper";
+const aceModule = ReactAce as typeof ReactAce | { default: typeof ReactAce };
+const AceEditor = typeof aceModule === "function" ? aceModule : aceModule.default;
+import { buildResourceUrl, type ResourceType } from "../utils/urlHelper";
 import { useAuthFetch } from "../context/AuthContext";
+import { errorToString } from "./ErrorMessage";
 
 // Import Ace Editor modes and themes
 import "ace-builds/src-noconflict/mode-yaml";
 import "ace-builds/src-noconflict/ext-searchbox";
 
-const useYamlFetcher = (open, resourceType, resourceName, namespace) => {
+const useYamlFetcher = (
+  open: boolean,
+  resourceType: ResourceType,
+  resourceName: string,
+  namespace?: string
+) => {
   const [yamlContent, setYamlContent] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -63,8 +70,8 @@ const useYamlFetcher = (open, resourceType, resourceName, namespace) => {
 
       const data = await response.json();
       setYamlContent(data.content);
-    } catch (err) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError(errorToString(err) ?? "");
     } finally {
       setLoading(false);
     }
@@ -77,7 +84,15 @@ const useYamlFetcher = (open, resourceType, resourceName, namespace) => {
   return { yamlContent, loading, error, refetch: fetchYaml };
 };
 
-const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = null }) => {
+export type YamlViewerProps = {
+  open: boolean;
+  onClose: () => void;
+  resourceType: ResourceType;
+  resourceName: string;
+  namespace?: string;
+};
+
+const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace }: YamlViewerProps) => {
   const { yamlContent, loading, error } = useYamlFetcher(
     open,
     resourceType,
@@ -88,7 +103,7 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
 
   // Handle keyboard shortcuts
   useEffect(() => {
-    const handleKeyDown = (event) => {
+    const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === "f") {
         return;
       }
@@ -116,7 +131,7 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
   return (
     <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
       <DialogTitle>
-        <Box display="flex" justifyContent="space-between" alignItems="center">
+        <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <Typography variant="h6" sx={{ color: "text.primary" }}>
             {getResourceTitle()}
           </Typography>
@@ -137,13 +152,13 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
         }}
       >
         {loading && (
-          <Box display="flex" justifyContent="center" p={4}>
+          <Box sx={{ display: "flex", justifyContent: "center", p: 4 }}>
             <CircularProgress />
           </Box>
         )}
 
         {error && (
-          <Box p={2}>
+          <Box sx={{ p: 2 }}>
             <Typography color="error" variant="body2">
               Error: {error}
             </Typography>
@@ -170,7 +185,6 @@ const YamlViewer = ({ open, onClose, resourceType, resourceName, namespace = nul
               enableSnippets: false,
               showFoldWidgets: true,
             }}
-            enableSearchBox={true}
           />
         )}
       </DialogContent>

@@ -83,7 +83,7 @@ export enum ResourceType {
   ResourceFlavor = "resourceflavor",
 }
 
-type BuildResourceUrlOptions = {
+export type BuildResourceUrlOptions = {
   /** Namespace of the resource; omit for cluster-scoped resources. */
   namespace?: string;
   /** Output format of the response. */

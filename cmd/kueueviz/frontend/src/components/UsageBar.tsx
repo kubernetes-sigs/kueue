@@ -15,13 +15,14 @@ limitations under the License.
 */
 
 import { Box, Tooltip, Typography } from "@mui/material";
+import type { ClusterQueue, ClusterQueueSummary } from "../types";
 
 /**
  * Coerce a resource value to a number.
  * The backend returns pre-parsed numeric values using Go's resource.Quantity
  * parser, so this is a simple numeric coercion for safety.
  */
-export function toNumber(v) {
+export function toNumber(v: number | string | null | undefined): number {
   if (v === undefined || v === null) return 0;
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
@@ -30,7 +31,7 @@ export function toNumber(v) {
 /**
  * Format a resource value for display. Keeps it human-readable.
  */
-export function formatResourceValue(value, resourceName) {
+export function formatResourceValue(value: number, resourceName: string): string {
   if (value === 0) return "0";
   if (resourceName === "cpu") {
     if (value < 1) return `${Math.round(value * 1000)}m`;
@@ -46,15 +47,22 @@ export function formatResourceValue(value, resourceName) {
   return `${parseFloat(value.toFixed(2))}`;
 }
 
-/**
- * Aggregate usage/quota for a specific resource across all flavors of a ClusterQueue.
- *
- * @param {object} queue - A ClusterQueue object from the backend
- * @param {string} resourceName - e.g. "cpu", "memory", "nvidia.com/gpu"
- * @returns {{ usage: number, borrowed: number, quota: number, borrowingLimit: number|null }}
- *   borrowingLimit: finite number if explicitly set, null if unlimited (in cohort with no limit), 0 if not in a cohort
- */
-export function aggregateResourceForQueue(queue, resourceName) {
+type QueueResources = Partial<ClusterQueueSummary> & ClusterQueue;
+
+export type ResourceAggregate = {
+  usage: number;
+  borrowed: number;
+  quota: number;
+  /** null = unlimited, 0 = no borrowing */
+  borrowingLimit: number | null;
+  unlimitedBorrowing: boolean;
+};
+
+/** Aggregate usage/quota for a specific resource across all flavors of a ClusterQueue. */
+export function aggregateResourceForQueue(
+  queue: QueueResources,
+  resourceName: string
+): ResourceAggregate {
   let quota = 0;
   let usage = 0;
   let borrowed = 0;
@@ -66,7 +74,7 @@ export function aggregateResourceForQueue(queue, resourceName) {
   for (const rg of resourceGroups) {
     for (const flavor of rg.flavors || []) {
       for (const res of flavor.resources || []) {
-        if (String(res.name) === resourceName) {
+        if (res.name === resourceName) {
           quota += toNumber(res.nominalQuota);
           if (res.borrowingLimit != null) {
             hasExplicitBorrowingLimit = true;
@@ -80,7 +88,7 @@ export function aggregateResourceForQueue(queue, resourceName) {
   const flavorsUsage = queue.flavorsUsage || queue.status?.flavorsUsage || [];
   for (const flavor of flavorsUsage) {
     for (const res of flavor.resources || []) {
-      if (String(res.name) === resourceName) {
+      if (res.name === resourceName) {
         usage += toNumber(res.total);
         borrowed += toNumber(res.borrowed);
       }
@@ -102,7 +110,7 @@ export function aggregateResourceForQueue(queue, resourceName) {
  *   legitimate borrowed usage is never shown as overflow.
  * - No borrowing (0 or not in cohort): returns undefined (bar uses nominal quota).
  */
-export function computeEffectiveQuota(r) {
+export function computeEffectiveQuota(r: ResourceAggregate): number | undefined {
   if (r.unlimitedBorrowing) {
     return r.usage > r.quota ? r.usage : undefined;
   }
@@ -114,21 +122,21 @@ export function computeEffectiveQuota(r) {
  * Discover all resource names from a list of ClusterQueues (or similar objects).
  * Returns sorted array with cpu and memory first.
  */
-export function discoverResourceNames(queues) {
-  const names = new Set();
+export function discoverResourceNames(queues: ReadonlyArray<QueueResources>): string[] {
+  const names = new Set<string>();
   for (const queue of queues) {
     const resourceGroups = queue.resourceGroups || queue.spec?.resourceGroups || [];
     for (const rg of resourceGroups) {
       for (const flavor of rg.flavors || []) {
         for (const res of flavor.resources || []) {
-          names.add(String(res.name));
+          names.add(res.name);
         }
       }
     }
     const flavorsUsage = queue.flavorsUsage || queue.status?.flavorsUsage || [];
     for (const flavor of flavorsUsage) {
       for (const res of flavor.resources || []) {
-        names.add(String(res.name));
+        names.add(res.name);
       }
     }
   }
@@ -142,6 +150,17 @@ export function discoverResourceNames(queues) {
     return a.localeCompare(b);
   });
 }
+
+type UsageBarProps = {
+  usage?: number;
+  borrowed?: number;
+  quota?: number;
+  effectiveQuota?: number;
+  unlimitedBorrowing?: boolean;
+  label?: string;
+  compact?: boolean;
+  showText?: boolean;
+};
 
 /**
  * UsageBar — A horizontal stacked bar showing resource utilization.
@@ -165,7 +184,7 @@ const UsageBar = ({
   label = "",
   compact = false,
   showText = true,
-}) => {
+}: UsageBarProps) => {
   const ceiling = effectiveQuota != null && effectiveQuota > quota ? effectiveQuota : quota;
   const showQuotaMarker = effectiveQuota != null && effectiveQuota > quota && ceiling > 0;
   const quotaMarkerPercent = ceiling > 0 ? Math.min((quota / ceiling) * 100, 100) : 0;
@@ -184,29 +203,29 @@ const UsageBar = ({
 
   const tooltipContent = (
     <Box sx={{ p: 0.5 }}>
-      <Typography variant="caption" display="block">
+      <Typography variant="caption" sx={{ display: "block" }}>
         <strong>{label || "Resource"}</strong>
       </Typography>
-      <Typography variant="caption" display="block">
+      <Typography variant="caption" sx={{ display: "block" }}>
         Usage: {formatResourceValue(usage, label)} / {formatResourceValue(quota, label)}
         {quota > 0 ? ` (${nominalPercent}% of nominal)` : ""}
       </Typography>
       {unlimitedBorrowing ? (
-        <Typography variant="caption" display="block">
+        <Typography variant="caption" sx={{ display: "block" }}>
           Borrowing limit: unlimited
         </Typography>
       ) : showQuotaMarker ? (
-        <Typography variant="caption" display="block">
+        <Typography variant="caption" sx={{ display: "block" }}>
           Effective limit: {formatResourceValue(effectiveQuota, label)} (nominal + borrowing limit)
         </Typography>
       ) : null}
       {borrowed > 0 && (
-        <Typography variant="caption" display="block">
+        <Typography variant="caption" sx={{ display: "block" }}>
           Borrowed: {formatResourceValue(borrowed, label)}
         </Typography>
       )}
       {isOverflow && (
-        <Typography variant="caption" display="block" color="error">
+        <Typography variant="caption" sx={{ display: "block" }} color="error">
           Over {showQuotaMarker ? "effective limit" : "quota"} by{" "}
           {formatResourceValue(usage - ceiling, label)}
         </Typography>

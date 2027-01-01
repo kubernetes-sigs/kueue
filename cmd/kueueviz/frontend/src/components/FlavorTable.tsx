@@ -27,8 +27,15 @@ import {
   Paper,
 } from "@mui/material";
 import "../App.css";
+import type { RawFlavorUsage } from "../types";
 
-const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) => (
+export type FlavorTableProps = {
+  title: string;
+  flavorData?: RawFlavorUsage[];
+  linkToFlavor?: boolean;
+};
+
+const FlavorTable = ({ title, flavorData, linkToFlavor }: FlavorTableProps) => (
   <>
     <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
       {title}
@@ -40,7 +47,6 @@ const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) =
             <TableCell>Flavor Name</TableCell>
             <TableCell>Resource</TableCell>
             <TableCell>Total</TableCell>
-            {showBorrowingColumn && <TableCell>Borrowed</TableCell>}
           </TableRow>
         </TableHead>
         <TableBody>
@@ -60,7 +66,6 @@ const FlavorTable = ({ title, flavorData, linkToFlavor, showBorrowingColumn }) =
                   )}
                   <TableCell>{resource.name}</TableCell>
                   <TableCell>{resource.total}</TableCell>
-                  {showBorrowingColumn && <TableCell>{resource.borrowed || "N/A"}</TableCell>}
                 </TableRow>
               ))}
             </React.Fragment>

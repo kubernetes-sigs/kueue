@@ -40,3 +40,67 @@ export type Workload = {
   spec?: WorkloadSpec;
   status?: WorkloadStatus;
 };
+
+export type ResourceUsage = {
+  name: string;
+  total?: number;
+  borrowed?: number;
+};
+
+export type FlavorUsage = {
+  name: string;
+  resources: ResourceUsage[];
+};
+
+export type RawResourceUsage = {
+  name: string;
+  total?: string;
+};
+
+/**
+ * FlavorUsage with unconverted resource.Quantity strings such as "500m" or "8Gi",
+ * as sent by the LocalQueue detail endpoint.
+ */
+export type RawFlavorUsage = {
+  name: string;
+  resources: RawResourceUsage[];
+};
+
+export type ResourceQuota = {
+  name: string;
+  nominalQuota: number;
+  borrowingLimit?: number;
+  lendingLimit?: number;
+};
+
+export type FlavorQuota = {
+  name: string;
+  resources: ResourceQuota[];
+};
+
+export type ResourceGroup = {
+  coveredResources: string[];
+  flavors: FlavorQuota[];
+};
+
+export type ClusterQueueSpec = {
+  cohortName?: string;
+  resourceGroups?: ResourceGroup[];
+};
+
+export type ClusterQueueStatus = {
+  flavorsUsage?: FlavorUsage[];
+};
+
+export type ClusterQueue = {
+  spec?: ClusterQueueSpec;
+  status?: ClusterQueueStatus;
+};
+
+/** Flat ClusterQueue, as sent by the list and dashboard endpoints. */
+export type ClusterQueueSummary = {
+  name: string;
+  cohort: string;
+  resourceGroups: ResourceGroup[];
+  flavorsUsage: FlavorUsage[];
+};

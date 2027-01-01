@@ -20,7 +20,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Navbar from "./Navbar";
-import { useAuth } from "../context/AuthContext";
+import { type AuthContextValue, useAuth } from "../context/AuthContext";
 
 vi.mock("../context/AuthContext", () => ({
   useAuth: vi.fn(),
@@ -28,8 +28,10 @@ vi.mock("../context/AuthContext", () => ({
 
 const logout = vi.fn();
 
-const renderNavbar = (auth) => {
-  vi.mocked(useAuth).mockReturnValue({ logout, ...auth });
+type AuthState = Pick<AuthContextValue, "token" | "authMode">;
+
+const renderNavbar = (auth: AuthState) => {
+  vi.mocked(useAuth).mockReturnValue({ ...auth, login: vi.fn(), logout });
   return render(
     <MemoryRouter>
       <Navbar />
@@ -90,9 +92,9 @@ describe("Navbar", () => {
     expect(logo.closest("a")).toHaveAttribute("href", "/");
   });
 
-  it.each([
+  it.each<AuthState & { name: string }>([
     { name: "authentication is disabled", token: "tok", authMode: "Disabled" },
-    { name: "there is no token", token: null, authMode: "Required" },
+    { name: "there is no token", token: null, authMode: "TokenReview" },
   ])("hides logout when $name", ({ token, authMode }) => {
     renderNavbar({ token, authMode });
 
@@ -100,7 +102,7 @@ describe("Navbar", () => {
   });
 
   it("logs out from the desktop bar", () => {
-    renderNavbar({ token: "tok", authMode: "Required" });
+    renderNavbar({ token: "tok", authMode: "TokenReview" });
 
     fireEvent.click(screen.getByRole("button", { name: "Logout" }));
 
@@ -108,7 +110,7 @@ describe("Navbar", () => {
   });
 
   it("logs out from the mobile menu", () => {
-    renderNavbar({ token: "tok", authMode: "Required" });
+    renderNavbar({ token: "tok", authMode: "TokenReview" });
 
     fireEvent.click(openMobileMenu());
     fireEvent.click(screen.getByRole("menuitem", { name: "Logout" }));

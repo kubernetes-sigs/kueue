@@ -17,24 +17,25 @@ limitations under the License.
 
 import { afterEach, describe, it, expect } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import FlavorTable from "./FlavorTable";
+import FlavorTable, { type FlavorTableProps } from "./FlavorTable";
+import type { RawFlavorUsage } from "../types";
 
 afterEach(cleanup);
 
-const flavorData = [
+const flavorData: RawFlavorUsage[] = [
   {
     name: "on-demand",
     resources: [
-      { name: "cpu", total: "4", borrowed: "1" },
+      { name: "cpu", total: "4" },
       { name: "memory", total: "8Gi" },
     ],
   },
-  { name: "spot", resources: [{ name: "cpu", total: "2", borrowed: "0" }] },
+  { name: "spot", resources: [{ name: "cpu", total: "2" }] },
 ];
 
-const renderTable = (props) =>
+const renderTable = (props: Partial<FlavorTableProps> = {}) =>
   render(
     <MemoryRouter>
       <FlavorTable title="Flavor Usage" flavorData={flavorData} {...props} />
@@ -88,23 +89,13 @@ describe("FlavorTable", () => {
     );
   });
 
-  it("shows the borrowed column, with N/A for missing or empty values", () => {
-    renderTable({ showBorrowingColumn: true });
+  it.each<Pick<FlavorTableProps, "flavorData">>([
+    { flavorData: undefined },
+    { flavorData: [] },
+    { flavorData: [{ name: "empty-flavor", resources: [] }] },
+  ])("renders only the header for %j", ({ flavorData }) => {
+    renderTable({ flavorData });
 
-    expect(screen.getByRole("columnheader", { name: "Borrowed" })).toBeInTheDocument();
-    const memoryRow = screen.getByText("memory").closest("tr");
-    expect(within(memoryRow).getByText("N/A")).toBeInTheDocument();
-    const spotRow = screen.getByText("spot").closest("tr");
-    // A borrowed value of "0" is a string and therefore truthy.
-    expect(within(spotRow).getByText("0")).toBeInTheDocument();
+    expect(screen.getAllByRole("row")).toHaveLength(1);
   });
-
-  it.each([undefined, [], [{ name: "empty-flavor" }]])(
-    "renders only the header for flavorData %j",
-    (data) => {
-      renderTable({ flavorData: data });
-
-      expect(screen.getAllByRole("row")).toHaveLength(1);
-    }
-  );
 });

@@ -24,10 +24,18 @@ import "../App.css";
  * Converts an error of any type to a displayable string.
  * Handles plain strings, Error objects, and arbitrary objects/events.
  */
-export const errorToString = (error) => {
+export const errorToString = (error: unknown): string | undefined => {
   if (error === undefined) return undefined;
   if (typeof error === "string") return error;
-  if (error && typeof error.message === "string" && error.message.length > 0) return error.message;
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string" &&
+    error.message.length > 0
+  ) {
+    return error.message;
+  }
   try {
     const stringified = JSON.stringify(error);
     return stringified !== undefined ? stringified : String(error);
@@ -36,7 +44,11 @@ export const errorToString = (error) => {
   }
 };
 
-const ErrorMessage = ({ error }) => {
+type ErrorMessageProps = {
+  error: unknown;
+};
+
+const ErrorMessage = ({ error }: ErrorMessageProps) => {
   const [expanded, setExpanded] = useState(false);
 
   if (!error) return null;
