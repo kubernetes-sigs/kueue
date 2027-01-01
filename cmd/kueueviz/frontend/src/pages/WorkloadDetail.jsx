@@ -103,10 +103,10 @@ const WorkloadDetail = () => {
             )}
           </Typography>
           <Typography variant="body1">
-            <strong>Priority:</strong> {workload.spec?.priority || "N/A"}
+            <strong>Priority:</strong> {workload.spec?.priority ?? "N/A"}
           </Typography>
           <Typography variant="body1">
-            <strong>Priority Class Name:</strong> {workload.spec?.priorityClassName || "N/A"}
+            <strong>Priority Class Name:</strong> {workload.spec?.priorityClassRef?.name ?? "N/A"}
           </Typography>
         </Grid>
         <Grid item xs={12} sm={6}>

@@ -486,10 +486,10 @@ const DashboardView = () => {
                         {formatPreemptedTextWithTooltip(preemptedCondition)}
                       </TableCell>
                       <TableCell className="priority-column">
-                        {workload.spec.priority || "N/A"}
+                        {workload.spec.priority ?? "N/A"}
                       </TableCell>
                       <TableCell className="priority-class-column">
-                        {workload.spec.priorityClassName || "N/A"}
+                        {workload.spec.priorityClassRef?.name ?? "N/A"}
                       </TableCell>
                     </TableRow>
                     <TableRow>

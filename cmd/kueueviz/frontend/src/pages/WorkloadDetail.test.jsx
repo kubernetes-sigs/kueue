@@ -124,7 +124,8 @@ const workload = (overrides = {}) => ({
   metadata: { name: "wl-1", namespace: "ns-1" },
   spec: {
     queueName: "lq-1",
-    priority: 7,
+    priority: 0,
+    priorityClassRef: { name: "batch" },
     podSets: [{ count: 2 }, { count: 3 }],
   },
   clusterQueueName: "cq-1",
@@ -200,7 +201,10 @@ describe("WorkloadDetail", () => {
       "href",
       "/cluster-queue/cq-1"
     );
-    expect(screen.getByText(/^Priority:/).parentElement).toHaveTextContent("Priority: 7");
+    expect(screen.getByText(/^Priority:/).parentElement).toHaveTextContent("Priority: 0");
+    expect(screen.getByText(/^Priority Class Name:/).parentElement).toHaveTextContent(
+      "Priority Class Name: batch"
+    );
     expect(screen.getByText(/Pod Sets Count:/).parentElement).toHaveTextContent(
       "Pod Sets Count: 2"
     );
@@ -225,6 +229,9 @@ describe("WorkloadDetail", () => {
     renderPage({ workloadResponse: { data: { metadata: {}, spec: {} }, error: null } });
 
     expect(screen.getByText(/^Priority:/).parentElement).toHaveTextContent("Priority: N/A");
+    expect(screen.getByText(/^Priority Class Name:/).parentElement).toHaveTextContent(
+      "Priority Class Name: N/A"
+    );
     expect(screen.getByText(/Pod Sets Count:/).parentElement).toHaveTextContent("N/A");
     expect(screen.getByText("API Version: N/A")).toBeInTheDocument();
   });

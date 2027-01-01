@@ -356,6 +356,28 @@ describe("Dashboard page", () => {
       expect(screen.getByText("Not admitted: NoReservation")).toBeInTheDocument();
     });
 
+    it("displays zero priority and the referenced class", () => {
+      renderDashboard(
+        payload({
+          workloads: [
+            dashWorkload("ns-a", "referenced", {
+              spec: {
+                priority: 0,
+                priorityClassRef: {
+                  group: "scheduling.k8s.io",
+                  kind: "PriorityClass",
+                  name: "training",
+                },
+              },
+            }),
+          ],
+        })
+      );
+      const row = screen.getByRole("link", { name: "referenced" }).closest("tr");
+      expect(row.querySelector(".priority-column")).toHaveTextContent(/^0$/);
+      expect(row.querySelector(".priority-class-column")).toHaveTextContent(/^training$/);
+    });
+
     it("shows N/A for a workload without admission, priority and class", () => {
       renderDashboard(
         payload({
