@@ -441,7 +441,11 @@ func normalizeActiveSlices(
 		}
 		if cancelPendingReplacement && wl == pendingReplacement {
 			log.V(2).Info("Deleting withdrawn scale-up replacement", "workload", workload.Key(wl))
-			if _, err := workload.Delete(ctx, clnt, wl); err != nil {
+			if err := workload.RemoveFinalizer(ctx, clnt, wl); client.IgnoreNotFound(err) != nil {
+				return nil, err
+			}
+			// Fail with Conflict instead of deleting a replacement that reserved quota after its finalizer was removed.
+			if err := clnt.Delete(ctx, wl, client.Preconditions{UID: &wl.UID, ResourceVersion: &wl.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 				return nil, err
 			}
 			continue
