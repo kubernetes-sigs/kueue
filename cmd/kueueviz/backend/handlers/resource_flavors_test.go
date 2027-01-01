@@ -146,6 +146,19 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			wantNodes:   []string{"node-spot"},
 			wantOmitted: []string{},
 		},
+		"empty flavor label value matches only nodes having the label": {
+			objs: []ctrlclient.Object{
+				makeResourceFlavor("gpu", map[string]string{"node-role.kubernetes.io/gpu": ""}),
+				makeNode("node-has-empty", map[string]string{"node-role.kubernetes.io/gpu": ""}),
+				makeNode("node-has-true", map[string]string{"node-role.kubernetes.io/gpu": "true"}),
+				makeNode("node-lacks-key", map[string]string{"zone": "a"}),
+				makeNode("node-no-labels", nil),
+			},
+			flavorName:  "gpu",
+			wantQueues:  []map[string]any{},
+			wantNodes:   []string{"node-has-empty"},
+			wantOmitted: []string{},
+		},
 		"denied access omits queues and nodes": {
 			objs:       objs,
 			flavorName: "spot",
@@ -237,6 +250,35 @@ func TestHasMatchingLabels(t *testing.T) {
 		"label missing on node": {
 			nodeLabels:   map[string]string{"zone": "a"},
 			flavorLabels: map[string]string{"capacity": "spot"},
+		},
+		"empty flavor label value matches empty node label": {
+			nodeLabels:   map[string]string{"node-role.kubernetes.io/gpu": ""},
+			flavorLabels: map[string]string{"node-role.kubernetes.io/gpu": ""},
+			want:         true,
+		},
+		"empty flavor label value does not match missing label": {
+			nodeLabels:   map[string]string{"zone": "a"},
+			flavorLabels: map[string]string{"node-role.kubernetes.io/gpu": ""},
+		},
+		"empty flavor label value does not match node without labels": {
+			flavorLabels: map[string]string{"node-role.kubernetes.io/gpu": ""},
+		},
+		"empty flavor label value differs from non-empty node label": {
+			nodeLabels:   map[string]string{"node-role.kubernetes.io/gpu": "true"},
+			flavorLabels: map[string]string{"node-role.kubernetes.io/gpu": ""},
+		},
+		"non-empty flavor label value differs from empty node label": {
+			nodeLabels:   map[string]string{"capacity": ""},
+			flavorLabels: map[string]string{"capacity": "spot"},
+		},
+		"mixed flavor labels all present": {
+			nodeLabels:   map[string]string{"zone": "a", "node-role.kubernetes.io/gpu": ""},
+			flavorLabels: map[string]string{"zone": "a", "node-role.kubernetes.io/gpu": ""},
+			want:         true,
+		},
+		"mixed flavor labels missing empty-value label": {
+			nodeLabels:   map[string]string{"zone": "a"},
+			flavorLabels: map[string]string{"zone": "a", "node-role.kubernetes.io/gpu": ""},
 		},
 	}
 
