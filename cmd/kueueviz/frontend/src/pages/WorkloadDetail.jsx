@@ -17,6 +17,7 @@ limitations under the License.
 import { useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import {
+  Box,
   Typography,
   Paper,
   CircularProgress,
@@ -31,32 +32,53 @@ import {
 import useWebSocket from "../hooks/useWebSocket";
 import "../App.css";
 import ErrorMessage from "../components/ErrorMessage";
-import { podCount } from "../utils/workloadStatus";
+import ViewYamlButton from "../components/ViewYamlButton";
+import WorkloadEvictions from "../components/WorkloadEvictions";
+import { compareEvents, formatEventTimestamp, getEventTimestamp } from "../utils/events";
+import WorkloadQuota from "../components/WorkloadQuota";
+import { WorkloadConditionType } from "../types";
+import { getWorkloadStatus, podCount } from "../utils/workloadStatus";
 
-export const formatEventTimestamp = (timestamp) => {
-  if (!timestamp) return "N/A";
+import { getOutcomeCondition } from "../utils/workloadOutcome";
 
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return "N/A";
-
-  return `${date.toISOString().replace("T", "@").slice(0, 19)} UTC`;
-};
-
-export const getEventTimestamp = (event) =>
-  event?.firstTimestamp || event?.eventTime || event?.lastTimestamp || "";
-
-export const compareEvents = (a, b) => {
-  const aTime = new Date(getEventTimestamp(a)).getTime();
-  const bTime = new Date(getEventTimestamp(b)).getTime();
-  const aHasValidTime = !Number.isNaN(aTime);
-  const bHasValidTime = !Number.isNaN(bTime);
-
-  if (aHasValidTime !== bHasValidTime) return aHasValidTime ? -1 : 1;
-  if (aHasValidTime && aTime !== bTime) return bTime - aTime;
+const WorkloadOutcome = ({ workload }) => {
+  const status = getWorkloadStatus(workload);
+  const condition = getOutcomeCondition(workload);
+  const priorEviction =
+    condition?.type !== WorkloadConditionType.Evicted &&
+    workload.status?.conditions?.find(
+      (c) => c.type === WorkloadConditionType.Evicted && c.status === "True"
+    );
+  const label = condition?.type === WorkloadConditionType.Evicted ? condition.type : status;
+  const stale =
+    condition?.observedGeneration > 0 &&
+    condition.observedGeneration < workload.metadata?.generation;
 
   return (
-    (a.reason || "").localeCompare(b.reason || "") ||
-    (a.metadata?.name || "").localeCompare(b.metadata?.name || "")
+    <Box sx={{ mb: 2 }} aria-label="Workload status" component="section">
+      <Typography variant="h6">
+        {label}
+        {condition?.reason && condition.reason !== label && ` · ${condition.reason}`}
+      </Typography>
+      {condition?.message && <Typography>{condition.message}</Typography>}
+      {condition?.lastTransitionTime && (
+        <Typography variant="body2" color="text.secondary">
+          Last transition: {formatEventTimestamp(condition.lastTransitionTime)}
+        </Typography>
+      )}
+      {priorEviction && (
+        <Typography variant="body2">
+          Previously evicted: {priorEviction.reason}
+          {priorEviction.message && ` · ${priorEviction.message}`}
+        </Typography>
+      )}
+      {stale && (
+        <Typography variant="body2" color="text.secondary">
+          Reported for generation {condition.observedGeneration}; current generation is{" "}
+          {workload.metadata.generation}.
+        </Typography>
+      )}
+    </Box>
   );
 };
 
@@ -68,7 +90,7 @@ const WorkloadDetail = () => {
   const { data: workload, error: workloadError } = useWebSocket(workloadUrl);
   const { data: eventData, error: eventError } = useWebSocket(eventsUrl);
 
-  const [events, setEvents] = useState([]);
+  const [events, setEvents] = useState(null);
   const [seenEvents, setSeenEvents] = useState(null);
 
   if (eventData !== seenEvents) {
@@ -83,9 +105,19 @@ const WorkloadDetail = () => {
 
   return (
     <Paper style={{ padding: "16px", marginTop: "20px", alignContent: "left", alignItems: "left" }}>
-      <Typography variant="h4" gutterBottom>
-        Workload Detail: {namespace}/{workloadName}
-      </Typography>
+      <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1, mb: 1 }}>
+        <Typography variant="h4" sx={{ flex: "1 1 auto", overflowWrap: "anywhere" }}>
+          Workload Detail: {namespace}/{workloadName}
+        </Typography>
+        <ViewYamlButton resourceType="workload" resourceName={workloadName} namespace={namespace} />
+      </Box>
+      <WorkloadOutcome workload={workload} />
+      <WorkloadEvictions
+        key={workload.metadata?.uid}
+        workload={workload}
+        events={events}
+        eventError={eventError}
+      />
       <Grid container spacing={2}>
         <Grid item xs={12} sm={6}>
           <Typography variant="body1">
@@ -136,12 +168,23 @@ const WorkloadDetail = () => {
         </Grid>
       </Grid>
 
+      <WorkloadQuota workload={workload} />
+
       <Typography variant="h5" gutterBottom style={{ marginTop: "20px" }}>
         Events
       </Typography>
 
       {eventError ? (
         <Typography color="error">{eventError}</Typography>
+      ) : events === null ? (
+        <Typography color="text.secondary" role="status">
+          Loading events…
+        </Typography>
+      ) : events.length === 0 ? (
+        <Typography color="text.secondary">
+          No Kubernetes events are currently available for this workload. Older events may have
+          expired.
+        </Typography>
       ) : (
         <TableContainer component={Paper}>
           <Table>

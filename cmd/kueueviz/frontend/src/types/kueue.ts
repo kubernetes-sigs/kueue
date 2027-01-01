@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import type { Condition } from "./kubernetes";
+import type { Condition, ObjectMeta } from "./kubernetes";
 
 export enum WorkloadConditionType {
   Admitted = "Admitted",
@@ -25,6 +25,7 @@ export enum WorkloadConditionType {
 }
 
 export type PodSet = {
+  name?: string;
   count?: number;
 };
 
@@ -32,11 +33,30 @@ export type WorkloadSpec = {
   podSets?: PodSet[];
 };
 
+export type PodSetAssignment = {
+  name: string;
+  count?: number;
+  flavors?: Record<string, string>;
+  resourceUsage?: Record<string, string>;
+};
+
 export type WorkloadStatus = {
+  admissionChecks?: {
+    name: string;
+    state: "Pending" | "Ready" | "Retry" | "Rejected";
+  }[];
+  admission?: {
+    clusterQueue?: string;
+    podSetAssignments?: PodSetAssignment[];
+  };
+  schedulingStats?: {
+    evictions?: { reason: string; underlyingCause: string; count: number }[];
+  };
   conditions?: Condition[];
 };
 
 export type Workload = {
+  metadata?: ObjectMeta;
   spec?: WorkloadSpec;
   status?: WorkloadStatus;
 };
