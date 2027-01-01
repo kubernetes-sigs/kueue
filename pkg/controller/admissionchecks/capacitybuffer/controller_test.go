@@ -243,6 +243,11 @@ func TestReconcile(t *testing.T) {
 		return wl
 	}
 
+	const nonControllerBufferName = "non-controller-buffer"
+	foreignBufferName := CapacityBufferName("other", "check", "trainer")
+	nonControllerBuffer := makeCapacityBuffer(nonControllerBufferName, "check", "trainer", now)
+	nonControllerBuffer.OwnerReferences[0].Controller = nil
+
 	cases := map[string]struct {
 		workload *kueue.Workload
 		config   *kueuealpha.CapacityBufferConfig
@@ -700,13 +705,19 @@ func TestReconcile(t *testing.T) {
 		},
 		"deletes the buffers when the workload is evicted": {
 			workload: baseWorkload.Clone().
+				UID("current-uid").
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByAdmissionCheck}).
 				Obj(),
 			config: gpuConfig,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now),
+				nonControllerBuffer,
+			},
+			foreignBuffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(foreignBufferName, "check", "trainer", now),
 			},
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
+			wantBuffers:   map[string]int32{foreignBufferName: 0, nonControllerBufferName: 0},
 			wantNoBuffers: []string{trainerBufferName},
 		},
 		"keeps a PodTemplate that only differs by API defaults": {
@@ -830,13 +841,16 @@ func TestReconcile(t *testing.T) {
 					}
 					objs = append(objs, pt)
 				}
-				k8sClient := fake.NewClientBuilder().
+				builder := fake.NewClientBuilder().
 					WithScheme(newScheme()).
 					WithObjects(objs...).
 					WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
 					WithStatusSubresource(workload).
-					WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
-					Build()
+					WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration})
+				if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
+					t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
+				}
+				k8sClient := builder.Build()
 
 				controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 				if err != nil {
@@ -1056,13 +1070,16 @@ func TestReconcileWithTwoChecks(t *testing.T) {
 						return c.Create(ctx, obj, opts...)
 					}
 				}
-				k8sClient := fake.NewClientBuilder().
+				builder := fake.NewClientBuilder().
 					WithScheme(newScheme()).
 					WithObjects(objs...).
 					WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
 					WithStatusSubresource(wl).
-					WithInterceptorFuncs(funcs).
-					Build()
+					WithInterceptorFuncs(funcs)
+				if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
+					t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
+				}
+				k8sClient := builder.Build()
 				controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 				if err != nil {
 					t.Fatalf("Setting up the capacity buffer controller: %v", err)
