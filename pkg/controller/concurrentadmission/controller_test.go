@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -3550,5 +3551,261 @@ func TestGenerateVariantDoesNotShareMetadata(t *testing.T) {
 	}
 	if _, found := spot.Labels[constants.ConcurrentAdmissionParentLabelKey]; found {
 		t.Errorf("spot variant has the %q label", constants.ConcurrentAdmissionParentLabelKey)
+	}
+}
+
+// TestCleanupParentAndVariantsRetriesFailedDelete verifies that transient
+// failures during cleanup (either deleting a Variant or removing the parent
+// tracking label after Variants are deleted) retry cleanly without losing
+// Variants or evicting an admitted parent.
+func TestCleanupParentAndVariantsRetriesFailedDelete(t *testing.T) {
+	now := metav1.Now().Time
+	transientDeleteErr := errors.New("transient delete failure")
+	transientUpdateErr := errors.New("transient update failure")
+
+	makePromotedParent := func(withParentLabel, withCleanupAnnotation bool) *kueue.Workload {
+		w := utiltestingapi.MakeWorkload("wl-parent", "default").
+			UID("parent-uid").
+			Queue("lq-no-policy").
+			Request(corev1.ResourceCPU, "1").
+			SimpleReserveQuota("cq-no-policy", "on-demand", now).
+			Condition(metav1.Condition{
+				Type:    kueue.WorkloadQuotaReserved,
+				Status:  metav1.ConditionTrue,
+				Reason:  "QuotaReserved",
+				Message: "Quota reserved in ClusterQueue cq-no-policy",
+			}).
+			Condition(metav1.Condition{
+				Type:    kueue.WorkloadAdmitted,
+				Status:  metav1.ConditionTrue,
+				Reason:  "Admitted",
+				Message: "The variant wl-variant-on-demand is admitted",
+			})
+		if withParentLabel {
+			w = w.Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+		}
+		if withCleanupAnnotation {
+			w = w.Annotation(cleanupAdmissionPreservedAnnotation, "true")
+		}
+		return w.Obj()
+	}
+
+	testCases := map[string]struct {
+		failFirstDelete            bool
+		failFinalParentUpdate      bool
+		unadmittedVariantFinalizer string
+		wantFirstErr               error
+		wantCleanupAnnotationMid   bool
+		wantVariantsMid            []string
+		wantVariantsFinal          []string
+	}{
+		"retries after transient variant delete failure": {
+			failFirstDelete: true,
+			wantFirstErr:    transientDeleteErr,
+			wantVariantsMid: []string{"wl-variant-on-demand", "wl-variant-spot"},
+		},
+		"preserves admission after transient final parent update failure": {
+			failFinalParentUpdate:    true,
+			wantFirstErr:             transientUpdateErr,
+			wantCleanupAnnotationMid: true,
+			wantVariantsMid:          nil,
+		},
+		"preserves admission on retry when a terminating variant remains": {
+			failFinalParentUpdate:      true,
+			unadmittedVariantFinalizer: "example.com/retain",
+			wantFirstErr:               transientUpdateErr,
+			wantCleanupAnnotationMid:   true,
+			wantVariantsMid:            []string{"wl-variant-spot"},
+			wantVariantsFinal:          []string{"wl-variant-spot"},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+
+			cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+			parent := utiltestingapi.MakeWorkload("wl-parent", "default").
+				UID("parent-uid").
+				Queue("lq-no-policy").
+				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				Request(corev1.ResourceCPU, "1").
+				Obj()
+			admittedVariant := utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+				Queue("lq-no-policy").
+				AllowedFlavors("on-demand").
+				Request(corev1.ResourceCPU, "1").
+				PreemptionGates(caGate()).
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid").
+				SimpleReserveQuota("cq-no-policy", "on-demand", now).
+				AdmittedAt(true, now).
+				Obj()
+			unadmittedVariantBuilder := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+				Queue("lq-no-policy").
+				AllowedFlavors("spot").
+				Request(corev1.ResourceCPU, "1").
+				PreemptionGates(caGate()).
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-parent", "parent-uid")
+			if tc.unadmittedVariantFinalizer != "" {
+				unadmittedVariantBuilder = unadmittedVariantBuilder.Finalizers(tc.unadmittedVariantFinalizer)
+			}
+			unadmittedVariant := unadmittedVariantBuilder.Obj()
+
+			failDelete := tc.failFirstDelete
+			failFinalUpdate := tc.failFinalParentUpdate
+			objects := []client.Object{cq, lq, parent, admittedVariant, unadmittedVariant}
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(objects...).
+				WithStatusSubresource(parent, admittedVariant, unadmittedVariant).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if failDelete {
+							failDelete = false
+							return transientDeleteErr
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if failFinalUpdate && obj.GetName() == parent.Name {
+							if wl, ok := obj.(*kueue.Workload); ok && !concurrentadmission.IsParent(wl) {
+								failFinalUpdate = false
+								return transientUpdateErr
+							}
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			qManager := qcache.NewManagerForUnitTests(cl, nil)
+			if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+				t.Fatal(err)
+			}
+			if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+				t.Fatal(err)
+			}
+
+			recorder := &utiltesting.EventRecorder{}
+			r := newVariantReconciler(cl, qManager, recorder, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+
+			// First reconcile fails with the injected error; parent must retain its tracking label and admission.
+			_, err := r.Reconcile(t.Context(), req)
+			if !errors.Is(err, tc.wantFirstErr) {
+				t.Fatalf("first Reconcile() error = %v, want errors.Is(_, %v)", err, tc.wantFirstErr)
+			}
+
+			gotParent := &kueue.Workload{}
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+				t.Fatalf("failed to get parent after first reconcile: %v", err)
+			}
+			if diff := cmp.Diff(makePromotedParent(true, tc.wantCleanupAnnotationMid), gotParent, workloadCmpOpts...); diff != "" {
+				t.Errorf("unexpected parent after first reconcile (-want,+got):\n%s", diff)
+			}
+
+			assertVariants := func(stage string, wantRemaining []string) {
+				t.Helper()
+				for _, v := range []*kueue.Workload{admittedVariant, unadmittedVariant} {
+					gotVariant := &kueue.Workload{}
+					err := cl.Get(t.Context(), client.ObjectKeyFromObject(v), gotVariant)
+					wantExists := slices.Contains(wantRemaining, v.Name)
+					if !wantExists {
+						if !apierrors.IsNotFound(err) {
+							t.Errorf("variant %s should be deleted %s, got err: %v", v.Name, stage, err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Errorf("variant %s should still exist %s, got err: %v", v.Name, stage, err)
+						continue
+					}
+					if tc.unadmittedVariantFinalizer != "" && v.Name == unadmittedVariant.Name {
+						if gotVariant.DeletionTimestamp.IsZero() {
+							t.Errorf("variant %s should have DeletionTimestamp set %s", v.Name, stage)
+						}
+						if diff := cmp.Diff([]string{tc.unadmittedVariantFinalizer}, gotVariant.Finalizers); diff != "" {
+							t.Errorf("variant %s unexpected finalizers %s (-want,+got):\n%s", v.Name, stage, diff)
+						}
+					}
+				}
+			}
+
+			assertVariants("after first reconcile", tc.wantVariantsMid)
+
+			// Second reconcile completes cleanup, removes the parent label and cleanup annotation, and preserves admission.
+			if _, err := r.Reconcile(t.Context(), req); err != nil {
+				t.Fatalf("second Reconcile() unexpected error: %v", err)
+			}
+
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+				t.Fatalf("failed to get parent after second reconcile: %v", err)
+			}
+			if diff := cmp.Diff(makePromotedParent(false, false), gotParent, workloadCmpOpts...); diff != "" {
+				t.Errorf("unexpected parent after second reconcile (-want,+got):\n%s", diff)
+			}
+			assertVariants("after second reconcile", tc.wantVariantsFinal)
+		})
+	}
+}
+
+func TestCleanupParentWithNoVariantsEvictsAdmittedParent(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+
+	now := metav1.Now().Time
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+	parent := utiltestingapi.MakeWorkload("wl-parent", "default").
+		UID("parent-uid").
+		Queue("lq-no-policy").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", now).
+		AdmittedAt(true, now).
+		Obj()
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(cq, lq, parent).
+		WithStatusSubresource(parent).
+		Build()
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatal(err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newVariantReconciler(cl, qManager, &utiltesting.EventRecorder{}, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}); err != nil {
+		t.Fatalf("Reconcile() unexpected error: %v", err)
+	}
+
+	gotParent := &kueue.Workload{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(parent), gotParent); err != nil {
+		t.Fatalf("failed to get parent: %v", err)
+	}
+	wantParent := utiltestingapi.MakeWorkload("wl-parent", "default").
+		UID("parent-uid").
+		Queue("lq-no-policy").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq-no-policy", "on-demand", now).
+		AdmittedAt(true, now).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadEvicted,
+			Status:  metav1.ConditionTrue,
+			Reason:  "ConcurrentAdmissionDisabled",
+			Message: "ConcurrentAdmission is no longer enabled for this ClusterQueue",
+		}).
+		Obj()
+	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts...); diff != "" {
+		t.Errorf("unexpected parent after zero-variant cleanup (-want,+got):\n%s", diff)
 	}
 }

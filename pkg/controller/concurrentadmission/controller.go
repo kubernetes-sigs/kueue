@@ -69,6 +69,14 @@ const (
 	ReasonPreemptionUngatedVariant = "PreemptionUngatedVariant"
 
 	preemptionTimeout = 5 * time.Minute
+
+	// cleanupAdmissionPreservedAnnotation records on a parent Workload that its
+	// admission was verified or promoted from an admitted Variant before deleting
+	// that Variant during ConcurrentAdmission cleanup. It is removed together
+	// with ConcurrentAdmissionParentLabelKey once cleanup finishes so retries
+	// after a failed Variant deletion or final label Update do not evict the
+	// parent.
+	cleanupAdmissionPreservedAnnotation = "kueue.x-k8s.io/concurrent-admission-cleanup-preserved"
 )
 
 type variantReconciler struct {
@@ -296,30 +304,72 @@ func (r *variantReconciler) cleanupParentAndVariants(
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
-		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+	admissionPreserved := parent.Annotations[cleanupAdmissionPreservedAnnotation] == "true"
+	if !admissionPreserved {
+		if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
+			return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+		}
 	}
 
-	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
+	// Delete non-admitted variants first so a transient delete failure leaves
+	// any admitted variant intact for retry without triggering parent eviction.
+	var admittedVariants []*kueue.Workload
+	for i := range variants {
+		v := &variants[i]
+		if workload.IsAdmitted(v) {
+			admittedVariants = append(admittedVariants, v)
+			continue
+		}
+		if err := r.deleteVariantForCleanup(ctx, parent, v); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	// Before deleting an admitted variant, durably record that the parent's
+	// admission is already backed/promoted so a retry after a subsequent
+	// Variant delete or final label Update failure does not evict the parent.
+	if len(admittedVariants) > 0 && workload.IsAdmitted(parent) && !admissionPreserved {
+		if parent.Annotations == nil {
+			parent.Annotations = make(map[string]string, 1)
+		}
+		parent.Annotations[cleanupAdmissionPreservedAnnotation] = "true"
+		if err := r.client.Update(ctx, parent); err != nil {
+			return ctrl.Result{}, fmt.Errorf("marking cleanup admission preserved: %w", err)
+		}
+	}
+
+	for _, v := range admittedVariants {
+		if err := r.deleteVariantForCleanup(ctx, parent, v); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	_, hasParentLabel := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]
+	_, hasCleanupAnnotation := parent.Annotations[cleanupAdmissionPreservedAnnotation]
+	if hasParentLabel || hasCleanupAnnotation {
 		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+		delete(parent.Annotations, cleanupAdmissionPreservedAnnotation)
+		if len(parent.Annotations) == 0 {
+			parent.Annotations = nil
+		}
 		if err := r.client.Update(ctx, parent); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
 		}
 	}
 
-	for i := range variants {
-		v := &variants[i]
-		deleted, err := workload.Delete(ctx, r.client, v)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
-		}
-		if deleted {
-			r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
-				"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
-		}
-	}
-
 	return ctrl.Result{}, nil
+}
+
+func (r *variantReconciler) deleteVariantForCleanup(ctx context.Context, parent, v *kueue.Workload) error {
+	deleted, err := workload.Delete(ctx, r.client, v)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting variant %s: %w", klog.KObj(v), err)
+	}
+	if deleted {
+		r.recorder.Eventf(parent, nil, corev1.EventTypeNormal, ReasonDeletedVariant, ReasonDeletedVariant,
+			"Variant Workload %q deleted; ConcurrentAdmission is no longer enabled for this ClusterQueue", klog.KObj(v))
+	}
+	return nil
 }
 
 func (r *variantReconciler) getFamilyAndClusterQueue(ctx context.Context, req ctrl.Request) (*kueue.Workload, []kueue.Workload, *kueue.ClusterQueue, error) {
