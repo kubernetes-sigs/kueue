@@ -368,6 +368,16 @@ taint effects differ in how the Pods stop running:
   is left undisturbed, and Kueue triggers recovery only after those Pods stop running there, for
   example after they are drained manually.
 
+  While those Pods keep running, a replacement Pod pinned to the tainted node stays `Pending`
+  until the taint is removed or [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/)
+  evicts the workload (after 30 minutes by default). This eviction does not happen, and the Pod can
+  stay `Pending` for as long as the other Pods run on the node, if any of these is true:
+
+  - WaitForPodsReady is turned off.
+  - `recoveryTimeout` is `0s` for the workload, and all of its Pods were ready before.
+  - The workload counts as ready without the Pod, for example a RayCluster whose head Pod is ready, or
+    a Pod group within its not-ready limit (alpha `WaitForPodsReadyMaxNotReady` feature gate).
+
 In all cases, Kueue replaces the failed node when `TASFailedNodeReplacement` is enabled, or
 evicts the workload if no replacement is possible.
 
