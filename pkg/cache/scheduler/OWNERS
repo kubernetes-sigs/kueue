@@ -2,6 +2,9 @@
 
 # TAS files live next to the code they extend, so they are matched by name.
 filters:
+  ".*":
+    reviewers:
+    - scheduler-reviewers
   "^tas_[^/]*\\.go$":
     reviewers:
     - tas-reviewers
