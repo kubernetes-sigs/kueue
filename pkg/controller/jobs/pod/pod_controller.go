@@ -84,10 +84,11 @@ var errIncorrectGroupRoleCount = jobframework.UnretryableError("pod group can't 
 
 // Event reasons used by the pod controller
 const (
-	ReasonExcessPodDeleted       = "ExcessPodDeleted"
-	ReasonOwnerReferencesAdded   = "OwnerReferencesAdded"
-	ReasonWorkloadNameConflict   = "WorkloadNameConflict"
-	ReasonPodExceedsRoleRequests = "PodExceedsRoleRequests"
+	ReasonExcessPodDeleted           = "ExcessPodDeleted"
+	ReasonOwnerReferencesAdded       = "OwnerReferencesAdded"
+	ReasonWorkloadNameConflict       = "WorkloadNameConflict"
+	ReasonPodExceedsRoleRequests     = "PodExceedsRoleRequests"
+	ReasonLegacyPodGroupRoleMismatch = "LegacyPodGroupRoleMismatch"
 )
 
 const (
@@ -193,6 +194,10 @@ type Pod struct {
 	roleTracker                *roletracker.RoleTracker
 	customLabels               *metrics.CustomLabels
 	schedulerCache             *schdcache.Cache
+	// Live replacements excluded from the group by a legacy role mismatch.
+	// Stop deletes them with the group when its Workload is deleted; they
+	// are never matched or ungated.
+	excludedReplacements []corev1.Pod
 }
 
 var (
@@ -627,6 +632,11 @@ func (p *Pod) Stop(ctx context.Context, c client.Client, _ []podset.PodSetInfo, 
 
 	if p.isGroup {
 		podsInGroup = p.list.Items
+		// Replacements excluded by a legacy role mismatch are deleted with
+		// the group when its Workload is deleted, but never matched or ungated.
+		if stopReason == jobframework.StopReasonWorkloadDeleted {
+			podsInGroup = append(podsInGroup, p.excludedReplacements...)
+		}
 	} else {
 		podsInGroup = []corev1.Pod{p.pod}
 	}
@@ -1456,6 +1466,12 @@ func (p *Pod) EnsureWorkloadOwnedByAllMembers(ctx context.Context, c client.Clie
 		return jobframework.EnsurePrebuiltWorkloadOwnership(ctx, c, workload, &p.pod)
 	}
 
+	if jobframework.PrebuiltWorkloadNameFor(p.Object()) != "" {
+		if err := p.handleLegacyGroupRoleMismatches(ctx, c, workload, r); err != nil {
+			return err
+		}
+	}
+
 	oldOwnersCnt := len(workload.GetOwnerReferences())
 	for _, pod := range p.list.Items {
 		if err := controllerutil.SetOwnerReference(&pod, workload, c.Scheme()); err != nil {
@@ -1723,6 +1739,9 @@ func (p *Pod) FindMatchingWorkloads(ctx context.Context, c client.Client, r even
 	if ptr.Deref(workload.Spec.MaximumExecutionTimeSeconds, defaultDuration) != ptr.Deref(jobframework.MaximumExecutionTimeSeconds(p), defaultDuration) {
 		return nil, []*kueue.Workload{workload}, nil
 	}
+	if err := p.restoreLegacyGroupRoles(ctx, c, workload); err != nil {
+		return nil, nil, err
+	}
 
 	// Cleanup excess pods for each workload pod set (role)
 	activePods, inactivePods := p.partitionPods()
@@ -1782,6 +1801,9 @@ func (p *Pod) FindMatchingWorkloads(ctx context.Context, c client.Client, r even
 		return nil, nil, errPendingOps
 	}
 
+	if err := p.handleLegacyGroupRoleMismatches(ctx, c, workload, r); err != nil {
+		return nil, nil, err
+	}
 	p.absentPods = absentPods
 	p.list.Items = keptPods
 	if err := p.EnsureWorkloadOwnedByAllMembers(ctx, c, r, workload); err != nil {
@@ -1956,6 +1978,9 @@ func (p *Pod) waitingForReplacementPodsCondition(wl *kueue.Workload) (*metav1.Co
 func (p *Pod) EquivalentToWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error) {
 	if !p.isGroup {
 		return jobframework.EquivalentToWorkload(ctx, c, p, wl)
+	}
+	if err := p.restoreLegacyGroupRoles(ctx, c, wl); err != nil {
+		return false, err
 	}
 
 	podSets, err := p.constructGroupPodSets(podSetReferenceOrder(wl.Spec.PodSets))
