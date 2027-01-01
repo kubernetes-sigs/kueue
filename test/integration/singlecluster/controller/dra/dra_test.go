@@ -19,6 +19,7 @@ package dra
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -32,7 +33,9 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -307,6 +310,128 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 				g.Expect(assignment.ResourceUsage).To(gomega.HaveKey(corev1.ResourceName("foo")))
 				g.Expect(assignment.ResourceUsage["foo"]).To(gomega.Equal(resource.MustParse("2")))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("restores reserved devices from unchanged templates and skips replacements", func() {
+			rct := utiltesting.MakeResourceClaimTemplate("restart-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 2).Obj()
+			gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now().Truncate(time.Second)).To(gomega.BeTemporally(">", rct.CreationTimestamp.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			wl := utiltestingapi.MakeWorkload("restart-workload", ns.Name).Queue("test-lq").Obj()
+			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{Name: "device", ResourceClaimTemplateName: new("restart-template")},
+			}
+			wl.Spec.PodSets[0].Template.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "device"}}
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl)
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+			var pods corev1.PodList
+			gomega.Expect(k8sClient.List(ctx, &pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			gomega.Expect(pods.Items).To(gomega.BeEmpty())
+
+			fwk.StopManager(ctx)
+			metrics.ClusterQueueDRADevicesReserved.Reset()
+			fwk.StartManager(ctx, cfg, managerSetup(nil))
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+
+			fwk.StopManager(ctx)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rct, true)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(time.Now().Truncate(time.Second)).To(gomega.BeTemporally(">", wl.CreationTimestamp.Time))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			// The replacement fits the recorded reservation; only the template history makes it ineligible.
+			replacement := utiltesting.MakeResourceClaimTemplate("restart-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 1).Obj()
+			gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
+			gomega.Expect(replacement.UID).NotTo(gomega.Equal(rct.UID))
+			gomega.Expect(replacement.CreationTimestamp.Time).To(gomega.BeTemporally(">", wl.CreationTimestamp.Time))
+			metrics.ClusterQueueDRADevicesReserved.Reset()
+			metrics.ReservingActiveWorkloads.Reset()
+			fwk.StartManager(ctx, cfg, managerSetup(nil))
+			behavioral.ExpectReservingActiveWorkloadsMetric(clusterQueue, 1)
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, map[string]string{
+					"cluster_queue": clusterQueue.Name, "device_class": "foo.example.com", "flavor": resourceFlavor.Name,
+				})).To(gomega.BeEmpty())
+			}, time.Second, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should report DRA device reserved and pending metrics for ClusterQueue", func() {
+			ginkgo.By("Creating a ResourceClaimTemplate requesting 2 devices")
+			rct := utiltesting.MakeResourceClaimTemplate("metrics-template", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 2).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+			ginkgo.By("Creating a workload that references the ResourceClaimTemplate")
+			wl := utiltestingapi.MakeWorkload("metrics-wl-admitted", ns.Name).
+				Queue("test-lq").
+				Obj()
+			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{
+					Name:                      "device-template",
+					ResourceClaimTemplateName: new("metrics-template"),
+				},
+			}
+			wl.Spec.PodSets[0].Template.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{
+				{Name: "device-template"},
+			}
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+			ginkgo.By("Verifying workload is admitted and reserved metric is updated")
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wl)
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+			behavioral.ExpectCQDRADevicesPendingMetric(clusterQueue, "foo.example.com", gomega.Equal(0.0))
+
+			ginkgo.By("Creating a second workload requesting 10 devices (exceeds remaining quota of 8)")
+			rctLarge := utiltesting.MakeResourceClaimTemplate("metrics-template-large", ns.Name).
+				DeviceRequest("device-request", "foo.example.com", 10).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, rctLarge)).To(gomega.Succeed())
+
+			wlPending := utiltestingapi.MakeWorkload("metrics-wl-pending", ns.Name).
+				Queue("test-lq").
+				Obj()
+			wlPending.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{
+					Name:                      "device-template-large",
+					ResourceClaimTemplateName: new("metrics-template-large"),
+				},
+			}
+			wlPending.Spec.PodSets[0].Template.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{
+				{Name: "device-template-large"},
+			}
+			gomega.Expect(k8sClient.Create(ctx, wlPending)).To(gomega.Succeed())
+
+			ginkgo.By("Verifying second workload is pending and pending metric is updated")
+			behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 1)
+			behavioral.ExpectCQDRADevicesPendingMetric(clusterQueue, "foo.example.com", gomega.Equal(10.0))
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 2)
+
+			ginkgo.By("Finishing the first workload frees quota for the pending workload")
+			integration.FinishWorkloads(ctx, k8sClient, wl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, wlPending)
+			behavioral.ExpectCQDRADevicesPendingMetric(clusterQueue, "foo.example.com", gomega.Equal(0.0))
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 10)
+
+			ginkgo.By("Finishing the second workload clears the reserved count")
+			integration.FinishWorkloads(ctx, k8sClient, wlPending)
+			behavioral.ExpectCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name, 0)
+
+			ginkgo.By("Replacing the flavor without deleting the ClusterQueue")
+			replacement := utiltestingapi.MakeResourceFlavor("metrics-replacement-flavor").Obj()
+			gomega.Expect(k8sClient.Create(ctx, replacement)).To(gomega.Succeed())
+			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, replacement, true) })
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &latest)).To(gomega.Succeed())
+				latest.Spec.ResourceGroups[0].Flavors[0].Name = kueue.ResourceFlavorReference(replacement.Name)
+				g.Expect(k8sClient.Update(ctx, &latest)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectNoCQDRADevicesReservedMetric(clusterQueue, "foo.example.com", resourceFlavor.Name)
+			behavioral.ExpectCQDRADevicesPendingMetric(clusterQueue, "foo.example.com", gomega.Equal(0.0))
 		})
 
 		ginkgo.It("Should re-admit ResourceClaimTemplate workload with DRA resources after PodsReady backoff", framework.SlowSpec, func() {

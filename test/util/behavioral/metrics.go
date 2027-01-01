@@ -585,3 +585,26 @@ func ExpectSuccessfulReconcile(controllerName string, before float64) {
 		g.Expect(SuccessfulReconciles(controllerName)).Should(gomega.BeNumerically(">", before))
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
+
+func ExpectCQDRADevicesReservedMetric(cq *kueue.ClusterQueue, deviceClass, flavor string, value float64) {
+	ginkgo.GinkgoHelper()
+	expectCollectedGaugeMetric(metrics.ClusterQueueDRADevicesReserved,
+		[]string{cq.Name, deviceClass, flavor, roletracker.RoleStandalone}, gomega.Equal(value))
+}
+
+func ExpectCQDRADevicesPendingMetric(cq *kueue.ClusterQueue, deviceClass string, matcher gomegatypes.GomegaMatcher) {
+	ginkgo.GinkgoHelper()
+	expectCollectedGaugeMetric(metrics.ClusterQueueDRADevicesPending,
+		[]string{cq.Name, deviceClass, roletracker.RoleStandalone}, matcher)
+}
+
+// ExpectNoCQDRADevicesReservedMetric observes removal without materializing a series.
+func ExpectNoCQDRADevicesReservedMetric(cq *kueue.ClusterQueue, deviceClass, flavor string) {
+	ginkgo.GinkgoHelper()
+	labels := map[string]string{
+		"cluster_queue": cq.Name, "device_class": deviceClass, "replica_role": roletracker.RoleStandalone, "flavor": flavor,
+	}
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueDRADevicesReserved, labels)).To(gomega.BeEmpty())
+	}, Timeout, Interval).Should(gomega.Succeed())
+}

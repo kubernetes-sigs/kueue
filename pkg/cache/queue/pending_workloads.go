@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/heap"
@@ -84,6 +85,9 @@ type PendingWorkloads struct {
 	// Configured resources are seeded at 0 by Update() so they appear in metrics
 	// even when no workloads are pending; stale zero entries are pruned on Update().
 	pendingResourcesTotal map[corev1.ResourceName]resources.Amount
+	// Retain zeroes for observed DeviceClasses. The allowed names come from
+	// the immutable startup DRA DeviceClassMappings, not arbitrary workload input.
+	pendingDRADevicesTotal map[string]resources.Amount
 
 	// variantResources counts the requests of each ConcurrentAdmission Parent
 	// once across its Variants in pendingResourcesTotal. The requests of a
@@ -307,20 +311,52 @@ func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *wor
 	}
 }
 
+func addDRADeviceCounts(total, counts map[string]resources.Amount) {
+	for dc, count := range counts {
+		total[dc] = total[dc].Add(count)
+	}
+}
+
+func subtractDRADeviceCounts(total, counts map[string]resources.Amount) {
+	for dc, count := range counts {
+		total[dc] = total[dc].Sub(count)
+		if total[dc].Sign() < 0 {
+			total[dc] = resources.Amount{}
+		}
+	}
+}
+
 func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
+	var draTotal map[string]resources.Amount
+	if features.Enabled(features.KueueDRAIntegration) {
+		if p.pendingDRADevicesTotal == nil {
+			p.pendingDRADevicesTotal = make(map[string]resources.Amount)
+		}
+		draTotal = p.pendingDRADevicesTotal
+	}
 	if key := variantParentKey(wInfo); key != "" {
-		p.variantResources.addPending(p.pendingResourcesTotal, key, wInfo)
+		p.variantResources.addPending(p.pendingResourcesTotal, draTotal, key, wInfo)
 		return
 	}
 	addRequests(p.pendingResourcesTotal, wInfo)
+	if draTotal != nil {
+		addDRADeviceCounts(draTotal, wInfo.DRADevicePendingCounts())
+	}
 }
 
 func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
+	var draTotal map[string]resources.Amount
+	if features.Enabled(features.KueueDRAIntegration) {
+		draTotal = p.pendingDRADevicesTotal
+	}
 	if key := variantParentKey(wInfo); key != "" {
-		p.variantResources.removePending(p.pendingResourcesTotal, key)
+		p.variantResources.removePending(p.pendingResourcesTotal, draTotal, key)
 		return
 	}
 	subtractRequests(p.pendingResourcesTotal, wInfo)
+	if draTotal != nil {
+		subtractDRADeviceCounts(draTotal, wInfo.DRADevicePendingCounts())
+	}
 }
 
 // UpdateConfiguredResources seeds pendingResourcesTotal with 0 for newly configured
@@ -392,7 +428,29 @@ func (p *PendingWorkloads) PendingResources() map[corev1.ResourceName]resources.
 			addRequests(result, wl)
 		}
 	}
-	p.variantResources.addInflightParents(result, p.inflight)
+	for parent := range p.variantResources.inflightOnlyParents(p.inflight) {
+		resources.MapRequests(result).Add(parent.requests)
+	}
+	return result
+}
+
+// PendingDRADevices returns the total DRA devices requested by all pending workloads,
+// aggregated by device class name.
+func (p *PendingWorkloads) PendingDRADevices() map[string]resources.Amount {
+	p.RLock()
+	defer p.RUnlock()
+	result := maps.Clone(p.pendingDRADevicesTotal)
+	if result == nil {
+		result = make(map[string]resources.Amount)
+	}
+	for _, wl := range p.inflight {
+		if variantParentKey(wl) == "" {
+			addDRADeviceCounts(result, wl.DRADevicePendingCounts())
+		}
+	}
+	for parent := range p.variantResources.inflightOnlyParents(p.inflight) {
+		addDRADeviceCounts(result, parent.draRequests)
+	}
 	return result
 }
 

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -140,6 +141,10 @@ type clusterQueue struct {
 
 	// admittedActiveResync does the same for the ClusterQueue series.
 	admittedActiveResync sync.Mutex
+	draUsage             map[workload.DRADeviceFlavorKey]resources.Amount
+	dirtyDRAFlavors      sets.Set[workload.DRADeviceFlavorKey]
+	// Restoration deadlines belong to the cached reservation and its template references.
+	draMetricRestoreDeadlines map[workload.Reference]time.Time
 }
 
 func (c *clusterQueue) GetName() kueue.ClusterQueueReference {
@@ -314,6 +319,13 @@ func (c *clusterQueue) updateQuotasAndResourceGroups(in []kueue.ResourceGroup) b
 	oldQuotas := c.resourceNode.Quotas
 	c.ResourceGroups = createdResourceGroups(in)
 	c.resourceNode.Quotas = createResourceQuotas(in)
+	// Zero-valued series are useful while their flavor is configured, but
+	// rotating ResourceFlavors on a live queue must not accumulate history.
+	for key, count := range c.draUsage {
+		if count.Sign() == 0 && !c.hasDRAFlavor(key.Flavor) {
+			c.pruneDRAFlavorSeries(key)
+		}
+	}
 
 	// Start at 1, for backwards compatibility.
 	// Use maps.EqualFunc with ResourceQuota.Equal for the Quotas map: it holds
@@ -575,6 +587,16 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 	}
 }
 
+// cachedWorkload returns the stored Info, whether its quota is charged or the
+// slice is covered by another reservation.
+func (c *clusterQueue) cachedWorkload(key workload.Reference) (*workload.Info, bool) {
+	wi, found := c.Workloads[key]
+	if !found && features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		return c.sliceTracker.coveredSlice(key)
+	}
+	return wi, found
+}
+
 func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 	w := wi.Obj
 	k := workload.Key(w)
@@ -582,12 +604,32 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		chain   sliceChainKey
 		isSlice bool
 	)
+	old, charged := c.Workloads[k]
 	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		if !charged {
+			old, _ = c.sliceTracker.coveredSlice(k)
+		}
 		c.sliceTracker.forget(k)
 		chain, isSlice = sliceChainOf(wi)
 	}
-	if _, exist := c.Workloads[k]; exist {
+	var restoreDeadline time.Time
+	if old != nil {
+		if old.Obj.UID == w.UID && len(wi.DRADeviceRequests()) == 0 &&
+			workload.HasResourceClaimTemplates(w) && workload.SameResourceClaimTemplateReferences(old.Obj, w) {
+			if len(old.DRADeviceRequests()) > 0 {
+				wi.SetDRADeviceRequests(old.DRADeviceRequests())
+			} else {
+				restoreDeadline = c.draMetricRestoreDeadlines[k]
+			}
+		}
+	}
+	if charged {
 		c.deleteWorkload(log, k)
+	} else {
+		delete(c.draMetricRestoreDeadlines, k)
+	}
+	if !restoreDeadline.IsZero() {
+		c.draMetricRestoreDeadlines[k] = restoreDeadline
 	}
 	if isSlice && c.coveredByChargedSlice(chain, wi) {
 		c.sliceTracker.cover(k, wi)
@@ -622,8 +664,12 @@ func (c *clusterQueue) coveredByChargedSlice(chain sliceChainKey, wi *workload.I
 func (c *clusterQueue) unchargeSlicesCoveredBy(log logr.Logger, chain sliceChainKey, wi *workload.Info) {
 	for k := range c.sliceTracker.charged[chain] {
 		if old := c.Workloads[k]; covers(wi, old) {
+			deadline := c.draMetricRestoreDeadlines[k]
 			c.deleteWorkload(log, k)
 			c.sliceTracker.cover(k, old)
+			if !deadline.IsZero() {
+				c.draMetricRestoreDeadlines[k] = deadline
+			}
 		}
 	}
 }
@@ -648,6 +694,7 @@ func (c *clusterQueue) forgetWorkload(log logr.Logger, wlKey workload.Reference)
 }
 
 func (c *clusterQueue) deleteWorkload(log logr.Logger, wlKey workload.Reference) {
+	delete(c.draMetricRestoreDeadlines, wlKey)
 	sliceTracking := features.Enabled(features.ElasticJobsViaWorkloadSlices)
 	if sliceTracking {
 		c.sliceTracker.forget(wlKey)
@@ -794,6 +841,33 @@ func (c *clusterQueue) reportResourceMetrics(fairSharingEnabled bool) {
 	}
 }
 
+func (c *clusterQueue) hasDRAFlavor(flavor string) bool {
+	for _, group := range c.ResourceGroups {
+		for _, f := range group.Flavors {
+			if string(f) == flavor {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *clusterQueue) pruneDRAFlavorSeries(key workload.DRADeviceFlavorKey) {
+	delete(c.draUsage, key)
+	metrics.ClearClusterQueueDRADevicesReserved(string(c.Name), key.DeviceClass, key.Flavor)
+}
+
+func (c *clusterQueue) reportDRAResourceMetrics() {
+	if !features.Enabled(features.KueueDRAIntegration) {
+		return
+	}
+	cqName := string(c.Name)
+	clVals := c.GetCustomLabelValues()
+	for key, count := range c.draUsage {
+		metrics.ReportClusterQueueDRADevicesReserved(cqName, key.DeviceClass, key.Flavor, count.AsApproximateFloat64("devices"), clVals, c.roleTracker)
+	}
+}
+
 func (c *clusterQueue) reportWeightedShare(cohort kueue.CohortReference) {
 	if c.HasParent() && hierarchy.HasCycle(c.Parent()) {
 		return
@@ -828,6 +902,7 @@ func (c *clusterQueue) updateWorkloadUsage(log logr.Logger, wi *workload.Info, o
 		}
 	}
 	c.updateWorkloadTASUsage(log, wi, op)
+	c.updateWorkloadDRAUsage(wi, op)
 	if admitted {
 		updateFlavorUsage(frUsage, c.AdmittedUsage, op)
 
@@ -866,6 +941,29 @@ func (c *clusterQueue) updateWorkloadTASUsage(log logr.Logger, wi *workload.Info
 		return
 	}
 	c.tasCache.updateWorkloadUsage(log.WithValues("workload", klog.KObj(wi.Obj)), wi, op)
+}
+
+func (c *clusterQueue) updateWorkloadDRAUsage(wi *workload.Info, op usageOp) {
+	if !features.Enabled(features.KueueDRAIntegration) {
+		return
+	}
+	if c.draUsage == nil {
+		c.draUsage = make(map[workload.DRADeviceFlavorKey]resources.Amount)
+	}
+	for key, count := range wi.DRADeviceReservedCounts() {
+		if c.dirtyDRAFlavors == nil {
+			c.dirtyDRAFlavors = sets.New[workload.DRADeviceFlavorKey]()
+		}
+		c.dirtyDRAFlavors.Insert(key)
+		if op == add {
+			c.draUsage[key] = c.draUsage[key].Add(count)
+		} else {
+			c.draUsage[key] = c.draUsage[key].Sub(count)
+			if c.draUsage[key].Sign() < 0 {
+				c.draUsage[key] = resources.Amount{}
+			}
+		}
+	}
 }
 
 func updateFlavorUsage(newUsage resources.FlavorResourceQuantities, oldUsage resources.FlavorResourceQuantities, op usageOp) {

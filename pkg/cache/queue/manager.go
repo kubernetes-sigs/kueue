@@ -916,10 +916,11 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		// ClusterQueue keeps the workload checked out. DRA preprocessing can
 		// therefore refresh TotalRequests during the checkout without changing
 		// metadata.generation (for example, after a DeviceClass update). Keep
-		// those newer charges when putting the checked-out Info back in the queue.
+		// the newer quota charges and device requests when requeueing the Info.
 		if queuedInfo := q.items[wlKey]; queuedInfo != nil && queuedInfo != info {
 			draRequestsRefreshed = draRequestsChanged(info, queuedInfo)
 			info.TotalRequests = queuedInfo.TotalRequests
+			options = append(options, workload.WithDRADeviceRequests(queuedInfo.DRADeviceRequests()))
 			info.SchedulingHash = ""
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
