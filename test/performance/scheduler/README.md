@@ -81,6 +81,18 @@ Setting `SCALABILITY_KUEUE_LOGS=1` will save the logs of minimalkueue in `$(PROJ
 The `qps` and `burst` values are applied to both the runner and MinimalKueue.
 Without them, the runner uses the envtest client defaults (QPS 1000, burst 2000) and MinimalKueue uses its own (QPS 50, burst 100).
 
+Pass feature gate overrides through `SCALABILITY_EXTRA_ARGS` to compare the same commit with different settings:
+
+```bash
+make run-performance-scheduler SCALABILITY_EXTRA_ARGS="--feature-gates=SchedulingEquivalenceHashing=false"
+```
+
+Unspecified gates keep their defaults. Unknown gates and invalid values fail startup.
+`--enableDRA` and `--enableFairSharingRefill` are applied after `--feature-gates`, so they win for the gates they set.
+MinimalKueue logs the effective gates at verbosity 1 (`Loaded feature gates`).
+
+`--feature-gates` only applies to MinimalKueue. Against an existing cluster, configure the feature gates on that cluster's Kueue instead.
+
 Setting `SCALABILITY_SCRAPE_INTERVAL` to an interval value (e.g. `1s`) will expose the metrics of `minimalkueue` and have them collected by the scalability runner in `$(PROJECT_DIR)/artifacts/run-performance-scheduler/metricsDump.tgz` every interval.
 
 ## Run performance-scheduler test

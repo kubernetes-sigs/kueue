@@ -37,6 +37,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	cliflag "k8s.io/component-base/cli/flag"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -56,6 +57,8 @@ var (
 	memprofile = flag.String("memprofile", "", "write memory profile to file")
 
 	metricsPort = flag.Int("metricsPort", 0, "metrics serving port")
+
+	featureGates = flag.String("feature-gates", "", "comma-separated feature gate overrides, e.g. PartialPreemption=true")
 
 	enableTAS = flag.Bool("enableTAS", false, "enable TAS controllers and indexers")
 	enableDRA = flag.Bool("enableDRA", false, "enable the DRA device feasibility check and map the generated DeviceClass to quota")
@@ -115,6 +118,11 @@ func run() int {
 		log.Error(nil, "--refillBudget must be -1, or non-negative with --enableFairSharingRefill")
 		return 1
 	}
+	if err := configureFeatureGates(*featureGates); err != nil {
+		log.Error(err, "Unable to configure feature gates")
+		return 1
+	}
+
 	if *enableTAS {
 		log.Info("Start minimalkueue with TAS support")
 	} else {
@@ -241,6 +249,8 @@ func run() int {
 		}
 	}
 
+	features.LogFeatureGates(log)
+
 	// Register reports the feature gates once, so it must come after they are set.
 	if *metricsPort > 0 {
 		metrics.Register()
@@ -264,6 +274,17 @@ func run() int {
 
 	log.Info("Done")
 	return 0
+}
+
+func configureFeatureGates(requested string) error {
+	var overrides map[string]bool
+	if err := cliflag.NewMapStringBool(&overrides).Set(requested); err != nil {
+		return fmt.Errorf("invalid feature gates: %w", err)
+	}
+	if err := features.LoadAndValidateFeatureGates("", overrides).ToAggregate(); err != nil {
+		return fmt.Errorf("invalid feature gates: %w", err)
+	}
+	return nil
 }
 
 func startCPUProfiling(ctx context.Context, log logr.Logger, profilePath string, count int, startDelay, duration, interval time.Duration) (func(), error) {
