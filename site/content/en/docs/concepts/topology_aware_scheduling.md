@@ -245,8 +245,27 @@ of the entire TAS workload we introduce the node hot swap feature.
 
 With this feature, TAS tries to find a replacement of the failed or deleted node for
 all the affected workloads, without changing the rest of the topology assignment.
-Currently this works only for a single node failure at the time and in case of multiple failures,
-the workload gets evicted.
+By default, this works only for a single node failure at a time; multiple failures
+cause the workload to be evicted. With `TASReplaceMultipleFailedNodes` enabled,
+TAS replaces up to eight unhealthy nodes per Workload incrementally. A ninth
+distinct unhealthy node causes eviction. The independent
+`TASFailedNodeReplacementFailFast` setting still controls eviction when replacement
+capacity is unavailable.
+
+For PodSets whose topology request specifies `podIndexLabel`, the order and counts
+of domains in the assignment determine each Pod's rank-to-domain mapping.
+This includes both Indexed and NonIndexed batch Jobs; Pods without index labels
+use greedy placement within the admitted domain counts. Node replacement fills the
+failed node's positions without reordering unaffected ranks. For example, an
+assignment of ranks `0, 1, 2` to nodes `A, B, C` becomes `A, Z, C` when `Z` replaces
+`B`, not `A, C, Z`. PodSets without `podIndexLabel` retain the sorted domain merge.
+For PodSets with `podIndexLabel` and slice constraints, replacement must preserve slice
+boundaries at every requested topology level. A repair that would split a required
+slice is rejected rather than changing healthy ranks to make it fit.
+Other failed nodes awaiting replacement retain their rank positions. If topology
+information for such a node is unavailable, for example because the node was
+deleted, a repair is allowed only when its runs do not require inferring a shared
+rack or zone with another node.
 
 #### Replace Node on Pod termination 
 
