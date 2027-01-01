@@ -151,7 +151,21 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, stsObj *appsv1.StatefulSe
 
 	if features.Enabled(features.TopologyAwareScheduling) {
 		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &sts.Spec.Template.ObjectMeta)...)
-		allErrs = append(allErrs, validateSliceSize(sts)...)
+		if sliceErrs := validateSliceSize(sts); len(sliceErrs) > 0 {
+			suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
+				ctx,
+				sts.Object(),
+				wh.client,
+				wh.manageJobsWithoutQueueName,
+				wh.managedJobsNamespaceSelector,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if suspend {
+				allErrs = append(allErrs, sliceErrs...)
+			}
+		}
 	}
 
 	return nil, allErrs.ToAggregate()
@@ -209,11 +223,6 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 	}
 	allErrs = append(allErrs, jobframework.ValidateWaitForPodsReadyAnnotationOnUpdate(oldStatefulSet.Object(), newStatefulSet.Object(), wh.maxTimeoutOnWorkload)...)
 
-	if features.Enabled(features.TopologyAwareScheduling) {
-		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &newStatefulSet.Spec.Template.ObjectMeta)...)
-		allErrs = append(allErrs, validateSliceSizeOnUpdate(oldStatefulSet, newStatefulSet)...)
-	}
-
 	suspend, err := wh.integrationManager.WorkloadShouldBeSuspended(
 		ctx,
 		newStatefulSet.Object(),
@@ -225,6 +234,13 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 	if err != nil {
 		return nil, err
 	}
+	if features.Enabled(features.TopologyAwareScheduling) {
+		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(specTemplatePath.Child("metadata"), &newStatefulSet.Spec.Template.ObjectMeta)...)
+		if suspend {
+			allErrs = append(allErrs, validateSliceSizeOnUpdate(oldStatefulSet, newStatefulSet)...)
+		}
+	}
+
 	if suspend {
 		newPodSpec, oldPodSpec := &newStatefulSet.Spec.Template.Spec, &oldStatefulSet.Spec.Template.Spec
 		var in workload.AdjustmentInputs

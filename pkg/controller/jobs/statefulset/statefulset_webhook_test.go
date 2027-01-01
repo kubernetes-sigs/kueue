@@ -267,6 +267,7 @@ func TestDefault(t *testing.T) {
 
 func TestValidateCreate(t *testing.T) {
 	testCases := map[string]struct {
+		objs         []runtime.Object
 		sts          *appsv1.StatefulSet
 		wantErr      error
 		wantWarns    admission.Warnings
@@ -462,14 +463,43 @@ func TestValidateCreate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"slice size is not checked when TAS is disabled": {
+			sts: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Replicas(3).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+		},
+		"slice size is not checked for the leader StatefulSet of a LeaderWorkerSet inside an AppWrapper": {
+			objs: []runtime.Object{
+				testingappwrapper.MakeAppWrapper("test-aw", "test-ns").
+					UID("test-aw").
+					Queue("test-queue").
+					Obj(),
+				testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "test-ns").
+					UID("test-lws").
+					Size(4).
+					OwnerReference("test-aw", awv1beta2.GroupVersion.WithKind(awv1beta2.AppWrapperKind)).
+					Obj(),
+			},
+			sts: testingstatefulset.MakeStatefulSet("test-lws", "test-ns").
+				OwnerReference("test-lws", leaderworkersetv1.GroupVersion.WithKind("LeaderWorkerSet")).
+				Replicas(1).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			integrationManager := newTestIntegrationManager(t)
-			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, "pod"))
-			builder := utiltesting.NewClientBuilder()
+			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, "pod", appwrapper.FrameworkName, leaderworkerset.FrameworkName))
+			builder := utiltesting.NewClientBuilder(awv1beta2.AddToScheme, leaderworkersetv1.AddToScheme).
+				WithRuntimeObjects(tc.objs...)
 			client := builder.Build()
 			w := &Webhook{integrationManager: integrationManager, client: client}
 			ctx, _ := utiltesting.ContextWithLog(t)
@@ -1638,6 +1668,27 @@ func TestValidateUpdate(t *testing.T) {
 				Replicas(0).
 				PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyConstraintsAnnotation, `[{"topology":"cloud.com/rack","size":2},{"topology":"kubernetes.io/hostname","size":1}]`).
+				Obj(),
+		},
+		"slice size is not checked when scaling the leader StatefulSet of a LeaderWorkerSet without a queue name": {
+			integrations: []string{leaderworkerset.FrameworkName},
+			objs: []runtime.Object{
+				testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "test-ns").
+					UID("test-lws").
+					Size(4).
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-lws", "test-ns").
+				OwnerReference("test-lws", leaderworkersetv1.GroupVersion.WithKind("LeaderWorkerSet")).
+				Replicas(1).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-lws", "test-ns").
+				OwnerReference("test-lws", leaderworkersetv1.GroupVersion.WithKind("LeaderWorkerSet")).
+				Replicas(2).
+				PodTemplateAnnotation(kueue.PodSetSliceRequiredTopologyAnnotation, "cloud.com/rack").
+				PodTemplateAnnotation(kueue.PodSetSliceSizeAnnotation, "4").
 				Obj(),
 		},
 		"conflicting TAS annotations are accepted when TAS is disabled": {
