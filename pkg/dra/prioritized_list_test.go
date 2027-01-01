@@ -73,7 +73,7 @@ func TestChargeForFirstAvailable(t *testing.T) {
 	capacityBacked := NewResourceMapper()
 	if err := capacityBacked.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
 		Name:             "example.com/gpu",
-		DeviceClassNames: []corev1.ResourceName{"fast.example.com"},
+		DeviceClassNames: []corev1.ResourceName{"fast.example.com", "slow.example.com"},
 		Sources: []configapi.DeviceClassSourceConfig{{Capacity: &configapi.DeviceClassCapacitySource{
 			Name:           "memory",
 			Driver:         "fast.example.com",
@@ -87,11 +87,13 @@ func TestChargeForFirstAvailable(t *testing.T) {
 	const base = "devices.requests[0].firstAvailable"
 
 	cases := map[string]struct {
-		req          resourcev1.DeviceRequest
-		mapper       *ResourceMapper
-		wantResource corev1.ResourceName
-		wantCount    int64
-		wantErr      field.ErrorList
+		req                  resourcev1.DeviceRequest
+		mapper               *ResourceMapper
+		capacityAlternatives bool
+		wantResource         corev1.ResourceName
+		wantCount            int64
+		wantCapacityBacked   bool
+		wantErr              field.ErrorList
 		// wantDetail is set where the message is the behavior under test.
 		wantDetail string
 	}{
@@ -165,6 +167,24 @@ func TestChargeForFirstAvailable(t *testing.T) {
 			wantErr:    field.ErrorList{{Type: field.ErrorTypeInvalid, Field: base + "[0].deviceClassName"}},
 			wantDetail: "counter-backed or capacity-backed",
 		},
+		"a capacity-backed mapping is left to the capacity path when it charges alternatives": {
+			req: testingdra.MakeFirstAvailableRequest("r",
+				testingdra.MakeDeviceSubRequest("fast", "fast.example.com", 1).Obj(),
+				testingdra.MakeDeviceSubRequest("slow", "slow.example.com", 2).Obj(),
+			).Obj(),
+			mapper:               capacityBacked,
+			capacityAlternatives: true,
+			wantResource:         "example.com/gpu",
+			wantCount:            1,
+			wantCapacityBacked:   true,
+		},
+		"a counter-backed mapping is refused when the capacity path charges alternatives": {
+			req:                  testingdra.MakeFirstAvailableRequest("r", testingdra.MakeDeviceSubRequest("fast", "fast.example.com", 1).Obj()).Obj(),
+			mapper:               counterBacked,
+			capacityAlternatives: true,
+			wantErr:              field.ErrorList{{Type: field.ErrorTypeInvalid, Field: base + "[0].deviceClassName"}},
+			wantDetail:           "counter-backed or capacity-backed",
+		},
 		"allocation mode All is refused": {
 			req:     testingdra.MakeFirstAvailableRequest("r", testingdra.MakeDeviceSubRequest("fast", "fast.example.com", 1).AllocationModeAll().Obj()).Obj(),
 			mapper:  twoClassesOneResource,
@@ -236,7 +256,7 @@ func TestChargeForFirstAvailable(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			gotResource, gotCount, errs := chargeForFirstAvailable(&tc.req, tc.mapper, field.NewPath("devices", "requests").Index(0))
+			got, errs := chargeForFirstAvailable(&tc.req, tc.mapper, field.NewPath("devices", "requests").Index(0), tc.capacityAlternatives)
 			if diff := cmp.Diff(tc.wantErr, errs, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Fatalf("errors (-want +got):\n%s", diff)
 			}
@@ -246,8 +266,9 @@ func TestChargeForFirstAvailable(t *testing.T) {
 			if len(errs) > 0 {
 				return
 			}
-			if gotResource != tc.wantResource || gotCount != tc.wantCount {
-				t.Errorf("charge = %s:%d, want %s:%d", gotResource, gotCount, tc.wantResource, tc.wantCount)
+			want := alternativeCharge{logical: tc.wantResource, count: tc.wantCount, capacityBacked: tc.wantCapacityBacked}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(alternativeCharge{})); diff != "" {
+				t.Errorf("charge (-want +got):\n%s", diff)
 			}
 		})
 	}

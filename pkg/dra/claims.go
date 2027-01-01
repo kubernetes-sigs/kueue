@@ -78,7 +78,7 @@ const deviceClassNotFoundError = "deviceClassNotFound"
 // request features (AllocationMode All, FirstAvailable unless the prioritized-list
 // gate is on, or unmapped DeviceClasses). AdminAccess requests and requests for
 // excluded, counter-configured, or capacity-configured DeviceClasses are skipped.
-func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
+func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *ResourceMapper, capacityAlternatives bool) (map[corev1.ResourceName]resources.Amount, field.ErrorList) {
 	charges := map[corev1.ResourceName]resources.Amount{}
 	if claimSpec == nil {
 		return charges, nil
@@ -107,11 +107,13 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 				allErrs = append(allErrs, field.Invalid(devicesRequestsPath.Index(i), nil, "FirstAvailable device selection is not supported"))
 				return nil, allErrs
 			}
-			logical, count, errs := chargeForFirstAvailable(&claimSpec.Devices.Requests[i], mapper, devicesRequestsPath.Index(i))
+			charge, errs := chargeForFirstAvailable(&claimSpec.Devices.Requests[i], mapper, devicesRequestsPath.Index(i), capacityAlternatives)
 			if len(errs) > 0 {
 				return nil, append(allErrs, errs...)
 			}
-			charges[logical] = charges[logical].AddInt64(count)
+			if !charge.capacityBacked {
+				charges[charge.logical] = charges[charge.logical].AddInt64(charge.count)
+			}
 			continue
 		}
 
@@ -189,71 +191,75 @@ func alternativesExcluded(alternatives []resourcev1.DeviceSubRequest, mapper *Re
 	return true
 }
 
-// chargeForFirstAvailable returns the logical resource a firstAvailable request is
-// charged on and the count every one of its alternatives asks for. Only then does the
-// charge equal whichever alternative kube-scheduler allocates, so a request whose
-// alternatives differ in count or in logical resource is refused.
-func chargeForFirstAvailable(req *resourcev1.DeviceRequest, mapper *ResourceMapper, reqPath *field.Path) (corev1.ResourceName, int64, field.ErrorList) {
+type alternativeCharge struct {
+	logical        corev1.ResourceName
+	count          int64
+	capacityBacked bool
+}
+
+// chargeForFirstAvailable returns the charge every alternative of a firstAvailable
+// request agrees on. Only then does the charge equal whichever alternative
+// kube-scheduler allocates, so a request whose alternatives differ in logical
+// resource or, for source-less mappings, in count is refused.
+func chargeForFirstAvailable(req *resourcev1.DeviceRequest, mapper *ResourceMapper, reqPath *field.Path, capacityAlternatives bool) (alternativeCharge, field.ErrorList) {
 	// An empty list has no count to charge.
 	if len(req.FirstAvailable) == 0 {
-		return "", 0, field.ErrorList{field.Required(reqPath.Child("firstAvailable"), "must list at least one alternative")}
+		return alternativeCharge{}, field.ErrorList{field.Required(reqPath.Child("firstAvailable"), "must list at least one alternative")}
 	}
 
-	var (
-		logical corev1.ResourceName
-		shared  int64
-	)
+	var shared alternativeCharge
 	for i := range req.FirstAvailable {
 		sub := &req.FirstAvailable[i]
 		subPath := reqPath.Child("firstAvailable").Index(i)
-		mapped, count, errs := chargeForAlternative(sub, mapper, subPath)
+		charge, errs := chargeForAlternative(sub, mapper, subPath, capacityAlternatives)
 		if len(errs) > 0 {
-			return "", 0, errs
+			return alternativeCharge{}, errs
 		}
 		switch {
-		case logical == "":
-			logical, shared = mapped, count
-		case mapped != logical:
-			return "", 0, field.ErrorList{field.Invalid(subPath.Child("deviceClassName"), corev1.ResourceName(sub.DeviceClassName),
-				fmt.Sprintf("every alternative must map to %q, this one maps to %q", logical, mapped))}
-		case count != shared:
-			return "", 0, field.ErrorList{field.Invalid(subPath.Child("count"), sub.Count,
-				fmt.Sprintf("every alternative must have count %d, this one has %d", shared, count))}
+		case i == 0:
+			shared = charge
+		case charge.logical != shared.logical:
+			return alternativeCharge{}, field.ErrorList{field.Invalid(subPath.Child("deviceClassName"), corev1.ResourceName(sub.DeviceClassName),
+				fmt.Sprintf("every alternative must map to %q, this one maps to %q", shared.logical, charge.logical))}
+		case !charge.capacityBacked && charge.count != shared.count:
+			return alternativeCharge{}, field.ErrorList{field.Invalid(subPath.Child("count"), sub.Count,
+				fmt.Sprintf("every alternative must have count %d, this one has %d", shared.count, charge.count))}
 		}
 	}
-	return logical, shared, nil
+	return shared, nil
 }
 
-// chargeForAlternative returns the logical resource one alternative maps to and the
-// device count it asks for, refusing every form Kueue does not charge.
-func chargeForAlternative(sub *resourcev1.DeviceSubRequest, mapper *ResourceMapper, subPath *field.Path) (corev1.ResourceName, int64, field.ErrorList) {
+// chargeForAlternative returns the charge of one alternative, refusing every form
+// Kueue does not charge.
+func chargeForAlternative(sub *resourcev1.DeviceSubRequest, mapper *ResourceMapper, subPath *field.Path, capacityAlternatives bool) (alternativeCharge, field.ErrorList) {
 	if sub.AllocationMode != resourcev1.DeviceAllocationModeExactCount {
-		return "", 0, field.ErrorList{field.NotSupported(subPath.Child("allocationMode"), sub.AllocationMode,
+		return alternativeCharge{}, field.ErrorList{field.NotSupported(subPath.Child("allocationMode"), sub.AllocationMode,
 			[]resourcev1.DeviceAllocationMode{resourcev1.DeviceAllocationModeExactCount})}
 	}
 	count := sub.Count
 	if count <= 0 {
-		return "", 0, field.ErrorList{field.Invalid(subPath.Child("count"), sub.Count, "must be greater than zero")}
+		return alternativeCharge{}, field.ErrorList{field.Invalid(subPath.Child("count"), sub.Count, "must be greater than zero")}
 	}
 	if sub.DeviceClassName == "" {
-		return "", 0, field.ErrorList{field.Required(subPath.Child("deviceClassName"), "")}
+		return alternativeCharge{}, field.ErrorList{field.Required(subPath.Child("deviceClassName"), "")}
 	}
 	if err := validateCELSelectors(sub.Selectors, subPath.Child("selectors")); err != nil {
-		return "", 0, field.ErrorList{field.Invalid(subPath.Child("selectors"), nil, err.Error())}
+		return alternativeCharge{}, field.ErrorList{field.Invalid(subPath.Child("selectors"), nil, err.Error())}
 	}
 
 	dc := corev1.ResourceName(sub.DeviceClassName)
 	mapped, found := mapper.Lookup(dc)
 	if !found {
-		return "", 0, field.ErrorList{field.NotFound(subPath.Child("deviceClassName"), dc)}
+		return alternativeCharge{}, field.ErrorList{field.NotFound(subPath.Child("deviceClassName"), dc)}
 	}
-	// The counter and capacity paths read Exactly requests only, so an alternative
-	// on one of those mappings would be charged nothing rather than too little.
-	if len(mapper.getCounterConfigs(dc)) > 0 || len(mapper.getCapacityConfigs(dc)) > 0 {
-		return "", 0, field.ErrorList{field.Invalid(subPath.Child("deviceClassName"), dc,
+	// The counter path reads Exactly requests only, and so does the capacity path
+	// unless capacityAlternatives is set.
+	capacityBacked := len(mapper.getCapacityConfigs(dc)) > 0
+	if len(mapper.getCounterConfigs(dc)) > 0 || (capacityBacked && !capacityAlternatives) {
+		return alternativeCharge{}, field.ErrorList{field.Invalid(subPath.Child("deviceClassName"), dc,
 			"a counter-backed or capacity-backed DeviceClass is not supported for firstAvailable")}
 	}
-	return mapped, count, nil
+	return alternativeCharge{logical: mapped, count: count, capacityBacked: capacityBacked}, nil
 }
 
 // getClaimSpec resolves the ResourceClaim(Template) referenced by the PodResourceClaim
@@ -292,7 +298,8 @@ func GetResourceRequestsForResourceClaimTemplates(
 	sliceCache *ResourceSliceCache,
 	mapper *ResourceMapper,
 	wl *kueue.Workload,
-	skipDeviceCheck bool) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
+	skipDeviceCheck bool,
+	capacityAlternatives bool) (map[kueue.PodSetReference]corev1.ResourceList, field.ErrorList) {
 	perPodSet := make(map[kueue.PodSetReference]corev1.ResourceList)
 	var allErrs field.ErrorList
 
@@ -316,7 +323,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 				continue
 			}
 
-			charges, fieldErrs := chargesForClaimSpec(spec, mapper)
+			charges, fieldErrs := chargesForClaimSpec(spec, mapper, capacityAlternatives)
 			if len(fieldErrs) > 0 {
 				// Prefix the field paths with the podset and resource claim context
 				for _, fieldErr := range fieldErrs {

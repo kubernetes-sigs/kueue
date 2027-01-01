@@ -332,7 +332,7 @@ func TestSelectorErrorPaths(t *testing.T) {
 	}{
 		"DeviceClass lookup error": {
 			run: func() field.ErrorList {
-				_, _, errs := prepareDeviceSelectors(ctx, cl, "missing-device-class", nil, make(map[string]*resourcev1.DeviceClass), claimPath, 1)
+				_, _, errs := prepareDeviceSelectors(ctx, cl, "missing-device-class", nil, make(map[string]*resourcev1.DeviceClass), claimPath, 1, reqPath.Child("exactly", "selectors"))
 				return errs
 			},
 			wantField: reqPath.String(),
@@ -347,6 +347,7 @@ func TestSelectorErrorPaths(t *testing.T) {
 					make(map[string]*resourcev1.DeviceClass),
 					claimPath,
 					1,
+					reqPath.Child("exactly", "selectors"),
 				)
 				return errs
 			},

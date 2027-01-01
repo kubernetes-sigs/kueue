@@ -29,7 +29,7 @@ stage: beta
 # The most recent milestone for which work toward delivery of this KEP has been
 # done. This can be the current (upcoming) milestone, if it is being actively
 # worked on.
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 
 # The milestone at which this feature was, or is targeted to be, at each stage.
 milestone:
@@ -45,6 +45,7 @@ feature-gates:
   - name: KueueDRAIntegrationPartitionableDevices
   - name: KueueDRAIntegrationConsumableCapacity
   - name: KueueDRAIntegrationPrioritizedList
+  - name: KueueDRAIntegrationPrioritizedListCapacity
   - name: KueueDRARejectWorkloadsWhenDRADisabled
   - name: KueueDRADeviceFeasibility
   - name: KueueDRAIntegrationDeviceTaints
