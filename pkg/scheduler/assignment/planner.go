@@ -20,7 +20,7 @@ import (
 	"context"
 
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 )
 
 type Planner interface {
@@ -42,7 +42,7 @@ type Plan struct {
 	// Empty unless Assignment.RepresentativeMode() is Preempt
 	// and preemptions make the fit feasible.
 	// Only valid if Error is nil.
-	PreemptionTargets []*preemption.Target
+	PreemptionTargets []*policy.Target
 
 	// Error denotes a fatal failure when trying to build the plan.
 	// If present, renders the whole plan invalid.
