@@ -798,14 +798,27 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
 		if err := r.stopJob(ctx, job, wl, StopReasonWorkloadEvicted, evCond.Message); err != nil {
 			return true, ctrl.Result{}, err
 		}
-		if !job.IsActive() {
+		var active bool
+		var activityRecheckAfter time.Duration
+		if jobWithRecheck, ok := job.(JobWithActiveRecheck); ok && workload.HasQuotaReservation(wl) {
+			active, activityRecheckAfter = jobWithRecheck.IsActiveWithRecheck()
+		} else {
+			active = job.IsActive()
+		}
+		if !active {
 			log.V(6).Info("The job is no longer active, clear the workloads admission")
 			if err := r.clearAdmissionAfterEviction(ctx, job, wl); err != nil {
 				return true, ctrl.Result{}, fmt.Errorf("clearing admission: %w", err)
 			}
 		}
 		requeueAfter, err := r.handleWorkloadAfterDeactivatedPolicy(ctx, job, wl)
-		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if active && activityRecheckAfter > 0 && (requeueAfter <= 0 || activityRecheckAfter < requeueAfter) {
+			requeueAfter = activityRecheckAfter
+		}
+		return true, ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return false, ctrl.Result{}, nil
 }
