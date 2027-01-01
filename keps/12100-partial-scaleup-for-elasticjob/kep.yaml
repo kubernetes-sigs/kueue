@@ -13,9 +13,10 @@ approvers:
 see-also:
   - "/keps/77-dynamically-sized-jobs"
   - "/keps/420-partial-admission"
+  - "/keps/975-partial-preemption"
 
 stage: alpha
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 milestone:
   alpha: "v0.20"
 
