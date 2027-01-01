@@ -3202,6 +3202,73 @@ func (c *fakeStatusChecker) ClusterQueueActive(name kueue.ClusterQueueReference)
 	return strings.Contains(string(name), "active-")
 }
 
+func TestDefaultLocalQueueExist(t *testing.T) {
+	defaultLQ := utiltestingapi.MakeLocalQueue("default", "ns").ClusterQueue("cq").Obj()
+	cases := map[string]struct {
+		add    []*kueue.LocalQueue
+		hold   []*kueue.LocalQueue
+		resume []*kueue.LocalQueue
+		remove []*kueue.LocalQueue
+		want   bool
+	}{
+		"active": {
+			add:  []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			want: true,
+		},
+		"held without being added first": {
+			hold: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			want: true,
+		},
+		"held after being active": {
+			add:  []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			hold: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			want: true,
+		},
+		"deleted while held": {
+			hold:   []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			remove: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+		},
+		"deleted after being held and resumed": {
+			hold:   []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			resume: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+			remove: []*kueue.LocalQueue{defaultLQ.DeepCopy()},
+		},
+		"in another namespace": {
+			add:  []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("default", "active").ClusterQueue("cq").Obj()},
+			hold: []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("default", "held").ClusterQueue("cq").Obj()},
+		},
+		"only non-default LocalQueues": {
+			add:  []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("active", "ns").ClusterQueue("cq").Obj()},
+			hold: []*kueue.LocalQueue{utiltestingapi.MakeLocalQueue("held", "ns").ClusterQueue("cq").Obj()},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), nil)
+			for _, lq := range tc.add {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Adding LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
+				}
+			}
+			for _, lq := range tc.hold {
+				manager.HoldLocalQueue(log, lq)
+			}
+			for _, lq := range tc.resume {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Resuming LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
+				}
+			}
+			for _, lq := range tc.remove {
+				manager.DeleteLocalQueue(log, lq)
+			}
+			if got := manager.DefaultLocalQueueExist("ns"); got != tc.want {
+				t.Errorf("DefaultLocalQueueExist(%q) = %v, want %v", "ns", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetPendingWorkloadsInfo(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
