@@ -19,6 +19,7 @@ package native
 import (
 	"context"
 
+	"github.com/go-logr/logr"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -59,14 +60,30 @@ type nativePlanner struct {
 func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignment, _ ...assignment.PlannerOption) assignment.Plan {
 	log := log.FromContext(ctx)
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	preTASMode := asgn.RepresentativeMode()
-
+	var tried []flavorassigner.Assignment
 	if asgn.RepresentativeMode() != flavorassigner.NoFit {
-		p.assigner.AssignTopology(ctx, log, asgn, p.topologyOpts()...)
+		if p.assigner.ShouldRetryTASFlavorAssignment() {
+			tried = p.assignTopologyWithFlavorRetry(ctx, log, asgn)
+			if asgn.RepresentativeMode() == flavorassigner.NoFit {
+				for i := range tried {
+					if flavorsEqual(asgn, &tried[i]) {
+						continue
+					}
+					cand := cloneAssignment(&tried[i])
+					p.assigner.AssignTopology(ctx, log, &cand, p.topologyOpts()...)
+					if cand.RepresentativeMode() != flavorassigner.NoFit {
+						*asgn = cand
+						break
+					}
+				}
+			}
+		} else {
+			p.assigner.AssignTopology(ctx, log, asgn, p.topologyOpts()...)
+		}
 	}
 
 	arm := asgn.RepresentativeMode()
-	if arm != flavorassigner.Fit && p.deferForResidualTASPods(ctx, asgn, preTASMode) {
+	if arm != flavorassigner.Fit && p.deferForResidualTASPods(ctx, asgn, asgn.QuotaMode()) {
 		return assignment.Plan{Assignment: asgn}
 	}
 
@@ -77,6 +94,36 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 			p.updateAssignmentForTAS(ctx, cq, asgn, faPreemptionTargets)
 			return assignment.Plan{Assignment: asgn, PreemptionTargets: faPreemptionTargets}
 		}
+		// The retry selected flavors with no preemption victims; check
+		// previously tried flavor assignments in case one fits, defers for
+		// residual pods, or has preemption victims.
+		for i := range tried {
+			if flavorsEqual(asgn, &tried[i]) {
+				continue
+			}
+			cand := cloneAssignment(&tried[i])
+			p.assigner.AssignTopology(ctx, log, &cand, p.topologyOpts()...)
+			if candMode := cand.RepresentativeMode(); candMode == flavorassigner.Fit ||
+				p.deferForResidualTASPods(ctx, &cand, cand.QuotaMode()) {
+				*asgn = cand
+				return assignment.Plan{Assignment: asgn}
+			} else if candMode == flavorassigner.Preempt {
+				candStrategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, cand, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
+				candTargets := p.preemptor.GetTargetsWithStrategy(ctx, candStrategies)
+				if len(candTargets) > 0 {
+					*asgn = cand
+					p.updateAssignmentForTAS(ctx, cq, asgn, candTargets)
+					return assignment.Plan{Assignment: asgn, PreemptionTargets: candTargets}
+				}
+			}
+		}
+	}
+
+	if arm != flavorassigner.Fit && arm != flavorassigner.DeferredFit && len(tried) > 0 {
+		// Nothing worked in this cycle. Resume the next scan from the first
+		// assignment, so that the retry does not skip flavor combinations that
+		// the scan visits without it.
+		asgn.FlavorScanState = tried[0].FlavorScanState
 	}
 
 	p.updateAssignmentForTAS(ctx, cq, asgn, nil)
@@ -147,6 +194,110 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	asgn.SetRepresentativeMode(flavorassigner.DeferredFit)
 	asgn.WaitingForResidualTASPods = true
 	asgn.WaitingForDeallocatingDevices = onlyDevices
+	return true
+}
+
+func (p *nativePlanner) assignTopologyWithFlavorRetry(
+	ctx context.Context,
+	log logr.Logger,
+	asgn *flavorassigner.Assignment,
+) []flavorassigner.Assignment {
+	var counts workload.PodSetsCounts
+	if len(asgn.PodSets) > 0 {
+		counts = make(workload.PodSetsCounts, len(asgn.PodSets))
+		for i := range asgn.PodSets {
+			counts[asgn.PodSets[i].Name] = asgn.PodSets[i].Count
+		}
+	}
+
+	maxAttempts := 2
+	if cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue); cq != nil {
+		flavorCount := 0
+		for _, rg := range cq.ResourceGroups {
+			flavorCount += len(rg.Flavors)
+		}
+		// Each (PodSet group, flavor) pair can be downgraded at most twice
+		// (fit -> preempt -> noFit); len(asgn.PodSets) upper-bounds the group count.
+		if budget := 2*max(1, len(asgn.PodSets))*flavorCount + 1; budget > maxAttempts {
+			maxAttempts = budget
+		}
+	}
+
+	var tried []flavorassigner.Assignment
+	recordTried := func(a *flavorassigner.Assignment) {
+		for i := range tried {
+			if flavorsEqual(&tried[i], a) {
+				return
+			}
+		}
+		tried = append(tried, cloneAssignment(a))
+	}
+
+	tasModes := make(flavorassigner.TASFlavorModes)
+	for range maxAttempts {
+		retry := p.assigner.AssignTopologyWithModes(ctx, log, asgn, tasModes, p.topologyOpts()...)
+		if !retry || asgn.RepresentativeMode() == flavorassigner.NoFit {
+			return tried
+		}
+		if p.deferForResidualTASPods(ctx, asgn, asgn.QuotaMode()) {
+			return tried
+		}
+		recordTried(asgn)
+		prevAssignment := *asgn
+		*asgn = p.assigner.AssignFlavorsWithTASModes(ctx, log, counts, tasModes)
+		if asgn.RepresentativeMode() == flavorassigner.NoFit {
+			// All flavors were TAS-downgraded to noFit. Restore the pre-retry
+			// assignment and let AssignTopologyWithModes complete normally
+			// (nil tasModes = no retry short-circuit) so TAS failures are
+			// resolved via updateMode, leaving NoFitReason unset as the
+			// scheduler expects (it resolves it after planning).
+			*asgn = prevAssignment
+			p.assigner.AssignTopologyWithModes(ctx, log, asgn, nil, p.topologyOpts()...)
+			return tried
+		}
+	}
+	log.V(2).Info("TAS flavor retry loop reached maximum attempts", "maxAttempts", maxAttempts)
+	p.assigner.AssignTopologyWithModes(ctx, log, asgn, nil, p.topologyOpts()...)
+	return tried
+}
+
+func cloneAssignment(a *flavorassigner.Assignment) flavorassigner.Assignment {
+	cp := *a
+	if a.PodSets != nil {
+		cp.PodSets = make([]flavorassigner.PodSetAssignment, len(a.PodSets))
+		for i := range a.PodSets {
+			cp.PodSets[i] = a.PodSets[i]
+			if a.PodSets[i].Flavors != nil {
+				cp.PodSets[i].Flavors = make(flavorassigner.ResourceAssignment, len(a.PodSets[i].Flavors))
+				for k, v := range a.PodSets[i].Flavors {
+					if v != nil {
+						vCopy := *v
+						cp.PodSets[i].Flavors[k] = &vCopy
+					}
+				}
+			}
+		}
+	}
+	return cp
+}
+
+func flavorsEqual(a, b *flavorassigner.Assignment) bool {
+	if a == nil || b == nil || len(a.PodSets) != len(b.PodSets) {
+		return a == b
+	}
+	for i := range a.PodSets {
+		psA := &a.PodSets[i]
+		psB := &b.PodSets[i]
+		if psA.Name != psB.Name || len(psA.Flavors) != len(psB.Flavors) {
+			return false
+		}
+		for res, flvA := range psA.Flavors {
+			flvB, ok := psB.Flavors[res]
+			if !ok || flvA == nil || flvB == nil || flvA.Name != flvB.Name {
+				return false
+			}
+		}
+	}
 	return true
 }
 
