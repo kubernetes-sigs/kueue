@@ -1125,8 +1125,8 @@ const (
 	// owner: @nataliekung
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/16985
 	//
-	// Keeps the quota of a finished RayJob with shutdownAfterJobFinishes and
-	// ttlSecondsAfterFinished reserved until KubeRay deletes its RayCluster.
+	// Keeps the quota of a finished RayJob reserved until KubeRay deletes its
+	// RayCluster, when ttlSecondsAfterFinished or the TTL of a deletion rule delays it.
 	RayJobRetainQuotaUntilClusterShutdown featuregate.Feature = "RayJobRetainQuotaUntilClusterShutdown"
 )
 

@@ -70,12 +70,20 @@ Kueue controls the `spec.suspend` field of the RayJob. When a RayJob is admitted
 ### d. Limitations
 
 - A Kueue managed RayJob cannot use an existing RayCluster.
-- The RayCluster should be deleted at the end of the job execution, `spec.ShutdownAfterJobFinishes` should be `true`.
-- When `spec.ttlSecondsAfterFinished` is set, KubeRay keeps the RayCluster running after the job
-  finishes. With the `RayJobRetainQuotaUntilClusterShutdown` feature gate enabled, the Workload stays admitted,
+- The RayCluster should be deleted at the end of the job execution. Either `spec.shutdownAfterJobFinishes` should be `true`,
+  or `spec.deletionStrategy.deletionRules` should delete the cluster (policy `DeleteCluster` or `DeleteSelf`) for each of the
+  terminal states: job statuses `SUCCEEDED`, `FAILED` and `STOPPED`, and job deployment status `Failed`.
+  Rules with the `DeleteWorkers` policy are not enough, because the head Pod keeps running.
+  KubeRay v1.8.0 and earlier do not support deletion rules for a Kueue managed RayJob: they reject the `STOPPED` job status
+  in deletion rules, and they do not allow suspending a RayJob whose `spec.shutdownAfterJobFinishes` is `false`.
+- When `spec.ttlSecondsAfterFinished` is set, or `condition.ttlSeconds` in the deletion rule that deletes the RayCluster,
+  KubeRay keeps the RayCluster running after the job finishes. With the `RayJobRetainQuotaUntilClusterShutdown` feature gate enabled, the Workload stays admitted,
   and its quota stays reserved, until 30 seconds before KubeRay's shutdown deadline (`status.endTime` plus
-  `ttlSecondsAfterFinished`). The Workload is finished at the next RayJob reconcile after that point, normally
+  the TTL). The Workload is finished at the next RayJob reconcile after that point, normally
   triggered when KubeRay deletes the RayCluster. In MultiKueue, enable the gate on the manager and on the worker clusters.
+  If a `DeleteSelf` rule is the one that deletes the RayCluster in MultiKueue, its TTL is not honored: the Workload is
+  finished right away, and the remote RayJob is deleted with its RayCluster. Add a `DeleteCluster` rule with a shorter TTL to
+  keep the RayCluster until that TTL expires.
   This is a best-effort workaround until KubeRay reports the state of the RayCluster Pods in the RayJob status,
   see [kueue#16985](https://github.com/kubernetes-sigs/kueue/issues/16985#issuecomment-6732378054).
 - Because a Kueue workload can have a maximum of 18 PodSets, the maximum number of `spec.rayClusterSpec.workerGroupSpecs` is 17.
