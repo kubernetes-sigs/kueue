@@ -437,6 +437,75 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 		})
 
+		ginkgo.It("Should clear PodSetUpdates when an evicted provisioning check needs no request", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadRequestUseMergePatch, false)
+
+			var oldUpdates []kueue.PodSetUpdate
+			ginkgo.By("Provisioning the workload")
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).To(gomega.Succeed())
+				apimeta.SetStatusCondition(&createdRequest.Status.Conditions, metav1.Condition{
+					Type: autoscaling.Provisioned, Status: metav1.ConditionTrue, Reason: autoscaling.Provisioned,
+				})
+				g.Expect(k8sClient.Status().Update(ctx, &createdRequest)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(ac.Name))
+				g.Expect(check).NotTo(gomega.BeNil())
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
+				g.Expect(check.PodSetUpdates).NotTo(gomega.BeEmpty())
+				oldUpdates = slices.Clone(check.PodSetUpdates)
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Deactivating the workload and waiting for the check to reset")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				updatedWl.Spec.Active = new(false)
+				g.Expect(k8sClient.Update(ctx, &updatedWl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(ac.Name))
+				g.Expect(check).NotTo(gomega.BeNil())
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Reactivating the workload with zero admitted counts")
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, nil)
+			ginkgo.By("Restoring the stale Pending status that older controllers could leave behind")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(ac.Name))
+				g.Expect(check).NotTo(gomega.BeNil())
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+				check.PodSetUpdates = oldUpdates
+				g.Expect(k8sClient.Status().Update(ctx, &updatedWl, client.FieldOwner("previous-status-writer"))).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				updatedWl.Spec.Active = new(true)
+				g.Expect(k8sClient.Update(ctx, &updatedWl)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			zeroCountAdmission := admission.DeepCopy()
+			for i := range zeroCountAdmission.PodSetAssignments {
+				zeroCountAdmission.PodSetAssignments[i].Count = new(int32(0))
+				zeroCountAdmission.PodSetAssignments[i].ResourceUsage[corev1.ResourceCPU] = resource.MustParse("0")
+			}
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, zeroCountAdmission)
+
+			ginkgo.By("Checking the ready check has no stale PodSetUpdates")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+				check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(ac.Name))
+				g.Expect(check).NotTo(gomega.BeNil())
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
+				g.Expect(check.Message).To(gomega.Equal(provisioning.NoRequestNeeded))
+				g.Expect(check.PodSetUpdates).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.It("Should set the condition rejected when the provision fails", framework.SlowSpec, func() {
 			ginkgo.By("Setting the quota reservation to the workload", func() {
 				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)

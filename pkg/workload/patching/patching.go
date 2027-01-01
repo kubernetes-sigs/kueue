@@ -264,6 +264,33 @@ func applyWorkloadStatus(ctx context.Context, c client.Client, wlPatch, wl *kueu
 	if err := json.Unmarshal(request, wlPatchContent); err != nil {
 		return fmt.Errorf("failed to unmarshal workload status: %w", err)
 	}
+	// An omitted field remains in the API server if another manager still owns it.
+	// Emit an empty list for transmitted checks whose updates were cleared.
+	checks, found, err := unstructured.NestedSlice(wlPatchContent.Object, "status", "admissionChecks")
+	if err != nil {
+		return err
+	}
+	if found {
+		cleared := false
+		for _, rawCheck := range checks {
+			check, ok := rawCheck.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := check["name"].(string)
+			desired := admissioncheck.FindAdmissionCheck(wlPatch.Status.AdmissionChecks, kueue.AdmissionCheckReference(name))
+			old := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, kueue.AdmissionCheckReference(name))
+			if desired != nil && len(desired.PodSetUpdates) == 0 && old != nil && len(old.PodSetUpdates) > 0 {
+				check["podSetUpdates"] = []any{}
+				cleared = true
+			}
+		}
+		if cleared {
+			if err := unstructured.SetNestedSlice(wlPatchContent.Object, checks, "status", "admissionChecks"); err != nil {
+				return err
+			}
+		}
+	}
 	if err := c.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(wlPatchContent), owner, client.ForceOwnership); err != nil {
 		return err
 	}
