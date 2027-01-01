@@ -9,6 +9,10 @@ labels: kind/bug
 <!-- Please use this template while reporting a bug and provide as much info as possible. Not doing so may result in your bug not being addressed in a timely manner. Thanks!
 
 If the matter is security related, please disclose it privately via https://kubernetes.io/security/
+
+Before filing, search open and closed issues and pull requests for the same problem.
+If an issue already covers it, add any new evidence there. If your case differs,
+link the related issue or pull request below and explain the difference.
 -->
 
 
